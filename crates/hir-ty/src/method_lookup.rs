@@ -546,15 +546,7 @@ pub fn platform_type_key_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> O
         TypeKind::ValueList(_) => Some("ValueList".to_string()),
         TypeKind::TypeDescriptor => Some("Type".to_string()),
         TypeKind::PlatformObject(f) => Some(f.name.clone()),
-        TypeKind::FormData { kind, .. } => Some(
-            match kind {
-                FormDataFacet::Structure => "ДанныеФормыСтруктура",
-                FormDataFacet::Collection => "ДанныеФормыКоллекция",
-                FormDataFacet::StructureWithCollection => "ДанныеФормыСтруктураСКоллекцией",
-                FormDataFacet::Tree => "ДанныеФормыДерево",
-            }
-            .to_string(),
-        ),
+        TypeKind::FormData { kind, .. } => Some(kind.platform_type_name().to_string()),
         TypeKind::FormControl { kind, .. } => {
             hir_def::ty::form_control_platform_type_name(*kind).map(ToString::to_string)
         }

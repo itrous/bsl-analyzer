@@ -207,50 +207,7 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             }
             _ => return None,
         };
-        let mdo_type = match kind {
-            MetadataKind::CatalogRef | MetadataKind::CatalogObject => MdoType::Catalog,
-            MetadataKind::DocumentRef | MetadataKind::DocumentObject => MdoType::Document,
-            MetadataKind::EnumRef => MdoType::Enum,
-            MetadataKind::TaskRef | MetadataKind::TaskObject => MdoType::Task,
-            MetadataKind::BusinessProcessRef | MetadataKind::BusinessProcessObject => {
-                MdoType::BusinessProcess
-            }
-            MetadataKind::DataProcessorObject => MdoType::DataProcessor,
-            MetadataKind::ReportObject => MdoType::Report,
-            MetadataKind::ExternalDataProcessorObject => MdoType::ExternalDataProcessor,
-            MetadataKind::ExternalReportObject => MdoType::ExternalReport,
-            MetadataKind::ExchangePlanRef | MetadataKind::ExchangePlanObject => {
-                MdoType::ExchangePlan
-            }
-            MetadataKind::ChartOfAccountsRef | MetadataKind::ChartOfAccountsObject => {
-                MdoType::ChartOfAccounts
-            }
-            MetadataKind::ChartOfCharacteristicTypesRef
-            | MetadataKind::ChartOfCharacteristicTypesObject => MdoType::ChartOfCharacteristicTypes,
-            MetadataKind::ChartOfCalculationTypesRef
-            | MetadataKind::ChartOfCalculationTypesObject => MdoType::ChartOfCalculationTypes,
-            MetadataKind::InformationRegisterRef => MdoType::InformationRegister,
-            MetadataKind::AccumulationRegisterRef => MdoType::AccumulationRegister,
-            MetadataKind::AccountingRegisterRef => MdoType::AccountingRegister,
-            MetadataKind::CalculationRegisterRef => MdoType::CalculationRegister,
-            MetadataKind::InformationRegisterRecordManager
-            | MetadataKind::InformationRegisterRecordSet
-            | MetadataKind::InformationRegisterRecord
-            | MetadataKind::AccumulationRegisterRecordSet
-            | MetadataKind::AccumulationRegisterRecord
-            | MetadataKind::AccountingRegisterRecordSet
-            | MetadataKind::AccountingRegisterRecord
-            | MetadataKind::CalculationRegisterRecordSet
-            | MetadataKind::CalculationRegisterRecord
-            | MetadataKind::ConstantValueManager
-            | MetadataKind::QueueMessage
-            | MetadataKind::RegisterDimension { .. }
-            | MetadataKind::RegisterResource { .. }
-            | MetadataKind::RegisterAttribute { .. }
-            | MetadataKind::RegisterFilter { .. }
-            | MetadataKind::TabularSection { .. }
-            | MetadataKind::TabularSectionRow { .. } => return None,
-        };
+        let mdo_type = kind.ref_mdo_type().or_else(|| kind.object_mdo_type())?;
 
         let id = self.db.object_manager_with_config(mdo_type, name, config_id);
         Some(Self::from_id(self.db, self.file_id, id))

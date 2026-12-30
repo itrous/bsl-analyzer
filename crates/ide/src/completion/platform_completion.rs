@@ -1302,9 +1302,7 @@ mod tests {
             return;
         }
 
-        let (db, _) = make_db_with_file();
         let items = complete_platform_methods(
-            &db,
             "ДиалогВыбораФайла",
             ide_db::base_db::Locale::Ru,
             &EnvFilter::permissive(),

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use stdx::case::CaseExt;
 
+#[cfg(test)]
 use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::facet::{DateComponent, ProjectionSource, SdblTypeShadowFacet, TableSource};
@@ -44,29 +45,10 @@ pub fn sdbl_type_to_typeid(db: &dyn TypeKernelDb, t: &sdbl_hir::SdblType) -> Typ
 }
 
 fn mdo_ref_to_typeid(db: &dyn TypeKernelDb, mdo: &sdbl_hir::MdoRef) -> TypeId {
-    match ref_kind_for(mdo.mdo_type) {
+    match MetadataKind::ref_kind_for(mdo.mdo_type) {
         Some(kind) => db.metadata_ref(kind, mdo.name.clone(), &RootConfigCtx),
         None => db.any_metadata_ref(mdo.mdo_type),
     }
-}
-
-fn ref_kind_for(mdo: MdoType) -> Option<MetadataKind> {
-    Some(match mdo {
-        MdoType::Catalog => MetadataKind::CatalogRef,
-        MdoType::Document => MetadataKind::DocumentRef,
-        MdoType::Enum => MetadataKind::EnumRef,
-        MdoType::Task => MetadataKind::TaskRef,
-        MdoType::BusinessProcess => MetadataKind::BusinessProcessRef,
-        MdoType::ExchangePlan => MetadataKind::ExchangePlanRef,
-        MdoType::ChartOfAccounts => MetadataKind::ChartOfAccountsRef,
-        MdoType::ChartOfCharacteristicTypes => MetadataKind::ChartOfCharacteristicTypesRef,
-        MdoType::ChartOfCalculationTypes => MetadataKind::ChartOfCalculationTypesRef,
-        MdoType::InformationRegister => MetadataKind::InformationRegisterRef,
-        MdoType::AccumulationRegister => MetadataKind::AccumulationRegisterRef,
-        MdoType::AccountingRegister => MetadataKind::AccountingRegisterRef,
-        MdoType::CalculationRegister => MetadataKind::CalculationRegisterRef,
-        _ => return None,
-    })
 }
 
 pub fn query_to_projection(
@@ -380,7 +362,7 @@ mod tests {
 
     #[test]
     fn ref_kind_for_returns_none_for_managerless_mdo() {
-        assert_eq!(ref_kind_for(MdoType::CommonModule), None);
+        assert_eq!(MetadataKind::ref_kind_for(MdoType::CommonModule), None);
     }
 
     #[test]

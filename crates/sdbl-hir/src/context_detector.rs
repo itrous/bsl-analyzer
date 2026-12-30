@@ -4,47 +4,47 @@ use text_size::TextSize;
 use crate::{AsContext, SdblCompletionContext};
 
 pub fn is_mdo_type(s: &str) -> bool {
-    let s_upper = s.to_uppercase();
+    let s_lower = stdx::case::fold_lower_per_char(s);
     matches!(
-        s_upper.as_str(),
-        "СПРАВОЧНИК"
-            | "CATALOG"
-            | "ДОКУМЕНТ"
-            | "DOCUMENT"
-            | "РЕГИСТРСВЕДЕНИЙ"
-            | "INFORMATIONREGISTER"
-            | "РЕГИСТРНАКОПЛЕНИЯ"
-            | "ACCUMULATIONREGISTER"
-            | "РЕГИСТРБУХГАЛТЕРИИ"
-            | "ACCOUNTINGREGISTER"
-            | "РЕГИСТРРАСЧЕТА"
-            | "CALCULATIONREGISTER"
-            | "ПЛАНВИДОВХАРАКТЕРИСТИК"
-            | "CHARTOFCHARACTERISTICTYPES"
-            | "ПЛАНСЧЕТОВ"
-            | "CHARTOFACCOUNTS"
-            | "ПЛАНВИДОВРАСЧЕТА"
-            | "CHARTOFCALCULATIONTYPES"
-            | "БИЗНЕСПРОЦЕСС"
-            | "BUSINESSPROCESS"
-            | "ЗАДАЧА"
-            | "TASK"
-            | "ПЕРЕЧИСЛЕНИЕ"
-            | "ENUM"
-            | "ОБРАБОТКА"
-            | "DATAPROCESSOR"
-            | "ОТЧЕТ"
-            | "REPORT"
-            | "КОНСТАНТА"
-            | "CONSTANT"
-            | "ПОСЛЕДОВАТЕЛЬНОСТЬ"
-            | "SEQUENCE"
-            | "КРИТЕРИЙОТБОРА"
-            | "FILTERCRITERION"
-            | "ПЛАНОБМЕНА"
-            | "EXCHANGEPLAN"
-            | "ВНЕШНИЙИСТОЧНИКДАННЫХ"
-            | "EXTERNALDATASOURCE"
+        s_lower.as_str(),
+        "справочник"
+            | "catalog"
+            | "документ"
+            | "document"
+            | "регистрсведений"
+            | "informationregister"
+            | "регистрнакопления"
+            | "accumulationregister"
+            | "регистрбухгалтерии"
+            | "accountingregister"
+            | "регистррасчета"
+            | "calculationregister"
+            | "планвидовхарактеристик"
+            | "chartofcharacteristictypes"
+            | "плансчетов"
+            | "chartofaccounts"
+            | "планвидоврасчета"
+            | "chartofcalculationtypes"
+            | "бизнеспроцесс"
+            | "businessprocess"
+            | "задача"
+            | "task"
+            | "перечисление"
+            | "enum"
+            | "обработка"
+            | "dataprocessor"
+            | "отчет"
+            | "report"
+            | "константа"
+            | "constant"
+            | "последовательность"
+            | "sequence"
+            | "критерийотбора"
+            | "filtercriterion"
+            | "планобмена"
+            | "exchangeplan"
+            | "внешнийисточникданных"
+            | "externaldatasource"
     )
 }
 
@@ -186,10 +186,10 @@ fn parse_cast_field_access(
     let as_keyword_pos = find_last_as_keyword(before_paren)?;
     let after_as = before_paren[as_keyword_pos..].trim_start();
 
-    let type_start = if after_as.to_uppercase().starts_with("КАК") {
-        "КАК".len()
-    } else if after_as.to_uppercase().starts_with("AS") {
-        "AS".len()
+    let type_start = if stdx::case::starts_with_ignore_case(after_as, "как") {
+        "как".len()
+    } else if stdx::case::starts_with_ignore_case(after_as, "as") {
+        "as".len()
     } else {
         return None;
     };
@@ -210,29 +210,21 @@ fn parse_cast_field_access(
 }
 
 fn find_last_as_keyword(text: &str) -> Option<usize> {
-    let upper = text.to_uppercase();
-
     let mut last_pos = None;
 
-    for (i, _) in upper.match_indices("КАК") {
-        let before_ok = i == 0 || !text[..i].chars().last().is_some_and(|c| c.is_alphanumeric());
-        let after_ok = i + 6 >= text.len()
-            || !text[i + 6..].chars().next().is_some_and(|c| c.is_alphanumeric());
-        if before_ok && after_ok {
-            last_pos = Some(i);
-        }
-    }
-
-    for (i, _) in upper.match_indices("AS") {
-        let original_at_i = &text[i..];
-        if original_at_i.to_uppercase().starts_with("AS") {
+    for kw in ["как", "as"] {
+        let mut start = 0;
+        while let Some(rel) = stdx::case::find_ignore_case(&text[start..], kw) {
+            let i = start + rel.start;
+            let end = start + rel.end;
             let before_ok =
                 i == 0 || !text[..i].chars().last().is_some_and(|c| c.is_alphanumeric());
-            let after_ok = i + 2 >= text.len()
-                || !text[i + 2..].chars().next().is_some_and(|c| c.is_alphanumeric());
-            if before_ok && after_ok && (last_pos.is_none() || i > last_pos.unwrap()) {
+            let after_ok = end >= text.len()
+                || !text[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+            if before_ok && after_ok && last_pos.is_none_or(|prev| i > prev) {
                 last_pos = Some(i);
             }
+            start = end;
         }
     }
 
@@ -359,7 +351,9 @@ pub fn detect_context(query_text: &str, offset: TextSize) -> SdblCompletionConte
         let words: Vec<&str> = text_before_cursor.split_whitespace().collect();
         let last_word = words.last().unwrap_or(&"");
 
-        let prefix = if last_word.to_uppercase() == "ПО" || last_word.to_uppercase() == "ON" {
+        let prefix = if stdx::case::eq_ignore_case(last_word, "по")
+            || stdx::case::eq_ignore_case(last_word, "on")
+        {
             String::new()
         } else {
             last_word.to_string()
@@ -422,9 +416,9 @@ fn parse_value_function_path(text_before: &str) -> Option<(Vec<String>, String)>
     let open_paren_pos = text_before.rfind('(')?;
 
     let before_paren = &text_before[..open_paren_pos].trim_end();
-    let before_upper = before_paren.to_uppercase();
+    let before_lower = stdx::case::fold_lower_per_char(before_paren);
 
-    if !before_upper.ends_with("ЗНАЧЕНИЕ") && !before_upper.ends_with("VALUE") {
+    if !before_lower.ends_with("значение") && !before_lower.ends_with("value") {
         return None;
     }
 
@@ -449,9 +443,9 @@ fn parse_value_function_path(text_before: &str) -> Option<(Vec<String>, String)>
 }
 
 fn is_after_from_keyword(text_before: &str) -> bool {
-    let text_upper = text_before.to_uppercase();
+    let text_lower = stdx::case::fold_lower_per_char(text_before.trim_end());
 
-    text_upper.trim_end().ends_with("FROM") || text_upper.trim_end().ends_with("ИЗ")
+    text_lower.ends_with("from") || text_lower.ends_with("из")
 }
 
 fn parse_dot_path(text_before: &str) -> Option<Vec<String>> {
@@ -468,13 +462,13 @@ fn parse_dot_path(text_before: &str) -> Option<Vec<String>> {
 }
 
 pub(crate) fn is_sdbl_query(text: &str) -> bool {
-    let text_upper = text.to_uppercase();
+    let text_lower = stdx::case::fold_lower_per_char(text);
 
-    text_upper.contains("ВЫБРАТЬ")
-        || text_upper.contains("ВЫБОР")
-        || text_upper.contains("SELECT")
-        || text_upper.contains("ИЗ ")
-        || text_upper.contains("FROM ")
+    text_lower.contains("выбрать")
+        || text_lower.contains("выбор")
+        || text_lower.contains("select")
+        || text_lower.contains("из ")
+        || text_lower.contains("from ")
 }
 
 fn is_after_as_keyword(text_before: &str) -> Option<(AsContext, Option<String>)> {
@@ -484,17 +478,18 @@ fn is_after_as_keyword(text_before: &str) -> Option<(AsContext, Option<String>)>
         return None;
     }
 
-    let last_word_upper = words.last()?.to_uppercase();
-    if last_word_upper != "КАК" && last_word_upper != "AS" {
+    let last_word = words.last()?;
+    if !stdx::case::eq_ignore_case(last_word, "как") && !stdx::case::eq_ignore_case(last_word, "as")
+    {
         return None;
     }
 
-    let text_upper = text_before.to_uppercase();
+    let text_lower = stdx::case::fold_lower_per_char(text_before);
 
-    let context = if text_upper.contains("ВЫБРАТЬ") || text_upper.contains("SELECT") {
-        let last_from = text_upper.rfind("ИЗ").or(text_upper.rfind("FROM"));
-        let last_join = text_upper.rfind("СОЕДИНЕНИЕ").or(text_upper.rfind("JOIN"));
-        let last_select = text_upper.rfind("ВЫБРАТЬ").or(text_upper.rfind("SELECT"));
+    let context = if text_lower.contains("выбрать") || text_lower.contains("select") {
+        let last_from = text_lower.rfind("из").or(text_lower.rfind("from"));
+        let last_join = text_lower.rfind("соединение").or(text_lower.rfind("join"));
+        let last_select = text_lower.rfind("выбрать").or(text_lower.rfind("select"));
 
         let in_table_context = last_from
             .or(last_join)
@@ -566,14 +561,17 @@ fn is_after_on_keyword(text_before: &str) -> bool {
         return false;
     }
 
-    let last_word = words.last().unwrap().to_uppercase();
-    if last_word == "ПО" || last_word == "ON" {
+    let last_word = words.last().unwrap();
+    if stdx::case::eq_ignore_case(last_word, "по") || stdx::case::eq_ignore_case(last_word, "on")
+    {
         return true;
     }
 
     if words.len() >= 2 {
-        let prev_word = words[words.len() - 2].to_uppercase();
-        if prev_word == "ПО" || prev_word == "ON" {
+        let prev_word = words[words.len() - 2];
+        if stdx::case::eq_ignore_case(prev_word, "по")
+            || stdx::case::eq_ignore_case(prev_word, "on")
+        {
             return true;
         }
     }
@@ -582,18 +580,18 @@ fn is_after_on_keyword(text_before: &str) -> bool {
 }
 
 fn is_join_type_context(text_before: &str) -> Option<String> {
-    let text_upper = text_before.to_uppercase();
+    let text_lower = stdx::case::fold_lower_per_char(text_before);
 
-    if !text_upper.contains("КАК") && !text_upper.contains("AS") {
+    if !text_lower.contains("как") && !text_lower.contains("as") {
         return None;
     }
 
-    if text_upper.ends_with("СОЕДИНЕНИЕ") || text_upper.ends_with("JOIN") {
+    if text_lower.ends_with("соединение") || text_lower.ends_with("join") {
         return None;
     }
 
-    let text_trimmed = text_upper.trim_end();
-    if text_trimmed.ends_with("ПО") || text_trimmed.ends_with("ON") {
+    let text_trimmed = text_lower.trim_end();
+    if text_trimmed.ends_with("по") || text_trimmed.ends_with("on") {
         return None;
     }
 
@@ -607,20 +605,20 @@ fn is_join_type_context(text_before: &str) -> Option<String> {
     if !last_word.is_empty() && last_word.len() <= 4 {
         let first_char = last_word.chars().next()?;
         if first_char.is_uppercase() {
-            let word_upper = last_word.to_uppercase();
+            let word_lower = stdx::case::fold_lower_per_char(last_word);
             if !matches!(
-                word_upper.as_str(),
-                "ИЗ" | "FROM"
-                    | "ГДЕ"
-                    | "WHERE"
-                    | "И"
-                    | "AND"
-                    | "ИЛИ"
-                    | "OR"
-                    | "КАК"
-                    | "AS"
-                    | "ПО"
-                    | "ON"
+                word_lower.as_str(),
+                "из" | "from"
+                    | "где"
+                    | "where"
+                    | "и"
+                    | "and"
+                    | "или"
+                    | "or"
+                    | "как"
+                    | "as"
+                    | "по"
+                    | "on"
             ) {
                 return Some(last_word.to_string());
             }

@@ -555,7 +555,7 @@ fn match_collection_keyword_prefix(rest: &str) -> Option<usize> {
     let (Some(a), Some(b)) = (chars.next(), chars.next()) else {
         return None;
     };
-    if (a.to_lowercase().eq(['и']) && b.to_lowercase().eq(['з']))
+    if (matches!(a, 'и' | 'И') && matches!(b, 'з' | 'З'))
         || (a.eq_ignore_ascii_case(&'o') && b.eq_ignore_ascii_case(&'f'))
     {
         Some(a.len_utf8() + b.len_utf8())
