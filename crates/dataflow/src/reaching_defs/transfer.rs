@@ -472,4 +472,24 @@ impl Transfer<ReachingDefs> for ReachingDefsTransfer {
 
         new_state
     }
+
+    /// The counter of a `Для` holds a value on both edges of the header. The variable of a
+    /// `Для Каждого` has no such definition and is bound on the edge into the body, see
+    /// [`Transfer::transfer_loop_element_edge`].
+    fn transfer_loop_var_bind(&self, loop_var: BindingId, state: &mut ReachingDefs, body: &Body) {
+        let def = Definition::for_loop(&body.binding(loop_var).name, loop_var);
+        if state.def_index().get_index(&def).is_some() {
+            state.gen_kill(&def.var_name, &def);
+        }
+    }
+
+    fn transfer_loop_element_edge(
+        &self,
+        loop_var: BindingId,
+        state: &mut ReachingDefs,
+        body: &Body,
+    ) {
+        let def = Definition::for_each_loop(&body.binding(loop_var).name, loop_var);
+        state.gen_kill(&def.var_name, &def);
+    }
 }
