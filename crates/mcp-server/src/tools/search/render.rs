@@ -884,6 +884,38 @@ mod tests {
         assert_eq!(out.hits[0]["english_name"], "Array");
     }
 
+    /// When two constructor overloads share one document title, a hit carrying only `(kind, title)`
+    /// cannot tell them apart and must omit `reference_id` rather than link to the wrong overload.
+    #[test]
+    fn an_ambiguous_constructor_title_does_not_attach_a_wrong_reference() {
+        let make_hit = |title: &str| SemanticHit {
+            source_span: None,
+            collection: "platform".to_owned(),
+            root_id: String::new(),
+            path: "platform/constructor".to_owned(),
+            symbol_name: title.to_owned(),
+            kind: "constructor".to_owned(),
+            line_start: 0,
+            line_end: 1,
+            score: 0.5,
+        };
+        let file_ctors = crate::build_reference_documents()
+            .into_iter()
+            .filter(|doc| doc.kind == "constructor" && doc.title == "Новый File (По умолчанию)")
+            .count();
+        assert!(file_ctors >= 2, "the premise: File has colliding constructor titles");
+        let ambiguous =
+            format_semantic_doc_hits(&[make_hit("Новый File (По умолчанию)")], usize::MAX);
+        assert!(ambiguous.hits[0].get("reference_id").is_none(), "{:?}", ambiguous.hits[0]);
+
+        let unique_title = "Новый Array (По количеству элементов)";
+        let expected =
+            crate::tools::platform::platform_reference_for_document("constructor", unique_title)
+                .unwrap();
+        let unique = format_semantic_doc_hits(&[make_hit(unique_title)], usize::MAX);
+        assert_eq!(unique.hits[0]["reference_id"], expected.reference_id);
+    }
+
     #[test]
     fn token_part_render_preserves_original_symbol_span_and_budget() {
         let mut part = fused("ПроверитьИНН (часть 2)", Modality::Both);
