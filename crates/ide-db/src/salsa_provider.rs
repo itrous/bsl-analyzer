@@ -150,6 +150,32 @@ impl AnalysisProvider for SalsaProvider<'_> {
         })
     }
 
+    fn privileged_common_module_names_set(
+        &self,
+        file_id: FileId,
+    ) -> Arc<rustc_hash::FxHashSet<String>> {
+        crate::body_shared_sets::privileged_names_set_for_file(self.db, file_id, || {
+            crate::provider::privileged_common_module_names(&self.visible_configurations(file_id))
+        })
+    }
+
+    fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
+        crate::body_shared_sets::unused_local_skip_names_query(
+            self.db,
+            FileIdInput::new(self.db, file_id),
+        )
+    }
+
+    fn resolve_qualified_exported_method(
+        &self,
+        file_id: FileId,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        use crate::body_shared_sets::resolve_qualified_exported_in_db;
+        resolve_qualified_exported_in_db(self.db, file_id, module_name, method_name)
+    }
+
     fn metadata_object_roots(
         &self,
         file_id: FileId,
@@ -548,6 +574,23 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::resolve_doc_type_name(self.db, file_id, raw_name)
     }
 
+    fn module_member_shadow_scopes(
+        &self,
+        module_id: ModuleId,
+    ) -> Arc<hir::call_graph::ModuleMemberShadowScopes> {
+        if self.effective_for(module_id.file_id).is_some() {
+            let vars = self.module_interface(module_id).variable_env_scopes();
+            return Arc::new(hir::call_graph::ModuleMemberShadowScopes::build(
+                &vars,
+                Some(&self.module_metadata(module_id)),
+            ));
+        }
+        crate::body_shared_sets::module_member_shadow_scopes_query(
+            self.db,
+            FileIdInput::new(self.db, module_id.file_id),
+        )
+    }
+
     fn interface_variable_named(
         &self,
         module_id: ModuleId,
@@ -563,15 +606,11 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn method_syntax(&self, method_id: MethodId) -> Option<SyntaxNode> {
         if let Some(eid) = self.effective_for(method_id.module.file_id) {
-            // Effective method keys and source ranges belong to the spliced base.
-            let symbols = hir::symbol_tree_effective(self.db, eid);
-            let method = symbols.find_method_by_id(MethodId {
-                module: ModuleId::new(eid.base_file(self.db)),
-                ..method_id
-            })?;
-            return method
-                .syntax_node(&hir::parse_effective(self.db, eid))
-                .map(|n| hir::detach(&n));
+            return crate::body_shared_sets::effective_method_syntax(
+                self.db,
+                eid,
+                method_id.local_id,
+            );
         }
         let input = hir::MethodIdInput::new(self.db, method_id);
         hir::method_syntax_query(self.db, input).as_ref().map(|syntax| syntax.detached_root())
@@ -700,7 +739,12 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
-        hir::executed_query_texts(self.db, method_id).into()
+        match self.effective_for(method_id.module.file_id) {
+            Some(eid) => {
+                hir::executed_query_texts_effective(self.db, eid, method_id.local_id).into()
+            }
+            None => hir::executed_query_texts(self.db, method_id).into(),
+        }
     }
 
     fn query_literal_flow_facts(
@@ -812,6 +856,17 @@ impl AnalysisProvider for SalsaProvider<'_> {
             Some(eid) => hir::sdbl_hir_for_effective_file(self.db, eid),
             None => self.db.sdbl_hir_in_file(file_id),
         }
+    }
+
+    fn method_sdbl_hir(&self, method_id: hir::MethodId) -> hir::MethodSdblHir {
+        if self.effective_for(method_id.module.file_id).is_some() {
+            let entries = self.sdbl_hir_in_file(method_id.module.file_id);
+            return crate::body_shared_sets::filter_sdbl_hir_for_method(
+                &entries,
+                method_id.local_id,
+            );
+        }
+        hir::method_sdbl_hir_query(self.db, hir::MethodIdInput::new(self.db, method_id))
     }
 
     fn all_sdbl_in_file(

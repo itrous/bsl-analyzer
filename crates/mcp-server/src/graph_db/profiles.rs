@@ -27,6 +27,9 @@ impl std::error::Error for ReadabilityChangedDuringPatch {}
 pub struct ModuleProfile {
     pub sig_hash: u64,
     pub exported_lower: BTreeSet<String>,
+    /// Every declared method name folded per character (matching `NormName`), including
+    /// non-exported declarations that can shadow a lower-priority body in an extension overlay.
+    pub declared_lower: BTreeSet<String>,
     pub has_collision: bool,
     /// The module's bytes could not be read. Not a property of its declarations —
     /// which is exactly why the caller-delta cannot work with it, see
@@ -36,7 +39,13 @@ pub struct ModuleProfile {
 
 impl ModuleProfile {
     pub(crate) fn removed() -> Self {
-        Self { sig_hash: 0, exported_lower: BTreeSet::new(), has_collision: false, unread: false }
+        Self {
+            sig_hash: 0,
+            exported_lower: BTreeSet::new(),
+            declared_lower: BTreeSet::new(),
+            has_collision: false,
+            unread: false,
+        }
     }
 }
 
@@ -119,16 +128,24 @@ pub fn recompute_module_profiles_aliased(
             continue;
         };
         let methods = index.module_methods(*module).unwrap_or_default();
-        let lowers: Vec<String> = methods.iter().map(|(n, _)| n.to_lowercase()).collect();
-        let has_collision =
-            lowers.iter().collect::<std::collections::HashSet<_>>().len() != lowers.len();
-        let exported_lower: BTreeSet<String> =
-            methods.iter().filter(|(_, exp)| *exp).map(|(n, _)| n.to_lowercase()).collect();
+        let mut declared_lower = BTreeSet::new();
+        let mut exported_lower = BTreeSet::new();
+        let mut has_collision = false;
+        for (name, exp) in &methods {
+            let lower = stdx::case::fold_lower_per_char(name);
+            if *exp {
+                exported_lower.insert(lower.clone());
+            }
+            if !declared_lower.insert(lower) {
+                has_collision = true;
+            }
+        }
         out.insert(
             path.to_string_lossy().into_owned(),
             ModuleProfile {
                 sig_hash,
                 exported_lower,
+                declared_lower,
                 has_collision,
                 unread: index.is_unread(*module).unwrap_or(false),
             },

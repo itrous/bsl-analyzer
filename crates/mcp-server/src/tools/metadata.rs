@@ -1854,42 +1854,22 @@ fn fixture_config() -> Configuration {
 }
 
 fn mdo_type_to_dir(object_type: &str) -> Option<&'static str> {
-    match object_type.to_lowercase().as_str() {
-        "catalog" | "справочник" => Some("Catalogs"),
-        "document" | "документ" => Some("Documents"),
-        "documentjournal" | "журналдокументов" => Some("DocumentJournals"),
-        "dataprocessor" | "обработка" => Some("DataProcessors"),
-        "report" | "отчет" | "отчёт" => Some("Reports"),
-        "externaldataprocessor" | "внешняяобработка" => {
-            Some("ExternalDataProcessors")
-        }
-        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
-            Some("ExternalReports")
-        }
-        "enum" | "перечисление" => Some("Enums"),
-        "chartofcharacteristictypes" | "планвидовхарактеристик" => {
-            Some("ChartsOfCharacteristicTypes")
-        }
-        "chartofaccounts" | "плансчетов" => Some("ChartsOfAccounts"),
-        "chartofcalculationtypes" | "планвидоврасчета" | "планвидоврасчёта" => {
-            Some("ChartsOfCalculationTypes")
-        }
-        "informationregister" | "регистрсведений" => Some("InformationRegisters"),
-        "accumulationregister" | "регистрнакопления" => {
-            Some("AccumulationRegisters")
-        }
-        "accountingregister" | "регистрбухгалтерии" => {
-            Some("AccountingRegisters")
-        }
-        "calculationregister" | "регистррасчета" | "регистррасчёта" => {
-            Some("CalculationRegisters")
-        }
-        "exchangeplan" | "планобмена" => Some("ExchangePlans"),
-        "businessprocess" | "бизнеспроцесс" => Some("BusinessProcesses"),
-        "task" | "задача" => Some("Tasks"),
-        "eventsubscription" | "подписканасобытие" => Some("EventSubscriptions"),
-        _ => None,
-    }
+    let info = bsl_metadata::mdo_collections::by_singular_name(object_type)?;
+    let supported = info.xml_dir == "DocumentJournals"
+        || info.mdo_type.is_some_and(|mdo| {
+            !matches!(
+                mdo,
+                bsl_metadata::MdoType::Constant
+                    | bsl_metadata::MdoType::ExternalDataSource
+                    | bsl_metadata::MdoType::Queue
+                    | bsl_metadata::MdoType::PaletteColor
+                    | bsl_metadata::MdoType::CommonModule
+                    | bsl_metadata::MdoType::Subsystem
+                    | bsl_metadata::MdoType::Role
+                    | bsl_metadata::MdoType::ScheduledJob
+            )
+        });
+    supported.then_some(info.xml_dir)
 }
 
 #[cfg(test)]

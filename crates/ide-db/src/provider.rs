@@ -54,6 +54,40 @@ pub trait AnalysisProvider {
         privileged_common_module_names(&self.visible_configurations(file_id))
     }
 
+    fn privileged_common_module_names_set(
+        &self,
+        file_id: FileId,
+    ) -> Arc<rustc_hash::FxHashSet<String>> {
+        use stdx::case::CaseExt;
+        Arc::new(
+            self.privileged_common_module_names(file_id)
+                .into_iter()
+                .map(|n| n.fold_lower())
+                .collect(),
+        )
+    }
+
+    fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
+        let metadata = self.module_metadata(ModuleId::new(file_id));
+        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata);
+        names.extend(self.module_implicit_field_names(file_id));
+        Arc::new(names)
+    }
+
+    fn resolve_qualified_exported_method(
+        &self,
+        file_id: FileId,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        crate::body_shared_sets::resolve_qualified_exported_via_provider(
+            self,
+            file_id,
+            module_name,
+            method_name,
+        )
+    }
+
     /// Visible defining roots of a particular object, in source priority order.
     fn metadata_object_roots(
         &self,
@@ -575,6 +609,16 @@ pub trait AnalysisProvider {
         hir::resolve_doc_type_name_without_config(raw_name)
     }
 
+    /// Pre-merged `#Если` scopes for module `Перем`s and implicit metadata members.
+    fn module_member_shadow_scopes(
+        &self,
+        module_id: ModuleId,
+    ) -> Arc<hir::call_graph::ModuleMemberShadowScopes> {
+        let var_scopes = self.module_interface(module_id).variable_env_scopes();
+        let metadata = self.module_metadata(module_id);
+        Arc::new(hir::call_graph::ModuleMemberShadowScopes::build(&var_scopes, Some(&metadata)))
+    }
+
     /// The first module variable named `name`.
     fn interface_variable_named(
         &self,
@@ -740,6 +784,11 @@ pub trait AnalysisProvider {
     fn region_tree(&self, file_id: FileId) -> Arc<hir::RegionTree>;
 
     fn sdbl_hir_in_file(&self, file_id: FileId) -> SdblHirEntries;
+
+    fn method_sdbl_hir(&self, method_id: MethodId) -> hir::MethodSdblHir {
+        let entries = self.sdbl_hir_in_file(method_id.module.file_id);
+        crate::body_shared_sets::filter_sdbl_hir_for_method(&entries, method_id.local_id)
+    }
 
     fn all_sdbl_in_file(
         &self,

@@ -28,6 +28,7 @@ pub mod method_resolution;
 pub mod min_platform;
 pub mod module_implicit;
 pub mod narrow;
+mod narrow_queries;
 pub(crate) mod notify_array;
 pub mod notify_export_protection;
 pub mod notify_targets;
