@@ -333,6 +333,14 @@ impl<'a> BodyContext<'a> {
     pub fn effect_summary(&self) -> Option<Arc<hir::dataflow::effect_summary::EffectSummary>> {
         self.method_id().map(|method_id| self.analysis.method_effect_summary(method_id))
     }
+
+    pub fn executed_query_texts(&self) -> Option<Arc<[hir::ExecutedQueryText]>> {
+        self.method_id().map(|method_id| self.analysis.executed_query_texts(method_id))
+    }
+
+    pub fn method_sdbl_hir(&self) -> Option<hir::MethodSdblHir> {
+        self.method_id().map(|method_id| self.analysis.provider().method_sdbl_hir(method_id))
+    }
 }
 
 pub(crate) fn is_method_node(node: &SyntaxNode) -> bool {

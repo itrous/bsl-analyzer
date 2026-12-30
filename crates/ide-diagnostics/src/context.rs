@@ -14,6 +14,9 @@ pub struct AnalysisContext<'a> {
     pub file_id: FileId,
     provider: &'a dyn ide_db::AnalysisProvider,
     compilation_context: OnceLock<Option<Arc<hir::FileCompilationContext>>>,
+    privileged_common_module_names_folded: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
+    unused_local_skip_names: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
+    module_member_shadow_scopes: OnceLock<Arc<hir::call_graph::ModuleMemberShadowScopes>>,
 }
 
 /// The whole-file view: [`AnalysisContext`] plus the file's positional
@@ -150,7 +153,43 @@ impl<'a> AnalysisContext<'a> {
         file_id: FileId,
         provider: &'a dyn ide_db::AnalysisProvider,
     ) -> Self {
-        Self { config, file_id, provider, compilation_context: OnceLock::new() }
+        Self {
+            config,
+            file_id,
+            provider,
+            compilation_context: OnceLock::new(),
+            privileged_common_module_names_folded: OnceLock::new(),
+            unused_local_skip_names: OnceLock::new(),
+            module_member_shadow_scopes: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn privileged_common_module_names_folded(&self) -> &rustc_hash::FxHashSet<String> {
+        self.privileged_common_module_names_folded
+            .get_or_init(|| self.provider.privileged_common_module_names_set(self.file_id))
+            .as_ref()
+    }
+
+    pub(crate) fn module_member_shadow_scopes(&self) -> &hir::call_graph::ModuleMemberShadowScopes {
+        self.module_member_shadow_scopes
+            .get_or_init(|| {
+                self.provider.module_member_shadow_scopes(hir::ModuleId::new(self.file_id))
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn resolve_qualified_exported_method(
+        &self,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        self.provider.resolve_qualified_exported_method(self.file_id, module_name, method_name)
+    }
+
+    pub(crate) fn unused_local_skip_names(&self) -> &rustc_hash::FxHashSet<String> {
+        self.unused_local_skip_names
+            .get_or_init(|| self.provider.unused_local_skip_names(self.file_id))
+            .as_ref()
     }
 
     pub(crate) fn provider(&self) -> &'a dyn ide_db::AnalysisProvider {

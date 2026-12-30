@@ -10,7 +10,6 @@ use rustc_hash::FxHashSet;
 use vfs::FileId;
 
 use crate::db::HirDatabase;
-use crate::infer::BodyInferenceResult;
 use crate::method_lookup::{is_value_table_arm_id, projection_of_query_receiver_id};
 use crate::sdbl_bridge::package_to_projections;
 
@@ -59,14 +58,22 @@ fn literal_text_defs(
     stmt: StmtId,
     receiver: &Name,
 ) -> Option<LiteralTextDefs> {
-    let receiver_lower = fold_lower_per_char(receiver.as_str());
-    let composite_ru = format!("{receiver_lower}.текст");
-    let composite_en = format!("{receiver_lower}.text");
-
     let method_defs = db.method_reaching_definitions(MethodIdInput::new(
         db,
         hir_def::MethodId { module: hir_def::ModuleId::new(file_id), local_id },
     ))?;
+    literal_text_defs_with(&method_defs, body, stmt, receiver)
+}
+
+fn literal_text_defs_with(
+    method_defs: &dataflow::reaching_defs::ReachingDefsResult,
+    body: &Body,
+    stmt: StmtId,
+    receiver: &Name,
+) -> Option<LiteralTextDefs> {
+    let receiver_lower = fold_lower_per_char(receiver.as_str());
+    let composite_ru = format!("{receiver_lower}.текст");
+    let composite_en = format!("{receiver_lower}.text");
 
     let mut defs = method_defs.defs_for_var_at_stmt(&composite_ru, stmt).unwrap_or_default();
     let ru_count = defs.len();
@@ -141,11 +148,40 @@ pub struct ExecutedQueryText {
 /// recovered text when the object is reachable under another name (handed to a call, assigned
 /// elsewhere) or the name is rebound between the text and the call.
 pub fn executed_query_texts(db: &dyn HirDatabase, method: MethodId) -> Vec<ExecutedQueryText> {
-    let body = db.method_body_ref(MethodIdInput::new(db, method));
-    let infer = db.infer_method(MethodIdInput::new(db, method));
-    let lower = db.method_lower(MethodIdInput::new(db, method));
+    let input = MethodIdInput::new(db, method);
+    let body = db.method_body_ref(input);
+    let infer = db.infer_method(input);
+    let lower = db.method_lower(input);
     let source_map = lower.as_deref().map(|lower| &lower.source_map);
+    executed_query_texts_in_body(db, body, &infer.expr_types, source_map, || {
+        db.method_reaching_definitions(input)
+    })
+}
 
+pub fn executed_query_texts_effective(
+    db: &dyn HirDatabase,
+    eid: hir_def::effective_module::EffectiveModuleId<'_>,
+    local_id: hir_def::MethodKey,
+) -> Vec<ExecutedQueryText> {
+    let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
+    let Some(body) = bodies.body_arc(local_id) else {
+        return Vec::new();
+    };
+    let source_map = bodies.lower_result(local_id).map(|l| &l.result.source_map);
+    let infer = crate::infer::infer_effective_owner(db, eid, DefWithBodyId::Method(local_id), body);
+    executed_query_texts_in_body(db, body, infer.expr_types(), source_map, || {
+        crate::body_flow::BodyFlow::detached(Arc::clone(body), true).reaching_defs(db)
+    })
+}
+
+fn executed_query_texts_in_body(
+    db: &dyn HirDatabase,
+    body: &Body,
+    expr_types: &rustc_hash::FxHashMap<ExprId, bsl_types::kind::TypeId>,
+    source_map: Option<&BodySourceMap>,
+    get_defs: impl Fn() -> Option<Arc<dataflow::reaching_defs::ReachingDefsResult>>,
+) -> Vec<ExecutedQueryText> {
+    let mut defs_cache: Option<Option<Arc<dataflow::reaching_defs::ReachingDefsResult>>> = None;
     let mut texts: Vec<ExecutedQueryText> = Vec::new();
     for (call_id, expr) in body.exprs_iter() {
         let Some((receiver, called, _)) = as_method_call(body, expr) else {
@@ -158,8 +194,7 @@ pub fn executed_query_texts(db: &dyn HirDatabase, method: MethodId) -> Vec<Execu
         let Expr::Path(query) = body.expr_idx(receiver) else {
             continue;
         };
-        let is_query_object = infer
-            .expr_types
+        let is_query_object = expr_types
             .get(&ExprId::from_idx(receiver))
             .is_some_and(|&ty| projection_of_query_receiver_id(db, ty).is_some());
         if !is_query_object {
@@ -168,20 +203,23 @@ pub fn executed_query_texts(db: &dyn HirDatabase, method: MethodId) -> Vec<Execu
         let Some(stmt) = body.enclosing_stmt(call_id) else {
             continue;
         };
+        let Some(method_defs) = defs_cache.get_or_insert_with(&get_defs).as_deref() else {
+            continue;
+        };
         let Some(LiteralTextDefs { literals, both_spellings }) =
-            literal_text_defs(db, method.module.file_id, method.local_id, body, stmt, query)
+            literal_text_defs_with(method_defs, body, stmt, query)
         else {
             continue;
         };
         if both_spellings
             || is_shared(body, query)
-            || is_rebound_after_text(db, method, body, query, &literals, stmt)
+            || is_rebound_after_text(method_defs, body, query, &literals, stmt)
         {
             continue;
         }
 
         let value_table_parameters =
-            value_table_parameters(db, body, &infer, source_map, query, call_id);
+            value_table_parameters(db, body, expr_types, source_map, query, call_id);
         for literal in literals {
             if texts.iter().all(|text| text.literal != literal) {
                 texts.push(ExecutedQueryText {
@@ -247,16 +285,12 @@ fn is_shared(body: &Body, query: &Name) -> bool {
 /// survives a rebinding of the name, so without this check a text written into a replaced
 /// object would pass for the executed one.
 fn is_rebound_after_text(
-    db: &dyn HirDatabase,
-    method: MethodId,
+    method_defs: &dataflow::reaching_defs::ReachingDefsResult,
     body: &Body,
     query: &Name,
     literals: &[ExprId],
     call: StmtId,
 ) -> bool {
-    let Some(method_defs) = db.method_reaching_definitions(MethodIdInput::new(db, method)) else {
-        return true;
-    };
     let query_lower = fold_lower_per_char(query.as_str());
     let defs_at = |stmt| -> Option<FxHashSet<_>> {
         Some(method_defs.defs_for_var_at_stmt(&query_lower, stmt)?.into_iter().collect())
@@ -276,7 +310,7 @@ fn is_rebound_after_text(
 fn value_table_parameters(
     db: &dyn HirDatabase,
     body: &Body,
-    infer: &BodyInferenceResult,
+    expr_types: &rustc_hash::FxHashMap<ExprId, bsl_types::kind::TypeId>,
     source_map: Option<&BodySourceMap>,
     query: &Name,
     execution: ExprId,
@@ -316,8 +350,7 @@ fn value_table_parameters(
         let Some(&value_arg) = args.get(1) else {
             continue;
         };
-        let is_value_table = infer
-            .expr_types
+        let is_value_table = expr_types
             .get(&ExprId::from_idx(value_arg))
             .is_some_and(|&ty| is_value_table_arm_id(db, ty));
         let precedes = precedes_execution(binding_id);

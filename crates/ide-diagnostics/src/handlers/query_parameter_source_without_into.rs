@@ -1,6 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::LocalRange;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -19,16 +20,15 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 /// A parameter in the source list of a statement without `ПОМЕСТИТЬ`: the platform selects an
 /// external source only into a temporary table, so executing such a text fails. Only a text
 /// the method executes as written is checked; a template rewritten later is not.
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::QueryParameterSourceWithoutInto;
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
     }
 
-    let mut diagnostics = Vec::new();
-    crate::sdbl_utils::for_each_executed_query(ctx, |_, package, mapper, query_text| {
+    crate::sdbl_utils::for_each_body_executed_query(ctx, |_, package, mapper, query_text| {
         for source_use in package.parameter_sources().iter().filter(|u| !u.statement_has_into) {
-            diagnostics.push(Diagnostic {
+            acc.push(Diagnostic {
                 code,
                 message: format!(
                     "Параметр &{} указан источником запроса без ПОМЕСТИТЬ: платформа выбирает его \
@@ -37,13 +37,14 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     source_use.source.name
                 ),
                 severity: ctx.config.severity(code),
-                range: mapper.map_range(source_use.source.range, query_text),
+                range: LocalRange::of_detached_node(
+                    mapper.map_range(source_use.source.range, query_text),
+                ),
                 tags: ctx.config.tags(code),
                 fixes: vec![],
             });
         }
     });
-    diagnostics
 }
 
 #[cfg(test)]

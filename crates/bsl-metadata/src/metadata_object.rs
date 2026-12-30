@@ -142,7 +142,7 @@ impl MdoType {
         )
     }
 
-    pub fn russian_name(&self) -> &'static str {
+    pub const fn russian_name(&self) -> &'static str {
         match self {
             Self::Catalog => "Справочник",
             Self::Document => "Документ",
@@ -173,7 +173,7 @@ impl MdoType {
         }
     }
 
-    pub fn english_name(&self) -> &'static str {
+    pub const fn english_name(&self) -> &'static str {
         match self {
             Self::Catalog => "Catalog",
             Self::Document => "Document",
@@ -616,6 +616,15 @@ pub struct MetadataObject {
     pub constant_type: Option<AttributeType>,
     #[serde(default)]
     pub register_records: Vec<(MdoType, Name)>,
+    /// Declared `Проведение` of a document (`Allow` / `Deny`); `None` for other kinds or when
+    /// the layer does not state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting: Option<crate::DocumentPosting>,
+    /// Declared `ЗаписьДвиженийПриПроведении` of a document; `None` for other kinds or when the
+    /// layer does not state it. Use [`Self::effective_register_records_writing`] to account for
+    /// `posting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register_records_writing: Option<crate::RegisterRecordsWriting>,
     /// `МаксКоличествоСубконто` of a chart of accounts; `None` for every other kind. The
     /// accounting registers kept on the chart expose exactly this many `Субконто<N>` fields.
     #[serde(default)]
@@ -1069,6 +1078,8 @@ impl MetadataObject {
             code_series: crate::enums::CodeSeries::default(),
             constant_type: None,
             register_records: Vec::new(),
+            posting: None,
+            register_records_writing: None,
             max_ext_dimension_count: None,
             uuid: None,
             object_belonging: crate::ObjectBelonging::Own,
@@ -1089,34 +1100,7 @@ impl MetadataObject {
         name_en: Option<String>,
         attributes: Vec<Attribute>,
     ) -> Self {
-        Self {
-            mdo_type,
-            name: name.into(),
-            name_en,
-            read_properties: Default::default(),
-            attributes,
-            tabular_sections: Vec::new(),
-            children: Vec::new(),
-            enum_values: Vec::new(),
-            predefined_items: Vec::new(),
-            predefined_unread: false,
-            predefined_read: false,
-            check_unique: false,
-            code_series: crate::enums::CodeSeries::default(),
-            constant_type: None,
-            register_records: Vec::new(),
-            max_ext_dimension_count: None,
-            uuid: None,
-            object_belonging: crate::ObjectBelonging::Own,
-            extended_configuration_object: None,
-            common_attributes: Vec::new(),
-            independent_separators: Vec::new(),
-            common_attributes_open: false,
-            known_absent_standard_attributes: Vec::new(),
-            unknown_conditional_standard_attributes: Vec::new(),
-            standard_props: StandardAttrProps::default(),
-            inherited_type_attributes: Vec::new(),
-        }
+        Self { name_en, attributes, ..Self::new(mdo_type, name) }
     }
 
     pub fn register_records(&self) -> &[(MdoType, Name)] {
@@ -1214,6 +1198,12 @@ impl MetadataObject {
             }) {
                 self.register_records.push((*kind, name.clone()));
             }
+        }
+        if overlay.posting.is_some() {
+            self.posting = overlay.posting;
+        }
+        if overlay.register_records_writing.is_some() {
+            self.register_records_writing = overlay.register_records_writing;
         }
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;

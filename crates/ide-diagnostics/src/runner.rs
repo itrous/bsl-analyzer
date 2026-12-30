@@ -67,7 +67,6 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnusedLocalMethod,
     DiagnosticCode::UnboundFormEventHandler,
     DiagnosticCode::MissingNotifyHandler,
-    DiagnosticCode::PrivilegedModuleMethodCall,
 ];
 
 const CONFIGURATION_DIAGNOSTICS: &[DiagnosticCode] = &[
@@ -100,8 +99,6 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryRegisterTotalsFromMainTable,
     DiagnosticCode::QueryTempTableWithoutIndex,
     DiagnosticCode::QueryToMissingMetadata,
-    DiagnosticCode::QueryParameterSourceWithoutInto,
-    DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnknownFieldInQuery,
     DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownPredefinedValueInQuery,
@@ -400,11 +397,6 @@ pub fn collect_module_bodies_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
         ctx,
         handlers::server_calls_in_form_events::check,
     ));
-    diagnostics.extend(run_diagnostic(
-        "PrivilegedModuleMethodCall",
-        ctx,
-        handlers::privileged_module_method_call::check,
-    ));
 
     diagnostics
 }
@@ -440,16 +432,6 @@ pub fn collect_sdbl_hir_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
     let mut diagnostics = Vec::new();
 
     diagnostics.extend(run_diagnostic("QueryParseError", ctx, handlers::query_parse_error::check));
-    diagnostics.extend(run_diagnostic(
-        "QueryParameterSourceWithoutInto",
-        ctx,
-        handlers::query_parameter_source_without_into::check,
-    ));
-    diagnostics.extend(run_diagnostic(
-        "QueryTotalsInValueTableInto",
-        ctx,
-        handlers::query_totals_in_value_table_into::check,
-    ));
 
     diagnostics.extend(collect_sdbl_hir_single_pass(ctx));
 
@@ -685,6 +667,9 @@ mod tests {
             // Members are resolved by inference; `Асинх` / `Ждать` are syntax no
             // member lookup sees and are read off the body's tokens.
             DiagnosticCode::PlatformMemberNewerThanMinVersion,
+            // Method and module-code locals are checked per body; unused module
+            // `Перем` declarations require read visibility across all bodies.
+            DiagnosticCode::UnusedLocalVariable,
         ];
 
         let mut duplicates = Vec::new();

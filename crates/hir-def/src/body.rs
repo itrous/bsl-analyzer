@@ -5,7 +5,6 @@ use intern::NormName;
 use la_arena::Arena;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
-use stdx::case::CaseExt;
 use syntax::SyntaxNode;
 use text_size::TextRange;
 
@@ -1331,42 +1330,7 @@ pub enum ManagerType {
 
 impl ManagerType {
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.fold_lower();
-        match lower.as_str() {
-            "документы" | "documents" => Some(Self::Documents),
-            "справочники" | "catalogs" => Some(Self::Catalogs),
-            "обработки" | "dataprocessors" => Some(Self::DataProcessors),
-            "отчёты" | "отчеты" | "reports" => Some(Self::Reports),
-            "регистрысведений" | "informationregisters" => {
-                Some(Self::InformationRegisters)
-            }
-            "регистрынакопления" | "accumulationregisters" => {
-                Some(Self::AccumulationRegisters)
-            }
-            "регистрыбухгалтерии" | "accountingregisters" => {
-                Some(Self::AccountingRegisters)
-            }
-            "регистрырасчёта" | "регистрырасчета" | "calculationregisters" => {
-                Some(Self::CalculationRegisters)
-            }
-            "планывидовхарактеристик" | "chartsofcharacteristictypes" => {
-                Some(Self::ChartsOfCharacteristicTypes)
-            }
-            "планысчетов" | "chartsofaccounts" => Some(Self::ChartsOfAccounts),
-            "планывидоврасчёта" | "планывидоврасчета" | "chartsofcalculationtypes" => {
-                Some(Self::ChartsOfCalculationTypes)
-            }
-            "бизнеспроцессы" | "businessprocesses" => Some(Self::BusinessProcesses),
-            "задачи" | "tasks" => Some(Self::Tasks),
-            "перечисления" | "enums" => Some(Self::Enums),
-            "планыобмена" | "exchangeplans" => Some(Self::ExchangePlans),
-            "внешниеисточникиданных" | "externaldatasources" => {
-                Some(Self::ExternalDataSources)
-            }
-            "константы" | "constants" => Some(Self::Constants),
-            "очереди" | "queues" => Some(Self::Queues),
-            _ => None,
-        }
+        bsl_metadata::module_path::collection_directory(name).and_then(Self::from_mdo_type)
     }
 
     /// Whether this manager addresses a register (accumulation / information /
