@@ -126,6 +126,9 @@ fn check_token_canonical(token: &SyntaxToken) -> Option<String> {
         SyntaxKind::PRE_REGION => check_keyword(actual, &["#Область", "#Region"]),
         SyntaxKind::PRE_END_REGION => check_keyword(actual, &["#КонецОбласти", "#EndRegion"]),
         SyntaxKind::PRE_INSERT => check_keyword(actual, &["#Вставка", "#Insert"]),
+        SyntaxKind::PRE_END_INSERT => check_keyword(actual, &["#КонецВставки", "#EndInsert"]),
+        SyntaxKind::PRE_DELETE => check_keyword(actual, &["#Удаление", "#Delete"]),
+        SyntaxKind::PRE_END_DELETE => check_keyword(actual, &["#КонецУдаления", "#EndDelete"]),
 
         SyntaxKind::ANN_AT_CLIENT => check_keyword(actual, &["&НаКлиенте", "&AtClient"]),
         SyntaxKind::ANN_AT_SERVER => check_keyword(actual, &["&НаСервере", "&AtServer"]),
@@ -694,5 +697,26 @@ EndFunction"#;
         let config = DiagnosticsConfig::default();
         let diagnostics = check_body_diagnostic_with_config(code, config, check_body);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn every_extension_directive_is_checked() {
+        let reported = |directive: &str| {
+            let code = format!("Процедура Тест()\n{directive}\nКонецПроцедуры");
+            check_body_diagnostic_with_config(&code, DiagnosticsConfig::default(), check_body)
+                .iter()
+                .map(|d| code[usize::from(d.range.start())..usize::from(d.range.end())].to_string())
+                .collect::<Vec<_>>()
+        };
+        for canonical in [
+            "#Удаление\n\tА = 1;\n#КонецУдаления\n#Вставка\n\tА = 2;\n#КонецВставки",
+            "#Delete\n\tА = 1;\n#EndDelete\n#Insert\n\tА = 2;\n#EndInsert",
+        ] {
+            assert_eq!(reported(canonical), Vec::<String>::new(), "{canonical}");
+        }
+        assert_eq!(
+            reported("#удаление\n\tА = 1;\n#конецУдаления\n#вставка\n\tА = 2;\n#Конецвставки"),
+            ["#удаление", "#конецУдаления", "#вставка", "#Конецвставки"]
+        );
     }
 }
