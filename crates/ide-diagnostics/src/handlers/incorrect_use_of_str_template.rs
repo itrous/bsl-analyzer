@@ -547,9 +547,6 @@ mod tests {
               severity: Blocker
             IncorrectUseOfStrTemplate @ 30:9..30:39
               message: Некорректное использование СтрШаблон
-              severity: Blocker
-            IncorrectUseOfStrTemplate @ 46:9..46:60
-              message: Некорректное использование СтрШаблон
               severity: Blocker"#]]
         .assert_eq(&format_diags(code, &filtered));
     }
@@ -894,5 +891,34 @@ mod tests {
             .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
             .collect();
         expect![[r#""#]].assert_eq(&format_diags(code, &filtered));
+    }
+
+    fn reported(argument: &str) -> usize {
+        let code = format!("Процедура Тест(Х)\n\tА = СтрШаблон({argument});\nКонецПроцедуры\n");
+        check_hir_diagnostic(&code)
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .count()
+    }
+
+    #[test]
+    fn a_string_inside_another_expression_is_not_the_template() {
+        for argument in [
+            r#"Шаблоны["Приветствие"], Х"#,
+            r#"ПолучитьШаблон("Приветствие"), Х"#,
+            r#"Х + " из %1", Х, 2"#,
+            r#"?(Х, "без параметров", "с %1"), Х"#,
+        ] {
+            assert_eq!(reported(argument), 0, "{argument}");
+        }
+    }
+
+    #[test]
+    fn a_template_glued_from_literals_is_read_whole() {
+        assert_eq!(reported(r#""Строка %1" + " из %2", Х, 2"#), 0);
+        assert_eq!(reported(r#"("Строка %1" + " из %2"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru = 'Строка %1'" + "; en = 'Row %1'"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru = 'Строка'"), Х"#), 1);
+        assert_eq!(reported("\"Строка %1\n|из %2\", Х"), 1);
     }
 }

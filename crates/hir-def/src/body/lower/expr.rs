@@ -638,7 +638,9 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     if is_str_template_call {
         if let Some(ref arg_list) = arg_list_node {
             if let Some(first_arg) = active_children(arg_list).next() {
-                if let Some(template_string) = find_string_in_node(&first_arg) {
+                if let Some(template_string) =
+                    template_literal(&first_arg).filter(|text| !text.is_empty())
+                {
                     let param_count = arg_list
                         .children_with_tokens()
                         .filter(|el| el.as_token().is_some_and(|t| t.kind() == SyntaxKind::COMMA))
@@ -1829,18 +1831,40 @@ fn compare_template_and_params(template_string: &str, used_params_count: usize) 
     false
 }
 
-fn find_string_in_node(node: &SyntaxNode) -> Option<String> {
-    for token in node.descendants_with_tokens() {
-        if let syntax::NodeOrToken::Token(t) = token {
-            if t.kind() == SyntaxKind::STRING {
-                let text = t.text().to_string();
-                if text.len() > 2 {
-                    return Some(text[1..text.len() - 1].to_string());
-                }
-            }
+/// Текст шаблона, когда он целиком записан в аргументе: литерал, склейка
+/// литералов или `НСтр` от них. Строка внутри другого выражения (ключ
+/// `Шаблоны["Имя"]`, аргумент чужой функции, часть склейки с переменной)
+/// шаблоном не является, и судить по ней о параметрах нельзя.
+fn template_literal(node: &SyntaxNode) -> Option<String> {
+    match node.kind() {
+        SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR => {
+            let mut children = active_children(node);
+            let inner = children.next()?;
+            children.next().is_none().then(|| template_literal(&inner))?
         }
+        SyntaxKind::LITERAL => super::utils::extract_string_content(node),
+        SyntaxKind::BINARY_EXPR => {
+            let is_concatenation = active_children_with_tokens(node)
+                .filter_map(|el| el.into_token())
+                .filter(|token| !token.kind().is_trivia())
+                .all(|token| token.kind() == SyntaxKind::PLUS);
+            if !is_concatenation {
+                return None;
+            }
+            active_children(node).map(|operand| template_literal(&operand)).collect()
+        }
+        SyntaxKind::CALL_EXPR => {
+            let mut children = active_children(node);
+            let callee = children.next().filter(|n| n.kind() == SyntaxKind::IDENT)?;
+            if !matches!(callee.text().to_string().fold_lower().as_str(), "нстр" | "nstr") {
+                return None;
+            }
+            let arg_list = children.find(|n| n.kind() == SyntaxKind::ARG_LIST)?;
+            let first_arg = active_children(&arg_list).next()?;
+            template_literal(&first_arg)
+        }
+        _ => None,
     }
-    None
 }
 
 fn determine_magic_number_context(token: &syntax::SyntaxToken) -> MagicNumberContext {
