@@ -8,7 +8,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::case::CaseExt;
 use syntax::{
     comment_runs, extract_leading_comment_lines_with_ranges_at_offset, CommentRun,
     LeadingCommentLine, Parse, SyntaxNode, TextRange,
@@ -16,15 +17,16 @@ use syntax::{
 
 use super::structure_lines::{
     collect_forbidden_dashes, collect_line_see_links, collect_see_links_outside_quoted_key,
-    ends_with_collection_keyword, extract_description_element, is_hyperlink_comma_union,
-    line_ends_with_see_link, looks_like_formal_field_line, parse_continuation_type_line,
-    parse_dotted_continuation_type_line, parse_field_continuation_types, parse_field_entry_line,
-    parse_map_entry_span, parse_parameter_entry_line, parse_return_types_line,
-    starts_with_dash_marker, subslice_range, trimmed_line_range,
+    collect_type_span_see_links, ends_with_collection_keyword, extract_description_element,
+    is_hyperlink_comma_union, line_ends_with_see_link, looks_like_formal_field_line,
+    parse_continuation_type_line, parse_dotted_continuation_type_line,
+    parse_field_continuation_types, parse_field_entry_line, parse_map_entry_span,
+    parse_parameter_entry_line, parse_return_types_line, parse_untyped_entry_line,
+    parse_untyped_map_entry_line, starts_with_dash_marker, subslice_range, trimmed_line_range,
 };
 use super::{
-    fields, has_structural_section, is_hyperlink_line, is_likely_type_name, split_section_markers,
-    Section,
+    fields, has_structural_section, is_formal_hyperlink_line, is_likely_type_name,
+    split_section_markers, Section,
 };
 use crate::{item_tree::ItemTree, MethodId, ModuleData, QualifiedName};
 
@@ -46,10 +48,16 @@ pub struct MethodDocStructure {
     pub is_hyperlink: bool,
     /// Whether a `Параметры:` / `Parameters:` section header is present (even if empty).
     pub has_parameters_section: bool,
+    /// Whether a `Возвращаемое значение:` / `Returns:` section header is present (even if empty).
+    pub has_returns_section: bool,
+    /// Exact trimmed ranges of `Возвращаемое значение:` / `Returns:` section header lines.
+    pub returns_header_ranges: Vec<TextRange>,
     /// Root description (purpose) lines before the first section header.
     pub root_description: DescriptionSpan,
     /// Parsed entries in `Parameters:` section(s).
     pub parameters: Vec<DocEntrySpan>,
+    /// Parameter or `*`-field lines declaring an identifier without a `- Type` section.
+    pub untyped_entries: Vec<UntypedDocEntry>,
     /// Parsed type slots in `Returns:` section(s).
     pub return_slots: Vec<DocTypeSlot>,
     /// Forbidden non-ASCII dash characters in parameter/field/type separators or first text parts.
@@ -134,6 +142,34 @@ pub struct DocTypeSpan {
     pub map_entries: Vec<DocMapEntrySpan>,
 }
 
+/// Kind of a documented entry missing its `- Type` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntypedDocEntryKind {
+    Parameter,
+    Field,
+    MapValue,
+}
+
+/// A documented parameter or `*`-field line that declares a name without a type section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntypedDocEntry {
+    pub name: String,
+    pub name_range: TextRange,
+    pub kind: UntypedDocEntryKind,
+    pub has_trailing_dash: bool,
+}
+
+/// Syntactic position of a `См.` / `See` reference inside a BSLDoc comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocSeeLinkContext {
+    /// Free-text description prose (purpose, parameter/field/return text, deprecation note).
+    Description,
+    /// Whole-method hyperlink (`// См. Модуль.Метод`).
+    MethodHyperlink,
+    /// Type declaration slot (`Параметр - см. ...`, `Массив из см. ...`, `Возвращаемое значение:\n См. ...`).
+    TypeSlot,
+}
+
 /// A `См.` / `See` reference found in a documentation comment line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocSeeLinkSpan {
@@ -148,6 +184,8 @@ pub struct DocSeeLinkSpan {
     /// Whether the link is directly preceded by `из` / `of` (describing a collection's
     /// element type rather than the container type itself).
     pub is_collection_element_link: bool,
+    /// Syntactic context of this link (prose description, method hyperlink, or type slot).
+    pub context: DocSeeLinkContext,
 }
 
 /// Whether `c` is a non-ASCII dash character that should be written as ASCII `-` in BSLDoc.
@@ -191,15 +229,31 @@ pub fn compute_method_doc_structure(
     method_id: MethodId,
     file_text: &str,
 ) -> Option<MethodDocStructure> {
-    let source_range = tree.method(method_id.local_id)?.source_range();
+    let method = tree.method(method_id.local_id)?;
+    let source_range = method.source_range();
     let offset: usize = source_range.start().into();
     let lines =
         extract_leading_comment_lines_with_ranges_at_offset(offset, file_text, comment_runs)?;
-    analyze_method_doc_lines(&lines)
+    let sig_params: FxHashSet<String> = match method {
+        crate::item_tree::MethodItem::Procedure(p) => {
+            p.params.iter().map(|param| param.name.as_str().fold_lower()).collect()
+        }
+        crate::item_tree::MethodItem::Function(f) => {
+            f.params.iter().map(|param| param.name.as_str().fold_lower()).collect()
+        }
+    };
+    analyze_method_doc_lines_with_params(&lines, Some(&sig_params))
 }
 
 /// Analyzes leading comment lines (with exact source ranges) using the `docs.rs` grammar.
 pub fn analyze_method_doc_lines(lines: &[LeadingCommentLine]) -> Option<MethodDocStructure> {
+    analyze_method_doc_lines_with_params(lines, None)
+}
+
+fn analyze_method_doc_lines_with_params(
+    lines: &[LeadingCommentLine],
+    sig_params: Option<&FxHashSet<String>>,
+) -> Option<MethodDocStructure> {
     if lines.is_empty() {
         return None;
     }
@@ -220,8 +274,11 @@ pub fn analyze_method_doc_lines(lines: &[LeadingCommentLine]) -> Option<MethodDo
         ends_with_empty_line,
         is_hyperlink,
         has_parameters_section: false,
+        has_returns_section: false,
+        returns_header_ranges: Vec::new(),
         root_description: DescriptionSpan::default(),
         parameters: Vec::new(),
+        untyped_entries: Vec::new(),
         return_slots: Vec::new(),
         forbidden_dashes: Vec::new(),
         misplaced_field_lines: Vec::new(),
@@ -233,37 +290,33 @@ pub fn analyze_method_doc_lines(lines: &[LeadingCommentLine]) -> Option<MethodDo
 
     if is_hyperlink {
         for line in &lines[..purpose_end] {
-            out.see_links.extend(collect_see_links_outside_quoted_key(line));
+            let mut links = collect_see_links_outside_quoted_key(line);
+            if is_formal_hyperlink_line(line.text.trim()) {
+                if let Some(first) = links.first_mut() {
+                    first.context = DocSeeLinkContext::MethodHyperlink;
+                }
+            }
+            out.see_links.extend(links);
         }
-        for (idx, marker) in section_markers.iter().enumerate() {
-            if matches!(marker.section, Section::Examples | Section::CallOptions) {
+    } else {
+        for line in &lines[..purpose_end] {
+            let trimmed = line.text.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let end_idx = section_markers.get(idx + 1).map(|m| m.index).unwrap_or(lines.len());
-            for line in &lines[marker.index..end_idx] {
-                out.see_links.extend(collect_see_links_outside_quoted_key(line));
+            let range = trimmed_line_range(line);
+            let links = collect_see_links_outside_quoted_key(line);
+            let ends_with_link = line_ends_with_see_link(line, &links);
+            out.see_links.extend(links);
+            if looks_like_formal_field_line(trimmed) {
+                out.misplaced_field_lines.push(range);
             }
+            out.root_description.lines.push((trimmed.to_string(), range));
+            out.root_description.last_line_ends_with_see_link = ends_with_link;
         }
-        return Some(out);
-    }
-
-    for line in &lines[..purpose_end] {
-        let trimmed = line.text.trim();
-        if trimmed.is_empty() {
-            continue;
+        if out.root_description.non_empty_lines() >= 2 {
+            out.multiline_descriptions.push(out.root_description.clone());
         }
-        let range = trimmed_line_range(line);
-        let links = collect_see_links_outside_quoted_key(line);
-        let ends_with_link = line_ends_with_see_link(line, &links);
-        out.see_links.extend(links);
-        if looks_like_formal_field_line(trimmed) {
-            out.misplaced_field_lines.push(range);
-        }
-        out.root_description.lines.push((trimmed.to_string(), range));
-        out.root_description.last_line_ends_with_see_link = ends_with_link;
-    }
-    if out.root_description.non_empty_lines() >= 2 {
-        out.multiline_descriptions.push(out.root_description.clone());
     }
 
     for (idx, marker) in section_markers.iter().enumerate() {
@@ -273,10 +326,12 @@ pub fn analyze_method_doc_lines(lines: &[LeadingCommentLine]) -> Option<MethodDo
         match marker.section {
             Section::Parameters => {
                 out.has_parameters_section = true;
-                parse_parameters_section(body, &mut out);
+                parse_parameters_section(body, sig_params, &mut out);
             }
             Section::Returns => {
+                out.has_returns_section = true;
                 let header_line = &lines[marker.index];
+                out.returns_header_ranges.push(trimmed_line_range(header_line));
                 let inline_line = marker.inline_payload.as_ref().and_then(|p| {
                     let trimmed = header_line.text.trim();
                     let trim_start = header_line.text.len() - header_line.text.trim_start().len();
@@ -285,25 +340,100 @@ pub fn analyze_method_doc_lines(lines: &[LeadingCommentLine]) -> Option<MethodDo
                 parse_returns_section(inline_line, body, &mut out);
             }
             Section::Deprecated => {
-                for line in &lines[marker.index..end_idx] {
-                    out.see_links.extend(collect_see_links_outside_quoted_key(line));
+                let first_non_empty_idx = lines.iter().position(|l| !l.text.trim().is_empty());
+                for (line_idx, line) in lines[marker.index..end_idx].iter().enumerate() {
+                    let abs_idx = marker.index + line_idx;
+                    let mut links = collect_see_links_outside_quoted_key(line);
+                    if is_hyperlink
+                        && first_non_empty_idx == Some(abs_idx)
+                        && is_formal_hyperlink_line(line.text.trim())
+                    {
+                        if let Some(first) = links.first_mut() {
+                            first.context = DocSeeLinkContext::MethodHyperlink;
+                        }
+                    }
+                    out.see_links.extend(links);
                 }
             }
             Section::Examples | Section::CallOptions => {}
         }
     }
 
+    sync_type_slot_see_links(&mut out);
     Some(out)
+}
+
+fn sync_type_slot_see_links(out: &mut MethodDocStructure) {
+    let mut slot_links = Vec::new();
+    for param in &out.parameters {
+        for slot in &param.slots {
+            collect_hyperlink_type_links(slot, &mut slot_links);
+        }
+    }
+    for slot in &out.return_slots {
+        collect_hyperlink_type_links(slot, &mut slot_links);
+    }
+    if slot_links.is_empty() {
+        return;
+    }
+    let mut existing_by_marker: FxHashMap<TextRange, usize> =
+        FxHashMap::with_capacity_and_hasher(out.see_links.len(), Default::default());
+    for (idx, link) in out.see_links.iter().enumerate() {
+        existing_by_marker.entry(link.marker_range).or_insert(idx);
+    }
+    let mut inserted = false;
+    for link in slot_links {
+        if let Some(&idx) = existing_by_marker.get(&link.marker_range) {
+            out.see_links[idx].context = DocSeeLinkContext::TypeSlot;
+        } else {
+            existing_by_marker.insert(link.marker_range, out.see_links.len());
+            out.see_links.push(link);
+            inserted = true;
+        }
+    }
+    if inserted {
+        out.see_links.sort_by_key(|l| l.marker_range.start());
+    }
+}
+
+fn collect_hyperlink_type_links(slot: &DocTypeSlot, out: &mut Vec<DocSeeLinkSpan>) {
+    for ty in &slot.types {
+        collect_hyperlink_type_span_links(ty, false, out);
+    }
+    if let Some(elem) = &slot.description_element {
+        collect_hyperlink_type_span_links(elem, true, out);
+    }
+}
+
+fn collect_hyperlink_type_span_links(
+    ty: &DocTypeSpan,
+    is_collection_element: bool,
+    out: &mut Vec<DocSeeLinkSpan>,
+) {
+    if ty.is_hyperlink {
+        out.extend(collect_type_span_see_links(ty, is_collection_element));
+    }
+    for elem in &ty.element_types {
+        collect_hyperlink_type_span_links(elem, true, out);
+    }
+    for field in &ty.fields {
+        for slot in &field.slots {
+            collect_hyperlink_type_links(slot, out);
+        }
+    }
+    for entry in &ty.map_entries {
+        collect_hyperlink_type_links(&entry.slot, out);
+    }
 }
 
 fn is_hyperlink_block(comments: &[String]) -> bool {
     if let Some(first_non_empty) = comments.iter().find(|c| !c.trim().is_empty()) {
-        if is_hyperlink_line(first_non_empty.trim()) {
+        if is_formal_hyperlink_line(first_non_empty.trim()) {
             return true;
         }
     }
     if let Some(last_non_empty) = comments.iter().rev().find(|c| !c.trim().is_empty()) {
-        if is_hyperlink_line(last_non_empty.trim()) && !has_structural_section(comments) {
+        if is_formal_hyperlink_line(last_non_empty.trim()) && !has_structural_section(comments) {
             return true;
         }
     }
@@ -410,8 +540,13 @@ fn last_type_in_slots(slots: &mut [DocTypeSlot]) -> Option<&mut DocTypeSpan> {
     slots.last_mut().and_then(|slot| slot.types.last_mut())
 }
 
-fn parse_parameters_section(lines: &[LeadingCommentLine], out: &mut MethodDocStructure) {
+fn parse_parameters_section(
+    lines: &[LeadingCommentLine],
+    sig_params: Option<&FxHashSet<String>>,
+    out: &mut MethodDocStructure,
+) {
     let mut current_param: Option<DocEntrySpan> = None;
+    let mut param_indent: Option<usize> = None;
     let mut active_desc = ActiveDesc::default();
     let mut cursor = 0;
 
@@ -496,6 +631,7 @@ fn parse_parameters_section(lines: &[LeadingCommentLine], out: &mut MethodDocStr
                 out.parameters.push(prev);
             }
             out.forbidden_dashes.extend(dashes);
+            param_indent = Some(fields::indentation(&line.text));
             current_param = Some(entry);
             if let Some(desc_range) = desc_range {
                 if let Some(param) = current_param.as_mut() {
@@ -509,6 +645,28 @@ fn parse_parameters_section(lines: &[LeadingCommentLine], out: &mut MethodDocStr
                 }
             }
             continue;
+        }
+
+        let line_indent = fields::indentation(&line.text);
+        if param_indent.is_none_or(|pi| line_indent <= pi) {
+            if let Some(untyped) =
+                parse_untyped_entry_line(line, trim_start..trim_end, UntypedDocEntryKind::Parameter)
+            {
+                let is_confirmed_param = untyped.has_trailing_dash
+                    || match sig_params {
+                        Some(params) => params.contains(&untyped.name.fold_lower()),
+                        None => current_param.is_none(),
+                    };
+                if is_confirmed_param {
+                    active_desc.reset(&mut out.multiline_descriptions);
+                    if let Some(prev) = current_param.take() {
+                        out.parameters.push(prev);
+                    }
+                    param_indent = Some(line_indent);
+                    out.untyped_entries.push(untyped);
+                    continue;
+                }
+            }
         }
 
         if let Some(param) = current_param.as_mut() {
@@ -555,7 +713,7 @@ fn parse_returns_section(
             if trimmed.is_empty() {
                 continue;
             }
-            if is_hyperlink_line(trimmed) && !is_hyperlink_comma_union(trimmed) {
+            if is_formal_hyperlink_line(trimmed) && !is_hyperlink_comma_union(trimmed) {
                 for l in lines {
                     out.see_links.extend(collect_see_links_outside_quoted_key(l));
                 }
@@ -695,9 +853,14 @@ fn parse_fields_at_level(
     level: usize,
     out: &mut MethodDocStructure,
 ) -> (Vec<DocFieldSpan>, Vec<DocMapEntrySpan>) {
+    enum CurrentBullet {
+        Field(usize),
+        MapEntry(usize),
+    }
+
     let mut fields_out = Vec::<DocFieldSpan>::new();
     let mut entries_out = Vec::<DocMapEntrySpan>::new();
-    let mut current: Option<usize> = None;
+    let mut current: Option<CurrentBullet> = None;
     let mut field_indent = fields::indentation(&lines[*cursor].text);
     let mut open_union = false;
     let mut active_desc = ActiveDesc::default();
@@ -716,9 +879,14 @@ fn parse_fields_at_level(
                 active_desc.reset(&mut out.multiline_descriptions);
                 let (nested, nested_entries) =
                     parse_fields_at_level(lines, cursor, marker_level, out);
-                if let Some(last_type) =
-                    current.and_then(|idx| last_type_in_slots(&mut fields_out[idx].slots))
-                {
+                let last_type = match current {
+                    Some(CurrentBullet::Field(idx)) => {
+                        last_type_in_slots(&mut fields_out[idx].slots)
+                    }
+                    Some(CurrentBullet::MapEntry(idx)) => entries_out[idx].slot.types.last_mut(),
+                    None => None,
+                };
+                if let Some(last_type) = last_type {
                     last_type.fields.extend(nested);
                     last_type.map_entries.extend(nested_entries);
                 }
@@ -740,8 +908,18 @@ fn parse_fields_at_level(
                 if let Some(parsed) = parse_map_entry_span(line, item_start..item_end) {
                     out.forbidden_dashes.extend(parsed.forbidden_dashes);
                     entries_out.push(parsed.entry);
+                    Some(CurrentBullet::MapEntry(entries_out.len() - 1))
+                } else {
+                    if let Some((untyped, forbidden_dash)) =
+                        parse_untyped_map_entry_line(line, item_start..item_end)
+                    {
+                        if let Some(d) = forbidden_dash {
+                            out.forbidden_dashes.push(d);
+                        }
+                        out.untyped_entries.push(untyped);
+                    }
+                    None
                 }
-                None
             } else if let Some((entry, desc_range, dashes)) =
                 parse_field_entry_line(line, item_start..item_end)
             {
@@ -762,8 +940,13 @@ fn parse_fields_at_level(
                         fields_out[idx].slots.last_mut(),
                     );
                 }
-                Some(idx)
+                Some(CurrentBullet::Field(idx))
             } else {
+                if let Some(untyped) =
+                    parse_untyped_entry_line(line, item_start..item_end, UntypedDocEntryKind::Field)
+                {
+                    out.untyped_entries.push(untyped);
+                }
                 None
             };
             field_indent = fields::indentation(&line.text);
@@ -772,7 +955,7 @@ fn parse_fields_at_level(
             out.see_links.extend(collect_line_see_links(line, 0..line.text.len()));
             let trim_start = line.text.len() - line.text.trim_start().len();
             let trim_end = trim_start + trimmed.len();
-            if let Some(idx) = current {
+            if let Some(CurrentBullet::Field(idx)) = current {
                 let field = &mut fields_out[idx];
                 let continuation = (open_union || starts_with_dash_marker(trimmed))
                     .then(|| parse_field_continuation_types(line, trim_start..trim_end))

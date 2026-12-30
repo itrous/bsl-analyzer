@@ -83,11 +83,33 @@ fn check_function_hir(
         }
     };
 
-    if docs.is_hyperlink() {
-        return None;
-    }
+    let has_local_returns = docs.has_returns_section || !docs.returned_value.is_empty();
+    let inherited_docs;
+    let effective_docs = if !has_local_returns {
+        if let Some(link) = docs.link.as_deref() {
+            match ctx.resolve_inherited_method_docs(method_id, link) {
+                hir::InheritedMethodDocs::Resolved(target_docs) => {
+                    if !target_docs.has_returns_section
+                        && target_docs.returned_value.is_empty()
+                        && target_docs.link.is_some()
+                    {
+                        return None;
+                    }
+                    inherited_docs = target_docs;
+                    &*inherited_docs
+                }
+                hir::InheritedMethodDocs::Incomplete | hir::InheritedMethodDocs::Unresolved => {
+                    return None;
+                }
+            }
+        } else {
+            &*docs
+        }
+    } else {
+        &*docs
+    };
 
-    if docs.returned_value.is_empty() {
+    if effective_docs.returned_value.is_empty() {
         // bsl-ls suppresses this case when the doc contains any `см.` link
         // (`MethodDescription.getLinks()`), even one inside a parameter
         // description. We deliberately do not: an inline link elsewhere in
@@ -109,7 +131,7 @@ fn check_function_hir(
         .unwrap_or(true);
 
     if !allow_short {
-        let types_without_desc: Vec<&str> = docs
+        let types_without_desc: Vec<&str> = effective_docs
             .returned_value
             .iter()
             .filter_map(|type_doc| {
@@ -148,7 +170,7 @@ fn check_procedure_hir(
 
     let docs = ctx.method_docs(method_id)?;
 
-    if !docs.returned_value.is_empty() {
+    if !docs.returned_value.is_empty() || docs.has_returns_section {
         return Some(create_diagnostic(
             name_range,
             "Удалите описание возвращаемого значения для процедуры",
@@ -611,6 +633,129 @@ mod tests {
     #[test]
     fn test_blank_line_before_result_parameter_keeps_it_a_parameter_bare_slashes() {
         let code = "// Записывает оценку.\n//\n// Параметры:\n//  ИмяЗадачи - Строка - имя задачи.\n//\n//  Результат - Структура - результат поиска.\n//  Оценка - Структура - оценка.\nПроцедура Записать(ИмяЗадачи, Результат, Оценка) Экспорт\nКонецПроцедуры";
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn reports_empty_return_section_on_procedure() {
+        let code = r#"// Описание.
+// Возвращаемое значение:
+Процедура Тест()
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#"
+                MissingReturnedValueDescription @ 3:11..3:15
+                  message: Удалите описание возвращаемого значения для процедуры
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn inherits_see_links_and_checks_return_section() {
+        let code = r#"// Базовая функция с возвратом.
+// Возвращаемое значение:
+//  Строка - значение.
+Функция СВозвратом()
+    Возврат "";
+КонецФункции
+
+// Базовая процедура без возврата.
+Процедура БезВозврата()
+КонецПроцедуры
+
+// См. СВозвратом
+Функция НаследникОк() Экспорт
+    Возврат "";
+КонецФункции
+
+// См. БезВозврата
+Функция НаследникБезВозврата() Экспорт
+    Возврат "";
+КонецФункции"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#"
+                MissingReturnedValueDescription @ 18:9..18:29
+                  message: Добавьте описание возвращаемого значения функции
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn inherits_missing_return_section_across_partial_override_and_lowercase_type() {
+        let code = r#"// Возвращаемое значение:
+//  Строка - код.
+Функция База(А)
+    Возврат "";
+КонецФункции
+
+// См. База
+// Параметры:
+//  А - Строка - код.
+Функция Обёртка(А) Экспорт
+    Возврат База(А);
+КонецФункции
+
+// См. Обёртка
+Функция Копия(А) Экспорт
+    Возврат Обёртка(А);
+КонецФункции
+
+// См. База - подробнее.
+Функция КопияСПояснением(А) Экспорт
+    Возврат База(А);
+КонецФункции
+
+// См. База
+// Возвращаемое значение:
+//  таблицазначений - строки.
+Функция КопияВНижнемРегистре() Экспорт
+    Возврат Новый ТаблицаЗначений;
+КонецФункции
+
+// См. База
+// Возвращаемое значение:
+//  справочникссылка - результат.
+Функция КопияМетаданныхВНижнемРегистре() Экспорт
+    Возврат База("");
+КонецФункции
+
+// Returns:
+//  See База, See КопияВНижнемРегистре
+Function CopyUnion() Export
+    Return База("");
+EndFunction
+
+// Возвращаемое значение:
+//  См. ОбщегоНазначения.ЗначениеВМассиве (см. также Модуль.Метод)
+Функция КопияСоВторойСсылкой() Экспорт
+    Возврат 1;
+КонецФункции
+
+// Возвращаемое значение:
+//  См. База -- пояснение
+Функция КопияСДвойнымДефисом() Экспорт
+    Возврат База("");
+КонецФункции
+
+// Returns:
+//  See База (см. также База)
+Function CopyMixedSee() Export
+    Return База("");
+EndFunction
+
+// Возвращаемое значение:
+//  наборзаписейрегистра - записи.
+Функция КопияВнеКорпусаВНижнемРегистре() Экспорт
+    Возврат Неопределено;
+КонецФункции"#;
         check_diagnostics_snapshot_for(
             code,
             DiagnosticCode::MissingReturnedValueDescription,

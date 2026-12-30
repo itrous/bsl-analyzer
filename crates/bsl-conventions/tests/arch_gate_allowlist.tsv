@@ -80,7 +80,7 @@ g4_no_to_lowercase_in_domain	crates/bsl-types/src/kind.rs	1
 g4_no_to_lowercase_in_domain	crates/hir-def/src/body/lower/mod.rs	2
 g4_no_to_lowercase_in_domain	crates/hir-def/src/body/lower/stmt.rs	1
 g4_no_to_lowercase_in_domain	crates/hir-def/src/body/lower/utils.rs	2
-g4_no_to_lowercase_in_domain	crates/hir-def/src/docs/structure_lines.rs	4
+g4_no_to_lowercase_in_domain	crates/hir-def/src/docs/structure_lines.rs	2
 g4_no_to_lowercase_in_domain	crates/hir-def/src/docs/type_expr.rs	2
 g4_no_to_lowercase_in_domain	crates/hir-def/src/graph_index.rs	2
 g4_no_to_lowercase_in_domain	crates/hir-def/src/item_tree/lower.rs	2

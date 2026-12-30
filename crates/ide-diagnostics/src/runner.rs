@@ -49,7 +49,10 @@ const ITEM_TREE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::DocCommentDescriptionEndsOnDot,
     DiagnosticCode::DocCommentFieldInDescriptionSuggestion,
     DiagnosticCode::DocCommentFieldName,
+    DiagnosticCode::DocCommentFieldType,
     DiagnosticCode::DocCommentParameterInDescriptionSuggestion,
+    DiagnosticCode::DocCommentRefLink,
+    DiagnosticCode::DocCommentType,
     DiagnosticCode::DocCommentUseMinus,
     DiagnosticCode::LinkPartCommentSpace,
     DiagnosticCode::PublicMethodsDescription,
@@ -316,10 +319,21 @@ pub fn collect_item_tree_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic
         handlers::doc_comment_field_name::check,
     ));
     diagnostics.extend(run_diagnostic(
+        "DocCommentFieldType",
+        ctx,
+        handlers::doc_comment_field_type::check,
+    ));
+    diagnostics.extend(run_diagnostic(
         "DocCommentParameterInDescriptionSuggestion",
         ctx,
         handlers::doc_comment_parameter_in_description_suggestion::check,
     ));
+    diagnostics.extend(run_diagnostic(
+        "DocCommentRefLink",
+        ctx,
+        handlers::doc_comment_ref_link::check,
+    ));
+    diagnostics.extend(run_diagnostic("DocCommentType", ctx, handlers::doc_comment_type::check));
     diagnostics.extend(run_diagnostic(
         "DocCommentUseMinus",
         ctx,
