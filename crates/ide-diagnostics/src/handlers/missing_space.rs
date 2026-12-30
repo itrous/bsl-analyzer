@@ -50,12 +50,16 @@ const UNARY_CONTEXT_TOKENS: &[SyntaxKind] = &[
     SyntaxKind::LE,
     SyntaxKind::GE,
     SyntaxKind::KW_RETURN,
+    SyntaxKind::KW_RAISE,
+    SyntaxKind::KW_EXECUTE,
+    SyntaxKind::KW_AWAIT,
     SyntaxKind::KW_AND,
     SyntaxKind::KW_OR,
     SyntaxKind::KW_NOT,
     SyntaxKind::KW_IF,
     SyntaxKind::KW_ELSIF,
     SyntaxKind::KW_WHILE,
+    SyntaxKind::KW_IN,
     SyntaxKind::KW_TO,
 ];
 
@@ -152,24 +156,30 @@ fn is_keyword_with_right_space(token: &LineToken) -> bool {
     )
 }
 
+fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> {
+    (0..before).rev().find(|&index| !is_trivia(&tokens[index]))
+}
+
 /// Знак унарный, если ближайший значимый токен слева открывает выражение.
+/// Ключевое слово после `.` — имя свойства, а не оператор/конструкция языка,
+/// поэтому знак после него бинарный (`А.Если -Б`).
 /// Слева от первого значимого токена блока стоит его сосед из контекста —
 /// или ничего, если блок начинает файл.
 fn is_unary_operator(block: &Block, current_index: usize) -> bool {
-    let tokens = block.tokens;
-    let mut prev_index = current_index;
-    loop {
-        if prev_index == 0 {
-            return block
-                .prev_significant()
-                .is_none_or(|kind| UNARY_CONTEXT_TOKENS.contains(&kind));
-        }
-        prev_index -= 1;
-
-        if !is_trivia(&tokens[prev_index]) {
-            return UNARY_CONTEXT_TOKENS.contains(&tokens[prev_index].kind);
-        }
+    let Some(prev_index) = prev_significant_index(block.tokens, current_index) else {
+        return block.prev_significant().is_none_or(|kind| UNARY_CONTEXT_TOKENS.contains(&kind));
+    };
+    let prev_kind = block.tokens[prev_index].kind;
+    if !UNARY_CONTEXT_TOKENS.contains(&prev_kind) {
+        return false;
     }
+    if prev_kind.is_keyword()
+        && prev_significant_index(block.tokens, prev_index)
+            .is_some_and(|index| block.tokens[index].kind == SyntaxKind::DOT)
+    {
+        return false;
+    }
+    true
 }
 
 fn should_check_left(token: &LineToken, text: &str, config: &Config) -> bool {
@@ -561,9 +571,23 @@ mod tests {
             "Если -А > Б Тогда\nИначеЕсли +А > Б Тогда\nКонецЕсли;",
             "Пока -А > Б Цикл\nКонецЦикла;",
             "Для Н = -А По -Б Цикл\nКонецЦикла;",
+            "ВызватьИсключение -А;",
+            "Для Каждого Э Из -А Цикл\nКонецЦикла;",
+            "Выполнить -А;",
+            "Ждать -А;",
+            "В = Объект.По И -Б;",
         ] {
             assert_eq!(reported(body), 0, "{body}");
         }
-        assert_eq!(reported("В = А > 0 И А -Б > 0;"), 1);
+        for body in [
+            "В = А > 0 И А -Б > 0;",
+            "Рез = А.Если -Б;",
+            "В = Условие.И -Б;",
+            "Рез = Перечисления.X.ИЛИ +Б;",
+            "Рез = Т.По -1;",
+            "Рез = Объект.Возврат -1;",
+        ] {
+            assert_eq!(reported(body), 1, "{body}");
+        }
     }
 }
