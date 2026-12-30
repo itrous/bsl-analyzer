@@ -21,7 +21,6 @@ rustc-hash.workspace = true
 tracing.workspace = true
 cfg.workspace = true
 dataflow.workspace = true
-parser.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true

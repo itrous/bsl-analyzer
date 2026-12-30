@@ -28,11 +28,12 @@ pub use hir_ty::{
     bare_global_name_claim, manager_collection_env, resolve_platform_global_property_type,
     BareGlobalClaim, BodyShadowScope,
 };
-pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{
-    deleted_by_wrapper_calls, extract_language_entries, resolve_static_strings,
-    unshadowed_platform_global_calls, BodyFlow, StaticStringValue, TyLoweringContext,
+    catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
+    resolve_static_strings, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
+    StaticStringValue, TyLoweringContext,
 };
+pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
 pub use hir_ty::{
     method_has_form_context, notify_foreign_module_methods,
@@ -600,15 +601,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
         // Lowercase target name: the engine keys local variable types in
         // `var_types` by `fold_lower`, and this name folds to itself.
         const TARGET: &str = "__результатподсказки__";
-        let src =
-            format!("Процедура __подсказкатипа__()\n{TARGET} = {expr_text};\nКонецПроцедуры\n");
-
-        let parse = parser::parse(&src);
-        let root = parse.syntax_node();
-        let method = root.descendants().find(|n| n.kind() == syntax::SyntaxKind::PROCEDURE_DEF)?;
-
-        let lowered = hir_def::body::lower_method(&method, false);
-        let body = std::sync::Arc::new(lowered.body);
+        let body = hir_def::body::lower_expr_text(expr_text, TARGET)?;
 
         let mut ctx =
             hir_ty::InferenceContext::new(self.db, file_id, DefWithBodyId::ModuleCode, &body);

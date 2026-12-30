@@ -19,9 +19,9 @@ use super::diagnostics::{
     is_global_begin_transaction_call, is_global_commit_transaction_call,
     is_global_rollback_transaction_call, is_inside_try_body,
 };
-use super::expr::{exprs_are_equal, lower_expr_node};
+use super::expr::lower_expr_node;
 use super::preproc::lower_preproc_if;
-use super::utils::comparable_tokens;
+use super::utils::{comparable_tokens, exprs_are_equal};
 use super::LoweringCtx;
 
 fn find_if_then_range(if_stmt: &SyntaxNode) -> TextRange {
@@ -522,7 +522,7 @@ fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let value_node = children.next()?;
     let value = lower_expr_node(ctx, &value_node);
 
-    if exprs_are_equal(&ctx.body, target, value) {
+    if exprs_are_equal(ctx, target, value) {
         ctx.emit(BodyDiagnostic::SelfAssign { range: node.text_range() });
     }
 

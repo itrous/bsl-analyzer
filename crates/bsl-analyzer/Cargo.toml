@@ -24,12 +24,10 @@ bsl-conventions.workspace = true
 platform-help.workspace = true
 ide.workspace = true
 ide-host-core.workspace = true
-parser.workspace = true
 ide-db.workspace = true
 base-db.workspace = true
 vcs.workspace = true
 hir.workspace = true
-lexer.workspace = true
 syntax.workspace = true
 salsa.workspace = true
 bsl-metadata.workspace = true
@@ -99,6 +97,7 @@ win-security-identifier = "0.1.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 
 [dev-dependencies]
+parser.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 bsl-search = { workspace = true, features = ["test-seams"] }
 test-utils.workspace = true

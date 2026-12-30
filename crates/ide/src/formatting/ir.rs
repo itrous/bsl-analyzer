@@ -175,28 +175,53 @@ fn apply_policy_preserve_all(
 
 pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Vec<GapDecision> {
     let mut decisions = Vec::with_capacity(ir.gaps.len());
-    let mut prev_was_unary = false;
+    let mut prev_sign = None;
 
     for i in 0..ir.gaps.len() {
         let prev_kind = if i == 0 { None } else { Some(ir.atoms[i - 1].kind) };
         let next_kind = if i == ir.atoms.len() { None } else { Some(ir.atoms[i].kind) };
         let gap_text = ir.gaps[i].text.as_str();
 
-        let decision = if gap_text.contains('\n') {
-            decide_newline_gap(ir, i, gap_text)
+        let (decision, next_sign) = if gap_text.contains('\n') {
+            let decision = decide_newline_gap(ir, i, gap_text);
+            let crossed_stmt_boundary = matches!(decision, GapDecision::NewlineWithIndent { .. });
+            let next_sign = (i < ir.atoms.len())
+                .then(|| {
+                    super::whitespace::classify_sign(
+                        ir.atoms[i].kind,
+                        &ir.atom_nodes[i],
+                        ir.gaps[i].range.end(),
+                        crossed_stmt_boundary,
+                        prev_kind,
+                    )
+                })
+                .flatten();
+            (decision, next_sign)
         } else {
-            decide_inline_gap(prev_kind, next_kind, prev_was_unary, cfg)
+            let in_opaque_directive = i > 0
+                && i < ir.atoms.len()
+                && super::whitespace::is_opaque_directive(ir.atom_nodes[i - 1].kind())
+                && super::whitespace::is_opaque_directive(ir.atom_nodes[i].kind());
+            let next_sign = (i < ir.atoms.len())
+                .then(|| {
+                    super::whitespace::classify_sign(
+                        ir.atoms[i].kind,
+                        &ir.atom_nodes[i],
+                        ir.gaps[i].range.end(),
+                        false,
+                        prev_kind,
+                    )
+                })
+                .flatten();
+            let decision = if in_opaque_directive {
+                GapDecision::Preserve
+            } else {
+                decide_inline_gap(prev_kind, next_kind, prev_sign, next_sign, cfg)
+            };
+            (decision, next_sign)
         };
-        let crossed_stmt_boundary = matches!(decision, GapDecision::NewlineWithIndent { .. });
         decisions.push(decision);
-
-        prev_was_unary = if i < ir.atoms.len() {
-            let prev_prev_kind =
-                if i == 0 || crossed_stmt_boundary { None } else { Some(ir.atoms[i - 1].kind) };
-            super::whitespace::is_likely_unary(ir.atoms[i].kind, prev_prev_kind)
-        } else {
-            false
-        };
+        prev_sign = next_sign;
     }
     decisions
 }
@@ -248,12 +273,13 @@ fn decide_newline_gap(ir: &Ir, gap_index: usize, gap_text: &str) -> GapDecision 
 fn decide_inline_gap(
     prev: Option<SyntaxKind>,
     next: Option<SyntaxKind>,
-    prev_was_unary: bool,
+    prev_sign: Option<super::whitespace::SignRole>,
+    next_sign: Option<super::whitespace::SignRole>,
     cfg: &FormattingConfig,
 ) -> GapDecision {
     use super::whitespace::{
-        forbids_space_after, forbids_space_before, forbids_space_before_paren, is_likely_unary,
-        needs_space_after, needs_space_before,
+        forbids_space_after, forbids_space_before, forbids_space_before_paren,
+        is_configurable_space_after, needs_space_after, needs_space_before, SignRole,
     };
 
     let (Some(prev), Some(next)) = (prev, next) else {
@@ -266,16 +292,20 @@ fn decide_inline_gap(
         return GapDecision::Preserve;
     }
 
-    if prev_was_unary {
-        return GapDecision::None;
-    }
-
     if prev == SyntaxKind::BOM {
         return GapDecision::None;
     }
 
     if next == SyntaxKind::COMMENT {
         return GapDecision::OneSpace;
+    }
+
+    if prev_sign == Some(SignRole::Ambiguous) || next_sign == Some(SignRole::Ambiguous) {
+        return GapDecision::Preserve;
+    }
+
+    if prev_sign == Some(SignRole::Unary) {
+        return GapDecision::None;
     }
 
     let comma_after_comma = prev == SyntaxKind::COMMA && next == SyntaxKind::COMMA;
@@ -289,11 +319,15 @@ fn decide_inline_gap(
         return GapDecision::None;
     }
 
-    if is_likely_unary(next, Some(prev)) {
+    if next_sign == Some(SignRole::Unary) {
         return if needs_space_after(prev, cfg) {
             GapDecision::OneSpace
-        } else {
+        } else if is_configurable_space_after(prev) {
             GapDecision::None
+        } else if prev.is_keyword() || prev == SyntaxKind::SEMICOLON {
+            GapDecision::OneSpace
+        } else {
+            GapDecision::Preserve
         };
     }
 
@@ -766,6 +800,73 @@ mod tests {
     fn policy_unary_minus_no_inner_space() {
         assert_eq!(format_via_policy("А = - 1;"), "А = -1;");
         assert_eq!(format_via_policy("Ф(-1)"), "Ф(-1)");
+    }
+
+    #[test]
+    fn policy_sign_after_a_keyword_or_a_remainder_is_unary() {
+        for (source, spaced) in [
+            ("Для Н = -5 По -1 Цикл", "Для Н = - 5 По - 1 Цикл"),
+            ("Если -А > 0 Тогда", "Если - А > 0 Тогда"),
+            ("Если +А > 0 Тогда", "Если + А > 0 Тогда"),
+            (
+                "Если Ф Тогда\nИначеЕсли +А > 0 Тогда\nКонецЕсли;",
+                "Если Ф Тогда\nИначеЕсли + А > 0 Тогда\nКонецЕсли;",
+            ),
+            ("Пока -А > 0 Цикл", "Пока - А > 0 Цикл"),
+            ("А = Б % -2;", "А = Б % - 2;"),
+            ("А = Б И -В > 0;", "А = Б И - В > 0;"),
+            ("ВызватьИсключение -1;", "ВызватьИсключение - 1;"),
+            ("Ждать -А;", "Ждать - А;"),
+            ("Для Каждого Э Из -А Цикл", "Для Каждого Э Из - А Цикл"),
+            (
+                "&Аннотация(-1)\nПроцедура Т()\nКонецПроцедуры",
+                "&Аннотация(- 1)\nПроцедура Т()\nКонецПроцедуры",
+            ),
+        ] {
+            assert_ne!(source, spaced);
+            assert_eq!(format_via_policy(source), source);
+            assert_eq!(format_via_policy(spaced), source);
+        }
+        assert_eq!(format_via_policy("А = Б -В;"), "А = Б - В;");
+        assert_eq!(format_via_policy("Длина = Интервал.По - 1;"), "Длина = Интервал.По - 1;");
+        assert_eq!(format_via_policy("А = Х.Если - 1;"), "А = Х.Если - 1;");
+        assert_eq!(format_via_policy("А = Х.Пока + 1;"), "А = Х.Пока + 1;");
+        assert_eq!(format_via_policy("А = Х.И - 1;"), "А = Х.И - 1;");
+        let with_comment = "А = Б % - // знак\n2;";
+        assert_eq!(format_via_policy(with_comment), with_comment);
+
+        let with_insert =
+            "Функция Ф()\n\t#Вставка\n\tА = -1;\n\tТекст = Префикс +\n\t#КонецВставки\n\tЧасти[0] + Суффикс;\nКонецФункции";
+        assert_eq!(format_via_policy(with_insert), with_insert);
+
+        let with_ident_tail =
+            "Функция Ф()\n\t#Вставка\n\tТекст = Префикс +\n\t#КонецВставки\n\tОбъект + Суффикс;\nКонецФункции";
+        assert_eq!(format_via_policy(with_ident_tail), with_ident_tail);
+
+        let with_field_tail =
+            "Функция Ф()\n\t#Вставка\n\tТекст = Префикс +\n\t#КонецВставки\n\tХ.Поле - 1;\nКонецФункции";
+        assert_eq!(format_via_policy(with_field_tail), with_field_tail);
+
+        let with_torn_if = "А = 1\n#Если Не Клиент Тогда\n+ 2\n#КонецЕсли\n+ 3;";
+        assert_eq!(format_via_policy(with_torn_if), with_torn_if);
+
+        let compact_in_insert = "Функция Ф()\n\t#Вставка\n\tА=-1;\n\t#КонецВставки\nКонецФункции";
+        assert_eq!(format_via_policy(compact_in_insert), compact_in_insert);
+
+        let torn_error_tail = "Процедура П()\n\t#Удаление\n\tИтог =\n\t#КонецУдаления\n\t#Вставка\n\tИтог = Надбавка +\n\t#КонецВставки\n\tКоличество * Цена() + 1;\nКонецПроцедуры";
+        assert!(format_via_policy(torn_error_tail).contains("Количество * Цена() + 1;"));
+
+        assert_eq!(format_via_policy("Ждать-А;"), "Ждать -А;");
+        assert_eq!(format_via_policy("Ждать  -А;"), "Ждать -А;");
+        assert_eq!(format_via_policy("ВызватьИсключение-1;"), "ВызватьИсключение -1;");
+
+        let ir = build("Ф(1, -2);");
+        let cfg = FormattingConfig { space_after_comma: false, ..Default::default() };
+        assert_eq!(render(&ir, &apply_policy(&ir, &cfg, 0), &cfg), "Ф(1,-2);");
+
+        let ir = build("А = -1;");
+        let cfg = FormattingConfig { space_around_assignment: false, ..Default::default() };
+        assert_eq!(render(&ir, &apply_policy(&ir, &cfg, 0), &cfg), "А =-1;");
     }
 
     #[test]

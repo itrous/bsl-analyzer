@@ -3,6 +3,7 @@ pub mod body_flow;
 pub mod builtin;
 mod call_binding;
 pub mod call_resolution;
+pub mod catch_log_wrapper;
 pub mod compat_mode;
 pub mod db;
 mod definite_init;
@@ -67,6 +68,7 @@ pub use call_resolution::{
     CandidateOrigin, CandidateProvenance, CandidateRejection, CandidateScore, DuplicateCandidateId,
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
+pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
 pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{

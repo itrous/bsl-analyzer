@@ -1150,6 +1150,12 @@ fn validate_live_context_cancellable(
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
     let cancel_ptr = cancelled.map(|flag| flag as *const AtomicBool as usize);
+    let mut watched_roots = vec![project.root.clone()];
+    watched_roots.extend(project.source_roots());
+    watched_roots.extend(project.config.extends_chain().iter().cloned());
+    watched_roots.extend(
+        roots.iter().flat_map(|root| [root.source_path.clone(), root.canonical_path.clone()]),
+    );
     let _cancel = cancel_ptr.map(|ptr| {
         stdx::read_gate::with_thread_cancel(move || {
             // SAFETY: the flag outlives this guard on the same worker stack.
@@ -1157,7 +1163,7 @@ fn validate_live_context_cancellable(
             // Cancellation interrupts a pause wait, but must not fail ordinary
             // context checks when no pause is in force (a commit may legitimately
             // cancel and roll back after writes begin).
-            cancelled && stdx::read_gate::any_paused()
+            cancelled && watched_roots.iter().any(|root| stdx::read_gate::is_paused_tree(root))
         })
     });
     let live = capture_selected_context(project, shared_project)?;
