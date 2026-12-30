@@ -21,13 +21,7 @@ g2_testing_in_prod	crates/hir-ty/src/form_attr.rs	1
 g2_testing_in_prod	crates/hir-ty/src/form_items.rs	1
 g2_testing_in_prod	crates/hir-ty/src/form_self.rs	2
 g2_testing_in_prod	crates/hir-ty/src/infer.rs	6
-g2_testing_in_prod	crates/hir-ty/src/iteration_lookup.rs	1
-g2_testing_in_prod	crates/hir-ty/src/lower/mod.rs	1
 g2_testing_in_prod	crates/hir-ty/src/manager_lookup.rs	1
-g2_testing_in_prod	crates/hir-ty/src/metadata_symbol/address.rs	2
-g2_testing_in_prod	crates/hir-ty/src/method_lookup.rs	3
-g2_testing_in_prod	crates/hir-ty/src/module_implicit.rs	3
-g2_testing_in_prod	crates/hir-ty/src/platform_manager_lookup/record_resolution.rs	1
 g2_testing_in_prod	crates/hir-ty/src/platform_manager_lookup/return_mapping.rs	1
 g2_testing_in_prod	crates/hir-ty/src/sdbl_bridge.rs	1
 g2_testing_in_prod	crates/hir-ty/src/this_object_attr.rs	3
