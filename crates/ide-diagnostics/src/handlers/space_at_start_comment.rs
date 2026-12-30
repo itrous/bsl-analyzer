@@ -91,8 +91,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
                 let text = token.text();
 
                 if !is_good_comment(text, use_strict, &comments_annotation) {
-                    let slash_count = text.chars().take_while(|c| *c == '/').count() as u32;
-                    let insert_pos = token.text_range().start() + TextSize::from(slash_count);
+                    let insert_pos = token.text_range().start() + TextSize::of("//");
                     diagnostics.push(Diagnostic {
                         code,
                         message: "Комментарий должен иметь пробел после //".to_string(),
@@ -315,5 +314,24 @@ mod tests {
 URL = "http://example.com";
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::SpaceAtStartComment, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn the_fix_leaves_nothing_to_report() {
+        let reported = |code: &str| {
+            crate::test_utils::check_diagnostics_for(code, DiagnosticCode::SpaceAtStartComment)
+        };
+        for (before, after) in [
+            ("//Комментарий\n", "// Комментарий\n"),
+            ("///Комментарий\n", "// /Комментарий\n"),
+            ("/// Комментарий\n", "// / Комментарий\n"),
+            ("////Комментарий\n", "// //Комментарий\n"),
+        ] {
+            let found = reported(before);
+            assert_eq!(found.len(), 1, "{before}");
+            let fixed = crate::test_utils::apply_edits(before, &found[0].fixes[0].edits);
+            assert_eq!(fixed, after);
+            assert!(reported(&fixed).is_empty(), "{fixed}");
+        }
     }
 }
