@@ -184,7 +184,7 @@ fn degrade_unrecognised_annotation(db: &dyn TypeKernelDb, id: TypeId) -> TypeId 
     id
 }
 
-fn is_defined_type_prefix(prefix: &str) -> bool {
+pub(crate) fn is_defined_type_prefix(prefix: &str) -> bool {
     let lower = prefix.fold_lower();
     lower == "определяемыйтип" || lower == "definedtype"
 }

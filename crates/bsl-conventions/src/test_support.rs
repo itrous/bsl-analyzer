@@ -44,10 +44,11 @@ impl CaseFoldingTree {
     }
 }
 
-/// UTF-8 names compare after `to_lowercase`; any other name only byte-exactly.
+/// UTF-8 names compare case-insensitively; any other name only byte-exactly.
 fn folds_equal(a: &OsStr, b: &OsStr) -> bool {
+    use stdx::case::CaseExt;
     match (a.to_str(), b.to_str()) {
-        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        (Some(a), Some(b)) => a.fold_lower() == b.fold_lower(),
         _ => a == b,
     }
 }

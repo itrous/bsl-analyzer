@@ -3952,5 +3952,415 @@
       },
       "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
     }
+  ],
+  "system_enum_environment_corrections": [
+    {
+      "environment": "thin_client",
+      "available": true,
+      "enumerations": [
+        "AccessTokenSignAlgorithm",
+        "AccumulationRegisterAggregatePeriodicity",
+        "AccumulationRegisterAggregateUse",
+        "ArchiveFileCompressionMethod",
+        "ArchiveFileEncryptionMethod",
+        "ArchiveFileRestoreFilePathsMode",
+        "ArchiveFileStorePathMode",
+        "ArchiveFileSubDirProcessingMode",
+        "ButtonPictureLocation",
+        "CommandBarButtonOrder",
+        "CommandBarButtonType",
+        "CommandGroupCategory",
+        "ControlCollapseMode",
+        "ControlEdge",
+        "DataCompositionDataRelevanceOutputType",
+        "DataCompositionDatabaseCopyOutputType",
+        "DataCompositionGroupUseVariant",
+        "DataLockControlMode",
+        "DataLockMode",
+        "GraphicalSchemaShapes",
+        "GraphicalSchemeElementSideType",
+        "HTMLDocumentFieldMode",
+        "LabelPictureLocation",
+        "ListEditMode",
+        "PanelPictureLocation",
+        "ScrollingTextMode",
+        "SpreadsheetDocumentValuesReadingMode",
+        "TaskListMode",
+        "TitleLocation",
+        "UseSpreadsheetDocumentWidthReduction",
+        "ViewModeApplicationOnSetReportResult",
+        "WindowAppearanceModeChange",
+        "WindowAppearanceModeVariant",
+        "WindowDockVariant",
+        "WindowLocationVariant",
+        "WindowSizeChange",
+        "WindowStateVariant",
+        "XBaseEncoding",
+        "XDTOFacetType"
+      ],
+      "evidence_source": "Upstream issue #1268. A runtime probe of 651 of the 667 system enumerations of the catalog, the bare name evaluated in an empty infobase in the thin client, on platforms 8.3.27.2214 and 8.5.1.1529. Listed are the names for which both releases answer the same and `global_catalog.json` says the opposite in both of its releases.",
+      "rationale": "The EDT model leaves the thin client out for these enumerations, and working client code was reported as using a type its environment lacks. The web client was not probed and keeps what the model says."
+    },
+    {
+      "environment": "server",
+      "available": true,
+      "enumerations": [
+        "ClientApplicationAgentState",
+        "CryptoInteractiveModeUse",
+        "GetFilesArchiveMode",
+        "InputFieldCommandSource",
+        "InputFieldStandardCommand",
+        "MainClientApplicationWindowMode",
+        "ProgressiveWebApplicationMode",
+        "ShareRequestDataProcessingVariant",
+        "UserNotificationStatus",
+        "ViewModeApplicationOnSetReportResult"
+      ],
+      "evidence_source": "Upstream issue #1268. A runtime probe of 651 of the 667 system enumerations of the catalog, the bare name evaluated in an empty infobase in server code, on platforms 8.3.27.2214 and 8.5.1.1529. Listed are the names for which both releases answer the same and `global_catalog.json` says the opposite in both of its releases.",
+      "rationale": "The EDT model leaves the server out for these enumerations, and working server code was reported as using a type its environment lacks."
+    },
+    {
+      "environment": "thin_client",
+      "available": false,
+      "enumerations": [
+        "AdBannerRepresentation",
+        "AdStatus",
+        "AdditionalUserVerificationMethod",
+        "AudioRecordingChannelUse",
+        "AudioRecordingFormat",
+        "AutoCapitalizationOnTextInput",
+        "AutoCorrectionOnTextInput",
+        "AutoShowClearButtonMode",
+        "AutoShowOpenButtonMode",
+        "BarcodeType",
+        "BiometricVerificationMethod",
+        "CalendarEventRecurrence",
+        "CallLogCallType",
+        "CameraLightingType",
+        "CollapseFormItemsByImportance",
+        "ConfigurationExtensionScope",
+        "ContactDataAddressType",
+        "ContactDataEmailAddressType",
+        "ContactDataInstantMessagingAddressType",
+        "ContactDataPhoneNumberType",
+        "ContactDataRelationshipType",
+        "ContactDataURLType",
+        "CurrentRowUse",
+        "DeviceCameraType",
+        "FormPagesState",
+        "InAppPurchaseType",
+        "IncomingShareRequestStandardCommand",
+        "InfoBaseUserPasswordRecoveryMethod",
+        "InternetConnectionType",
+        "ItemHeightControlVariant",
+        "LocationRelativeToGeofence",
+        "MobileApplicationFunctionalities",
+        "MobileDeviceLibraryDirType",
+        "MultimediaRecordingStopButtonPlacement",
+        "OnMainServerUnavalableBehavior",
+        "OnScreenKeyboardReturnKeyText",
+        "RefreshRequestMethod",
+        "RoamingUsage",
+        "RowGotoDirection",
+        "SecureStorageAccessProtectionMethod",
+        "ShareRequestDataProcessingVariant",
+        "SpecialTextInputMode",
+        "SpellCheckingOnTextInput",
+        "TableBehaviorOnHorizontalCompression",
+        "TableCurrentRowUse",
+        "TelephonyToolsCallEventVariant",
+        "TelephonyToolsSMSType",
+        "VideoQuality"
+      ],
+      "evidence_source": "Upstream issue #1268. A runtime probe of 651 of the 667 system enumerations of the catalog, the bare name evaluated in an empty infobase in the thin client, on platforms 8.3.27.2214 and 8.5.1.1529. Listed are the names for which both releases answer the same and `global_catalog.json` says the opposite in both of its releases.",
+      "rationale": "The EDT model lists the thin client for these enumerations, most of them mobile ones, while the name is not defined there, so the failing code was not reported."
+    },
+    {
+      "environment": "server",
+      "available": false,
+      "enumerations": [
+        "CameraLightingType",
+        "DatabaseTablespacesUseMode",
+        "InterfaceCompatibilityMode",
+        "InternetConnectionType",
+        "MobileDeviceLibraryDirType",
+        "PlannerInsideDragAction",
+        "PlannerInsideDragBoundaryChangeVariant",
+        "RoamingUsage"
+      ],
+      "evidence_source": "Upstream issue #1268. A runtime probe of 651 of the 667 system enumerations of the catalog, the bare name evaluated in an empty infobase in server code, on platforms 8.3.27.2214 and 8.5.1.1529. Listed are the names for which both releases answer the same and `global_catalog.json` says the opposite in both of its releases.",
+      "rationale": "The EDT model lists the server for these enumerations, while the name is not defined there, so the failing code was not reported."
+    }
+  ],
+  "element_name_corrections": [
+    {
+      "elements": [
+        {
+          "russian_name": "ТипПодключенияВнешнейКомпоненты",
+          "english_name": "AddInConnectionType",
+          "platform_english_name": "AddInAttachmentType"
+        },
+        {
+          "russian_name": "ЖурналыДокументовМенеджер",
+          "english_name": "DocumentJournalsManager",
+          "platform_english_name": "DocumentsJournalsManager"
+        },
+        {
+          "russian_name": "ПроверкаКачестваСканированияДокументов",
+          "english_name": "DocumentScanningCheckingQuality",
+          "platform_english_name": "DocumentScanningQualityCheck"
+        },
+        {
+          "russian_name": "ПоведениеЭлементовПланировщикаПриНедостаткеМеста",
+          "english_name": "PlannerItemsBehaviorOnLackOfSpace",
+          "platform_english_name": "PlannerItemsBehaviorWhenSpaceInsufficient"
+        },
+        {
+          "russian_name": "СообщениеNDEF",
+          "english_name": "MessageNDEF",
+          "platform_english_name": "NDEFMessage"
+        },
+        {
+          "russian_name": "СократитьЖурналРегистрации",
+          "english_name": "ReduceEventLog",
+          "platform_english_name": "TruncateEventLog"
+        },
+        {
+          "russian_name": "ПолучитьИнформациюМодуляКриптографииАсинх",
+          "english_name": "GetCryptoModleInformationAsync",
+          "platform_english_name": "GetCryptoModuleInformationAsync"
+        },
+        {
+          "russian_name": "ПреобразоватьВКомпактныйДокумент",
+          "english_name": "ConvertToCompactMode",
+          "platform_english_name": "ConvertToCompactDocument"
+        },
+        {
+          "russian_name": "ОтменитьПреобразованиеДокумента",
+          "english_name": "RevertToDefaultMode",
+          "platform_english_name": "RevertToDefaultDocument"
+        },
+        {
+          "russian_name": "ЛевоНиз",
+          "english_name": "BottomLeft",
+          "platform_english_name": "LeftBottom"
+        },
+        {
+          "russian_name": "ПравоВерх",
+          "english_name": "TopRight",
+          "platform_english_name": "RightTop"
+        },
+        {
+          "russian_name": "НастройкаКолонок",
+          "english_name": "ColumnSettings",
+          "platform_english_name": "ColumnsSetting"
+        },
+        {
+          "russian_name": "КонвертируемыйРазделительСтрок",
+          "english_name": "ConvertedLineDelimiter",
+          "platform_english_name": "ConvertibleSplitterOfLines"
+        },
+        {
+          "russian_name": "КоличествоЗначений",
+          "english_name": "ValuesCount",
+          "platform_english_name": "ValueCount"
+        },
+        {
+          "russian_name": "АвтоМинимальнаяШиринаКолонки",
+          "english_name": "AutoColumnMinWidth",
+          "platform_english_name": "AutoMinColumnWidth"
+        },
+        {
+          "russian_name": "АвтоМинимальнаяВысотаСтроки",
+          "english_name": "AutoRowMinHeight",
+          "platform_english_name": "AutoMinRowHeight"
+        },
+        {
+          "russian_name": "МенюФункций",
+          "english_name": "FunctionMenu",
+          "platform_english_name": "FunctionsMenu"
+        },
+        {
+          "russian_name": "ОписаниеМоделиСинтезаРечи",
+          "english_name": "TextToSpeechVoiceDescription",
+          "platform_russian_name": "ОписаниеГолосаСинтезаРечи"
+        },
+        {
+          "russian_name": "ВариантИспользованииБазыДанныхКопии",
+          "english_name": "CopyDatabaseUseVariant",
+          "platform_russian_name": "ВариантИспользованияБазыДанныхКопии"
+        },
+        {
+          "russian_name": "АвтоматическаяОтправкаSMSСообщений",
+          "english_name": "AutoSendSMS",
+          "platform_russian_name": "АвтоматическаяОтправкаSMS"
+        }
+      ],
+      "evidence_source": "Issue #1130: the name of the corpus is in no binary file of platforms 8.3.24.1528, 8.3.27.2214 and 8.5.1.1529, the corrected one is there beside its Russian or English pair (case-insensitive search of the strings). A run on 8.3.24.1528 and 8.3.27.2214 confirms each pair: the platform has the corrected name and does not have the other (`ОписаниеГолосаСинтезаРечи` exists since 8.3.27).",
+      "rationale": "The help, the EDT model or both misspell the name. Code with the right name works on the platform, and the analyzer reports it as unknown, while its reference tools offer the wrong one."
+    },
+    {
+      "elements": [
+        {
+          "russian_name": "АдминистрированиеСеанс",
+          "english_name": "AdministrationSession",
+          "platform_english_name": "AdministrationSeance"
+        },
+        {
+          "russian_name": "ПараметрыПотоковогоРаспознаванияРечи",
+          "english_name": "SpeechToTextStreamingParameters",
+          "platform_english_name": "StreamingSpeechToTextParameters"
+        },
+        {
+          "russian_name": "ОписанияСистемЛинейныхУравнений",
+          "english_name": "SystemDescriptions",
+          "platform_english_name": "SystemsOfLinearEquationsDescriptions"
+        },
+        {
+          "russian_name": "МеткаNDEF",
+          "english_name": "TagNDEF",
+          "platform_english_name": "NDEFTag"
+        },
+        {
+          "russian_name": "МенеджерМетокNDEF",
+          "english_name": "TagManagerNDEF",
+          "platform_english_name": "NDEFTagManager"
+        },
+        {
+          "russian_name": "ТекстоваяЗаписьNDEF",
+          "english_name": "TextRecordNDEF",
+          "platform_english_name": "TextNDEFRecord"
+        },
+        {
+          "russian_name": "НеизвестнаяЗаписьNDEF",
+          "english_name": "UnknownRecordNDEF",
+          "platform_english_name": "UnknownNDEFRecord"
+        },
+        {
+          "russian_name": "URIЗаписьNDEF",
+          "english_name": "URIRecordNDEF",
+          "platform_english_name": "URINDEFRecord"
+        },
+        {
+          "russian_name": "ПолучитьФормуНовогоВидаРасчета",
+          "english_name": "GetNewCalculationTypeForm",
+          "platform_english_name": "GetNewCalculationKindForm"
+        },
+        {
+          "russian_name": "СтрокаАдресаОсновная",
+          "english_name": "PrimaryAddressString",
+          "platform_english_name": "AddressLine1"
+        },
+        {
+          "russian_name": "ЗаписыватьДампПриЗавершенииПоПревышениюПамяти",
+          "english_name": "WriteDumpWhileTerminatingByMemory",
+          "platform_english_name": "WriteDumpWhenTerminatingByMemoryLimit"
+        },
+        {
+          "russian_name": "СпособЗаполненияТекстаЗаголовка",
+          "english_name": "TitleTextMode",
+          "platform_english_name": "TitleTextSource"
+        },
+        {
+          "russian_name": "ИспользоватьВстроенныйДатаАкселератор",
+          "english_name": "UseInternalDataAccelerator",
+          "platform_english_name": "UseEmbeddedDataAccelerator"
+        },
+        {
+          "russian_name": "ЦветФонаКнопок",
+          "english_name": "ButtonsBackColor",
+          "platform_english_name": "ButtonBackColor"
+        },
+        {
+          "russian_name": "РежимИспользованияПараметра",
+          "english_name": "ParameterUsageMode",
+          "platform_english_name": "ParameterUseMode"
+        },
+        {
+          "russian_name": "ПривилегированныйРежимПриПроведении",
+          "english_name": "PrivilegedPostingMode",
+          "platform_english_name": "PostInPrivilegedMode"
+        },
+        {
+          "russian_name": "ПривилегированныйРежимПриОтменеПроведения",
+          "english_name": "PrivilegedUnpostingMode",
+          "platform_english_name": "UnpostInPrivilegedMode"
+        },
+        {
+          "russian_name": "ЗаписьДвиженийПриПроведении",
+          "english_name": "ActionsWritingOnPost",
+          "platform_english_name": "RegisterRecordsWritingOnPost"
+        },
+        {
+          "russian_name": "ОбработчикПолученияСообщения",
+          "english_name": "ReceivingMessageHandler",
+          "platform_english_name": "OnMessageHandler"
+        },
+        {
+          "russian_name": "УточнениеПериода",
+          "english_name": "PeriodAjustment",
+          "platform_english_name": "PeriodAdjustment"
+        },
+        {
+          "russian_name": "ГруппировкаЦифрЧисел",
+          "english_name": "NumbersDigitGroupFormat",
+          "platform_russian_name": "ФорматГруппировкиЦифрЧисел"
+        },
+        {
+          "russian_name": "РазделительГруппЧисел",
+          "english_name": "NumbersDigitGroupSeparator",
+          "platform_russian_name": "РазделительГруппЦифрЧисел"
+        },
+        {
+          "russian_name": "МаксимальноеКоличестовРядовПодписей",
+          "english_name": "MaxLabelRows",
+          "platform_russian_name": "МаксимальноеКоличествоРядовПодписей"
+        },
+        {
+          "russian_name": "ИспользованиеХранилищЗначения",
+          "english_name": "ValueStoragesUse",
+          "platform_russian_name": "ИспользованиеХранилищЗначений"
+        },
+        {
+          "russian_name": "ПолучитьИндентификаторВидеообъявленияСВознаграждением",
+          "english_name": "GetRewardedVideoID",
+          "platform_russian_name": "ПолучитьИдентификаторВидеообъявленияСВознаграждением"
+        },
+        {
+          "russian_name": "УстановитьИндентификаторВидеообъявленияСВознаграждением",
+          "english_name": "SetRewardedVideoID",
+          "platform_russian_name": "УстановитьИдентификаторВидеообъявленияСВознаграждением"
+        },
+        {
+          "russian_name": "ПолучитьТелаТаблицы",
+          "english_name": "GetTBodies",
+          "platform_russian_name": "ПолучитьТелоТаблицы"
+        }
+      ],
+      "evidence_source": "Issue #1130: the name of the corpus is in no binary file of platforms 8.3.24.1528, 8.3.27.2214 and 8.5.1.1529, the corrected one is there beside its Russian or English pair (case-insensitive search of the strings). Not confirmed by a run: an empty infobase cannot create the objects.",
+      "rationale": "The help, the EDT model or both misspell the name. Code with the right name works on the platform, and the analyzer reports it as unknown, while its reference tools offer the wrong one."
+    }
+  ],
+  "property_name_aliases": [
+    {
+      "type": "FileDialog",
+      "russian_name": "МножественныйВыбор",
+      "english_names": [
+        "Multiselect",
+        "MultipleChoice"
+      ],
+      "evidence_source": "Issue #1130: the help of 8.3.24 names the property Multiselect, that of 8.3.27 MultipleChoice, and the platform knows both.",
+      "rationale": "A corpus carries one of the names, and code with the other is reported by UnresolvedField."
+    },
+    {
+      "type": "FileDialog",
+      "russian_name": "ПроверятьСуществованиеФайла",
+      "english_names": [
+        "CheckFileExistence",
+        "CheckFileExist"
+      ],
+      "evidence_source": "Issue #1130: CheckFileExist is a string of extui.dll; the EDT archives up to 8.3.27 list it beside CheckFileExistence (FORMER_PROPERTY_KEYS of scripts/extract-edt-platform-facts.py).",
+      "rationale": "The facts keep one record per element, so code with the former name is reported by UnresolvedField."
+    }
   ]
 }

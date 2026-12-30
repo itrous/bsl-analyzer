@@ -506,3 +506,27 @@ fn guard_call_in_another_method_keeps_arg_diagnostics_local() {
         "editing method Б must re-execute method_arg_diagnostics_query only for Б, got {execute}"
     );
 }
+
+#[test]
+fn temp_file_wrapper_call_keeps_method_diagnostics_local() {
+    let text = "\
+Процедура Выгрузить() Экспорт
+    Имя = ПолучитьИмяВременногоФайла();
+    Убрать(Имя);
+КонецПроцедуры
+Процедура Убрать(Путь)
+    УдалитьФайлы(Путь);
+КонецПроцедуры
+Процедура Третья()
+    А = 1;
+КонецПроцедуры
+";
+    let mut stand = Stand::with_module(SyntheticModule { text: text.into(), ..synthetic_module() });
+    stand.warm();
+    stand.edit_and_diagnose(&text.replace("А = 1;", "А = 2;"));
+    let (execute, _) = stand.churn("method_diagnostics_query");
+    assert_eq!(
+        execute, 1,
+        "editing unrelated Третья must re-execute method_diagnostics_query only for Третья, got {execute}"
+    );
+}

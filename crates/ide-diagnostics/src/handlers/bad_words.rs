@@ -1,10 +1,9 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::LocalRange;
+use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use ide_db::TextRange;
 use regex::RegexBuilder;
-use syntax::{SyntaxKind, SyntaxNode};
+use syntax::SyntaxKind;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -31,7 +30,7 @@ struct Config {
 }
 
 impl Config {
-    fn from_context(ctx: &BodyContext) -> Self {
+    fn from_context(ctx: &DiagnosticsContext) -> Self {
         let bad_words_pattern = ctx.config_string(DiagnosticCode::BadWords, "badWords", "");
 
         let find_in_comments = ctx.config_bool(DiagnosticCode::BadWords, "findInComments", true);
@@ -40,43 +39,40 @@ impl Config {
     }
 }
 
-pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
-    if node.kind() != SyntaxKind::SOURCE_FILE {
-        return;
-    }
-
+pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let code = DiagnosticCode::BadWords;
     if ctx.is_disabled_with_metadata(code) {
-        return;
+        return Vec::new();
     }
 
     let config = Config::from_context(ctx);
     if config.bad_words_pattern.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let re = match RegexBuilder::new(&config.bad_words_pattern).case_insensitive(true).build() {
         Ok(regex) => regex,
-        Err(_) => return,
+        Err(_) => return Vec::new(),
     };
 
     let comment_ranges: Vec<TextRange> = if config.find_in_comments {
         Vec::new()
     } else {
-        node.descendants_with_tokens()
+        let parse = ctx.parse();
+        parse
+            .syntax_node()
+            .descendants_with_tokens()
             .filter_map(|elem| elem.into_token())
             .filter(|tok| tok.kind() == SyntaxKind::COMMENT)
             .map(|tok| tok.text_range())
             .collect()
     };
 
-    let file_text = node.text().to_string();
-    let root_start: u32 = node.text_range().start().into();
+    let file_text = ctx.file_text();
+    let mut diagnostics = Vec::new();
 
     for mat in re.find_iter(&file_text) {
-        let match_start = root_start + mat.start() as u32;
-        let match_end = root_start + mat.end() as u32;
-        let match_range = TextRange::new(match_start.into(), match_end.into());
+        let match_range = TextRange::new((mat.start() as u32).into(), (mat.end() as u32).into());
 
         if comment_ranges
             .iter()
@@ -85,15 +81,17 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
             continue;
         }
 
-        acc.push(Diagnostic {
+        diagnostics.push(Diagnostic {
             code,
             message: format!("Использование запрещённого слова '{}'", mat.as_str()),
             severity: ctx.severity(code),
-            range: LocalRange::of_detached_node(match_range),
+            range: match_range,
             tags: ctx.tags(code),
             fixes: vec![],
         });
     }
+
+    diagnostics
 }
 
 #[cfg(test)]

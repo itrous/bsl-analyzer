@@ -261,6 +261,22 @@ impl<'a> BodyContext<'a> {
         )
     }
 
+    /// Variables of `known_vars` handed to a project procedure proven to delete the temporary file
+    /// named by that argument, keyed by call expression.
+    pub fn temp_file_wrapper_deletions(
+        &self,
+        known_vars: &rustc_hash::FxHashSet<String>,
+        is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        self.analysis.provider().temp_file_wrapper_deletions(
+            self.file_id,
+            self.owner(),
+            self.body(),
+            known_vars,
+            is_deletion_call,
+        )
+    }
+
     pub fn arg_diagnostics(&self) -> Arc<Vec<hir::InferenceDiagnostic>> {
         self.analysis.arg_diagnostics_of(self.owner)
     }

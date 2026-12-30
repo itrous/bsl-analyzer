@@ -3,8 +3,8 @@ use crate::metadata::*;
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
-use syntax::ast_utils::is_extension_directive;
-use syntax::{SyntaxKind, SyntaxNode};
+use rustc_hash::FxHashSet;
+use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -20,7 +20,12 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
+pub fn check_node(
+    node: &SyntaxNode,
+    dirty_exprs: &FxHashSet<TextRange>,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+    ctx: &BodyContext,
+) {
     let code = DiagnosticCode::UselessTernaryOperator;
 
     if ctx.is_disabled_with_metadata(code) {
@@ -28,13 +33,17 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
     }
 
     if node.kind() == SyntaxKind::TERNARY_EXPR {
-        if let Some(diag) = check_ternary(node, ctx) {
+        if let Some(diag) = check_ternary(node, dirty_exprs, ctx) {
             acc.push(diag);
         }
     }
 }
 
-fn check_ternary(node: &SyntaxNode, ctx: &BodyContext) -> Option<Diagnostic<LocalRange>> {
+fn check_ternary(
+    node: &SyntaxNode,
+    dirty_exprs: &FxHashSet<TextRange>,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
     let code = DiagnosticCode::UselessTernaryOperator;
 
     let exprs: Vec<_> = node.children().filter(|n| n.kind() == SyntaxKind::EXPR).collect();
@@ -60,7 +69,15 @@ fn check_ternary(node: &SyntaxNode, ctx: &BodyContext) -> Option<Diagnostic<Loca
             severity: ctx.severity(code),
             range: LocalRange::of_detached_node(node.text_range()),
             tags: ctx.tags(code),
-            fixes: canonical_fix(node, condition, condition_bool, true_bool, false_bool, ctx),
+            fixes: canonical_fix(
+                node,
+                condition,
+                dirty_exprs,
+                condition_bool,
+                true_bool,
+                false_bool,
+                ctx,
+            ),
         });
     }
 
@@ -75,6 +92,7 @@ fn check_ternary(node: &SyntaxNode, ctx: &BodyContext) -> Option<Diagnostic<Loca
 fn canonical_fix(
     node: &SyntaxNode,
     condition: &SyntaxNode,
+    dirty_exprs: &FxHashSet<TextRange>,
     condition_bool: Option<BooleanValue>,
     true_bool: Option<BooleanValue>,
     false_bool: Option<BooleanValue>,
@@ -83,7 +101,7 @@ fn canonical_fix(
     if condition_bool.is_some()
         || true_bool != Some(BooleanValue::True)
         || false_bool != Some(BooleanValue::False)
-        || !is_safe_fix_condition(condition)
+        || !is_safe_fix_condition(condition, dirty_exprs)
     {
         return vec![];
     }
@@ -112,11 +130,8 @@ fn canonical_fix(
 /// and expressions with inline directives or parse errors.
 // shortcut: single-pass CST check has no type inference, so identifiers/calls/fields/
 // indices/await/ternary keep the existing fix; upgrade if this rule moves to HIR typing.
-fn is_safe_fix_condition(condition: &SyntaxNode) -> bool {
-    if condition
-        .descendants_with_tokens()
-        .any(|el| is_extension_directive(&el) || el.kind() == SyntaxKind::ERROR)
-    {
+fn is_safe_fix_condition(condition: &SyntaxNode, dirty_exprs: &FxHashSet<TextRange>) -> bool {
+    if dirty_exprs.contains(&condition.text_range()) {
         return false;
     }
 
@@ -471,6 +486,15 @@ mod tests {
             UselessTernaryOperator @ 7:5..7:19
               message: Бесполезный тернарный оператор
               severity: Hint"#]],
+        );
+    }
+
+    #[test]
+    fn no_fix_when_error_is_nested_inside_call_arg_condition() {
+        check_fix_snapshot_for(
+            "Р = ?(Проверить(*), Истина, Ложь);",
+            DiagnosticCode::UselessTernaryOperator,
+            expect![[r#""#]],
         );
     }
 }

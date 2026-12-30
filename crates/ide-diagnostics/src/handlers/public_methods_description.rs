@@ -623,6 +623,26 @@ EndFunction
     }
 
     #[test]
+    fn test_purpose_that_starts_with_a_negative_number() {
+        let code = r#"
+#Region Public
+
+// Returns -1 if A is less than B, 0 if equal, and 1 otherwise.
+// Parameters:
+//  A - Number - First operand.
+//  B - Number - Second operand.
+// Returns:
+//  Number - Comparison result.
+Function CompareNumbers(A, B) Export
+    Return ?(A < B, -1, ?(A > B, 1, 0));
+EndFunction
+
+#EndRegion
+"#;
+        assert_eq!(check_empty_purpose(code), "");
+    }
+
+    #[test]
     fn test_empty_purpose_english() {
         let code = r#"
 #Region PUBLIC

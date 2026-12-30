@@ -302,14 +302,17 @@ mod tests {
     /// disagree with one on a tree with them — which is exactly the case this exists for.
     fn consumed_keys(root: &Path) -> Keys {
         let project = project_at(root);
-        let roots = publisher_roots(&project);
+        keys_under(&project, &publisher_roots(&project))
+    }
+
+    fn keys_under(project: &project_model::Project, roots: &bsl_search::WorkspaceRoots) -> Keys {
         let declared: Vec<std::path::PathBuf> =
             roots.entries().map(|(_, path)| path.to_path_buf()).collect();
         project_model::SourceSet::scan_in_scope(&declared, &[], project.source_exclusions())
             .files
             .iter()
             .filter(|file| file.role == project_model::FileRole::Source)
-            .filter_map(|file| bsl_search::workspace_file_key_in(&roots, &file.walked))
+            .filter_map(|file| bsl_search::workspace_file_key_in(roots, &file.walked))
             .map(|key| (key.root_id, key.path))
             .collect()
     }
@@ -805,6 +808,153 @@ mod tests {
             !production.contains("set_workspace_root("),
             "the publisher must key its rows through the project's root table, or the baseline \
              it writes has keys the daemon reading it cannot derive"
+        );
+    }
+
+    /// A source set given by flags alone reaches the publisher and the server alike.
+    ///
+    /// The consumer here is the server's own path: the process-wide override and
+    /// `mcp_server::project::at`. The override can be installed once per process, so the test
+    /// runs in a process of its own. Without the flags the parity would hold for any
+    /// implementation, since both sides read the config; that half is the control.
+    #[test]
+    fn a_source_set_given_by_flags_alone_gives_the_publisher_the_keys_of_the_server() {
+        const CHILD: &str = "BSL_PUBLISH_SOURCE_SET_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::search_baseline::documents::tests::a_source_set_given_by_flags_alone_gives_the_publisher_the_keys_of_the_server",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for owner in ["base", "vendor/addons/extra"] {
+            let owner_root = root.join(owner);
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("CommonModules/Общий/Ext/Module.bsl"), &module("Общий"));
+        }
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("base".to_owned()),
+            extensions: vec!["EXTRA=vendor/addons/extra".to_owned()],
+            ..Default::default()
+        };
+        let published = |source_set: &crate::cli::source_set::SourceSetArgs| -> Keys {
+            let project =
+                super::super::postgres::load_project_with_source_set(&root, None, source_set)
+                    .unwrap();
+            build_workspace_code(&project)
+                .unwrap()
+                .documents
+                .into_iter()
+                .map(|document| (document.root_id, document.path))
+                .collect()
+        };
+
+        let with_flags = published(&source_set);
+        assert_ne!(
+            published(&Default::default()),
+            with_flags,
+            "the fixture must not be discovered without the flags, or it proves nothing"
+        );
+        assert_eq!(with_flags.len(), 2, "one module per declared root: {with_flags:?}");
+
+        assert!(mcp_server::project::set_source_set_override(source_set.resolve(&root).unwrap()));
+        let served = mcp_server::project::at(&root).unwrap();
+        let (roots, rejected) = mcp_server::project::workspace_roots(&served, &[]);
+        assert!(rejected.is_empty());
+        assert_eq!(with_flags, keys_under(&served, &roots));
+    }
+
+    /// A relative `--source-dir` with an active token policy must still produce the same keys as
+    /// the server: `walked_file_key` treats a relative walked path as relative to the
+    /// configuration root, so leaving `--source-dir` uncanonicalized would fold extension files
+    /// into the base root under a doubled prefix.
+    #[test]
+    fn relative_source_dir_with_token_policy_matches_server_keys() {
+        const CHILD: &str = "BSL_PUBLISH_RELATIVE_TOKEN_POLICY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "cli::search_baseline::documents::tests::relative_source_dir_with_token_policy_matches_server_keys",
+                "--nocapture",
+            ])
+            .env(CHILD, "1");
+            for (key, _) in std::env::vars_os() {
+                if key.to_str().is_some_and(|name| name.starts_with("EMBEDDING_")) {
+                    cmd.env_remove(key);
+                }
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        for owner in ["base", "vendor/addons/extra"] {
+            let owner_root = root.join(owner);
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("M.bsl"), &module("Модуль"));
+        }
+        write(
+            &root.join("tokenizer.json"),
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2,"extra":3,"hello":4},"unk_token":"[UNK]"}}"#,
+        );
+        write(
+            &root.join("bsl-analyzer.toml"),
+            "[search.baseline.embedding]\n\
+             model = \"test\"\n\
+             url = \"http://127.0.0.1:9/v1\"\n\
+             maxInputTokens = 8192\n\
+             tokenizerFile = \"tokenizer.json\"\n\
+             tokenizerSha256 = \"a58e529fb53e63963f904605eee152d54676591a555ca3072b51bdb680e993c9\"\n",
+        );
+
+        std::env::set_current_dir(dir.path()).unwrap();
+        let source_set = crate::cli::source_set::SourceSetArgs {
+            configuration_root: Some("base".to_owned()),
+            extensions: vec!["EXTRA=vendor/addons/extra".to_owned()],
+            ..Default::default()
+        };
+
+        let project = super::super::postgres::load_project_with_source_set(
+            Path::new("project"),
+            None,
+            &source_set,
+        )
+        .unwrap();
+        let published: Keys = build_workspace_code(&project)
+            .unwrap()
+            .documents
+            .into_iter()
+            .map(|document| (document.root_id, document.path))
+            .collect();
+
+        let canonical_root = root.canonicalize().unwrap();
+        assert!(mcp_server::project::set_source_set_override(
+            source_set.resolve(&canonical_root).unwrap()
+        ));
+        let served = mcp_server::project::at(&canonical_root).unwrap();
+        let (roots, rejected) = mcp_server::project::workspace_roots(&served, &[]);
+        assert!(rejected.is_empty());
+        assert_eq!(published, keys_under(&served, &roots));
+        assert_eq!(
+            published,
+            Keys::from([
+                (String::new(), "M.bsl".to_owned()),
+                ("vendor/addons/extra".to_owned(), "M.bsl".to_owned()),
+            ])
         );
     }
 

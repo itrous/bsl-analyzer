@@ -10,7 +10,7 @@
 //! BSL identifiers fold case (Cyrillic included), so all comparison goes through
 //! [`name_eq_ci`], never `eq_ignore_ascii_case` alone.
 
-use bsl_metadata::{FormElementKind, MdoType};
+use bsl_metadata::MdoType;
 use stdx::case::CaseExt;
 
 /// Case-insensitive match of `actual` against a `(ru, en)` canonical name pair.
@@ -77,30 +77,8 @@ pub(crate) fn object_name_for(mdo: MdoType) -> Option<(&'static str, &'static st
 }
 
 /// Generic form-control name per element kind. SSoT behind
-/// `subtype::generic_form_control_names` and the lowering gate.
-pub(crate) fn form_control_name_for(kind: FormElementKind) -> Option<(&'static str, &'static str)> {
-    use FormElementKind as K;
-    Some(match kind {
-        K::Table => ("ТаблицаФормы", "FormTable"),
-        K::Field => ("ПолеФормы", "FormField"),
-        K::Group | K::UsualGroup | K::Pages | K::Page | K::CommandBar | K::ButtonGroup => {
-            ("ГруппаФормы", "FormGroup")
-        }
-        K::Button => ("КнопкаФормы", "FormButton"),
-        K::Decoration => ("ДекорацияФормы", "FormDecoration"),
-        K::Addition => ("ДополнениеЭлементаФормы", "FormItemAddition"),
-        K::Other => return None,
-    })
-}
-
-const FORM_CONTROL_KINDS: &[FormElementKind] = &[
-    FormElementKind::Table,
-    FormElementKind::Field,
-    FormElementKind::Group,
-    FormElementKind::Button,
-    FormElementKind::Decoration,
-    FormElementKind::Addition,
-];
+/// `subtype::generic_form_control_names`, the lowering gate, and `hir-def` doc parsing.
+pub(crate) use hir_def::docs::{form_control_name_for, FORM_CONTROL_KINDS};
 
 /// One of the generic form-item kinds (`ПолеФормы`, `ГруппаФормы`, …).
 pub(crate) fn is_form_control_type_name(name: &str) -> bool {
@@ -112,12 +90,7 @@ pub(crate) fn is_form_control_type_name(name: &str) -> bool {
 
 /// The four form-data container family names. SSoT behind the FormData arm of
 /// `subtype::is_concrete_to_generic_platform_bridge` and the lowering gate.
-pub(crate) const FORM_DATA_NAMES: &[(&str, &str)] = &[
-    ("ДанныеФормыСтруктура", "FormDataStructure"),
-    ("ДанныеФормыКоллекция", "FormDataCollection"),
-    ("ДанныеФормыСтруктураСКоллекцией", "FormDataStructureAndCollection"),
-    ("ДанныеФормыДерево", "FormDataTree"),
-];
+pub(crate) use hir_def::docs::FORM_DATA_NAMES;
 
 /// Tabular-section row, allow-listed separately because the row rewrite in method
 /// lookup and the subtype bridge key on it while the corpus does not list it.
@@ -126,11 +99,7 @@ pub(crate) const FORM_DATA_NAMES: &[(&str, &str)] = &[
 /// is documented with — keeping the compact form nominal in the lowering gate
 /// would otherwise reintroduce a false mismatch the bridge cannot clear.
 pub(crate) fn is_tabular_row_name(name: &str) -> bool {
-    let lc = name.trim().fold_lower();
-    lc == "строка табличной части"
-        || lc == "line of a tabular section"
-        || lc == "строкатабличнойчасти"
-        || lc == "tabularsectionrow"
+    hir_def::docs::is_tabular_row_type_name(name)
 }
 
 /// The form-collection row item (ДанныеФормыЭлементКоллекции) — what a
@@ -163,27 +132,7 @@ pub(crate) fn is_generic_bridge_target_name(name: &str) -> bool {
         || is_tabular_row_name(name)
 }
 
-const NON_CORPUS_SINGLETONS: &[(&str, &str)] = &[
-    // Form control base + collections + the legacy "control".
-    ("ЭлементФормы", "FormControl"),
-    ("КоллекцияЭлементовФормы", "FormItemsCollection"),
-    ("ЭлементУправления", "ManagedFormControl"),
-    // Managed form and its version-older / application-scoped spellings.
-    ("УправляемаяФорма", "ManagedForm"),
-    ("ФормаКлиентскогоПриложения", "ClientApplicationForm"),
-    ("ФормаУправляемогоПриложения", "ManagedApplicationForm"),
-    // External component.
-    ("ВнешняяКомпонента", "AddIn"),
-    ("ОбъектВнешнейКомпоненты", "ExternalComponentObject"),
-    // Bare register record set.
-    ("НаборЗаписей", "RecordSet"),
-    ("НаборЗаписейРегистра", "RegisterRecordSet"),
-    // Constant value manager (the corpus enumerates the metadata-kind managers
-    // but not the constant one).
-    ("КонстантаМенеджерЗначения", "ConstantValueManager"),
-    // Form attribute collection.
-    ("РеквизитФормыКоллекция", "FormAttributeCollection"),
-];
+use hir_def::docs::NON_CORPUS_SINGLETONS;
 
 const MODULE_BACKED_SINGLETONS: &[(&str, &str)] = &[
     (crate::form_self::ORDINARY_FORM_TYPE_NAME, "Form"),
@@ -252,15 +201,9 @@ pub(crate) fn is_known_non_corpus_type_name(name: &str) -> bool {
     if has_cyrillic_rooted_suffix(&lc) {
         return true;
     }
-    // Metadata-object descriptions: ОбъектМетаданных, ОбъектМетаданныхКонфигурация,
-    // ОбъектМетаданных<Вид> (ОбъектМетаданныхСправочник, …).
-    if lc.starts_with("объектметаданных") || lc.starts_with("metadataobject") {
-        return true;
-    }
-    // Managed-form extensions: РасширениеУправляемойФормыДля*,
-    // Расширение(Поля|Таблицы|Группы…)Формы*,
-    // РасширениеФормыКлиентскогоПриложенияДля*.
-    if (lc.starts_with("расширение") && lc.contains("форм")) || lc.contains("formextension")
+    // Metadata-object descriptions and managed-form extensions (SSoT in `hir-def::docs`).
+    if hir_def::docs::is_metadata_object_desc_type_name(&lc)
+        || hir_def::docs::is_form_extension_type_name(&lc)
     {
         return true;
     }
@@ -290,46 +233,214 @@ const RECORD_SUFFIXES: &[(&str, &str)] = &[
 const EXTRA_VALUE_MDO_TYPES: &[MdoType] =
     &[MdoType::Constant, MdoType::ExternalDataProcessor, MdoType::ExternalReport];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueFacet {
+    Ref,
+    Object,
+    Manager,
+    ValueManager,
+    Selection,
+    List,
+    TabularSection,
+    TabularSectionRow,
+}
+
 /// What a metadata kind's name is followed by in the types of its values (pre-folded lowercase),
-/// and how many names come after the dot: the object, and the section too when the value belongs
-/// to one.
-const VALUE_SUFFIXES: &[(&str, &str, usize)] = &[
-    ("ссылка", "ref", 1),
-    ("объект", "object", 1),
-    ("менеджер", "manager", 1),
-    ("менеджерзначения", "valuemanager", 1),
-    ("выборка", "selection", 1),
-    ("список", "list", 1),
-    ("табличнаячасть", "tabularsection", 2),
-    ("табличнаячастьстрока", "tabularsectionrow", 2),
+/// the platform facet it names, and how many names come after the dot: the object, and the
+/// section too when the value belongs to one.
+const VALUE_SUFFIXES: &[(&str, &str, ValueFacet, usize)] = &[
+    ("ссылка", "ref", ValueFacet::Ref, 1),
+    ("объект", "object", ValueFacet::Object, 1),
+    ("менеджер", "manager", ValueFacet::Manager, 1),
+    ("менеджерзначения", "valuemanager", ValueFacet::ValueManager, 1),
+    ("выборка", "selection", ValueFacet::Selection, 1),
+    ("список", "list", ValueFacet::List, 1),
+    ("табличнаячасть", "tabularsection", ValueFacet::TabularSection, 2),
+    ("табличнаячастьстрока", "tabularsectionrow", ValueFacet::TabularSectionRow, 2),
 ];
 
-/// Whether `prefix`, followed by `names` more names, spells the type of a metadata object's
-/// value: `СправочникВыборка.Валюты`, `ДокументТабличнаяЧастьСтрока.Заказ.Товары`. The product
-/// of kinds and suffixes holds names the platform lacks, which is harmless in a doc comment.
-pub(crate) fn is_metadata_value_type(prefix: &str, names: usize) -> bool {
-    if names == 1 && is_register_record_family(prefix) {
-        return true;
-    }
-    let lc = prefix.fold_lower();
-    VALUE_SUFFIXES.iter().any(|&(ru_suf, en_suf, expected)| {
-        if names != expected {
-            return false;
+fn mdo_supports_value_facet(mdo: MdoType, facet: ValueFacet) -> bool {
+    match facet {
+        ValueFacet::Ref => matches!(
+            mdo,
+            MdoType::Catalog
+                | MdoType::Document
+                | MdoType::Enum
+                | MdoType::ExchangePlan
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::Task
+                | MdoType::BusinessProcess
+        ),
+        ValueFacet::Object | ValueFacet::TabularSection | ValueFacet::TabularSectionRow => {
+            matches!(
+                mdo,
+                MdoType::Catalog
+                    | MdoType::Document
+                    | MdoType::ExchangePlan
+                    | MdoType::ChartOfAccounts
+                    | MdoType::ChartOfCharacteristicTypes
+                    | MdoType::ChartOfCalculationTypes
+                    | MdoType::Task
+                    | MdoType::BusinessProcess
+                    | MdoType::DataProcessor
+                    | MdoType::Report
+                    | MdoType::ExternalDataProcessor
+                    | MdoType::ExternalReport
+            )
         }
-        let mut kinds = MANAGER_NAMES
+        ValueFacet::Manager => {
+            mdo == MdoType::Constant || MANAGER_NAMES.iter().any(|(m, _, _)| *m == mdo)
+        }
+        ValueFacet::ValueManager => mdo == MdoType::Constant,
+        ValueFacet::Selection => matches!(
+            mdo,
+            MdoType::Catalog
+                | MdoType::Document
+                | MdoType::ExchangePlan
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::Task
+                | MdoType::BusinessProcess
+                | MdoType::InformationRegister
+                | MdoType::AccumulationRegister
+                | MdoType::AccountingRegister
+                | MdoType::CalculationRegister
+        ),
+        ValueFacet::List => matches!(
+            mdo,
+            MdoType::Catalog
+                | MdoType::Document
+                | MdoType::Enum
+                | MdoType::ExchangePlan
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::Task
+                | MdoType::BusinessProcess
+                | MdoType::InformationRegister
+                | MdoType::AccumulationRegister
+                | MdoType::AccountingRegister
+                | MdoType::CalculationRegister
+        ),
+    }
+}
+
+/// Exact platform dotted type prefixes backed by a modelled [`MdoType`] beyond the regular
+/// `<Kind><Facet>` suffix table (verified against `platform_facts.json`).
+const SPECIAL_MDO_PREFIXES: &[(&str, &str, MdoType)] = &[
+    ("ТочкаМаршрутаБизнесПроцессаСсылка", "BusinessProcessRoutePointRef", MdoType::BusinessProcess),
+    ("КонстантаКлючЗначения", "ConstantValueKey", MdoType::Constant),
+    ("ПланСчетовВидыСубконто", "ChartOfAccountsExtDimensionTypes", MdoType::ChartOfAccounts),
+    (
+        "ПланСчетовВидыСубконтоСтрока",
+        "ChartOfAccountsExtDimensionTypesRow",
+        MdoType::ChartOfAccounts,
+    ),
+    ("РегистрБухгалтерииСубконто", "AccountingRegisterExtDimensions", MdoType::AccountingRegister),
+    ("ПерерасчетыМенеджер", "RecalcsManager", MdoType::CalculationRegister),
+    ("БазовыеВидыРасчета", "BaseCalculationTypes", MdoType::ChartOfCalculationTypes),
+    ("БазовыеВидыРасчетаСтрока", "BaseCalculationTypesRow", MdoType::ChartOfCalculationTypes),
+    ("ВедущиеВидыРасчета", "LeadingCalculationTypes", MdoType::ChartOfCalculationTypes),
+    ("ВедущиеВидыРасчетаСтрока", "LeadingCalculationTypesRow", MdoType::ChartOfCalculationTypes),
+    ("ВытесняющиеВидыРасчета", "DisplacingCalculationTypes", MdoType::ChartOfCalculationTypes),
+    (
+        "ВытесняющиеВидыРасчетаСтрока",
+        "DisplacingCalculationTypesRow",
+        MdoType::ChartOfCalculationTypes,
+    ),
+    ("ВнешнийИсточникДанныхМенеджер", "ExternalDataSourceManager", MdoType::ExternalDataSource),
+    (
+        "ВнешнийИсточникДанныхКубыМенеджер",
+        "ExternalDataSourceCubesManager",
+        MdoType::ExternalDataSource,
+    ),
+    (
+        "ВнешнийИсточникДанныхТаблицыМенеджер",
+        "ExternalDataSourceTablesManager",
+        MdoType::ExternalDataSource,
+    ),
+];
+
+/// Kind of metadata object addressed by a dotted value-type prefix (`СправочникСсылка`,
+/// `РегистрСведенийНаборЗаписей`, `ЖурналДокументовВыборка`, `ДокументТабличнаяЧастьСтрока`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataValuePrefix {
+    Mdo(MdoType),
+    DocumentJournal,
+    /// Platform register kinds (`Перерасчет*`, `Последовательность*`) not modelled in `ConfigsDatabase`.
+    UnmodelledRegister,
+}
+
+/// Resolves a dotted value-type prefix (`prefix` followed by `names` dot-separated segments)
+/// to the metadata kind it names, enforcing valid 1C platform kind+facet combinations.
+pub(crate) fn metadata_value_prefix(prefix: &str, names: usize) -> Option<MetadataValuePrefix> {
+    let lc = prefix.fold_lower().replace('ё', "е");
+    if names == 1 {
+        if let Some(reg) = register_record_family_kind(prefix) {
+            return Some(reg);
+        }
+        for &(ru, en, mdo) in SPECIAL_MDO_PREFIXES {
+            if lc == ru.fold_lower().replace('ё', "е") || prefix.eq_ignore_ascii_case(en) {
+                return Some(MetadataValuePrefix::Mdo(mdo));
+            }
+        }
+    }
+    for &(ru_suf, en_suf, facet, expected) in VALUE_SUFFIXES {
+        if names != expected {
+            continue;
+        }
+        let kinds = MANAGER_NAMES
             .iter()
             .map(|(mdo, _, _)| *mdo)
-            .chain(EXTRA_VALUE_MDO_TYPES.iter().copied())
-            .map(|mdo| (mdo.russian_name(), mdo.english_name()))
-            .chain(std::iter::once(("ЖурналДокументов", "DocumentJournal")));
+            .chain(EXTRA_VALUE_MDO_TYPES.iter().copied());
         if let Some(stem) = lc.strip_suffix(ru_suf) {
-            kinds.any(|(kind_ru, _)| stem == kind_ru.fold_lower())
+            if stem == "журналдокументов" {
+                return matches!(
+                    facet,
+                    ValueFacet::Manager | ValueFacet::Selection | ValueFacet::List
+                )
+                .then_some(MetadataValuePrefix::DocumentJournal);
+            }
+            if matches!(stem, "перерасчет" | "последовательность") {
+                return (facet == ValueFacet::Manager)
+                    .then_some(MetadataValuePrefix::UnmodelledRegister);
+            }
+            for mdo in kinds {
+                if stem == mdo.russian_name().fold_lower().replace('ё', "е") {
+                    return mdo_supports_value_facet(mdo, facet)
+                        .then_some(MetadataValuePrefix::Mdo(mdo));
+                }
+            }
         } else if let Some(stem) = lc.strip_suffix(en_suf) {
-            kinds.any(|(_, kind_en)| stem.eq_ignore_ascii_case(kind_en))
-        } else {
-            false
+            if stem.eq_ignore_ascii_case("DocumentJournal") {
+                return matches!(
+                    facet,
+                    ValueFacet::Manager | ValueFacet::Selection | ValueFacet::List
+                )
+                .then_some(MetadataValuePrefix::DocumentJournal);
+            }
+            if stem.eq_ignore_ascii_case("Recalculation") || stem.eq_ignore_ascii_case("Sequence") {
+                return (facet == ValueFacet::Manager)
+                    .then_some(MetadataValuePrefix::UnmodelledRegister);
+            }
+            for mdo in kinds {
+                if stem.eq_ignore_ascii_case(mdo.english_name()) {
+                    return mdo_supports_value_facet(mdo, facet)
+                        .then_some(MetadataValuePrefix::Mdo(mdo));
+                }
+            }
         }
-    })
+    }
+    None
+}
+
+/// Whether `prefix`, followed by `names` more names, spells a valid 1C metadata value type
+/// (`СправочникВыборка.Валюты`, `ДокументТабличнаяЧастьСтрока.Заказ.Товары`).
+pub(crate) fn is_metadata_value_type(prefix: &str, names: usize) -> bool {
+    metadata_value_prefix(prefix, names).is_some()
 }
 
 /// True when `lc` (already lower-cased) ends in a latin XDTO/XML/DOM tag that is
@@ -342,12 +453,36 @@ fn has_cyrillic_rooted_suffix(lc: &str) -> bool {
     })
 }
 
+fn register_record_family_kind(name: &str) -> Option<MetadataValuePrefix> {
+    let normalized = name.fold_lower().replace('ё', "е");
+    for &(p_ru, p_en) in REGISTER_PREFIXES {
+        for &(s_ru, s_en) in RECORD_SUFFIXES {
+            if s_en == "RecordManager" && p_en != "InformationRegister" {
+                continue;
+            }
+            if s_en == "RecordKey" && matches!(p_en, "Recalculation" | "Sequence") {
+                continue;
+            }
+            let ru = format!("{p_ru}{s_ru}").fold_lower().replace('ё', "е");
+            let en = format!("{p_en}{s_en}");
+            if normalized == ru || name.eq_ignore_ascii_case(&en) {
+                return Some(match p_en {
+                    "InformationRegister" => MetadataValuePrefix::Mdo(MdoType::InformationRegister),
+                    "AccumulationRegister" => {
+                        MetadataValuePrefix::Mdo(MdoType::AccumulationRegister)
+                    }
+                    "AccountingRegister" => MetadataValuePrefix::Mdo(MdoType::AccountingRegister),
+                    "CalculationRegister" => MetadataValuePrefix::Mdo(MdoType::CalculationRegister),
+                    _ => MetadataValuePrefix::UnmodelledRegister,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn is_register_record_family(name: &str) -> bool {
-    REGISTER_PREFIXES.iter().any(|(p_ru, p_en)| {
-        RECORD_SUFFIXES.iter().any(|(s_ru, s_en)| {
-            name_eq_ci(name, &format!("{p_ru}{s_ru}"), &format!("{p_en}{s_en}"))
-        })
-    })
+    register_record_family_kind(name).is_some()
 }
 
 #[cfg(test)]
