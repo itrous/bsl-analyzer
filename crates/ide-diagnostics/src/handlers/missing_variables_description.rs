@@ -53,8 +53,9 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         }
 
         let Some(var_node) = root
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::VAR_DEF && n.text_range() == var.source_range)
+            .covering_element(var.source_range)
+            .into_node()
+            .filter(|n| n.kind() == SyntaxKind::VAR_DEF && n.text_range() == var.source_range)
         else {
             continue;
         };
