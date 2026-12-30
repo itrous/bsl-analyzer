@@ -31,7 +31,7 @@ pub(crate) fn hover<DB: RootDatabase>(
 
     tracing::debug!(token_kind = ?token.kind(), token_text = ?token.text(), "Hover token");
 
-    let platform = PlatformDataInner::instance();
+    let platform = db.platform_data();
 
     match classify_token(&token) {
         NameClass::FieldName { receiver, token, is_call } => {
@@ -675,7 +675,7 @@ fn hover_for_platform_method<DB: RootDatabase>(
     let method = handle.lookup(db)?;
     let docs = platform.get_method_docs(method.id);
 
-    let fallback_sigs = from_platform_method(&method, docs.as_ref());
+    let fallback_sigs = from_platform_method(platform, &method, docs.as_ref());
     let resolution = sema.call_resolution_at(file_id, offset);
     let stored_sigs = sema
         .call_binding_at(file_id, offset)
