@@ -5,7 +5,7 @@ use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use hir::call_graph::{CallTarget, CallerId, EdgeKind};
 use ide_db::TextRange;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -37,12 +37,12 @@ fn bfs_find_server_calls(
     ctx: &DiagnosticsContext,
 ) -> Vec<ServerCallFinding> {
     let mut results = Vec::new();
-    let mut visited: FxHashSet<(vfs::FileId, hir::MethodKey)> = FxHashSet::default();
+    let mut visited: FxHashSet<(vfs::FileId, hir::MethodKey, bool)> = FxHashSet::default();
     let mut queue: VecDeque<(vfs::FileId, hir::MethodKey, bool)> = VecDeque::new();
 
     let file_id = ctx.file_id;
     queue.push_back((file_id, start_local_id, false));
-    visited.insert((file_id, start_local_id));
+    visited.insert((file_id, start_local_id, false));
 
     let mut depth = 0;
 
@@ -91,9 +91,12 @@ fn bfs_find_server_calls(
                         }
 
                         if method.dispatch.can_run_on_client {
-                            let key = (current_file, *callee_local_id);
-                            if visited.insert(key) {
-                                queue.push_back((key.0, key.1, through_idle));
+                            let direct_already_visited = through_idle
+                                && visited.contains(&(current_file, *callee_local_id, false));
+                            if !direct_already_visited
+                                && visited.insert((current_file, *callee_local_id, through_idle))
+                            {
+                                queue.push_back((current_file, *callee_local_id, through_idle));
                             }
                         }
                     }
@@ -144,9 +147,10 @@ fn bfs_find_server_calls(
                     continue;
                 };
 
-                let key = (file_id, handler_method.local_id);
-                if visited.insert(key) {
-                    queue.push_back((key.0, key.1, true));
+                if !visited.contains(&(file_id, handler_method.local_id, false))
+                    && visited.insert((file_id, handler_method.local_id, true))
+                {
+                    queue.push_back((file_id, handler_method.local_id, true));
                 }
             }
         }
@@ -175,6 +179,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let summary = ctx.call_summary(module_id);
 
     let mut findings: Vec<ServerCallFinding> = Vec::new();
+    let mut finding_indices: FxHashMap<TextRange, usize> = FxHashMap::default();
     let mut checked_handlers = FxHashSet::default();
 
     for entry in &summary.form_entries {
@@ -203,9 +208,11 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         // процедура у них одна. Замечание о нём нужно одно, и прямой путь важнее
         // пути через обработчик ожидания.
         for finding in bfs_find_server_calls(&summary, handler_local_id, ctx) {
-            match findings.iter_mut().find(|known| known.range == finding.range) {
-                Some(known) => known.through_idle &= finding.through_idle,
-                None => findings.push(finding),
+            if let Some(&idx) = finding_indices.get(&finding.range) {
+                findings[idx].through_idle &= finding.through_idle;
+            } else {
+                finding_indices.insert(finding.range, findings.len());
+                findings.push(finding);
             }
         }
     }
@@ -589,6 +596,52 @@ mod tests {
             ServerCallsInFormEvents @ 24:5..24:24
               message: В обработчике ожидания, подключённом из события формы, рекомендуется использовать &НаСервереБезКонтекста. Процедура "ОбновитьНаСервере" выполняется на сервере с контекстом
               severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn direct_path_deeper_than_idle_path_stays_critical() {
+        let code = r#"
+&НаСервере
+Процедура ОбновитьНаСервере()
+КонецПроцедуры
+
+&НаКлиенте
+Процедура ТоварыПриАктивизацииСтроки(Элемент)
+    Посредник();
+    ПодключитьОбработчикОжидания("Обновить", 0.1, Истина);
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Посредник()
+    Обновить();
+КонецПроцедуры
+
+&НаКлиенте
+Процедура Обновить()
+    ОбновитьНаСервере();
+КонецПроцедуры
+"#;
+        let form_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <ChildItems>
+        <Table name="Товары" id="1">
+            <Events>
+                <Event name="OnActivateRow">ТоварыПриАктивизацииСтроки</Event>
+            </Events>
+        </Table>
+    </ChildItems>
+</Form>"#;
+
+        let metadata = form_module_metadata(form_xml);
+        let diagnostics = check_metadata_diagnostic(metadata, code, |_metadata, ctx| check(ctx));
+        check_server_calls_snapshot(
+            code,
+            diagnostics,
+            expect![[r#"
+            ServerCallsInFormEvents @ 19:5..19:24
+              message: В событиях ПриАктивизацииСтроки и НачалоВыбора не должно быть вызовов серверных процедур. Процедура "ОбновитьНаСервере" выполняется на сервере
+              severity: Critical"#]],
         );
     }
 }
