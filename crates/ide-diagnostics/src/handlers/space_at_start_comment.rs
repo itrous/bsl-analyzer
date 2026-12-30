@@ -88,7 +88,8 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     for token in ctx.tokens() {
         {
             if token.kind() == SyntaxKind::COMMENT {
-                let text = token.text();
+                // В файле с CRLF лексема комментария кончается на `\r`.
+                let text = token.text().trim_end_matches('\r');
 
                 if !is_good_comment(text, use_strict, &comments_annotation) {
                     let slash_count = text.chars().take_while(|c| *c == '/').count() as u32;
@@ -211,6 +212,22 @@ mod tests {
 /////////////////////////////////////////////////////////////////////////////////
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::SpaceAtStartComment, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn a_carriage_return_is_not_a_part_of_the_comment() {
+        let clean = "// Комментарий\n//////////////////////\nА = 1; //////\n//\n////\n";
+        let dirty = "//Комментарий\nА = 1; //Комментарий\n";
+        let reported = |code: &str| -> Vec<String> {
+            crate::test_utils::check_raw_text_for(code, DiagnosticCode::SpaceAtStartComment)
+                .iter()
+                .map(|d| code[d.range].trim_end().to_string())
+                .collect()
+        };
+        for ending in ["\n", "\r\n", "\r\r\n"] {
+            assert_eq!(reported(&clean.replace('\n', ending)), Vec::<String>::new());
+            assert_eq!(reported(&dirty.replace('\n', ending)), ["//Комментарий"; 2]);
+        }
     }
 
     #[test]
