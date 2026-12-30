@@ -182,5 +182,23 @@ mod tests {
             DiagnosticCode::SelfInsertion,
             expect![[r#""#]],
         );
+
+        let standalone_prefix_code = r#"&НаСервере
+Процедура Тест(Владелец, Списки, Флаг)
+#Если Не Клиент Тогда
+Если Флаг Тогда
+Владелец.
+#КонецЕсли
+Списки[0].Добавить(Списки[0]);
+#Если Не Клиент Тогда
+КонецЕсли;
+#КонецЕсли
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            standalone_prefix_code,
+            DiagnosticCode::SelfInsertion,
+            expect![[r#""#]],
+        );
     }
 }

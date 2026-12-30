@@ -210,3 +210,16 @@ fn concatenated_literal_newline_map_includes_indent_and_pipe() {
     );
     assert_eq!(map.map_offset_to_text(10.into()), Some(6.into()));
 }
+
+#[test]
+fn unterminated_torn_literal_keeps_trailing_newline_before_directives() {
+    let source = "Функция Т()\n    Текст = \"ВЫБРАТЬ\n#Вставка\n#КонецВставки";
+    let parsed = parser::parse(source);
+    let literal = parsed
+        .syntax_node()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::LITERAL)
+        .expect("torn literal");
+    let (text, _) = extract_torn_literal(&literal).expect("torn text");
+    assert_eq!(text, "ВЫБРАТЬ\n");
+}

@@ -170,7 +170,11 @@ fn date_literals_equal(a: &str, b: &str) -> bool {
 /// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
 /// `Элементы.Найти("Б")`.
 pub(crate) fn exprs_are_equal(ctx: &LoweringCtx, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    if ctx.is_torn_expr(lhs) || ctx.is_torn_expr(rhs) {
+    // shortcut: a body with a torn `#Если` (`PRE_TORN_IF_PART`) has syntax fragments
+    // spliced from one preprocessor branch that can prefix or split arbitrary statements;
+    // skip structural equality across the body rather than chasing each CST shape
+    // (normal `#Если` uses `PRE_IF_DIR` and is unaffected).
+    if ctx.has_torn_conditionals {
         return false;
     }
     if !ctx.await_counts.is_empty() && ctx.await_counts.get(&lhs) != ctx.await_counts.get(&rhs) {

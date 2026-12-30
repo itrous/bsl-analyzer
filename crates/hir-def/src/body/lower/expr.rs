@@ -205,7 +205,12 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
                         None => match syntax::sdbl_query::extract_sdbl_literal(node) {
-                            Some((text, corrections, map)) => (text, corrections, map, dynamic),
+                            Some(extracted) => (
+                                extracted.text,
+                                extracted.quote_corrections,
+                                extracted.literal_map,
+                                dynamic,
+                            ),
                             None => (value.clone(), vec![], None, dynamic),
                         },
                     }
@@ -722,14 +727,12 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    if !ctx.is_torn_node(node) {
-                        if let Some(collection_text) = ctx.matches_foreach_collection(receiver_id) {
-                            if !is_followed_by_loop_exit(node) {
-                                ctx.emit(BodyDiagnostic::DeletingCollectionItem {
-                                    collection_text: collection_text.to_string(),
-                                    range: node.text_range(),
-                                });
-                            }
+                    if let Some(collection_text) = ctx.matches_foreach_collection(receiver_id) {
+                        if !is_followed_by_loop_exit(node) {
+                            ctx.emit(BodyDiagnostic::DeletingCollectionItem {
+                                collection_text: collection_text.to_string(),
+                                range: node.text_range(),
+                            });
                         }
                     }
                 }
@@ -754,14 +757,10 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 };
 
                 if let Some(receiver_id) = receiver {
-                    if !ctx.is_torn_node(node) {
-                        for &arg_id in args.iter() {
-                            if exprs_are_equal(ctx, receiver_id, arg_id) {
-                                ctx.emit(BodyDiagnostic::SelfInsertion {
-                                    range: node.text_range(),
-                                });
-                                break;
-                            }
+                    for &arg_id in args.iter() {
+                        if exprs_are_equal(ctx, receiver_id, arg_id) {
+                            ctx.emit(BodyDiagnostic::SelfInsertion { range: node.text_range() });
+                            break;
                         }
                     }
                 }

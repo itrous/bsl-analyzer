@@ -32,7 +32,7 @@ use crate::Name;
 
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
-    has_torn_conditionals: bool,
+    pub(crate) has_torn_conditionals: bool,
     header_ranges: FxHashMap<ExprIdx, TextRange>,
     pub(crate) source_map: BodySourceMap,
     pub(crate) diagnostics: Vec<BodyDiagnostic<LocalRange>>,
@@ -87,10 +87,6 @@ pub(crate) struct LoweringCtx {
     /// Canonical decimal text for numeric literals that `f64` may round or overflow.
     pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
     pub(crate) pending_exact_number: Option<String>,
-
-    /// Preprocessor `#Если` groups that tear constructs in this body; built lazily
-    /// only when `has_torn_conditionals` is set.
-    pub(crate) torn_groups: Option<crate::conditional_tree::TornGroups>,
 }
 
 impl LoweringCtx {
@@ -127,7 +123,6 @@ impl LoweringCtx {
             labels: Vec::new(),
             exact_number_literals: FxHashMap::default(),
             pending_exact_number: None,
-            torn_groups: None,
         }
     }
 
@@ -250,20 +245,6 @@ impl LoweringCtx {
 
     pub(crate) fn leave_foreach(&mut self) {
         self.foreach_collections.pop();
-    }
-
-    pub(crate) fn is_torn_node(&self, node: &SyntaxNode) -> bool {
-        self.torn_groups.as_ref().is_some_and(|groups| groups.overlaps(enclosing_eval_range(node)))
-    }
-
-    pub(crate) fn is_torn_expr(&self, id: ExprIdx) -> bool {
-        let Some(ref groups) = self.torn_groups else {
-            return false;
-        };
-        self.source_map
-            .expr_range(cfg_types::ExprId::from_idx(id))
-            .is_some_and(|r| groups.overlaps(r.in_root()))
-            || self.header_ranges.get(&id).is_some_and(|r| groups.overlaps(*r))
     }
 
     pub(crate) fn matches_foreach_collection(&self, expr: ExprIdx) -> Option<&str> {
@@ -477,9 +458,6 @@ pub fn lower_method_with_externals(
     }
 
     record_omissions(&mut ctx, method_node);
-    if ctx.has_torn_conditionals {
-        ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(method_node));
-    }
 
     ctx.is_client_only = is_client_only_method(method_node);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
@@ -594,7 +572,7 @@ pub fn lower_method_with_externals(
 
     let referenced_externals = collect_referenced_externals(&ctx.body);
 
-    mark_torn_expressions(&mut ctx);
+    mark_torn_expressions(&mut ctx, method_node);
     finalize_await_exprs(&mut ctx);
     let size_lines = compute_method_size_lines(method_node, ctx.line_index.as_deref());
 
@@ -640,45 +618,14 @@ fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
     }
 }
 
-/// Range of the enclosing evaluation unit (statement or compound header) containing `node`,
-/// matching the granularity used by `mark_torn_expressions`.
-fn enclosing_eval_range(node: &SyntaxNode) -> TextRange {
-    let mut current = node.clone();
-    while let Some(parent) = current.parent() {
-        match parent.kind() {
-            SyntaxKind::STMT_LIST
-            | SyntaxKind::PRE_IF_DIR
-            | SyntaxKind::PRE_ELSIF_CLAUSE
-            | SyntaxKind::PRE_ELSE_CLAUSE
-            | SyntaxKind::PROCEDURE_DEF
-            | SyntaxKind::FUNCTION_DEF
-            | SyntaxKind::SOURCE_FILE => break,
-            SyntaxKind::IF_STMT
-            | SyntaxKind::ELSIF_CLAUSE
-            | SyntaxKind::ELSE_CLAUSE
-            | SyntaxKind::WHILE_STMT
-            | SyntaxKind::FOR_STMT
-            | SyntaxKind::FOR_EACH_STMT
-            | SyntaxKind::TRY_STMT => {
-                let header_end = parent
-                    .children()
-                    .find(|c| c.kind() == SyntaxKind::STMT_LIST)
-                    .map_or(parent.text_range().end(), |c| c.text_range().start());
-                return TextRange::new(parent.text_range().start(), header_end);
-            }
-            _ => current = parent,
-        }
-    }
-    current.text_range()
-}
-
 // A header is evaluated separately from the statements in its branches.
 // A split anywhere in its condition affects the whole expression tree.
-fn mark_torn_expressions(ctx: &mut LoweringCtx) {
+fn mark_torn_expressions(ctx: &mut LoweringCtx, root: &SyntaxNode) {
     use crate::body::events::{BodyEvents, EvalPoint};
-    let Some(groups) = ctx.torn_groups.as_ref() else {
+    if !ctx.has_torn_conditionals {
         return;
-    };
+    }
+    let groups = crate::conditional_tree::TornGroups::new(root);
     let mut torn = vec![false; ctx.body.expr_count()];
     for stmt in BodyEvents::collect(&ctx.body).stmts() {
         for tree in &stmt.roots {
@@ -732,15 +679,9 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     for node in root.children() {
         if matches!(node.kind(), SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART) {
             record_omissions(&mut ctx, &node);
-            if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
-                ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
-            }
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
             record_omissions(&mut ctx, &node);
-            if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
-                ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
-            }
             if let Some(stmt) = preproc::lower_preproc_if(&mut ctx, &node) {
                 let stmt_id = ctx.alloc_stmt(stmt, node.text_range());
                 stmts.push(stmt_id);
@@ -760,9 +701,6 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         record_omissions(&mut ctx, &node);
-        if ctx.has_torn_conditionals && ctx.torn_groups.is_none() {
-            ctx.torn_groups = Some(crate::conditional_tree::TornGroups::new(root));
-        }
         if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
             stmts.push(stmt_id);
 
@@ -781,7 +719,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     }
 
     ctx.body.body_stmts = stmts.into_boxed_slice();
-    mark_torn_expressions(&mut ctx);
+    mark_torn_expressions(&mut ctx, root);
     finalize_await_exprs(&mut ctx);
     labels::emit_labels_without_goto(&mut ctx, root);
 
