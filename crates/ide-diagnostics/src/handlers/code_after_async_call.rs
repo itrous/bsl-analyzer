@@ -421,4 +421,23 @@ EndProcedure
         let diagnostics = check_diagnostic(code);
         expect![[r#""#]].assert_eq(&format_diags(code, &diagnostics));
     }
+
+    #[test]
+    fn a_following_statement_with_its_own_else_is_code_after_the_call() {
+        let code = r#"Процедура Спросить(Нужно, Готово)
+    Если Нужно Тогда
+        ПоказатьВводЧисла(Оповещение, 1, "Введите количество", 10, 2);
+    КонецЕсли;
+    Если Готово Тогда
+        Закрыть();
+    Иначе
+        Обновить();
+    КонецЕсли;
+КонецПроцедуры"#;
+        let diagnostics = check_diagnostic(code);
+        expect![[r#"
+            CodeAfterAsyncCall @ 3:9..3:71
+              message: После вызова асинхронного метода 'ПоказатьВводЧисла' есть строки кода. Код выполнится немедленно, не дожидаясь завершения асинхронной операции
+              severity: Warning"#]].assert_eq(&format_diags(code, &diagnostics));
+    }
 }

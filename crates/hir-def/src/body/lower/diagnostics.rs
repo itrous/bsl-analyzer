@@ -548,11 +548,6 @@ fn check_parent_block_for_async(node: &SyntaxNode) -> bool {
             | SyntaxKind::TRY_STMT => {
                 let mut sibling = current.next_sibling();
                 while let Some(next) = sibling {
-                    if is_else_clause(&next) {
-                        sibling = next.next_sibling();
-                        continue;
-                    }
-
                     if is_return_or_break(&next) {
                         return false;
                     }
@@ -615,12 +610,6 @@ fn is_end_try_keyword(node: &SyntaxNode) -> bool {
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .any(|t| t.kind() == SyntaxKind::KW_END_TRY)
-}
-
-fn is_else_clause(node: &SyntaxNode) -> bool {
-    node.descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .any(|t| matches!(t.kind(), SyntaxKind::KW_ELSIF | SyntaxKind::KW_ELSE))
 }
 
 pub(crate) fn is_followed_by_loop_exit(expr_node: &SyntaxNode) -> bool {
