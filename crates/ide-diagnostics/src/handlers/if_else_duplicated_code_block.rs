@@ -29,7 +29,7 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{check_hir_diagnostic, format_diags};
+    use crate::test_utils::{check_hir_diagnostic, format_diags, range_to_line_col};
     use crate::DiagnosticCode;
     use expect_test::expect;
     #[test]
@@ -249,7 +249,7 @@ mod tests {
         check_hir_diagnostic(code)
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::IfElseDuplicatedCodeBlock)
-            .map(|d| code[..usize::from(d.range.start())].lines().count() as u32)
+            .map(|d| range_to_line_col(code, d.range).0 + 1)
             .collect()
     }
 
@@ -287,5 +287,34 @@ mod tests {
             assert_eq!(reported_lines(&branches(statement, statement)), [3], "{statement}");
         }
         assert_eq!(reported_lines(&branches("// пусто", "// пусто")), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches(";", ";")), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches("#Область", "")), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn multiline_strings_keep_significant_newlines() {
+        let with_blank_line = "Сообщить(\"а\n     \n|б\");";
+        let with_comment_line = "Сообщить(\"а\n// пояснение\n|б\");";
+        let with_other_comment = "Сообщить(\"а\n// другое\n|б\");";
+        let compact = "Сообщить(\"а\n|б\");";
+
+        assert_eq!(reported_lines(&branches(with_blank_line, compact)), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches(with_comment_line, compact)), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches(with_comment_line, with_other_comment)), [3]);
+    }
+
+    #[test]
+    fn whitespace_inside_dates_and_preprocessor_directives_is_ignored() {
+        assert_eq!(
+            reported_lines(&branches("Р = '20240101 120000';", "Р = '20240101120000';")),
+            [3]
+        );
+        assert_eq!(
+            reported_lines(&branches(
+                "# Если Клиент Тогда\n    А = 1;\n    # КонецЕсли",
+                "#Если Клиент Тогда\n    А = 1;\n    #КонецЕсли",
+            )),
+            [3]
+        );
     }
 }

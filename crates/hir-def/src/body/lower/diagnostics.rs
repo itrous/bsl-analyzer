@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use stdx::case::CaseExt;
 
 use bsl_platform::capability::{Category as CapabilityCategory, EntryKind as CapabilityEntryKind};
@@ -22,38 +23,41 @@ pub(crate) fn check_duplicated_code_blocks(ctx: &mut LoweringCtx, branch_nodes: 
         return;
     }
 
-    let mut reported: HashSet<usize> = HashSet::new();
+    let mut seen: HashMap<Vec<String>, (usize, bool)> = HashMap::new();
+    let mut duplicated_first: Vec<usize> = Vec::new();
 
-    for i in 0..branch_nodes.len() - 1 {
-        if reported.contains(&i) {
+    for (i, block) in branch_nodes.iter().enumerate() {
+        if !has_statements(block) {
             continue;
         }
-
-        let current_block = &branch_nodes[i];
-        if !has_statements(current_block) {
-            continue;
-        }
-        let current_tokens = comparable_tokens(current_block);
-
-        let mut has_duplicate = false;
-        #[allow(clippy::needless_range_loop, reason = "reported stores the matched branch index")]
-        for j in (i + 1)..branch_nodes.len() {
-            if current_tokens == comparable_tokens(&branch_nodes[j]) {
-                has_duplicate = true;
-                reported.insert(j);
+        let tokens = comparable_tokens(block);
+        match seen.entry(tokens) {
+            Entry::Vacant(entry) => {
+                entry.insert((i, false));
+            }
+            Entry::Occupied(mut entry) => {
+                let (first_idx, already_marked) = entry.get_mut();
+                if !*already_marked {
+                    *already_marked = true;
+                    duplicated_first.push(*first_idx);
+                }
             }
         }
+    }
 
-        if has_duplicate {
-            ctx.emit(BodyDiagnostic::IfElseDuplicatedCodeBlock {
-                range: current_block.text_range(),
-            });
-        }
+    duplicated_first.sort_unstable();
+    for idx in duplicated_first {
+        ctx.emit(BodyDiagnostic::IfElseDuplicatedCodeBlock {
+            range: branch_nodes[idx].text_range(),
+        });
     }
 }
 
 fn has_statements(block: &SyntaxNode) -> bool {
-    block.descendants().any(|node| is_statement_node(&node))
+    block.descendants().any(|node| {
+        is_statement_node(&node)
+            && !matches!(node.kind(), SyntaxKind::EMPTY_STMT | SyntaxKind::ERROR)
+    })
 }
 
 pub(crate) fn is_deprecated_method(name: &str) -> bool {

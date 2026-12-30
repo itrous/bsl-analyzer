@@ -303,4 +303,48 @@ mod tests {
               severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn multiline_string_newlines_in_conditions_matter() {
+        let code = r#"
+Процедура Тест(Х)
+	Если Х = "А
+// пояснение
+|Б" Тогда
+		Р = 1;
+	ИначеЕсли Х = "А
+|Б" Тогда
+		Р = 2;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(code, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn date_whitespace_and_unicode_case_folding_match_in_conditions() {
+        let code = r#"
+Процедура Тест(Д, AΣ)
+	Если Д = '20240101 120000' Тогда
+		Р = 1;
+	ИначеЕсли Д = '20240101120000' Тогда
+		Р = 2;
+	ИначеЕсли AΣ = Falſe Тогда
+		Р = 3;
+	ИначеЕсли aσ = False Тогда
+		Р = 4;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 5:12..5:32
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning
+            IfElseDuplicatedCondition @ 9:12..9:22
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 3)
+              severity: Warning"#]],
+        );
+    }
 }
