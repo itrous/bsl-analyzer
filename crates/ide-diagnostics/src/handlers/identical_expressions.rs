@@ -44,17 +44,14 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
             Expr::BinaryOp { lhs: l_lhs, rhs: l_rhs, op: l_op },
             Expr::BinaryOp { lhs: r_lhs, rhs: r_rhs, op: r_op },
         ) => {
+            let same = |lhs: &hir::ExprIdx, rhs: &hir::ExprIdx| {
+                are_exprs_semantically_equal(ExprId::from_idx(*lhs), ExprId::from_idx(*rhs), body)
+            };
+            // От перестановки сторон `=` и `<>` условие не меняется.
+            let symmetric = matches!(l_op, BinaryOp::Eq | BinaryOp::Neq);
             l_op == r_op
-                && are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_lhs),
-                    ExprId::from_idx(*r_lhs),
-                    body,
-                )
-                && are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_rhs),
-                    ExprId::from_idx(*r_rhs),
-                    body,
-                )
+                && ((same(l_lhs, r_lhs) && same(l_rhs, r_rhs))
+                    || (symmetric && same(l_lhs, r_rhs) && same(l_rhs, r_lhs)))
         }
 
         (Expr::UnaryOp { expr: l_expr, op: l_op }, Expr::UnaryOp { expr: r_expr, op: r_op }) => {
@@ -102,24 +99,36 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
             Expr::Call { callee: l_callee, args: l_args },
             Expr::Call { callee: r_callee, args: r_args },
         ) => {
-            if l_args.len() != r_args.len() {
-                return false;
-            }
-            if !are_exprs_semantically_equal(
+            are_exprs_semantically_equal(
                 ExprId::from_idx(*l_callee),
                 ExprId::from_idx(*r_callee),
                 body,
-            ) {
-                return false;
-            }
-            l_args.iter().zip(r_args.iter()).all(|(l_arg, r_arg)| {
-                are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_arg),
-                    ExprId::from_idx(*r_arg),
+            ) && are_lists_semantically_equal(l_args, r_args, body)
+        }
+
+        (
+            Expr::MethodCall { receiver: l_receiver, method: l_method, args: l_args },
+            Expr::MethodCall { receiver: r_receiver, method: r_method, args: r_args },
+        ) => {
+            l_method.eq_ignore_case(r_method)
+                && are_exprs_semantically_equal(
+                    ExprId::from_idx(*l_receiver),
+                    ExprId::from_idx(*r_receiver),
                     body,
                 )
-            })
+                && are_lists_semantically_equal(l_args, r_args, body)
         }
+
+        (Expr::Array(l_elements), Expr::Array(r_elements)) => {
+            are_lists_semantically_equal(l_elements, r_elements, body)
+        }
+
+        (Expr::Await { expr: l_expr }, Expr::Await { expr: r_expr }) => {
+            are_exprs_semantically_equal(ExprId::from_idx(*l_expr), ExprId::from_idx(*r_expr), body)
+        }
+
+        // Пропущенный аргумент: `Найти(А, , Б)`.
+        (Expr::Missing, Expr::Missing) => true,
 
         (
             Expr::Ternary { condition: l_cond, then_expr: l_then, else_expr: l_else },
@@ -142,20 +151,23 @@ fn are_exprs_semantically_equal(lhs_id: ExprId, rhs_id: ExprId, body: &Body) -> 
             Expr::New { type_name: l_type, args: l_args },
             Expr::New { type_name: r_type, args: r_args },
         ) => {
-            if l_type != r_type || l_args.len() != r_args.len() {
-                return false;
-            }
-            l_args.iter().zip(r_args.iter()).all(|(l_arg, r_arg)| {
-                are_exprs_semantically_equal(
-                    ExprId::from_idx(*l_arg),
-                    ExprId::from_idx(*r_arg),
-                    body,
-                )
-            })
+            let same_type = match (l_type, r_type) {
+                (Some(l_type), Some(r_type)) => l_type.eq_ignore_case(r_type),
+                (None, None) => true,
+                _ => false,
+            };
+            same_type && are_lists_semantically_equal(l_args, r_args, body)
         }
 
         _ => false,
     }
+}
+
+fn are_lists_semantically_equal(lhs: &[hir::ExprIdx], rhs: &[hir::ExprIdx], body: &Body) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs).all(|(l, r)| {
+            are_exprs_semantically_equal(ExprId::from_idx(*l), ExprId::from_idx(*r), body)
+        })
 }
 
 /// A DISPLAY rendering of an expression, keeping the case the author wrote — it goes
@@ -416,21 +428,15 @@ fn check_logical_chain_hir(
     let mut operands = Vec::new();
     collect_logical_chain_hir(root_expr_id, chain_op, body, &mut operands);
 
-    let mut seen = HashSet::new();
-    let mut duplicate = None;
+    let duplicate = operands.iter().enumerate().find_map(|(index, &operand)| {
+        operands[..index]
+            .iter()
+            .any(|&earlier| are_exprs_semantically_equal(earlier, operand, body))
+            .then_some(operand)
+    });
 
-    for &operand_id in &operands {
-        let operand_str = expr_to_string(operand_id, body);
-        let lowered = operand_str.fold_lower().replace(' ', "");
-        let normalized = normalize_operand_hir(&lowered);
-
-        if !seen.insert(normalized) {
-            duplicate = Some(operand_str);
-            break;
-        }
-    }
-
-    if let Some(dup_text) = duplicate {
+    if let Some(duplicate) = duplicate {
+        let dup_text = expr_to_string(duplicate, body);
         if let Some(range) = source_map.expr_range(root_expr_id) {
             let op_text = match chain_op {
                 BinaryOp::And => "И",
@@ -470,22 +476,6 @@ fn collect_logical_chain_hir(
     }
 
     operands.push(expr_id);
-}
-
-fn normalize_operand_hir(text: &str) -> String {
-    for op in &["<>", "="] {
-        if let Some(pos) = text.find(op) {
-            let left = &text[..pos];
-            let right = &text[pos + op.len()..];
-
-            let mut parts = [left, right];
-            parts.sort();
-
-            return format!("{}{}{}", parts[0], op, parts[1]);
-        }
-    }
-
-    text.to_string()
 }
 
 fn normalize_text(text: &str) -> String {
@@ -1054,5 +1044,36 @@ mod tests {
         // проверка выше зелена сама по себе.
         let same = "Функция Тест(Х)\n    Возврат Х = -1 ИЛИ Х = -1;\nКонецФункции\n";
         assert_eq!(check_body_diagnostic(same, check_body).len(), 1);
+    }
+
+    fn reported(expression: &str) -> usize {
+        let code = format!("Функция Тест(А, Б)\n    Возврат {expression};\nКонецФункции\n");
+        check_body_diagnostic(&code, check_body).len()
+    }
+
+    #[test]
+    fn a_chain_of_conditions_that_only_look_alike_is_silent() {
+        for expression in [
+            r#"А = "" ИЛИ А = " ""#,
+            r#"А = "y" ИЛИ А = "Y""#,
+            "(А + Б) * 2 > 5 ИЛИ А + Б * 2 > 5",
+            "НЕ (А = 1 И Б = 1) ИЛИ (НЕ А = 1) И Б = 1",
+        ] {
+            assert_eq!(reported(expression), 0, "{expression}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_condition_is_found_in_any_spelling() {
+        for expression in [
+            r#"А = "" ИЛИ а  =  """#,
+            r#"А = "y" ИЛИ "y" = А"#,
+            "А <> Б И Б <> А",
+            "А.Готов(1, , Б) ИЛИ А.ГОТОВ(1,,Б)",
+            "ТипЗнч(А) = Тип(\"Число\") ИЛИ Б ИЛИ ТипЗнч(А) = Тип(\"Число\")",
+            "(А + Б) * 2 > 5 ИЛИ (А + Б) * 2 > 5",
+        ] {
+            assert_eq!(reported(expression), 1, "{expression}");
+        }
     }
 }
