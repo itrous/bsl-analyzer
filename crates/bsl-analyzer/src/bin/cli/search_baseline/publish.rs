@@ -65,7 +65,17 @@ pub(super) fn run(
         SnapshotPublishMetadata,
     };
 
-    let project = postgres::load_project(&args.source_dir, external)?;
+    if matches!(args.corpus, SearchBaselineCorpusCli::Reference) && !args.source_set.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--corpus reference does not accept source-set flags \
+             (--configuration-root/--extension/--extension-depends-on/--no-extensions/...): \
+             the platform reference is not built from the sources of a project",
+        )
+        .into());
+    }
+    let project =
+        postgres::load_project_with_source_set(&args.source_dir, external, &args.source_set)?;
     let embedder = postgres::embedder_config(&project)?.map(Embedder::new);
     let branch = publish_policy::resolve_publish_branch(args.branch.as_deref(), &project.root);
     let commit = publish_policy::resolve_publish_commit(args.commit.as_deref(), &project.root);
@@ -457,6 +467,7 @@ mod tests {
                     commit: None,
                     parent_snapshot_id: None,
                     allow_non_policy_branch: false,
+                    source_set: Default::default(),
                     keep_superseded_serving: false,
                 },
                 None,
@@ -471,6 +482,86 @@ mod tests {
         }
         std::env::remove_var("EMBEDDING_MODEL");
         assert!(postgres::embedder_config(&project).unwrap().is_none());
+    }
+
+    /// A flag typed by hand either works or stops the command: the reference corpus has no
+    /// sources a source set could describe.
+    #[test]
+    fn the_reference_corpus_refuses_a_source_set() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::Reference,
+                source_dir: dir.path().to_path_buf(),
+                snapshot_id: None,
+                branch: None,
+                commit: None,
+                parent_snapshot_id: None,
+                allow_non_policy_branch: false,
+                source_set: crate::cli::source_set::SourceSetArgs {
+                    no_extensions: true,
+                    ..Default::default()
+                },
+                keep_superseded_serving: false,
+            },
+            None,
+        )
+        .expect_err("a source set must not be dropped in silence");
+
+        assert!(error.to_string().starts_with("--corpus reference does not accept"), "{error}");
+    }
+
+    /// `publish::run` itself must forward `args.source_set` when loading the workspace project:
+    /// testing `load_project_with_source_set` in isolation would not catch a dropped argument at
+    /// the command entrypoint.
+    #[cfg(unix)]
+    #[test]
+    fn publish_run_forwards_source_set_flags_to_workspace_corpus() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside_ext");
+        for owner_root in [root.join("base"), outside] {
+            write(&owner_root.join("Configuration.xml"), "<MetaDataObject/>");
+            write(&owner_root.join("CommonModules/Видимый/Ext/Module.bsl"), &module("Видимый"));
+        }
+        write(
+            &root.join("bsl-analyzer.toml"),
+            "[search.baseline.postgres]\n\
+             host = \"127.0.0.1\"\n\
+             port = 1\n\
+             dbname = \"unreachable\"\n\
+             schema = \"bsl_search\"\n\
+             vault_role_base = \"probe\"\n\
+             [search.baseline.postgres.credential_helper]\n\
+             program = \"/bin/sh\"\n\
+             args = [\"-c\", \"cat > /dev/null; printf '{\\\"protocol\\\":\\\"bsl-analyzer.postgres-helper.v1\\\",\\\"ok\\\":true,\\\"url\\\":\\\"postgres://u:p@127.0.0.1:1/unreachable\\\"}'\"]\n",
+        );
+
+        let error = run(
+            SearchBaselinePublishArgs {
+                corpus: SearchBaselineCorpusCli::WorkspaceCode,
+                source_dir: root,
+                snapshot_id: Some("probe:source-set".to_owned()),
+                branch: None,
+                commit: None,
+                parent_snapshot_id: Some("probe:parent".to_owned()),
+                allow_non_policy_branch: true,
+                source_set: crate::cli::source_set::SourceSetArgs {
+                    configuration_root: Some("base".to_owned()),
+                    extensions: vec!["OUT=../outside_ext".to_owned()],
+                    ..Default::default()
+                },
+                keep_superseded_serving: false,
+            },
+            None,
+        )
+        .expect_err("an extension outside the project directory must be refused before PostgreSQL");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("outside the project directory"),
+            "publish::run must apply args.source_set before building the corpus; got: {message}"
+        );
     }
 
     /// The report tells the operator how many files went out. Two files at one relative path
@@ -673,6 +764,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,
@@ -732,6 +824,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: Some("probe:parent".to_owned()),
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,
@@ -905,6 +998,7 @@ mod tests {
                 commit: None,
                 parent_snapshot_id: None,
                 allow_non_policy_branch: true,
+                source_set: Default::default(),
                 keep_superseded_serving: false,
             },
             None,

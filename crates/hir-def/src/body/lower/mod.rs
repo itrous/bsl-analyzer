@@ -427,7 +427,7 @@ fn literals_equal(a: &crate::hir::Literal, b: &crate::hir::Literal) -> bool {
 
     match (a, b) {
         (Literal::Number(a), Literal::Number(b)) => (a - b).abs() < f64::EPSILON,
-        (Literal::String(a), Literal::String(b)) => a.to_uppercase() == b.to_uppercase(),
+        (Literal::String(a), Literal::String(b)) => stdx::case::eq_case_folded(a, b),
         (Literal::Date(a), Literal::Date(b)) => a == b,
         (Literal::Bool(a), Literal::Bool(b)) => a == b,
         (Literal::Undefined, Literal::Undefined) => true,

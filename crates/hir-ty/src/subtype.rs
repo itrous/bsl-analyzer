@@ -350,7 +350,7 @@ fn is_concrete_to_generic_platform_bridge(from: &TypeKind, to: &TypeKind) -> boo
                 matches(("КонстантаМенеджерЗначения", "ConstantValueManager"))
             }
             MetadataKind::QueueMessage => matches(("ОчередьСообщение", "QueueMessage")),
-            kind => object_mdo_of_kind(kind).and_then(generic_object_names).is_some_and(matches),
+            kind => kind.object_mdo_type().and_then(generic_object_names).is_some_and(matches),
         },
         TypeKind::FormControl { kind, .. } => {
             generic_form_control_names(*kind).is_some_and(matches)
@@ -415,25 +415,6 @@ fn is_platform_object_supertype_bridge(from: &TypeKind, to: &TypeKind) -> bool {
         platform_name_eq_ci(&from_facet.name, sub_ru, sub_en)
             && platform_name_eq_ci(&to_facet.name, sup_ru, sup_en)
     })
-}
-
-fn object_mdo_of_kind(kind: MetadataKind) -> Option<bsl_metadata::MdoType> {
-    use bsl_metadata::MdoType as M;
-    match kind {
-        MetadataKind::CatalogObject => Some(M::Catalog),
-        MetadataKind::DocumentObject => Some(M::Document),
-        MetadataKind::TaskObject => Some(M::Task),
-        MetadataKind::BusinessProcessObject => Some(M::BusinessProcess),
-        MetadataKind::ExchangePlanObject => Some(M::ExchangePlan),
-        MetadataKind::ChartOfAccountsObject => Some(M::ChartOfAccounts),
-        MetadataKind::DataProcessorObject => Some(M::DataProcessor),
-        MetadataKind::ReportObject => Some(M::Report),
-        MetadataKind::ExternalDataProcessorObject => Some(M::ExternalDataProcessor),
-        MetadataKind::ExternalReportObject => Some(M::ExternalReport),
-        MetadataKind::ChartOfCharacteristicTypesObject => Some(M::ChartOfCharacteristicTypes),
-        MetadataKind::ChartOfCalculationTypesObject => Some(M::ChartOfCalculationTypes),
-        _ => None,
-    }
 }
 
 fn generic_manager_names(mdo: bsl_metadata::MdoType) -> Option<(&'static str, &'static str)> {

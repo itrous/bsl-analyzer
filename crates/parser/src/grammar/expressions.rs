@@ -343,9 +343,29 @@ fn string_literal(p: &mut Parser) -> CompletedMarker {
             _ => break,
         }
 
-        if !at_adjacent_string_literal(p) {
-            break;
+        if at_adjacent_string_literal(p) {
+            continue;
         }
+        if p.at_closing_inline_directives_before(|kind| {
+            matches!(kind, T![String] | T![StringStart])
+        }) {
+            while (p.at(T![PreInsert]) && p.at_inserted_header())
+                || (p.at(T![PreEndInsert]) && p.inline_insert_open())
+                || p.at_torn_if_end()
+                || p.at(T![PreDelete])
+            {
+                p.check_iteration_limit();
+                if p.at_torn_if_end() {
+                    super::torn_preprocessor_if_end(p);
+                } else if p.at(T![PreDelete]) {
+                    inline_delete(p);
+                } else {
+                    p.bump_inline_insert_marker();
+                }
+            }
+            continue;
+        }
+        break;
     }
 
     m.complete(p, NodeKind::Literal)
@@ -588,7 +608,7 @@ fn continue_across_inline_directives(p: &mut Parser) -> bool {
 ///
 /// An unclosed removal gives no answer: nothing stands behind it, and the
 /// markers stay with the rule for statement boundaries.
-fn at_inline_directives_before(p: &Parser, continues: impl Fn(Sig) -> bool) -> bool {
+pub(super) fn at_inline_directives_before(p: &Parser, continues: impl Fn(Sig) -> bool) -> bool {
     let mut open = p.open_inline_inserts();
     let mut torn = Vec::new();
     let Some(n) = p.skip_inline_directives_at(0, &mut open, &mut torn) else {

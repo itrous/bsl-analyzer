@@ -185,6 +185,26 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.resolve_doc_see_target(self.file_id, target))
     }
 
+    pub fn resolve_doc_see_reference(
+        &self,
+        target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
+    ) -> hir::DocSeeTargetResolution {
+        self.query(|p| p.resolve_doc_see_reference(self.file_id, target, kind))
+    }
+
+    pub fn resolve_inherited_method_docs(
+        &self,
+        method_id: hir::MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        self.query(|p| p.resolve_inherited_method_docs(self.file_id, method_id, initial_link))
+    }
+
+    pub fn resolve_doc_type_name(&self, raw_name: &str) -> hir::DocTypeNameResolution {
+        self.query(|p| p.resolve_doc_type_name(self.file_id, raw_name))
+    }
+
     /// The first module variable of this file's module named `name`.
     pub fn interface_variable_named(&self, name: &hir::Name) -> Option<Arc<hir::VariableDecl>> {
         let module_id = hir::ModuleId::new(self.file_id);
@@ -542,6 +562,11 @@ impl<'a> AnalysisContext<'a> {
     pub fn module_data(&self) -> Arc<hir::ModuleData> {
         let module_id = hir::ModuleId::new(self.file_id);
         self.query(|p| p.module_data(module_id))
+    }
+
+    pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
+        let module_id = hir::ModuleId::new(self.file_id);
+        self.query(|p| p.module_interface(module_id))
     }
 
     pub fn method_docs(&self, method_id: hir::MethodId) -> Option<Arc<hir::MethodDocs>> {

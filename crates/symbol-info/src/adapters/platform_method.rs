@@ -1,4 +1,4 @@
-use bsl_platform::{platform_method_query, MethodLookupInput, PlatformDataInner, PlatformMethod};
+use bsl_platform::{PlatformDataInner, PlatformMethod};
 use ide_db::RootDatabase;
 use smol_str::SmolStr;
 
@@ -6,13 +6,13 @@ use crate::adapters::params::build_platform_params;
 use crate::domain::{MethodKind, SignatureSource, SymbolSignature, TypeRef};
 
 pub(super) fn build(
-    db: &dyn RootDatabase,
+    _db: &dyn RootDatabase,
     type_name: &str,
     method_name: &str,
 ) -> Option<Vec<SymbolSignature>> {
-    let input = MethodLookupInput::new(db, type_name.to_string(), method_name.to_string());
-    let method = platform_method_query(db, input)?;
-    let docs = PlatformDataInner::instance().get_method_docs(method.id);
+    let platform = PlatformDataInner::instance();
+    let method = platform.get_method(type_name, method_name)?;
+    let docs = platform.get_method_docs(method.id);
     Some(from_platform_method(method, docs.as_ref()))
 }
 

@@ -239,8 +239,12 @@ impl Ctx {
                         });
                     }
                     _ => {
-                        let spelling =
-                            token.text().trim_start_matches('&').to_uppercase().to_lowercase();
+                        let spelling: String = token
+                            .text()
+                            .trim_start_matches('&')
+                            .chars()
+                            .map(stdx::case::fold_case)
+                            .collect();
                         match spelling.as_str() {
                             "наклиенте" | "atclient" => AnnotationKind::AtClient,
                             "насервере" | "atserver" => AnnotationKind::AtServer,

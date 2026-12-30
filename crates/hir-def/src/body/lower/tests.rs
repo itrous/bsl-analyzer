@@ -1169,3 +1169,18 @@ fn lowering_incomplete_for_error_in_preprocessor_branch() {
         КонецПроцедуры"
     ));
 }
+
+#[test]
+fn lower_raise_stmt_ignores_deleted_argument() {
+    let m = parse_method(
+        "Процедура П(Старое, Новое)\nВызватьИсключение\n#Удаление\nСтарое;\n#КонецУдаления\n\
+         #Вставка\nНовое;\n#КонецВставки\nКонецПроцедуры",
+    );
+    let b = lower_method(&m, false).body;
+    let id = b.body_stmts[0];
+    let Stmt::Raise { value: Some(v) } = b.stmt_idx(id) else {
+        panic!("expected raise with value: {:?}", b.stmt_idx(id));
+    };
+    assert!(matches!(b.expr_idx(*v), Expr::Path(n) if n.as_str() == "Новое"));
+    assert!(!b.has_omitted_raise_args(id));
+}

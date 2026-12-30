@@ -816,6 +816,8 @@ EndProcedure"
                     call_options: [],
                     deprecation: None,
                     link: None,
+                    has_parameters_section: true,
+                    has_returns_section: true,
                 },
             )
         "#]]
@@ -877,6 +879,8 @@ EndProcedure"
                     call_options: [],
                     deprecation: None,
                     link: None,
+                    has_parameters_section: false,
+                    has_returns_section: false,
                 },
             )
         "#]]

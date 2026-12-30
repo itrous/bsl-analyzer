@@ -6,7 +6,8 @@ use stdx::case::CaseExt;
 use syntax::{LeadingCommentLine, TextRange, TextSize};
 
 use super::structure::{
-    is_forbidden_dash, DocEntrySpan, DocMapEntrySpan, DocSeeLinkSpan, DocTypeSlot, DocTypeSpan,
+    is_forbidden_dash, DocEntrySpan, DocMapEntrySpan, DocSeeLinkContext, DocSeeLinkSpan,
+    DocTypeSlot, DocTypeSpan, UntypedDocEntry, UntypedDocEntryKind,
 };
 use super::{
     fields, is_collection_type_name, is_likely_parameter_doc_name, is_likely_parameter_name,
@@ -153,6 +154,72 @@ pub(super) fn parse_parameter_entry_line(
     build_named_entry(line, split)
 }
 
+/// Parses a parameter or `*`-field line that declares a valid identifier without a `- Type`
+/// section (`Параметр2`, `Параметр2 -`, `* Поле`, `* Поле -`).
+pub(super) fn parse_untyped_entry_line(
+    line: &LeadingCommentLine,
+    range: Range<usize>,
+    kind: UntypedDocEntryKind,
+) -> Option<UntypedDocEntry> {
+    let slice = line.text[range.clone()].trim_end();
+    if slice.is_empty() {
+        return None;
+    }
+    let last_ch = slice.chars().next_back()?;
+    let (name_slice, has_trailing_dash) = if last_ch == '-' || is_forbidden_dash(last_ch) {
+        let before = slice[..slice.len() - last_ch.len_utf8()].trim_end();
+        (before, true)
+    } else {
+        (slice, false)
+    };
+    if !is_bsl_identifier(name_slice) {
+        return None;
+    }
+    let name_end = range.start + name_slice.len();
+    Some(UntypedDocEntry {
+        name: name_slice.to_string(),
+        name_range: subslice_range(line, range.start..name_end),
+        kind,
+        has_trailing_dash,
+    })
+}
+
+/// Parses a quoted `* "Key"` or `* "Key" -` map entry lacking a value type.
+pub(super) fn parse_untyped_map_entry_line(
+    line: &LeadingCommentLine,
+    range: Range<usize>,
+) -> Option<(UntypedDocEntry, Option<TextRange>)> {
+    let item = &line.text[range.clone()];
+    let close = find_closing_bsl_quote(item)?;
+    let key = crate::extension_merge::unquote_bsl_string(&item[..=close]);
+    let key_range = subslice_range(line, range.start..range.start + close + 1);
+    let after_quote = &item[close + 1..];
+    let trimmed_after = after_quote.trim();
+    let (has_trailing_dash, forbidden_dash) = if trimmed_after.is_empty() {
+        (false, None)
+    } else {
+        let mut chars = trimmed_after.chars();
+        let dash = chars.next()?;
+        if chars.next().is_some() || (dash != '-' && !is_forbidden_dash(dash)) {
+            return None;
+        }
+        let lead = after_quote.len() - after_quote.trim_start().len();
+        let dash_pos = range.start + close + 1 + lead;
+        let forbidden = is_forbidden_dash(dash)
+            .then(|| subslice_range(line, dash_pos..dash_pos + dash.len_utf8()));
+        (true, forbidden)
+    };
+    Some((
+        UntypedDocEntry {
+            name: key,
+            name_range: key_range,
+            kind: UntypedDocEntryKind::MapValue,
+            has_trailing_dash,
+        },
+        forbidden_dash,
+    ))
+}
+
 /// Parses a `* Field - Type` line inside a container type, preserving invalid field names
 /// (including multi-word names like `* Код товара - Строка` or `* Код товара - таблицазначений`)
 /// while rejecting bulleted prose like `* По умолчанию - Выключено.`, `* По умолчанию - см. выше`.
@@ -195,6 +262,13 @@ fn is_valid_known_type_span(ty: &DocTypeSpan) -> bool {
             && ty.element_types.iter().all(is_valid_known_type_span);
     }
     is_qualified_type_name(&ty.bare_name) || is_known_builtin_or_collection_type(&ty.bare_name)
+}
+
+fn strip_single_trailing_dot(s: &str) -> &str {
+    match s.strip_suffix('.') {
+        Some(stripped) if !stripped.ends_with('.') => stripped.trim_end(),
+        _ => s,
+    }
 }
 
 fn is_known_builtin_or_collection_type(name: &str) -> bool {
@@ -397,13 +471,14 @@ fn parse_single_type_span(line: &LeadingCommentLine, range: Range<usize>) -> Opt
         let raw = &line.text[cur.clone()];
         let lead = raw.len() - raw.trim_start().len();
         let start = cur.start + lead;
-        let trimmed = raw.trim().trim_end_matches(':').trim_end();
+        let raw_trimmed = raw.trim();
+        let trimmed = strip_single_trailing_dot(raw_trimmed.trim_end_matches(':').trim_end());
         if trimmed.is_empty() {
             return None;
         }
         let end = start + trimmed.len();
 
-        if starts_with_see_marker(trimmed) {
+        if type_expr::is_formal_hyperlink_line(raw_trimmed) {
             break DocTypeSpan {
                 bare_name: trimmed.to_string(),
                 name_range: subslice_range(line, start..end),
@@ -451,26 +526,6 @@ fn parse_single_type_span(line: &LeadingCommentLine, range: Range<usize>) -> Opt
     Some(acc)
 }
 
-/// O(1) prefix check for `см.` / `see ` / `see\t` without allocating or lowercasing the whole tail.
-fn starts_with_see_marker(trimmed: &str) -> bool {
-    let mut chars = trimmed.chars();
-    match (chars.next(), chars.next(), chars.next()) {
-        (Some(a), Some(b), Some('.'))
-            if a.to_lowercase().eq(['с']) && b.to_lowercase().eq(['м']) =>
-        {
-            true
-        }
-        (Some(a), Some(b), Some(c))
-            if a.eq_ignore_ascii_case(&'s')
-                && b.eq_ignore_ascii_case(&'e')
-                && c.eq_ignore_ascii_case(&'e') =>
-        {
-            chars.next().is_some_and(|ws| ws == ' ' || ws == '\t')
-        }
-        _ => false,
-    }
-}
-
 fn find_collection_split(text: &str) -> Option<(usize, usize)> {
     let first_ws = text.find(char::is_whitespace)?;
     let head = &text[..first_ws];
@@ -500,7 +555,7 @@ fn match_collection_keyword_prefix(rest: &str) -> Option<usize> {
     let (Some(a), Some(b)) = (chars.next(), chars.next()) else {
         return None;
     };
-    if (a.to_lowercase().eq(['и']) && b.to_lowercase().eq(['з']))
+    if (matches!(a, 'и' | 'И') && matches!(b, 'з' | 'З'))
         || (a.eq_ignore_ascii_case(&'o') && b.eq_ignore_ascii_case(&'f'))
     {
         Some(a.len_utf8() + b.len_utf8())
@@ -544,6 +599,10 @@ pub(super) fn parse_continuation_type_line(
     let (types, mut desc_range, sep_dash) = parse_type_slot_and_desc(line, inner);
     if types.is_empty()
         || !types.iter().all(|t| t.is_hyperlink || is_likely_type_name(&t.bare_name))
+        || (types.len() == 1
+            && types[0].is_hyperlink
+            && desc_range.is_some()
+            && !hyperlink_slot_has_formal_target(&types[0].bare_name))
     {
         return None;
     }
@@ -600,7 +659,7 @@ pub(super) fn is_hyperlink_comma_union(trimmed: &str) -> bool {
         }
         let valid = is_likely_type_name(member)
             || find_collection_split(member).is_some()
-            || type_expr::see_reference_of(member).is_some();
+            || type_expr::parse_hyperlink_target(member).is_some();
         if !valid {
             return false;
         }
@@ -627,7 +686,11 @@ pub(super) fn parse_return_types_line(
     // continuation line extends that type's description rather than opening a second union
     // alternative; when no return type exists yet (including inline `Возвращаемое значение: См. …`),
     // the hyperlink itself opens the return slot.
-    if !allow_bare_hyperlink && !had_leading_dash && types.len() == 1 && types[0].is_hyperlink {
+    if types.len() == 1
+        && types[0].is_hyperlink
+        && ((!allow_bare_hyperlink && !had_leading_dash)
+            || (desc_range.is_some() && !hyperlink_slot_has_formal_target(&types[0].bare_name)))
+    {
         return None;
     }
     let all_valid = types
@@ -649,6 +712,13 @@ pub(super) fn parse_return_types_line(
         slot: DocTypeSlot { types, description_element, description_see_links: Vec::new() },
         desc_range,
         forbidden_dashes,
+    })
+}
+
+fn hyperlink_slot_has_formal_target(bare_name: &str) -> bool {
+    type_expr::parse_hyperlink_target(bare_name).is_some_and(|q| {
+        q.segments().len() >= 2
+            || q.first().as_str().chars().next().is_some_and(|c| c == '_' || c.is_uppercase())
     })
 }
 
@@ -808,41 +878,72 @@ pub(super) fn collect_forbidden_dashes(
     }
 }
 
-pub(super) fn collect_line_see_links(
-    line: &LeadingCommentLine,
-    range: Range<usize>,
+fn scan_see_links(
+    slice: &str,
+    base: TextSize,
+    context: DocSeeLinkContext,
+    collection_elem_override: Option<bool>,
 ) -> Vec<DocSeeLinkSpan> {
-    let slice = &line.text[range.clone()];
     see_reference_ranges(slice)
         .into_iter()
         .map(|(marker, target)| {
             let target_str = &slice[target.clone()];
-            let has_space_after_marker = target.start > marker.end;
             let after_target = &slice[target.end..];
-            let followed_by_parens = after_target.starts_with('(');
             let is_url = after_target.starts_with("://")
                 && matches!(target_str.to_ascii_lowercase().as_str(), "http" | "https" | "ftp");
-            let qualified_target =
-                if is_url { None } else { type_expr::parse_qualified_name(target_str) };
-            let is_collection_element_link = ends_with_collection_keyword(&slice[..marker.start]);
             DocSeeLinkSpan {
-                marker_range: subslice_range(
-                    line,
-                    range.start + marker.start..range.start + marker.end,
+                marker_range: TextRange::new(
+                    base + TextSize::from(marker.start as u32),
+                    base + TextSize::from(marker.end as u32),
                 ),
-                target_range: subslice_range(
-                    line,
-                    range.start + target.start..range.start + target.end,
+                target_range: TextRange::new(
+                    base + TextSize::from(target.start as u32),
+                    base + TextSize::from(target.end as u32),
                 ),
                 target: target_str.to_string(),
-                qualified_target,
-                has_space_after_marker,
-                followed_by_parens,
+                qualified_target: if is_url {
+                    None
+                } else {
+                    type_expr::parse_qualified_name(target_str)
+                },
+                has_space_after_marker: target.start > marker.end,
+                followed_by_parens: after_target.starts_with('('),
                 is_url,
-                is_collection_element_link,
+                is_collection_element_link: collection_elem_override
+                    .unwrap_or_else(|| ends_with_collection_keyword(&slice[..marker.start])),
+                context,
             }
         })
         .collect()
+}
+
+pub(super) fn collect_type_span_see_links(
+    ty: &DocTypeSpan,
+    is_collection_element_link: bool,
+) -> Vec<DocSeeLinkSpan> {
+    let base = ty.name_range.start();
+    scan_see_links(
+        &ty.bare_name,
+        base,
+        DocSeeLinkContext::TypeSlot,
+        Some(is_collection_element_link),
+    )
+    .into_iter()
+    .filter(|link| link.marker_range.start() == base)
+    .take(1)
+    .collect()
+}
+
+pub(super) fn collect_line_see_links(
+    line: &LeadingCommentLine,
+    range: Range<usize>,
+) -> Vec<DocSeeLinkSpan> {
+    scan_see_links(
+        &line.text[range.clone()],
+        line.content_start + TextSize::from(range.start as u32),
+        DocSeeLinkContext::Description,
+        None,
+    )
 }
 
 pub(super) fn ends_with_collection_keyword(text: &str) -> bool {
