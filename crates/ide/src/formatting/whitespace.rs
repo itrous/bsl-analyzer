@@ -88,41 +88,12 @@ pub(super) fn forbids_space_before_paren(prev_kind: SyntaxKind) -> bool {
     )
 }
 
-pub(super) fn is_likely_unary(kind: SyntaxKind, prev_kind: Option<SyntaxKind>) -> bool {
-    if !matches!(kind, SyntaxKind::MINUS | SyntaxKind::PLUS) {
-        return false;
-    }
-
-    match prev_kind {
-        None => true,
-        Some(prev) => {
-            matches!(
-                prev,
-                SyntaxKind::L_PAREN
-                    | SyntaxKind::L_BRACKET
-                    | SyntaxKind::COMMA
-                    | SyntaxKind::EQ
-                    | SyntaxKind::PLUS
-                    | SyntaxKind::MINUS
-                    | SyntaxKind::STAR
-                    | SyntaxKind::SLASH
-                    | SyntaxKind::LT
-                    | SyntaxKind::LE
-                    | SyntaxKind::GT
-                    | SyntaxKind::GE
-                    | SyntaxKind::NEQ
-                    | SyntaxKind::KW_RETURN
-                    | SyntaxKind::KW_AND
-                    | SyntaxKind::KW_OR
-                    | SyntaxKind::KW_NOT
-                    | SyntaxKind::PERCENT
-                    | SyntaxKind::KW_IF
-                    | SyntaxKind::KW_ELSIF
-                    | SyntaxKind::KW_WHILE
-                    | SyntaxKind::KW_TO
-            )
-        }
-    }
+/// Unary `+`/`-` in expressions live directly under `EXPR` (the parser builds `UNARY_EXPR`
+/// only for `Не`/`Not`), while binary `+`/`-` live under `BINARY_EXPR`. Signed literals in
+/// annotations (`&Аннотация(-1)`) live directly under `ANNOTATION_PARAM`.
+pub(super) fn is_unary_sign(kind: SyntaxKind, parent_kind: SyntaxKind) -> bool {
+    matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS)
+        && matches!(parent_kind, SyntaxKind::EXPR | SyntaxKind::ANNOTATION_PARAM)
 }
 
 #[cfg(test)]

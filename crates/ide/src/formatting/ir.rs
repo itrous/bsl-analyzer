@@ -180,23 +180,17 @@ pub fn apply_policy(ir: &Ir, cfg: &FormattingConfig, _initial_indent: u32) -> Ve
     for i in 0..ir.gaps.len() {
         let prev_kind = if i == 0 { None } else { Some(ir.atoms[i - 1].kind) };
         let next_kind = if i == ir.atoms.len() { None } else { Some(ir.atoms[i].kind) };
+        let next_is_unary = i < ir.atoms.len()
+            && super::whitespace::is_unary_sign(ir.atoms[i].kind, ir.atom_nodes[i].kind());
         let gap_text = ir.gaps[i].text.as_str();
 
         let decision = if gap_text.contains('\n') {
             decide_newline_gap(ir, i, gap_text)
         } else {
-            decide_inline_gap(prev_kind, next_kind, prev_was_unary, cfg)
+            decide_inline_gap(prev_kind, next_kind, prev_was_unary, next_is_unary, cfg)
         };
-        let crossed_stmt_boundary = matches!(decision, GapDecision::NewlineWithIndent { .. });
         decisions.push(decision);
-
-        prev_was_unary = if i < ir.atoms.len() {
-            let prev_prev_kind =
-                if i == 0 || crossed_stmt_boundary { None } else { Some(ir.atoms[i - 1].kind) };
-            super::whitespace::is_likely_unary(ir.atoms[i].kind, prev_prev_kind)
-        } else {
-            false
-        };
+        prev_was_unary = next_is_unary;
     }
     decisions
 }
@@ -249,11 +243,12 @@ fn decide_inline_gap(
     prev: Option<SyntaxKind>,
     next: Option<SyntaxKind>,
     prev_was_unary: bool,
+    next_is_unary: bool,
     cfg: &FormattingConfig,
 ) -> GapDecision {
     use super::whitespace::{
-        forbids_space_after, forbids_space_before, forbids_space_before_paren, is_likely_unary,
-        needs_space_after, needs_space_before,
+        forbids_space_after, forbids_space_before, forbids_space_before_paren, needs_space_after,
+        needs_space_before,
     };
 
     let (Some(prev), Some(next)) = (prev, next) else {
@@ -266,16 +261,16 @@ fn decide_inline_gap(
         return GapDecision::Preserve;
     }
 
-    if prev_was_unary {
-        return GapDecision::None;
-    }
-
     if prev == SyntaxKind::BOM {
         return GapDecision::None;
     }
 
     if next == SyntaxKind::COMMENT {
         return GapDecision::OneSpace;
+    }
+
+    if prev_was_unary {
+        return GapDecision::None;
     }
 
     let comma_after_comma = prev == SyntaxKind::COMMA && next == SyntaxKind::COMMA;
@@ -289,15 +284,7 @@ fn decide_inline_gap(
         return GapDecision::None;
     }
 
-    if is_likely_unary(next, Some(prev)) {
-        return if needs_space_after(prev, cfg) {
-            GapDecision::OneSpace
-        } else {
-            GapDecision::None
-        };
-    }
-
-    if needs_space_before(next, cfg) || needs_space_after(prev, cfg) {
+    if (!next_is_unary && needs_space_before(next, cfg)) || needs_space_after(prev, cfg) {
         return GapDecision::OneSpace;
     }
 
@@ -770,18 +757,37 @@ mod tests {
 
     #[test]
     fn policy_sign_after_a_keyword_or_a_remainder_is_unary() {
-        for source in [
-            "Для Н = -5 По -1 Цикл",
-            "Если -А > 0 Тогда",
-            "ИначеЕсли +А > 0 Тогда",
-            "Пока -А > 0 Цикл",
-            "А = Б % -2;",
-            "А = Б И -В > 0;",
+        for (source, spaced) in [
+            ("Для Н = -5 По -1 Цикл", "Для Н = - 5 По - 1 Цикл"),
+            ("Если -А > 0 Тогда", "Если - А > 0 Тогда"),
+            ("Если +А > 0 Тогда", "Если + А > 0 Тогда"),
+            (
+                "Если Ф Тогда\nИначеЕсли +А > 0 Тогда\nКонецЕсли;",
+                "Если Ф Тогда\nИначеЕсли + А > 0 Тогда\nКонецЕсли;",
+            ),
+            ("Пока -А > 0 Цикл", "Пока - А > 0 Цикл"),
+            ("А = Б % -2;", "А = Б % - 2;"),
+            ("А = Б И -В > 0;", "А = Б И - В > 0;"),
+            ("ВызватьИсключение -1;", "ВызватьИсключение - 1;"),
+            ("Ждать -А;", "Ждать - А;"),
+            ("Для Каждого Э Из -А Цикл", "Для Каждого Э Из - А Цикл"),
+            ("А = 1; -Б;", "А = 1; - Б;"),
+            (
+                "&Аннотация(-1)\nПроцедура Т()\nКонецПроцедуры",
+                "&Аннотация(- 1)\nПроцедура Т()\nКонецПроцедуры",
+            ),
         ] {
+            assert_ne!(source, spaced);
             assert_eq!(format_via_policy(source), source);
-            assert_eq!(format_via_policy(&source.replace(" -", " - ")), source);
+            assert_eq!(format_via_policy(spaced), source);
         }
         assert_eq!(format_via_policy("А = Б -В;"), "А = Б - В;");
+        assert_eq!(format_via_policy("Длина = Интервал.По - 1;"), "Длина = Интервал.По - 1;");
+        assert_eq!(format_via_policy("А = Х.Если - 1;"), "А = Х.Если - 1;");
+        assert_eq!(format_via_policy("А = Х.Пока + 1;"), "А = Х.Пока + 1;");
+        assert_eq!(format_via_policy("А = Х.И - 1;"), "А = Х.И - 1;");
+        let with_comment = "А = Б % - // знак\n2;";
+        assert_eq!(format_via_policy(with_comment), with_comment);
     }
 
     #[test]
