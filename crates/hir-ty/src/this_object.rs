@@ -1,4 +1,4 @@
-use bsl_metadata::{MdoType, ModuleType};
+use bsl_metadata::{MdObject, MdoType, ModuleType};
 use bsl_platform::{PlatformDataInner, PlatformMethod, PlatformVersion};
 use bsl_types::builders::{Builders, ConfigCtx};
 use bsl_types::intern::TypeKernelDb;
@@ -7,7 +7,7 @@ use hir_def::compilation_context::FileCompilationContext;
 use hir_def::execution_env::{self, EnvFlags, EnvOptions};
 use hir_def::resolver::Resolver;
 use hir_def::ty::MetadataKind;
-use hir_def::{DefDatabase, MethodDecl, ModuleMetadata, Name};
+use hir_def::{ConfigsDatabase, DefDatabase, MethodDecl, ModuleMetadata, Name};
 
 use crate::form_self::FORM_TYPE_NAME;
 use crate::method_environment::method_has_form_context;
@@ -110,6 +110,26 @@ pub fn resolve_this_record_set_owner(
     MetadataKind::record_set_kind_for(mdo_type)?;
 
     Some((mdo_type, name))
+}
+
+/// The common module that `ЭтотОбъект` denotes inside it: the platform gives the property to
+/// a non-global module of the managed client. A common module declared under the very name
+/// of the property keeps it.
+pub fn resolve_this_common_module(
+    db: &dyn ConfigsDatabase,
+    resolver: &Resolver,
+    written: &Name,
+) -> Option<Name> {
+    let metadata = db.module_metadata(resolver.module_id()?);
+    let module = metadata.common_module.as_ref()?;
+    if module.is_global() || !module.is_client_managed_application() {
+        return None;
+    }
+    if resolver.user_common_module_exists(db, written) {
+        return None;
+    }
+
+    Some(Name::new(module.name()))
 }
 
 pub fn form_module_metadata_missing(db: &dyn DefDatabase, resolver: &Resolver) -> bool {
