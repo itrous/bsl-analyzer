@@ -26,7 +26,6 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::IfElseDuplicatedCodeBlock,
     DiagnosticCode::IfElseDuplicatedCondition,
     DiagnosticCode::IfElseIfEndsWithElse,
-    DiagnosticCode::IncorrectUseOfStrTemplate,
     DiagnosticCode::MagicNumber,
     DiagnosticCode::MisplacedLoopControl,
     DiagnosticCode::MissedRequiredParameter,
@@ -255,9 +254,6 @@ pub fn dispatch_hir_diagnostic(
         }
         BodyDiagnostic::IfElseIfEndsWithElse { range } => {
             handlers::if_else_if_ends_with_else::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::IncorrectUseOfStrTemplate { range } => {
-            handlers::incorrect_use_of_str_template::from_hir(*range, ctx)
         }
         BodyDiagnostic::OneStatementPerLine { range } => {
             handlers::one_statement_per_line::from_hir(*range, ctx)
