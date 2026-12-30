@@ -10,6 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub struct ControlFlowGraph {
     graph: DiGraph<CfgVertex, CfgEdgeType>,
     statement_origins: FxHashMap<NodeIndex, StmtId>,
+    stmt_entries: FxHashMap<StmtId, NodeIndex>,
+    stmt_continuations: FxHashMap<StmtId, NodeIndex>,
+    try_except_blocks: FxHashMap<StmtId, NodeIndex>,
     start: Option<NodeIndex>,
     exit: NodeIndex,
 }
@@ -38,7 +41,15 @@ impl ControlFlowGraph {
 
         let exit = graph.add_node(CfgVertex::Exit);
 
-        Self { graph, statement_origins: FxHashMap::default(), start: None, exit }
+        Self {
+            graph,
+            statement_origins: FxHashMap::default(),
+            stmt_entries: FxHashMap::default(),
+            stmt_continuations: FxHashMap::default(),
+            try_except_blocks: FxHashMap::default(),
+            start: None,
+            exit,
+        }
     }
 
     pub fn add_vertex(&mut self, vertex: CfgVertex) -> NodeIndex {
@@ -53,6 +64,34 @@ impl ControlFlowGraph {
 
     pub fn source_stmt_id(&self, index: NodeIndex) -> Option<StmtId> {
         self.statement_origins.get(&index).copied()
+    }
+
+    pub(crate) fn set_stmt_entry(&mut self, stmt_id: StmtId, node: NodeIndex) {
+        self.stmt_entries.insert(stmt_id, node);
+    }
+
+    pub(crate) fn set_stmt_continuation(&mut self, stmt_id: StmtId, node: NodeIndex) {
+        self.stmt_continuations.insert(stmt_id, node);
+    }
+
+    pub(crate) fn set_try_except_block(&mut self, stmt_id: StmtId, node: NodeIndex) {
+        self.try_except_blocks.insert(stmt_id, node);
+    }
+
+    /// Entry vertex of a compound statement (`If`, `PreprocIf`, loop, or `Try`).
+    pub fn stmt_entry(&self, stmt_id: StmtId) -> Option<NodeIndex> {
+        self.stmt_entries.get(&stmt_id).copied()
+    }
+
+    /// Normal fallthrough merge/exit block of a compound statement (never receives
+    /// unhandled `Raise` or `Return` edges).
+    pub fn stmt_continuation(&self, stmt_id: StmtId) -> Option<NodeIndex> {
+        self.stmt_continuations.get(&stmt_id).copied()
+    }
+
+    /// Handler entry block (`Исключение`) of a `Try` statement.
+    pub fn try_except_block(&self, stmt_id: StmtId) -> Option<NodeIndex> {
+        self.try_except_blocks.get(&stmt_id).copied()
     }
 
     pub fn add_edge(&mut self, source: NodeIndex, target: NodeIndex, edge_type: CfgEdgeType) {
@@ -88,6 +127,10 @@ impl ControlFlowGraph {
         let mut bytes = self.graph.node_count() * (size_of::<CfgVertex>() + 8);
         bytes += self.graph.edge_count() * (size_of::<CfgEdgeType>() + 16);
         bytes += self.statement_origins.len() * size_of::<(NodeIndex, StmtId)>();
+        bytes += (self.stmt_entries.len()
+            + self.stmt_continuations.len()
+            + self.try_except_blocks.len())
+            * size_of::<(StmtId, NodeIndex)>();
 
         for vertex in self.graph.node_weights() {
             if let CfgVertex::BasicBlock(block) = vertex {
@@ -156,6 +199,9 @@ impl ControlFlowGraph {
                 self.statement_origins.insert(vertex, stmt_id);
             }
         }
+        remap_stmt_nodes(&mut self.stmt_entries, vertex, last_vertex);
+        remap_stmt_nodes(&mut self.stmt_continuations, vertex, last_vertex);
+        remap_stmt_nodes(&mut self.try_except_blocks, vertex, last_vertex);
 
         self.graph.remove_node(vertex)
     }
@@ -260,6 +306,18 @@ impl ControlFlowGraph {
 
         postorder
     }
+}
+
+fn remap_stmt_nodes(map: &mut FxHashMap<StmtId, NodeIndex>, removed: NodeIndex, last: NodeIndex) {
+    map.retain(|_, node| {
+        if *node == removed {
+            return false;
+        }
+        if removed != last && *node == last {
+            *node = removed;
+        }
+        true
+    });
 }
 
 impl Default for ControlFlowGraph {

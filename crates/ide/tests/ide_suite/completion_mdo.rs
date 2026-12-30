@@ -1303,3 +1303,22 @@ fn completion_after_enum_manager_offers_enum_values() {
         "manager methods must still be offered next to the values; labels: {labels:?}"
     );
 }
+
+#[test]
+fn completion_in_object_module_keeps_assigned_attribute_as_field() {
+    let path = designer_fixture_path().join("Catalogs/Справочник1/Ext/ObjectModule.bsl");
+    let module_body = complete(&format!(
+        "//- {}\nРеквизит1 = \"тест\";\nИтогПоСтрокам = 0;\nРек$0\n",
+        path.display()
+    ));
+    let item = item_with_label(&module_body, "Реквизит1").expect("Реквизит1 must be offered");
+    assert_eq!(item.kind, CompletionItemKind::Field);
+
+    let in_method = complete(&format!(
+        "//- {}\nПроцедура Тест()\n    Реквизит1 = \"тест\";\n    Рек$0\nКонецПроцедуры\n",
+        path.display()
+    ));
+    let method_item =
+        item_with_label(&in_method, "Реквизит1").expect("Реквизит1 must be offered in method");
+    assert_eq!(method_item.kind, CompletionItemKind::Field);
+}
