@@ -570,11 +570,6 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.module_data(module_id))
     }
 
-    pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
-        let module_id = hir::ModuleId::new(self.file_id);
-        self.query(|p| p.module_interface(module_id))
-    }
-
     pub fn method_docs(&self, method_id: hir::MethodId) -> Option<Arc<hir::MethodDocs>> {
         self.query(|p| p.method_docs(method_id))
     }
