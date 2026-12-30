@@ -652,7 +652,6 @@ mod tests {
         }
 
         let known_dual_registration: &[DiagnosticCode] = &[
-            DiagnosticCode::IncorrectUseOfStrTemplate,
             DiagnosticCode::RedundantAccessToObject,
             DiagnosticCode::MissedRequiredParameter,
             DiagnosticCode::DeprecatedPlatformApi,

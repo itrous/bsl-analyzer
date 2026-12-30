@@ -248,6 +248,7 @@ fn validate_resolved_template(
             }
             None
         }
+        StaticStringValue::MultilingualDynamicLang(_) => None,
     }
 }
 

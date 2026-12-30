@@ -118,6 +118,7 @@ fn is_allowed_role(resolved: &StaticStringValue, exception_roles: &[String]) -> 
         StaticStringValue::Multilingual(branches) => {
             !branches.is_empty() && branches.iter().all(|(_, role)| matches_allowed(role))
         }
+        StaticStringValue::MultilingualDynamicLang(_) => false,
     }
 }
 

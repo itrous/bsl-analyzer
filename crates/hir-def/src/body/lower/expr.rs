@@ -434,7 +434,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     };
 
     let mut is_safe_mode_query_call = false;
-    let mut is_str_template_call = false;
 
     if actual_callee.kind() == SyntaxKind::IDENT {
         let name = actual_callee.text().to_string();
@@ -554,10 +553,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             });
         }
 
-        if is_str_template_method(&name) {
-            is_str_template_call = true;
-        }
-
         if is_deprecated_method(&name) {
             ctx.emit(BodyDiagnostic::DeprecatedMethod {
                 name: name.clone(),
@@ -647,15 +642,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
     if is_safe_mode_query_call && is_unsafe_safe_mode_context(node) {
         ctx.emit(BodyDiagnostic::UnsafeSafeModeMethodCall { range: actual_callee.text_range() });
-    }
-
-    if is_str_template_call {
-        if let Some(&first_arg) = args.first() {
-            let param_count = args.len().saturating_sub(1);
-            if has_wrong_literal_str_template(&ctx.body, first_arg, param_count) {
-                ctx.emit(BodyDiagnostic::IncorrectUseOfStrTemplate { range: node.text_range() });
-            }
-        }
     }
 
     if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
@@ -1695,36 +1681,6 @@ fn check_using_external_code_tools(
     }
 }
 
-fn is_str_template_method(name: &str) -> bool {
-    let lower = name.fold_lower();
-    matches!(lower.as_str(), "стршаблон" | "strtemplate")
-}
-
-fn is_wrong_str_template(template_string: &str, used_params_count: usize) -> bool {
-    let is_wrong_call = compare_template_and_params(template_string, used_params_count);
-    if !is_wrong_call {
-        return false;
-    }
-
-    let cleaned = remove_double_percent(template_string);
-    compare_template_and_params(&cleaned, used_params_count)
-}
-
-fn remove_double_percent(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'%' {
-            i += 2;
-        } else {
-            result.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    result
-}
-
 pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos >= bytes.len() || bytes[pos] != b'%' {
         return None;
@@ -1760,91 +1716,6 @@ pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     }
 
     None
-}
-
-#[allow(clippy::nonminimal_bool)]
-fn compare_template_and_params(template_string: &str, used_params_count: usize) -> bool {
-    let bytes = template_string.as_bytes();
-    let have_params = used_params_count > 0;
-
-    let mut has_valid_placeholder = false;
-    let mut has_wrong_number = false;
-    let mut used_placeholders = [false; 11];
-
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                i += 2;
-                continue;
-            }
-
-            if let Some((num, len)) = parse_placeholder(bytes, i) {
-                if (1..=10).contains(&num) {
-                    has_valid_placeholder = true;
-                    used_placeholders[num] = true;
-                    if num > used_params_count {
-                        return true;
-                    }
-                } else {
-                    has_wrong_number = true;
-                }
-                i += len;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if has_wrong_number {
-        return true;
-    }
-    if has_valid_placeholder && !have_params {
-        return true;
-    }
-    if !has_valid_placeholder && have_params {
-        return true;
-    }
-
-    if has_valid_placeholder {
-        for &used in used_placeholders.iter().take(used_params_count + 1).skip(1) {
-            if !used {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-/// Checks a `СтрШаблон`/`StrTemplate` template only when the first argument is
-/// purely syntactic string literals (a single literal or a `+` chain of literals).
-/// Expressions referencing names (`НСтр`/`NStr`, `Символы`/`Chars`, variables)
-/// require name resolution and are handled in `ide-diagnostics`.
-fn has_wrong_literal_str_template(
-    body: &crate::body::Body,
-    expr: ExprIdx,
-    param_count: usize,
-) -> bool {
-    match body.expr_idx(expr) {
-        Expr::Literal(Literal::String(s)) => !s.is_empty() && is_wrong_str_template(s, param_count),
-        Expr::BinaryOp { op: BinaryOp::Add, .. } => {
-            let mut stack = vec![expr];
-            let mut assembled = String::new();
-            while let Some(current) = stack.pop() {
-                match body.expr_idx(current) {
-                    Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
-                        stack.push(*rhs);
-                        stack.push(*lhs);
-                    }
-                    Expr::Literal(Literal::String(s)) => assembled.push_str(s),
-                    _ => return false,
-                }
-            }
-            !assembled.is_empty() && is_wrong_str_template(&assembled, param_count)
-        }
-        _ => false,
-    }
 }
 
 fn determine_magic_number_context(token: &syntax::SyntaxToken) -> MagicNumberContext {

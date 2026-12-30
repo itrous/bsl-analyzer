@@ -28,6 +28,7 @@ use bsl_types::kind::TypeId;
 pub(crate) struct CallShadowFacts {
     user_call_callees: FxHashSet<ExprId>,
     nonlocal_value_reads: FxHashSet<ExprId>,
+    platform_global_reads: FxHashSet<ExprId>,
 }
 
 impl CallShadowFacts {
@@ -36,24 +37,28 @@ impl CallShadowFacts {
         bare_name_resolutions: &FxHashMap<ExprId, (BareNameOrigin, TypeId)>,
     ) -> Self {
         let user_call_callees = user_call_targets.keys().copied().collect();
-        let nonlocal_value_reads = bare_name_resolutions
-            .iter()
-            .filter_map(|(&expr_id, &(origin, _))| {
-                matches!(
-                    origin,
-                    BareNameOrigin::GlobalExport
-                        | BareNameOrigin::FormMember
-                        | BareNameOrigin::ObjectMember
-                )
-                .then_some(expr_id)
-            })
-            .collect();
-        Self { user_call_callees, nonlocal_value_reads }
+        let mut nonlocal_value_reads = FxHashSet::default();
+        let mut platform_global_reads = FxHashSet::default();
+        for (&expr_id, &(origin, _)) in bare_name_resolutions {
+            match origin {
+                BareNameOrigin::GlobalExport
+                | BareNameOrigin::FormMember
+                | BareNameOrigin::ObjectMember => {
+                    nonlocal_value_reads.insert(expr_id);
+                }
+                BareNameOrigin::PlatformProperty | BareNameOrigin::PlatformSystemEnum => {
+                    platform_global_reads.insert(expr_id);
+                }
+                _ => {}
+            }
+        }
+        Self { user_call_callees, nonlocal_value_reads, platform_global_reads }
     }
 
     pub(crate) fn estimated_heap(&self) -> usize {
         stdx::heap::map_table_bytes::<ExprId, ()>(self.user_call_callees.len())
             + stdx::heap::map_table_bytes::<ExprId, ()>(self.nonlocal_value_reads.len())
+            + stdx::heap::map_table_bytes::<ExprId, ()>(self.platform_global_reads.len())
     }
 }
 
@@ -91,6 +96,10 @@ impl InferOwnerResult {
         self.text_flow().shadow_facts.nonlocal_value_reads.contains(&expr)
     }
 
+    pub fn is_platform_global_read(&self, expr: ExprId) -> bool {
+        self.text_flow().shadow_facts.platform_global_reads.contains(&expr)
+    }
+
     pub fn is_local_write(&self, target: ExprId) -> bool {
         self.text_flow().local_writes.contains(&target)
     }
@@ -101,14 +110,18 @@ impl InferOwnerResult {
 }
 
 const MAX_RESOLVE_DEPTH: u32 = 32;
-const MAX_RESOLVE_STEPS: usize = 256;
+const MAX_RESOLVE_STEPS: usize = 1024;
 const MAX_RESOLVED_BYTES: usize = 16 * 1024;
+const MAX_MULTILINGUAL_BYTES: usize = 128 * 1024;
 const REACHING_DEFS_WORK_BUDGET: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaticStringValue {
     Literal(String),
     Multilingual(Vec<(String, String)>),
+    /// `НСтр`/`NStr` with a non-constant 2nd argument (language selector):
+    /// at runtime the call picks one of these entries (or `""` if unmatched).
+    MultilingualDynamicLang(Vec<(String, String)>),
 }
 
 /// Language entries of an `НСтр` literal as `(lowercased key, value)`. The value is `None`
@@ -230,11 +243,13 @@ pub fn resolve_static_strings(
         stmt_cache: FxHashMap::default(),
         visiting: FxHashSet::default(),
         steps: 0,
+        used_var: false,
     };
 
     let mut out = FxHashMap::default();
     for &expr in exprs {
         resolver.steps = 0;
+        resolver.used_var = false;
         let mut budget_hit = false;
         if let Some(value) = resolver.resolve_expr(expr, 0, &mut budget_hit) {
             out.insert(expr, value);
@@ -247,25 +262,46 @@ fn is_nstr_name(name: &str) -> bool {
     eq_ignore_case(name, "НСтр") || eq_ignore_case(name, "NStr")
 }
 
+fn is_symbols_name(name: &str) -> bool {
+    eq_ignore_case(name, "Символы") || eq_ignore_case(name, "Chars")
+}
+
+fn constant_char_field(field: &str) -> Option<&'static str> {
+    match field.fold_lower().as_str() {
+        "пс" | "lf" => Some("\n"),
+        "вк" | "cr" => Some("\r"),
+        "таб" | "tab" => Some("\t"),
+        "нпп" | "nbsp" => Some("\u{00A0}"),
+        "втаб" | "vtab" => Some("\u{000B}"),
+        "пф" | "ff" => Some("\u{000C}"),
+        _ => None,
+    }
+}
+
 fn contains_variable_ref(body: &Body, expr_id: ExprId, depth: u32) -> bool {
     if depth > MAX_RESOLVE_DEPTH {
         return false;
     }
-    match body.expr(expr_id) {
-        Expr::Path(_) => true,
-        Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
-            contains_variable_ref(body, ExprId::from_idx(*lhs), depth + 1)
-                || contains_variable_ref(body, ExprId::from_idx(*rhs), depth + 1)
+    let mut stack = vec![expr_id];
+    while let Some(current) = stack.pop() {
+        match body.expr(current) {
+            Expr::Path(_) => return true,
+            Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
+                stack.push(ExprId::from_idx(*rhs));
+                stack.push(ExprId::from_idx(*lhs));
+            }
+            Expr::Call { callee, args }
+                if matches!(body.expr(ExprId::from_idx(*callee)), Expr::Path(name) if is_nstr_name(name.as_str()))
+                    && args.iter().take(2).any(|&arg| {
+                        contains_variable_ref(body, ExprId::from_idx(arg), depth + 1)
+                    }) =>
+            {
+                return true;
+            }
+            _ => {}
         }
-        Expr::Call { callee, args } => {
-            matches!(body.expr(ExprId::from_idx(*callee)), Expr::Path(name) if is_nstr_name(name.as_str()))
-                && args
-                    .iter()
-                    .take(2)
-                    .any(|&arg| contains_variable_ref(body, ExprId::from_idx(arg), depth + 1))
-        }
-        _ => false,
     }
+    false
 }
 
 struct Resolver<'a> {
@@ -280,6 +316,7 @@ struct Resolver<'a> {
     stmt_cache: FxHashMap<StmtId, Option<StaticStringValue>>,
     visiting: FxHashSet<StmtId>,
     steps: usize,
+    used_var: bool,
 }
 
 impl<'a> Resolver<'a> {
@@ -296,26 +333,40 @@ impl<'a> Resolver<'a> {
         self.steps += 1;
 
         match self.body.expr(expr_id) {
-            Expr::Literal(Literal::String(s)) => {
-                (s.len() <= MAX_RESOLVED_BYTES).then(|| StaticStringValue::Literal(s.clone()))
-            }
+            Expr::Literal(Literal::String(s)) => (!self.used_var || s.len() <= MAX_RESOLVED_BYTES)
+                .then(|| StaticStringValue::Literal(s.clone())),
 
-            Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
-                let StaticStringValue::Literal(mut left) =
-                    self.resolve_expr(ExprId::from_idx(*lhs), depth + 1, budget_hit)?
-                else {
+            Expr::Field { base, field } => {
+                let base_id = ExprId::from_idx(*base);
+                let Expr::Path(base_name) = self.body.expr(base_id) else {
                     return None;
                 };
-                let StaticStringValue::Literal(right) =
-                    self.resolve_expr(ExprId::from_idx(*rhs), depth + 1, budget_hit)?
-                else {
-                    return None;
-                };
-                if left.len().saturating_add(right.len()) > MAX_RESOLVED_BYTES {
+                if !is_symbols_name(base_name.as_str())
+                    || !self.infer.is_platform_global_read(base_id)
+                {
                     return None;
                 }
-                left.push_str(&right);
-                Some(StaticStringValue::Literal(left))
+                constant_char_field(field.as_str())
+                    .map(|s| StaticStringValue::Literal(s.to_string()))
+            }
+
+            Expr::BinaryOp { op: BinaryOp::Add, .. } => {
+                let mut stack = vec![expr_id];
+                let mut acc: Option<StaticStringValue> = None;
+                while let Some(current) = stack.pop() {
+                    if let Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } = self.body.expr(current)
+                    {
+                        stack.push(ExprId::from_idx(*rhs));
+                        stack.push(ExprId::from_idx(*lhs));
+                        continue;
+                    }
+                    let piece = self.resolve_expr(current, depth + 1, budget_hit)?;
+                    acc = match acc {
+                        None => Some(piece),
+                        Some(prev) => Some(self.concat_values(prev, piece)?),
+                    };
+                }
+                acc
             }
 
             Expr::Call { callee, args } => {
@@ -342,37 +393,43 @@ impl<'a> Resolver<'a> {
                     branches.push((lang, value?));
                 }
 
-                // When an explicit second argument (language selector) is supplied, it must
-                // resolve to a concrete string; normalize the selected branch to `Literal` so
-                // branches with identical selected translations merge cleanly.
+                // When an explicit second argument (language selector) is supplied:
+                // - a constant non-empty string selects its unique translation as `Literal`;
+                // - an empty string means the current user locale (`Multilingual`);
+                // - a dynamic expression yields `MultilingualDynamicLang`.
                 match args.get(1) {
                     Some(&lang_arg)
                         if !matches!(self.body.expr(ExprId::from_idx(lang_arg)), Expr::Missing) =>
                     {
-                        let StaticStringValue::Literal(selected) =
-                            self.resolve_expr(ExprId::from_idx(lang_arg), depth + 1, budget_hit)?
-                        else {
-                            return None;
-                        };
-                        let selected_lower = selected.trim().fold_lower();
-                        let mut matched: Option<String> = None;
-                        for (lang, value) in branches {
-                            if lang != selected_lower {
-                                continue;
+                        if let Some(StaticStringValue::Literal(selected)) =
+                            self.resolve_expr(ExprId::from_idx(lang_arg), depth + 1, budget_hit)
+                        {
+                            let selected_lower = selected.trim().fold_lower();
+                            if selected_lower.is_empty() {
+                                return Some(StaticStringValue::Multilingual(branches));
                             }
-                            match &matched {
-                                None => matched = Some(value),
-                                Some(prev) if prev == &value => {}
-                                Some(_) => return None,
+                            let mut matched: Option<String> = None;
+                            for (lang, value) in branches {
+                                if lang != selected_lower {
+                                    continue;
+                                }
+                                match &matched {
+                                    None => matched = Some(value),
+                                    Some(prev) if prev == &value => {}
+                                    Some(_) => return None,
+                                }
                             }
+                            matched.map(StaticStringValue::Literal)
+                        } else {
+                            Some(StaticStringValue::MultilingualDynamicLang(branches))
                         }
-                        matched.map(StaticStringValue::Literal)
                     }
                     _ => Some(StaticStringValue::Multilingual(branches)),
                 }
             }
 
             Expr::Path(var_name) => {
+                self.used_var = true;
                 let reaching_defs = Arc::clone(self.reaching_defs.as_ref()?);
                 let stmt_id =
                     (*self.enclosing.as_deref()?.get(u32::from(expr_id.into_raw()) as usize)?)?;
@@ -495,4 +552,119 @@ impl<'a> Resolver<'a> {
         }
         resolved
     }
+
+    fn concat_values(
+        &self,
+        left: StaticStringValue,
+        right: StaticStringValue,
+    ) -> Option<StaticStringValue> {
+        let multilingual_cap =
+            if self.used_var { MAX_RESOLVED_BYTES } else { MAX_MULTILINGUAL_BYTES };
+        match (left, right) {
+            (StaticStringValue::Literal(mut a), StaticStringValue::Literal(b)) => {
+                if self.used_var && a.len().saturating_add(b.len()) > MAX_RESOLVED_BYTES {
+                    return None;
+                }
+                a.push_str(&b);
+                Some(StaticStringValue::Literal(a))
+            }
+            (StaticStringValue::Multilingual(mut entries), StaticStringValue::Literal(b)) => {
+                let cap_fanout = self.used_var || entries.len() > 1;
+                let mut total_bytes: usize = 0;
+                for (_, val) in &mut entries {
+                    total_bytes = total_bytes.saturating_add(val.len().saturating_add(b.len()));
+                    if cap_fanout && total_bytes > multilingual_cap {
+                        return None;
+                    }
+                    val.push_str(&b);
+                }
+                Some(StaticStringValue::Multilingual(entries))
+            }
+            (StaticStringValue::Literal(a), StaticStringValue::Multilingual(mut entries)) => {
+                let cap_fanout = self.used_var || entries.len() > 1;
+                let mut total_bytes: usize = 0;
+                for (_, val) in &mut entries {
+                    total_bytes = total_bytes.saturating_add(a.len().saturating_add(val.len()));
+                    if cap_fanout && total_bytes > multilingual_cap {
+                        return None;
+                    }
+                    val.insert_str(0, &a);
+                }
+                Some(StaticStringValue::Multilingual(entries))
+            }
+            (
+                StaticStringValue::MultilingualDynamicLang(mut entries),
+                StaticStringValue::Literal(b),
+            ) => {
+                let cap_fanout = self.used_var || entries.len() > 1;
+                let mut total_bytes: usize = 0;
+                for (_, val) in &mut entries {
+                    total_bytes = total_bytes.saturating_add(val.len().saturating_add(b.len()));
+                    if cap_fanout && total_bytes > multilingual_cap {
+                        return None;
+                    }
+                    val.push_str(&b);
+                }
+                Some(StaticStringValue::MultilingualDynamicLang(entries))
+            }
+            (
+                StaticStringValue::Literal(a),
+                StaticStringValue::MultilingualDynamicLang(mut entries),
+            ) => {
+                let cap_fanout = self.used_var || entries.len() > 1;
+                let mut total_bytes: usize = 0;
+                for (_, val) in &mut entries {
+                    total_bytes = total_bytes.saturating_add(a.len().saturating_add(val.len()));
+                    if cap_fanout && total_bytes > multilingual_cap {
+                        return None;
+                    }
+                    val.insert_str(0, &a);
+                }
+                Some(StaticStringValue::MultilingualDynamicLang(entries))
+            }
+            (StaticStringValue::Multilingual(a), StaticStringValue::Multilingual(b)) => {
+                let a_map = unique_lang_map(&a);
+                let b_map = unique_lang_map(&b);
+                let mut seen = FxHashSet::default();
+                let mut combined = Vec::new();
+                let mut total_bytes: usize = 0;
+                for (lang, a_val) in &a {
+                    if !seen.insert(lang.as_str()) {
+                        continue;
+                    }
+                    if !matches!(a_map.get(lang.as_str()), Some(Some(_))) {
+                        continue;
+                    }
+                    let Some(Some(b_val)) = b_map.get(lang.as_str()) else {
+                        continue;
+                    };
+                    total_bytes =
+                        total_bytes.saturating_add(a_val.len().saturating_add(b_val.len()));
+                    if (self.used_var || !combined.is_empty()) && total_bytes > multilingual_cap {
+                        return None;
+                    }
+                    let mut merged = String::with_capacity(a_val.len() + b_val.len());
+                    merged.push_str(a_val);
+                    merged.push_str(b_val);
+                    combined.push((lang.clone(), merged));
+                }
+                (!combined.is_empty()).then_some(StaticStringValue::Multilingual(combined))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn unique_lang_map(entries: &[(String, String)]) -> FxHashMap<&str, Option<&str>> {
+    let mut map = FxHashMap::default();
+    for (lang, val) in entries {
+        map.entry(lang.as_str())
+            .and_modify(|slot: &mut Option<&str>| {
+                if *slot != Some(val.as_str()) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(val.as_str()));
+    }
+    map
 }
