@@ -497,6 +497,7 @@ fn is_handler_method(name_lower: &str, owner: peh::ModuleOwner) -> bool {
 
     if peh::is_report_object_module_event_handler(name_lower, owner)
         || peh::is_settings_storage_manager_module_event_handler(name_lower, owner)
+        || peh::is_event_handler_of_owner(name_lower, owner)
     {
         return true;
     }
@@ -876,6 +877,53 @@ mod tests {
             flagged_for(bsl_metadata::MdoType::ExternalDataProcessor),
             vec!["Неиспользуемый локальный метод \"ПриКомпоновкеРезультата\"".to_string()]
         );
+    }
+
+    #[test]
+    fn events_of_the_owning_object_are_not_flagged() {
+        use crate::test_utils::{
+            check_metadata_diagnostic_with_config, make_non_common_module_metadata,
+        };
+        use bsl_metadata::MdoType;
+
+        const HISTORY: &str = "ОбработкаФормированияПоВерсииИсторииДанных";
+        let cases: [(MdoType, &[&str]); 4] = [
+            (
+                MdoType::Task,
+                &["ПередВыполнением", "ПриВыполнении", "BeforeExecute", "OnExecute", HISTORY],
+            ),
+            (MdoType::BusinessProcess, &["ОбработкаИнтерактивнойАктивации", HISTORY]),
+            (
+                MdoType::ExchangePlan,
+                &["ПриОтправкеДанныхПодчиненному", "ПриПолученииДанныхОтГлавного", HISTORY],
+            ),
+            (MdoType::Catalog, &[HISTORY]),
+        ];
+        for (mdo_type, events) in cases {
+            let flagged = |mdo_type| {
+                let mut config = DiagnosticsConfig::default();
+                config.parameters.insert(
+                    DiagnosticCode::UnusedLocalMethod,
+                    serde_json::json!({ "checkObjectModule": true }),
+                );
+                let mut metadata =
+                    make_non_common_module_metadata(bsl_metadata::ModuleType::ObjectModule);
+                metadata.mdo =
+                    Some(std::sync::Arc::new(bsl_metadata::MetadataObject::new(mdo_type, "Тест")));
+                let code: String = events
+                    .iter()
+                    .chain(&["ПередЗаписью", "Забытая"])
+                    .map(|name| format!("Процедура {name}(Отказ)\nКонецПроцедуры\n\n"))
+                    .collect();
+                check_metadata_diagnostic_with_config(metadata, &code, config, |_meta, ctx| {
+                    super::check(ctx)
+                })
+            };
+            let own = flagged(mdo_type);
+            assert_eq!(own.len(), 1, "{mdo_type:?}: {own:?}");
+            assert!(own[0].message.contains("Забытая"), "{mdo_type:?}: {own:?}");
+            assert_eq!(flagged(MdoType::DataProcessor).len(), events.len() + 1, "{mdo_type:?}");
+        }
     }
 
     #[test]
