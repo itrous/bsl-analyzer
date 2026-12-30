@@ -1190,7 +1190,14 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     Expr::New { type_name, args: args.into_boxed_slice() }
 }
 
+/// Одно ли и то же место или значение записано двумя выражениями. Вызовы с
+/// разными аргументами возвращают разное: `Элементы.Найти("А")` — не
+/// `Элементы.Найти("Б")`.
 pub(crate) fn exprs_are_equal(body: &Body, lhs: ExprIdx, rhs: ExprIdx) -> bool {
+    let args_are_equal = |lhs: &[ExprIdx], rhs: &[ExprIdx]| {
+        lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(l, r)| exprs_are_equal(body, *l, *r))
+    };
+
     match (body.expr_idx(lhs), body.expr_idx(rhs)) {
         (Expr::Missing, Expr::Missing) => true,
         (Expr::Path(name1), Expr::Path(name2)) => name1.eq_ignore_case(name2),
@@ -1201,11 +1208,20 @@ pub(crate) fn exprs_are_equal(body: &Body, lhs: ExprIdx, rhs: ExprIdx) -> bool {
             exprs_are_equal(body, *b1, *b2) && exprs_are_equal(body, *i1, *i2)
         }
         (
-            Expr::MethodCall { receiver: r1, method: m1, .. },
-            Expr::MethodCall { receiver: r2, method: m2, .. },
-        ) => m1.eq_ignore_case(m2) && exprs_are_equal(body, *r1, *r2),
-        (Expr::Call { callee: c1, .. }, Expr::Call { callee: c2, .. }) => {
-            exprs_are_equal(body, *c1, *c2)
+            Expr::MethodCall { receiver: r1, method: m1, args: a1 },
+            Expr::MethodCall { receiver: r2, method: m2, args: a2 },
+        ) => m1.eq_ignore_case(m2) && exprs_are_equal(body, *r1, *r2) && args_are_equal(a1, a2),
+        (Expr::Call { callee: c1, args: a1 }, Expr::Call { callee: c2, args: a2 }) => {
+            exprs_are_equal(body, *c1, *c2) && args_are_equal(a1, a2)
+        }
+        // Строки сравниваются как записаны: ключ `"а"` и ключ `"А"` — разные.
+        (Expr::Literal(l1), Expr::Literal(l2)) => l1 == l2,
+        (
+            Expr::BinaryOp { lhs: l1, rhs: r1, op: op1 },
+            Expr::BinaryOp { lhs: l2, rhs: r2, op: op2 },
+        ) => op1 == op2 && exprs_are_equal(body, *l1, *l2) && exprs_are_equal(body, *r1, *r2),
+        (Expr::UnaryOp { expr: e1, op: op1 }, Expr::UnaryOp { expr: e2, op: op2 }) => {
+            op1 == op2 && exprs_are_equal(body, *e1, *e2)
         }
         _ => false,
     }
