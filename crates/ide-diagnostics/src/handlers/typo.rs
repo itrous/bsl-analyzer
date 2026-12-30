@@ -7,6 +7,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use stdx::case::CaseExt;
+use syntax::ast::{AstNode, VarDef};
 use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use text_size::TextSize;
 
@@ -401,9 +402,8 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
             }
         }
         SyntaxKind::VAR_DEF => {
-            // Одно объявление перечисляет несколько имён: `Перем Первая, Вторая;`.
-            for token in node.children_with_tokens().filter_map(|e| e.into_token()) {
-                if token.kind() == SyntaxKind::IDENT {
+            if let Some(var_def) = VarDef::cast(node.clone()) {
+                for token in var_def.names() {
                     check_ident_token(&token, acc, ctx, &config, &dictionaries);
                 }
             }
@@ -842,11 +842,17 @@ mod tests {
 
     #[test]
     fn every_name_of_a_declaration_is_checked() {
-        let code = "Процедура Тест()\n\tПерем Цеена, Количество, Скиидка;\nКонецПроцедуры\n";
-        let reported: Vec<_> = raw_typo_diagnostics(code, config_with_typo_enabled())
-            .iter()
-            .map(|d| code[d.range].to_string())
-            .collect();
-        assert_eq!(reported, ["Цеена", "Скиидка"]);
+        let code = "\
+&НаКлиенте
+Перем Модууль Экспорт, Количество, Экспоорт Экспорт;
+
+Процедура Тест()
+\tПерем Цеена, Количество, Скиидка;
+КонецПроцедуры
+";
+        let mut diagnostics = raw_typo_diagnostics(code, config_with_typo_enabled());
+        diagnostics.sort_by_key(|d| d.range.start());
+        let reported: Vec<_> = diagnostics.iter().map(|d| code[d.range].to_string()).collect();
+        assert_eq!(reported, ["Модууль", "Экспоорт", "Цеена", "Скиидка"]);
     }
 }
