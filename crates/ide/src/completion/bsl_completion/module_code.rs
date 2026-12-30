@@ -90,12 +90,24 @@ fn open_assign_at(prev_tok: &SyntaxToken, offset: TextSize) -> Option<TextRange>
 }
 
 fn assign_semicolon(assign: &SyntaxNode) -> Option<SyntaxToken> {
-    syntax::trailing_semicolon(assign).or_else(|| {
-        assign
-            .descendants_with_tokens()
-            .filter_map(|el| el.into_token())
-            .find(|tok| tok.kind() == SyntaxKind::SEMICOLON)
-    })
+    syntax::trailing_semicolon(assign).or_else(|| find_active_semicolon(assign))
+}
+
+fn find_active_semicolon(node: &SyntaxNode) -> Option<SyntaxToken> {
+    for element in syntax::ast_utils::active_children_with_tokens(node) {
+        match element {
+            syntax::NodeOrToken::Token(tok) if tok.kind() == SyntaxKind::SEMICOLON => {
+                return Some(tok);
+            }
+            syntax::NodeOrToken::Node(child) => {
+                if let Some(tok) = find_active_semicolon(&child) {
+                    return Some(tok);
+                }
+            }
+            syntax::NodeOrToken::Token(_) => {}
+        }
+    }
+    None
 }
 
 fn has_newline_between(token: &SyntaxToken, offset: TextSize) -> bool {
@@ -113,28 +125,10 @@ fn has_newline_between(token: &SyntaxToken, offset: TextSize) -> bool {
 }
 
 fn assign_is_incomplete(assign: &SyntaxNode) -> bool {
-    for node in assign.descendants() {
-        match node.kind() {
-            SyntaxKind::ERROR => return true,
-            SyntaxKind::ARG_LIST | SyntaxKind::PAREN_EXPR | SyntaxKind::TERNARY_EXPR => {
-                if !has_direct_token(&node, SyntaxKind::R_PAREN) {
-                    return true;
-                }
-            }
-            SyntaxKind::INDEX_EXPR => {
-                if !has_direct_token(&node, SyntaxKind::R_BRACKET) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
+    if has_incomplete_active_node(assign) {
+        return true;
     }
-    let last = assign
-        .descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .filter(|tok| !tok.kind().is_trivia())
-        .last();
-    last.is_some_and(|tok| {
+    last_active_non_trivia_token(assign).is_some_and(|tok| {
         matches!(
             tok.kind(),
             SyntaxKind::EQ
@@ -158,6 +152,39 @@ fn assign_is_incomplete(assign: &SyntaxNode) -> bool {
                 | SyntaxKind::L_BRACKET
         )
     })
+}
+
+fn has_incomplete_active_node(node: &SyntaxNode) -> bool {
+    for child in syntax::ast_utils::active_children(node) {
+        let incomplete = match child.kind() {
+            SyntaxKind::ERROR => true,
+            SyntaxKind::ARG_LIST | SyntaxKind::PAREN_EXPR | SyntaxKind::TERNARY_EXPR => {
+                !has_direct_token(&child, SyntaxKind::R_PAREN)
+            }
+            SyntaxKind::INDEX_EXPR => !has_direct_token(&child, SyntaxKind::R_BRACKET),
+            _ => false,
+        };
+        if incomplete || has_incomplete_active_node(&child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn last_active_non_trivia_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    let mut last = None;
+    for element in syntax::ast_utils::active_children_with_tokens(node) {
+        match element {
+            syntax::NodeOrToken::Token(tok) if !tok.kind().is_trivia() => last = Some(tok),
+            syntax::NodeOrToken::Node(child) => {
+                if let Some(tok) = last_active_non_trivia_token(&child) {
+                    last = Some(tok);
+                }
+            }
+            syntax::NodeOrToken::Token(_) => {}
+        }
+    }
+    last
 }
 
 fn classify_compound(node: &SyntaxNode, offset: TextSize) -> Option<ModuleCodeClause> {
@@ -189,9 +216,10 @@ fn classify_compound(node: &SyntaxNode, offset: TextSize) -> Option<ModuleCodeCl
             if let Some(clause) = check_closer(node, offset, SyntaxKind::KW_END_DO) {
                 return clause;
             }
-            match direct_token(node, SyntaxKind::KW_DO) {
-                Some(kw) if offset >= kw.text_range().end() => Some(ModuleCodeClause::LoopBody),
-                _ => Some(ModuleCodeClause::Header),
+            if in_body_after_header(node, SyntaxKind::KW_DO, offset) {
+                Some(ModuleCodeClause::LoopBody)
+            } else {
+                Some(ModuleCodeClause::Header)
             }
         }
         _ => None,
@@ -221,15 +249,42 @@ fn classify_branching(
         }
     }
     if let Some((idx, elsif_node)) = active_elsif {
-        return match direct_token(&elsif_node, SyntaxKind::KW_THEN) {
-            Some(kw) if offset >= kw.text_range().end() => Some(ModuleCodeClause::ElsIf(idx)),
-            _ => Some(ModuleCodeClause::Header),
+        return if in_body_after_header(&elsif_node, SyntaxKind::KW_THEN, offset) {
+            Some(ModuleCodeClause::ElsIf(idx))
+        } else {
+            Some(ModuleCodeClause::Header)
         };
     }
-    match direct_token(node, SyntaxKind::KW_THEN) {
-        Some(kw) if offset >= kw.text_range().end() => Some(ModuleCodeClause::Then),
-        _ => Some(ModuleCodeClause::Header),
+    if in_body_after_header(node, SyntaxKind::KW_THEN, offset) {
+        Some(ModuleCodeClause::Then)
+    } else {
+        Some(ModuleCodeClause::Header)
     }
+}
+
+/// Whether `offset` is past the header of a compound clause — either after its explicit
+/// separator keyword (`Тогда`/`Цикл`) or inside the parsed body when the keyword was omitted.
+fn in_body_after_header(node: &SyntaxNode, header_kw: SyntaxKind, offset: TextSize) -> bool {
+    if direct_token(node, header_kw).is_some_and(|kw| offset >= kw.text_range().end()) {
+        return true;
+    }
+    if let Some(stmt_list) = node.children().find(|child| child.kind() == SyntaxKind::STMT_LIST) {
+        return offset >= stmt_list.text_range().start();
+    }
+    if matches!(node.kind(), SyntaxKind::PRE_IF_DIR | SyntaxKind::PRE_ELSIF_CLAUSE) {
+        return node
+            .children()
+            .find(|child| {
+                !matches!(
+                    child.kind(),
+                    SyntaxKind::PRE_EXPR
+                        | SyntaxKind::PRE_ELSIF_CLAUSE
+                        | SyntaxKind::PRE_ELSE_CLAUSE
+                )
+            })
+            .is_some_and(|first_body| offset >= first_body.text_range().start());
+    }
+    false
 }
 
 /// Returns `Some(Some(AfterEnd))` when `offset` sits on the closing keyword/semicolon,

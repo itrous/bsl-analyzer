@@ -465,27 +465,14 @@ fn is_non_fallthrough_stmt(stmt: &Stmt) -> bool {
     )
 }
 
-/// Innermost conditional clause enclosing `cursor`: an `If` node's range covers
-/// its `ElsIf`/`Else` siblings at the same depth, so the smallest containing range
-/// selects the actual clause (mirroring `execution_env::enclosing_node`).
+/// Innermost preprocessor conditional clause enclosing `cursor`, resolved directly
+/// from the CST-computed `cursor.enclosing_clauses` so trailing trivia after the last
+/// statement of `#Иначе`/`#ИначеЕсли` (which Rowan attaches to the parent `PRE_IF_DIR`)
+/// stays attributed to that alternative branch instead of falling back to the head `#Если`.
 fn enclosing_conditional(
     tree: &ConditionalTree,
     cursor: &ModuleCodeCursor,
 ) -> Option<ConditionalIdx> {
-    if let Some(idx) = tree
-        .conditionals()
-        .filter(|(_, data)| data.range.contains(cursor.offset))
-        .min_by_key(|(_, data)| data.range.len())
-        .map(|(idx, _)| idx)
-    {
-        let chain_if = tree.main_if_branch(idx).unwrap_or(idx);
-        let chain_range = tree.conditional(chain_if).range;
-        if cursor.clause_for(chain_range) != Some(ModuleCodeClause::AfterEnd) {
-            return Some(idx);
-        }
-    }
-    // Unterminated `#Если` at EOF: trailing whitespace sits past `data.range.end()`,
-    // so resolve the innermost enclosing preprocessor clause from `cursor.enclosing_clauses`.
     cursor.enclosing_clauses.iter().rev().find_map(|&(range, clause)| {
         let (if_idx, if_data) =
             tree.conditionals().find(|(_, d)| d.kind == ConditionalKind::If && d.range == range)?;

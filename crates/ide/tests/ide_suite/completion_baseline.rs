@@ -1173,6 +1173,32 @@ $0КонецЕсли;
 "#,
     );
     assert!(has_label(&after_nested_if, "ИтогВетки"));
+
+    let missing_elsif_then_keyword = complete(
+        r#"//- /test.bsl
+Если Ложь Тогда
+ИначеЕсли Истина
+    ;
+    ПервыйИтог = 1;
+
+    $0
+    ВторойИтог = 2;
+КонецЕсли;
+"#,
+    );
+    assert!(has_label(&missing_elsif_then_keyword, "ПервыйИтог"));
+    assert!(!has_label(&missing_elsif_then_keyword, "ВторойИтог"));
+
+    let missing_do_keyword = complete(
+        r#"//- /test.bsl
+Пока Истина
+    ;
+    ИтогЦикла = 1;
+    $0
+КонецЦикла;
+"#,
+    );
+    assert!(has_label(&missing_do_keyword, "ИтогЦикла"));
 }
 
 #[test]
@@ -1196,6 +1222,17 @@ $0
 "#,
     );
     assert!(!has_label(&semicolon_in_comment, "ИтогПоСтрокам"));
+
+    let semicolon_in_deleted_extension_block = complete(
+        r#"//- /test.bsl
+ИтогПоСтрокам = Рассчитать(1,
+#Удаление
+2);
+#КонецУдаления
+    Ито$0
+"#,
+    );
+    assert!(!has_label(&semicolon_in_deleted_extension_block, "ИтогПоСтрокам"));
 }
 
 #[test]
@@ -1212,6 +1249,19 @@ fn completion_in_module_body_handles_preproc_else_loop_backedge_and_index_write(
     );
     assert!(has_label(&in_preproc_else, "ИтогКлиента"));
     assert!(!has_label(&in_preproc_else, "ИтогСервера"));
+
+    let preproc_else_tail = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ИтогСервера = 1;
+#Иначе
+    ИтогКлиента = 2;
+    $0
+#КонецЕсли
+"#,
+    );
+    assert!(has_label(&preproc_else_tail, "ИтогКлиента"));
+    assert!(!has_label(&preproc_else_tail, "ИтогСервера"));
 
     let loop_first_rhs = complete(
         r#"//- /test.bsl

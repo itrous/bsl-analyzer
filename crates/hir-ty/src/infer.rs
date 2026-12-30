@@ -5329,7 +5329,7 @@ impl<'db> InferenceContext<'db> {
                 });
                 let Stmt::Assign { target, .. } = self.body.stmt(stmt) else { continue };
                 let target = ExprId::from_idx(*target);
-                if visible_export {
+                if visible_export && implicit && !declared && param.is_none() {
                     visible_export_writes.insert(target);
                 }
                 let local = match self.assignment_target_resolutions.get(&target) {
@@ -5759,10 +5759,19 @@ impl<'db> InferenceContext<'db> {
                     if is_direct_rebind {
                         return true;
                     }
+                    if matches!(
+                        self.body.stmt(stmt_id),
+                        Stmt::Assign { target, .. }
+                            if matches!(self.body.expr_idx(*target), Expr::Index { .. })
+                    ) {
+                        // Indexed assignments are weak updates in reaching definitions, so
+                        // prior definitions and call writes of the base name already reach here.
+                        continue;
+                    }
                     if visited_non_rebinds.insert(stmt_id) {
-                        // Indexed assignments (`Х[0] = 1`) and rejected targets still kill prior
-                        // definitions of the base name in reaching definitions; walk through them
-                        // to inspect the definitions and call writes that reached this statement.
+                        // Rejected targets still kill prior definitions of the base name in
+                        // reaching definitions; walk through them to inspect the definitions
+                        // and call writes that reached this statement.
                         let Some(prior) = defs.defs_for_var_at_stmt(name.as_str(), stmt_id) else {
                             return true;
                         };
