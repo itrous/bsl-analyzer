@@ -495,10 +495,7 @@ fn is_handler_method(name_lower: &str, owner: peh::ModuleOwner) -> bool {
         return true;
     }
 
-    if peh::is_report_object_module_event_handler(name_lower, owner)
-        || peh::is_settings_storage_manager_module_event_handler(name_lower, owner)
-        || peh::is_event_handler_of_owner(name_lower, owner)
-    {
+    if peh::is_event_handler_of_owner(name_lower, owner) {
         return true;
     }
 
@@ -924,6 +921,48 @@ mod tests {
             assert!(own[0].message.contains("Забытая"), "{mdo_type:?}: {own:?}");
             assert_eq!(flagged(MdoType::DataProcessor).len(), events.len() + 1, "{mdo_type:?}");
         }
+    }
+
+    #[test]
+    fn information_register_data_history_events_resolve_owner_from_register_metadata() {
+        use crate::test_utils::{
+            check_metadata_diagnostic_with_config, make_non_common_module_metadata,
+        };
+        use bsl_metadata::{MdoType, ModuleType};
+
+        let check = |module_type, mdo_type, code: &str| {
+            let mut config = DiagnosticsConfig::default();
+            config.parameters.insert(
+                DiagnosticCode::UnusedLocalMethod,
+                serde_json::json!({ "checkObjectModule": true }),
+            );
+            let mut metadata = make_non_common_module_metadata(module_type);
+            metadata.register = Some(std::sync::Arc::new(
+                bsl_metadata::Register::builder().name("КурсыВалют").mdo_type(mdo_type).build(),
+            ));
+            check_metadata_diagnostic_with_config(metadata, code, config, |_meta, ctx| {
+                super::check(ctx)
+            })
+        };
+
+        let rs_code =
+            "Процедура ОбработкаФормированияПоВерсииИсторииДанных(Данные)\nКонецПроцедуры\n\n\
+                       Процедура GenerateFromDataHistoryVersionProcessing(Data)\nКонецПроцедуры\n\n\
+                       Процедура Забытая()\nКонецПроцедуры\n";
+        let info_rs = check(ModuleType::RecordSetModule, MdoType::InformationRegister, rs_code);
+        assert_eq!(info_rs.len(), 1, "{info_rs:?}");
+        assert!(info_rs[0].message.contains("Забытая"));
+        let accum_rs = check(ModuleType::RecordSetModule, MdoType::AccumulationRegister, rs_code);
+        assert_eq!(accum_rs.len(), 3, "{accum_rs:?}");
+
+        let mgr_code = "Процедура ОбработкаПослеЗаписиВерсийИсторииДанных(Версии)\nКонецПроцедуры\n\n\
+                        Процедура AfterWriteDataHistoryVersionsProcessing(Versions)\nКонецПроцедуры\n\n\
+                        Процедура Забытая()\nКонецПроцедуры\n";
+        let info_mgr = check(ModuleType::ManagerModule, MdoType::InformationRegister, mgr_code);
+        assert_eq!(info_mgr.len(), 1, "{info_mgr:?}");
+        assert!(info_mgr[0].message.contains("Забытая"));
+        let accum_mgr = check(ModuleType::ManagerModule, MdoType::AccumulationRegister, mgr_code);
+        assert_eq!(accum_mgr.len(), 3, "{accum_mgr:?}");
     }
 
     #[test]
