@@ -2709,40 +2709,7 @@ pub fn owner_possible_env_modes(
     hir_def::execution_env::EnvFlags,
     hir_def::execution_env::EnvFlags,
 ) {
-    use hir_def::execution_env::{initial_server_mode_envs, EnvFlags};
-
-    let possible = owner_possible_env(db, file_id, owner);
-    let base = possible.unwrap_or(EnvFlags::ALL);
-    let (mut st, mut sf) = initial_server_mode_envs(base);
-    if let DefWithBodyId::Method(local_id) = owner {
-        let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
-        if let Some(decl) = db.interface_method(method) {
-            st = st & decl.preproc_server_true;
-            sf = sf & decl.preproc_server_false;
-        }
-    }
-    (possible, st, sf)
-}
-
-/// Possible execution environments of `owner` in `file_id`, or `None` when the module's
-/// environment is unknown (such as a standalone file without configuration metadata).
-pub(crate) fn owner_possible_env(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-) -> Option<hir_def::execution_env::EnvFlags> {
-    let opts = db.env_options_for_file(file_id);
-    match owner {
-        DefWithBodyId::Method(local_id) => crate::method_environment::possible_method_env(
-            db,
-            hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id },
-            &opts,
-        ),
-        DefWithBodyId::ModuleCode => {
-            let metadata = db.module_metadata(hir_def::ModuleId { file_id });
-            crate::method_environment::possible_declaration_env(db, file_id, &metadata, None, &opts)
-        }
-    }
+    InferenceContext::owner_possible_env_modes_for(db, file_id, None, owner)
 }
 
 /// Canonical folded (`NormName::as_str`) names of module-level `Перем` declarations and
@@ -2950,6 +2917,7 @@ fn routed_inference_context<'db>(
         InferenceContext::new_impl(
             db,
             file_id,
+            None,
             owner,
             InferenceContext::own_flow(owner, &body),
             false,
@@ -3032,7 +3000,7 @@ impl<'db> InferenceContext<'db> {
         owner: DefWithBodyId,
         body: &Arc<Body>,
     ) -> Self {
-        Self::new_impl(db, file_id, owner, Self::own_flow(owner, body), true)
+        Self::new_impl(db, file_id, None, owner, Self::own_flow(owner, body), true)
     }
 
     fn own_flow(owner: DefWithBodyId, body: &Arc<Body>) -> BodyFlow {
@@ -3042,6 +3010,7 @@ impl<'db> InferenceContext<'db> {
     fn new_impl(
         db: &'db dyn HirDatabase,
         file_id: FileId,
+        local_symbols: Option<Arc<ModuleInterface>>,
         owner: DefWithBodyId,
         flow: BodyFlow,
         with_body_env: bool,
@@ -3056,13 +3025,16 @@ impl<'db> InferenceContext<'db> {
                 Some(NormName::intern(name.as_str()))
             })
             .collect();
-        let (possible_env, initial_st, initial_sf) = if !with_body_env {
+        let keep_possible_env = with_body_env
+            || db.module_metadata(hir_def::ModuleId::new(file_id)).module_type
+                == bsl_metadata::ModuleType::CommonModule;
+        let (possible_env, initial_st, initial_sf) = if !keep_possible_env {
             let (st, sf) = hir_def::execution_env::initial_server_mode_envs(
                 hir_def::execution_env::EnvFlags::ALL,
             );
             (None, st, sf)
         } else {
-            owner_possible_env_modes(db, file_id, owner)
+            Self::owner_possible_env_modes_for(db, file_id, local_symbols.as_deref(), owner)
         };
         let body_env = if !with_body_env {
             hir_def::execution_env::EnvFlags::EMPTY
@@ -3148,7 +3120,7 @@ impl<'db> InferenceContext<'db> {
         Self {
             db,
             context_file_id: file_id,
-            local_symbols: None,
+            local_symbols,
             effective_extension: None,
             local_effective_returns: None,
             weaving_base: None,
@@ -3245,7 +3217,14 @@ impl<'db> InferenceContext<'db> {
     ) -> Self {
         let mid = method.method_id(db);
         let flow = BodyFlow::for_method(db, method, body);
-        Self::new_impl(db, mid.module.file_id, DefWithBodyId::Method(mid.local_id), flow, true)
+        Self::new_impl(
+            db,
+            mid.module.file_id,
+            None,
+            DefWithBodyId::Method(mid.local_id),
+            flow,
+            true,
+        )
     }
 
     /// Inference over the module-level code of `file_id`; when `body` is its
@@ -3256,7 +3235,7 @@ impl<'db> InferenceContext<'db> {
         body: &Arc<Body>,
     ) -> Self {
         let flow = BodyFlow::for_module_code(db, file_id, body);
-        Self::new_impl(db, file_id, DefWithBodyId::ModuleCode, flow, true)
+        Self::new_impl(db, file_id, None, DefWithBodyId::ModuleCode, flow, true)
     }
 
     /// Inference over an effective `&ИзменениеИКонтроль` module: local bodies/symbols come
@@ -3276,9 +3255,15 @@ impl<'db> InferenceContext<'db> {
         // computed against the base file's item tree may belong to a woven
         // method rather than the one being inferred — disable availability
         // checks rather than misattribute them.
-        let mut ctx = Self::new_impl(db, base_file_id, owner, Self::own_flow(owner, body), false);
-        ctx.context_file_id = ext_file_id.unwrap_or(base_file_id);
-        ctx.local_symbols = Some(local_symbols);
+        let context_file_id = ext_file_id.unwrap_or(base_file_id);
+        let mut ctx = Self::new_impl(
+            db,
+            context_file_id,
+            Some(local_symbols),
+            owner,
+            Self::own_flow(owner, body),
+            false,
+        );
         ctx.effective_extension = ext_file_id.map(hir_def::ModuleId::new);
         ctx
     }
@@ -3295,9 +3280,18 @@ impl<'db> InferenceContext<'db> {
         owner: DefWithBodyId,
         body: &Arc<Body>,
     ) -> Self {
-        // A weaving interceptor's effective directive comes from the base
-        // method it intercepts, unknown at this layer — no availability checks.
-        let mut ctx = Self::new_impl(db, ext_file_id, owner, Self::own_flow(owner, body), false);
+        // Form/object weaving and common-module interceptors (`&Перед`/`&После`/`&Вместо`)
+        // inherit their effective environment from the intercepted base method; non-interceptor
+        // procedures in an adopted common module keep the module's own flags and `#Если` regions.
+        let with_body_env = Self::weaving_keeps_body_env(db, ext_file_id, owner);
+        let mut ctx = Self::new_impl(
+            db,
+            ext_file_id,
+            None,
+            owner,
+            Self::own_flow(owner, body),
+            with_body_env,
+        );
         ctx.weaving_base = Some(base_module);
         ctx
     }
@@ -8589,6 +8583,28 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
             }
+            if let Some((module, availability)) = crate::this_object::resolve_this_common_module(
+                self.db,
+                &resolver,
+                name,
+                self.compat_mode,
+            ) {
+                let effective_env =
+                    if self.body_env.is_empty() { self.possible_env } else { self.body_env };
+                if effective_env.is_empty() || effective_env.intersects(availability) {
+                    self.check_member_env(
+                        expr_id,
+                        name,
+                        availability,
+                        EnvMemberKind::GlobalProperty,
+                    );
+                    return found(
+                        self.db.common_module(module.as_str().to_string(), ConfigId::Root),
+                        BareNameOrigin::SelfName,
+                        availability,
+                    );
+                }
+            }
         }
         // `ЭтаФорма` denotes the form itself just as `ЭтотОбъект` does — the
         // deprecated spelling only earns the `UsingThisForm` hint, not a worse
@@ -9402,6 +9418,7 @@ impl<'db> InferenceContext<'db> {
                 // is the current one). A local receiver is excluded by the same ownership verdict
                 // used for its read, including the registration's compile environment.
                 let mut static_receiver = false;
+                let mut through_self = false;
                 if let Expr::Path(recv) = self.body.expr(base_id) {
                     let recv = recv.clone();
                     if !self
@@ -9409,38 +9426,60 @@ impl<'db> InferenceContext<'db> {
                         .assigned_in_body
                     {
                         static_receiver = true;
-                        let arg_presence: Vec<bool> = args
-                            .iter()
-                            .map(|arg_id| !matches!(self.body.expr(*arg_id), Expr::Missing))
-                            .collect();
-                        if !self.in_manager_module() {
+                        // The body lowering already judges a call through `ЭтотОбъект`.
+                        through_self = matches!(
+                            self.bare_name_resolutions.get(&base_id),
+                            Some((BareNameOrigin::SelfName, _))
+                        );
+                        if !through_self {
+                            let arg_presence: Vec<bool> = args
+                                .iter()
+                                .map(|arg_id| !matches!(self.body.expr(*arg_id), Expr::Missing))
+                                .collect();
+                            if !self.in_manager_module() {
+                                self.push_inference_diagnostic(
+                                    InferenceDiagnostic::RedundantAccessToObjectTwoLevel {
+                                        expr: callee,
+                                        module: module.clone(),
+                                    },
+                                );
+                            }
                             self.push_inference_diagnostic(
-                                InferenceDiagnostic::RedundantAccessToObjectTwoLevel {
+                                InferenceDiagnostic::MissedRequiredParameterCommonModule {
                                     expr: callee,
+                                    callee: method_name.clone(),
                                     module: module.clone(),
+                                    args: arg_presence,
                                 },
                             );
                         }
-                        self.push_inference_diagnostic(
-                            InferenceDiagnostic::MissedRequiredParameterCommonModule {
-                                expr: callee,
-                                callee: method_name.clone(),
-                                module: module.clone(),
-                                args: arg_presence,
-                            },
-                        );
                     }
                 }
-                let suppress_unresolved =
-                    !static_receiver && self.receiver_may_hold_open_result(base_id);
-                let return_ty = self.infer_qualified_call(
-                    &module,
-                    &method_name,
-                    args,
-                    callee,
-                    static_receiver,
-                    suppress_unresolved,
-                );
+                let return_ty = if through_self {
+                    self.infer_self_common_module_call(&module, &method_name, args, callee)
+                } else {
+                    if !static_receiver
+                        && !self.checked_receivers.contains_key(&base_id)
+                        && (self.method_resolves_on_alternate_assignment(
+                            base_id,
+                            receiver_ty,
+                            &method_name,
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
+                    {
+                        self.expr_types.insert(callee, self.db.unknown());
+                        return self.db.unknown();
+                    }
+                    let suppress_unresolved =
+                        !static_receiver && self.receiver_may_hold_open_result(base_id);
+                    self.infer_qualified_call(
+                        &module,
+                        &method_name,
+                        args,
+                        callee,
+                        static_receiver,
+                        suppress_unresolved,
+                    )
+                };
                 self.expr_types.insert(callee, self.db.unknown());
                 return return_ty;
             }
@@ -10512,42 +10551,7 @@ impl<'db> InferenceContext<'db> {
     ) -> Option<TypeId> {
         let methods = self.find_reachable_local_methods(name);
         let method = methods.first().cloned().or_else(|| self.find_local_method(name))?;
-
-        // Weaving-base fallbacks resolve into another file whose item tree does
-        // not match `context_file_id` — the local directive check only makes
-        // sense for true siblings.
-        if method.id.module.file_id == self.context_file_id {
-            let method_name = method.name.clone();
-            let local_ids: Vec<hir_def::MethodKey> = if methods.is_empty() {
-                vec![method.id.local_id]
-            } else {
-                methods
-                    .iter()
-                    .filter(|m| m.id.module.file_id == self.context_file_id)
-                    .map(|m| m.id.local_id)
-                    .collect()
-            };
-            self.check_local_callee_envs(callee, &method_name, &local_ids);
-        }
-        // In effective (`&ИзменениеИКонтроль`) inference, prefer the CHANGED
-        // body's return over the base-keyed query, so inserted code that consumes
-        // a changed sibling's result types correctly.
-        let effective_ret = self.effective_local_return(method.id);
-        let target_ids = if methods.is_empty() {
-            vec![method.id]
-        } else {
-            methods.iter().map(|m| m.id).collect()
-        };
-        self.user_call_targets.insert(callee, target_ids);
-        let sig =
-            crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
-        let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
-        let Ok(candidates) =
-            crate::user_call_candidates::for_resolved_method(self.db, method.id, return_ty)
-        else {
-            return Some(self.db.unknown());
-        };
-        Some(self.record_candidate_call_arg_binding(callee, args, candidates))
+        Some(self.finish_local_method_call(method, &methods, args, callee, true))
     }
 
     /// `ЭтотОбъект.Метод()` / `ЭтаФорма.Метод()` reaching this form module's own
