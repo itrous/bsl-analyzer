@@ -1,3 +1,5 @@
+use syntax::{SyntaxKind, SyntaxNode};
+
 use crate::hir::{Expr, ExprIdx, Literal};
 
 use super::LoweringCtx;
@@ -102,6 +104,39 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
         .unwrap_or(remaining.len());
 
     remaining.split_at(word_end)
+}
+
+/// Значимые лексемы узла для сравнения двух кусков кода. Пробелы, переводы
+/// строк и комментарии на смысл не влияют, регистр имён и ключевых слов тоже;
+/// строковые литералы берутся дословно, потому что `"dd.MM"` и `"DD.mm"` —
+/// разные значения.
+pub(crate) fn comparable_tokens(node: &SyntaxNode) -> Vec<String> {
+    node.descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| {
+            let kind = token.kind();
+            if kind.is_string_literal() {
+                token.text().to_string()
+            } else if kind == SyntaxKind::DATE {
+                token.text().chars().filter(|c| !c.is_whitespace()).collect()
+            } else if kind.is_preprocessor() {
+                token
+                    .text()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(stdx::case::fold_case)
+                    .collect()
+            } else if (kind.is_keyword()
+                && !token.parent().is_some_and(|p| p.kind() == SyntaxKind::FIELD_EXPR))
+                || kind.is_annotation()
+            {
+                token.text().chars().map(stdx::case::fold_case).collect()
+            } else {
+                stdx::case::fold_lower_per_char(token.text())
+            }
+        })
+        .collect()
 }
 
 /// Canonical decimal string for numeric literals that `f64` may round or
