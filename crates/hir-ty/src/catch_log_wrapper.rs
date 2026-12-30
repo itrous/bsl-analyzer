@@ -588,7 +588,7 @@ fn reachable_statements(
     // Standalone files without metadata (`environments == None`) still resolve all-modelled
     // `#Если` chains per concrete `(mode, env)` so contradictory paths across directives or
     // false exits of tautologies (`#Если Сервер Или Не Сервер`) never prove reachability.
-    if inference.text_flow().environments().is_none()
+    if inference.text_flow().environments.is_none()
         && !preproc_conds.is_empty()
         && preproc_conds.values().all(|cond| cond.is_env_modelled())
     {
@@ -635,7 +635,7 @@ fn reachable_statements(
         compilations.push(crate::infer::TextCompilation::default());
     }
     for compilation in &compilations {
-        let comp_modes = ActiveModes::from_compilation(compilation.environments());
+        let comp_modes = ActiveModes::from_compilation(compilation.environments);
         let Some(effective) = comp_modes.intersect(allowed_modes) else {
             continue;
         };

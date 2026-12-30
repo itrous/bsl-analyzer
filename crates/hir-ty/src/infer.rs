@@ -1677,7 +1677,7 @@ pub(crate) struct TextFlow {
     pub(crate) visible_export_writes: FxHashSet<ExprId>,
     pub(crate) torn_exports: Box<[NormName]>,
     pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
-    environments: Option<ModeMasks>,
+    pub(crate) environments: Option<ModeMasks>,
     context_file: Option<FileId>,
     paired_base: Option<hir_def::ModuleId>,
     proceed_base: Option<hir_def::MethodId>,
@@ -1685,18 +1685,12 @@ pub(crate) struct TextFlow {
 
 #[derive(Default)]
 pub(crate) struct TextCompilation {
-    environments: ModeMasks,
+    pub(crate) environments: ModeMasks,
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,
     base_local_names: Arc<FxHashSet<NormName>>,
     declared_local_names: FxHashSet<NormName>,
-}
-
-impl TextCompilation {
-    pub(crate) fn environments(&self) -> [hir_def::execution_env::EnvFlags; 2] {
-        self.environments
-    }
 }
 
 fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
@@ -1762,10 +1756,6 @@ pub(crate) fn unscoped_local_names(
 }
 
 impl TextFlow {
-    pub(crate) fn environments(&self) -> Option<[hir_def::execution_env::EnvFlags; 2]> {
-        self.environments
-    }
-
     pub(crate) fn torn_methods(&self, db: &dyn HirDatabase) -> FxHashSet<NormName> {
         self.context_file
             .into_iter()
