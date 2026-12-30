@@ -7,6 +7,9 @@ use hir::LocalRange;
 use hir::{Stmt, StmtId};
 use syntax::{NodeOrToken, SyntaxKind};
 
+mod project_log;
+use project_log::ProjectLog;
+
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
     severity: DiagnosticSeverityLevel::Major,
@@ -77,9 +80,15 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             CatchBodyClass::Silent | CatchBodyClass::RollbackOnly => !observable.contains(&stmt_id),
             CatchBodyClass::RaisesOnly | CatchBodyClass::LogsOnly | CatchBodyClass::Mixed => false,
         };
-        if should_emit {
-            emit_at_except_keyword(stmt_id, source_map, code, ctx, acc, class);
+        if !should_emit {
+            continue;
         }
+        let unknown = match project_log::project_log(ctx, stmt_id) {
+            ProjectLog::Written => continue,
+            ProjectLog::Unknown(name) => Some(name),
+            ProjectLog::Absent => None,
+        };
+        emit_at_except_keyword(stmt_id, source_map, code, ctx, acc, class, unknown);
     }
 }
 
@@ -121,12 +130,17 @@ fn emit_at_except_keyword(
     ctx: &BodyContext,
     diagnostics: &mut Vec<Diagnostic<LocalRange>>,
     class: CatchBodyClass,
+    unknown_call: Option<String>,
 ) {
-    let message = match class {
-        CatchBodyClass::Silent => "Блок исключения молча подавляет ошибку: добавьте \
+    let message = match (class, unknown_call) {
+        (CatchBodyClass::Silent, Some(name)) => format!(
+            "Журналирование ошибки не подтверждено: что делает `{name}`, определить не удалось. \
+             Добавьте `ВызватьИсключение` или вызов журналирования"
+        ),
+        (CatchBodyClass::Silent, None) => "Блок исключения молча подавляет ошибку: добавьте \
              `ВызватьИсключение` или вызов журналирования"
             .to_string(),
-        CatchBodyClass::RollbackOnly => "Блок исключения только откатывает транзакцию, \
+        (CatchBodyClass::RollbackOnly, _) => "Блок исключения только откатывает транзакцию, \
              но не фиксирует ошибку: добавьте логирование или `ВызватьИсключение`"
             .to_string(),
         _ => "Отсутствует код в блоке исключения".to_string(),
@@ -512,6 +526,84 @@ EndFunction"#
             let diagnostics = configured_diagnostics(&code);
             assert_eq!(diagnostics.len(), expected, "{setup}\n{earlier_call}\n{diagnostics:#?}");
         }
+    }
+
+    /// What the rule says of `call` in a handler of a module that sees the common `modules`.
+    fn message_for(call: &str, own: &str, modules: &[(&str, &str)]) -> Option<String> {
+        let code = format!(
+            "Процедура Выполнить() Экспорт\nПопытка\nДействие();\nИсключение\n{call};\nКонецПопытки;\nКонецПроцедуры\n{own}"
+        );
+        let mut fixture = test_fixture::CfeFixtureBuilder::new("");
+        for (name, text) in modules {
+            fixture.add_base_module(name, text);
+        }
+        let mut found: Vec<_> = crate::test_utils::check_with_cfe(&code, fixture.build())
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == DiagnosticCode::MissingCodeTryCatchEx)
+            .collect();
+        assert!(found.len() <= 1, "{code}\n{found:#?}");
+        found.pop().map(|diagnostic| diagnostic.message)
+    }
+
+    const WRITES: &str = "ЗаписьЖурналаРегистрации(\"Проект\", , , , Текст)";
+
+    #[test]
+    fn a_project_procedure_that_writes_to_the_event_log_is_logging() {
+        for body in [
+            format!("{WRITES};"),
+            "ЖурналРегистрацииКлиент.ДобавитьСообщениеДляЖурналаРегистрации(\"Проект\", \"Ошибка\", Текст);"
+                .to_owned(),
+            format!("Если Текст <> \"\" Тогда\n{WRITES};\nКонецЕсли;"),
+            format!("Попытка\n{WRITES};\nИсключение\nВызватьИсключение;\nКонецПопытки;"),
+        ] {
+            let own = format!("Процедура Учесть(Текст)\n{body}\nКонецПроцедуры\n");
+            assert_eq!(message_for("Учесть(\"сбой\")", &own, &[]), None, "{own}");
+
+            let common = format!("Процедура Учесть(Текст) Экспорт\n{body}\nКонецПроцедуры\n");
+            let modules = [("Учет", common.as_str())];
+            assert_eq!(message_for("Учет.Учесть(\"сбой\")", "", &modules), None, "{common}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_project_procedures_is_followed() {
+        let last = format!("Процедура Записать(Текст) Экспорт\n{WRITES};\nКонецПроцедуры\n");
+        let first = "Процедура Учесть(Текст) Экспорт\nУчесть(Текст);\nСлужебный.Записать(Текст);\nКонецПроцедуры\n";
+        let modules = [("Учет", first), ("Служебный", last.as_str())];
+        assert_eq!(message_for("Учет.Учесть(\"сбой\")", "", &modules), None);
+    }
+
+    #[test]
+    fn a_project_procedure_without_a_log_of_its_own_stays_silent() {
+        for own in [
+            "Процедура Учесть(Текст)\nСбои = Текст;\nКонецПроцедуры\n".to_owned(),
+            "Процедура Учесть(Текст)\nУчесть(Текст);\nКонецПроцедуры\n".to_owned(),
+            // It logs its own failure, not the one it was called for.
+            format!(
+                "Процедура Учесть(Текст)\nПопытка\nСбои = Текст;\nИсключение\n{WRITES};\nКонецПопытки;\nКонецПроцедуры\n"
+            ),
+            // The project's own procedure took the platform name.
+            format!(
+                "Процедура Учесть(Текст)\n{WRITES};\nКонецПроцедуры\nПроцедура ЗаписьЖурналаРегистрации(А, Б, В, Г, Д)\nКонецПроцедуры\n"
+            ),
+        ] {
+            let message = message_for("Учесть(\"сбой\")", &own, &[]).expect(&own);
+            assert!(message.contains("молча"), "{own}\n{message}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_procedure_is_named_as_unproven() {
+        let modules = [("Учет", "Процедура Прочее() Экспорт\nКонецПроцедуры\n")];
+        for (call, name) in
+            [("Учесть(\"сбой\")", "`Учесть`"), ("Учет.Учесть(\"сбой\")", "`Учет.Учесть`")]
+        {
+            let message = message_for(call, "", &modules).expect(call);
+            assert!(message.contains("не подтверждено"), "{message}");
+            assert!(message.contains(name), "{message}");
+        }
+        let message = message_for("ОчиститьСообщения()", "", &modules).expect("no logging");
+        assert!(message.contains("молча"), "{message}");
     }
 
     #[test]

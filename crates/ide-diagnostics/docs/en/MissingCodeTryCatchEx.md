@@ -45,8 +45,15 @@ cross-language combination, or a procedure of the module itself is not
 reporting. English names are split into words
 (`WriteErrorToLog` → write, error, to, log) and the verb and the noun must be
 whole words, so `log` inside `Catalog` or `Dialog` does not count; `log` is a
-verb only as the first word (`LogError`, not `ReadEventLog`). The callee body
-is not read: the decision depends only on the name. Pure formatters
+verb only as the first word (`LogError`, not `ReadEventLog`).
+
+A project procedure with any other name counts as logging when it, or a procedure
+it calls, writes to the event log: through `WriteLogEvent` or the library method
+`AddMessageForEventLog`. A write inside its own `Except` does not count: it tells
+of another error. When the procedure cannot be found, the diagnostic stays and
+its message says that logging is not confirmed.
+
+Pure formatters
 (`ПодробноеПредставлениеОшибки`, `ErrorDescription`) do not count as
 reporting: a block that only formats the error stays "silent".
 
