@@ -2,7 +2,7 @@
 
 use bsl_platform::security::Category as SecurityCategory;
 use bsl_types::kind::TypeKind;
-use hir_def::{ExprId, Name};
+use hir_def::{Expr, ExprId, Name};
 
 use super::{HirDatabase, InferenceContext, InferenceDiagnostic, PathWalk, TypeId};
 
@@ -18,23 +18,21 @@ impl InferenceContext<'_> {
             return;
         }
         let mut categories = Vec::new();
-        collect_guarded_categories_in_type(self.db, receiver_ty, method.as_str(), &mut categories);
-        if categories.is_empty() {
-            return;
-        }
-        // shortcut: uses `types_on_every_path` to filter non-reaching local writes when
-        // executable flow proves the receiver's types, falling back to `infer_expr`'s
-        // sequential receiver type when a reaching definition is opaque or exceeds `PathWalk`'s
-        // depth bound; upgrade when `infer` adopts CFG fixed-point typing.
-        if self.read_through_local(receiver_expr) {
+        // shortcut: uses `types_on_every_path` over executable reaching definitions for local
+        // and ternary receivers, falling back to `infer_expr`'s sequential `receiver_ty` only
+        // when a live path carries an opaque definition or exceeds `PathWalk`'s depth bound;
+        // upgrade when `infer` adopts CFG fixed-point typing.
+        let use_path_walk = self.read_through_local_or_ternary(receiver_expr)
+            || matches!(self.body.expr(receiver_expr), Expr::Ternary { .. });
+        if use_path_walk {
             if let Some(own_defs) = self.executable_reaching_defs() {
                 let mut walk = PathWalk {
                     inferred_leaves: true,
                     own_defs: Some(own_defs),
+                    compile_scope: Some(self.compile_scope_at_expr(receiver_expr)),
                     ..PathWalk::default()
                 };
                 if let Some(path_types) = self.types_on_every_path(receiver_expr, &mut walk) {
-                    categories.clear();
                     for ty in path_types {
                         collect_guarded_categories_in_type(
                             self.db,
@@ -43,8 +41,29 @@ impl InferenceContext<'_> {
                             &mut categories,
                         );
                     }
+                } else if !walk.no_flow_state {
+                    collect_guarded_categories_in_type(
+                        self.db,
+                        receiver_ty,
+                        method.as_str(),
+                        &mut categories,
+                    );
                 }
+            } else {
+                collect_guarded_categories_in_type(
+                    self.db,
+                    receiver_ty,
+                    method.as_str(),
+                    &mut categories,
+                );
             }
+        } else {
+            collect_guarded_categories_in_type(
+                self.db,
+                receiver_ty,
+                method.as_str(),
+                &mut categories,
+            );
         }
         for category in categories {
             self.push_inference_diagnostic(InferenceDiagnostic::GuardedCall {

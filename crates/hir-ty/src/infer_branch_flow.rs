@@ -37,17 +37,13 @@ impl<'db> InferenceContext<'db> {
     pub(super) fn infer_if_stmt(&mut self, if_stmt: &hir_def::IfStmt) {
         self.infer_expr(ExprId::from_idx(if_stmt.condition));
 
-        let allow_raise = !self.body_has_try;
+        // Inside a `Попытка` block any statement before `Возврат`/`ВызватьИсключение`
+        // may throw into `Исключение`, so writes cannot be rolled back as non-reaching.
+        let can_drop_exiting = self.try_depth == 0;
 
         if if_stmt.elsif_branches.is_empty() && if_stmt.else_branch.is_none() {
-            if branch_always_exits_method(&self.body, &if_stmt.then_branch, allow_raise) {
-                let mut sibling_locals = Vec::new();
-                self.run_isolated_branch(&if_stmt.then_branch, &mut sibling_locals);
-                for name in sibling_locals {
-                    if !self.var_types.contains_key(&name) {
-                        self.reset_vars.remove(&name);
-                    }
-                }
+            if can_drop_exiting && branch_always_exits_method(&self.body, &if_stmt.then_branch) {
+                self.run_exiting_branch(&if_stmt.then_branch);
             } else {
                 self.infer_stmts(&if_stmt.then_branch);
             }
@@ -55,17 +51,30 @@ impl<'db> InferenceContext<'db> {
         }
 
         // Fast path inside a loop where an earlier branch can reach a later one on the
-        // next iteration via the back-edge.
-        // shortcut: inside loops (`loop_depth > 0`) sibling branches may reach each other
-        // via the loop back-edge; upgrade when `infer` adopts CFG fixed-point typing.
+        // next iteration via the back-edge; a branch that unconditionally exits the whole
+        // method still cannot reach either a sibling branch or the back-edge.
+        // shortcut: inside loops (`loop_depth > 0`) non-exiting sibling branches may reach
+        // each other via the loop back-edge; upgrade when `infer` adopts CFG fixed-point typing.
         if self.loop_depth > 0 {
-            self.infer_stmts(&if_stmt.then_branch);
+            if can_drop_exiting && branch_always_exits_method(&self.body, &if_stmt.then_branch) {
+                self.run_exiting_branch(&if_stmt.then_branch);
+            } else {
+                self.infer_stmts(&if_stmt.then_branch);
+            }
             for (cond, branch) in if_stmt.elsif_branches.iter() {
                 self.infer_expr(ExprId::from_idx(*cond));
-                self.infer_stmts(branch);
+                if can_drop_exiting && branch_always_exits_method(&self.body, branch) {
+                    self.run_exiting_branch(branch);
+                } else {
+                    self.infer_stmts(branch);
+                }
             }
             if let Some(else_branch) = &if_stmt.else_branch {
-                self.infer_stmts(else_branch);
+                if can_drop_exiting && branch_always_exits_method(&self.body, else_branch) {
+                    self.run_exiting_branch(else_branch);
+                } else {
+                    self.infer_stmts(else_branch);
+                }
             }
             return;
         }
@@ -76,7 +85,7 @@ impl<'db> InferenceContext<'db> {
         let mut cond_logs: Vec<Vec<BranchWriteEntry>> = Vec::new();
 
         let then_writes = self.run_isolated_branch(&if_stmt.then_branch, &mut sibling_locals);
-        if !branch_always_exits_method(&self.body, &if_stmt.then_branch, allow_raise) {
+        if !(can_drop_exiting && branch_always_exits_method(&self.body, &if_stmt.then_branch)) {
             steps.push(then_writes);
         }
 
@@ -95,14 +104,14 @@ impl<'db> InferenceContext<'db> {
             }
 
             let branch_writes = self.run_isolated_branch(branch, &mut sibling_locals);
-            if !branch_always_exits_method(&self.body, branch, allow_raise) {
+            if !(can_drop_exiting && branch_always_exits_method(&self.body, branch)) {
                 steps.push(branch_writes);
             }
         }
 
         if let Some(else_branch) = &if_stmt.else_branch {
             let else_writes = self.run_isolated_branch(else_branch, &mut sibling_locals);
-            if !branch_always_exits_method(&self.body, else_branch, allow_raise) {
+            if !(can_drop_exiting && branch_always_exits_method(&self.body, else_branch)) {
                 steps.push(else_writes);
             }
         }
@@ -133,6 +142,53 @@ impl<'db> InferenceContext<'db> {
                     }
                 }
             }
+        }
+    }
+
+    fn run_exiting_branch(&mut self, stmts: &[StmtIdx]) {
+        let mut sibling_locals = Vec::new();
+        self.run_isolated_branch(stmts, &mut sibling_locals);
+        for name in sibling_locals {
+            if !self.var_types.contains_key(&name) {
+                self.reset_vars.remove(&name);
+            }
+        }
+    }
+
+    pub(super) fn infer_value_with_type_check(&mut self, expr_id: ExprId) -> TypeId {
+        let mut ty = self.infer_expr(expr_id);
+        if let Some(checked) = self.type_checked_receiver(expr_id) {
+            self.checked_receivers.insert(expr_id, checked);
+            // A check proves only what it names, so it overrides inference only where it
+            // says something new. The part of the inferred type already assignable to the
+            // proven one is confirmed and kept: replacing it with the bare checked type
+            // would drop detail the check never spoke of (a query result's columns).
+            ty = self.confirmed_by_type_check(ty, checked).unwrap_or(checked);
+            self.expr_types.insert(expr_id, ty);
+        }
+        ty
+    }
+
+    pub(super) fn def_overlaps_compile_scope(
+        &self,
+        def: &dataflow::reaching_defs::Definition,
+        scope: CompileEnvScope,
+    ) -> bool {
+        use dataflow::reaching_defs::DefSite;
+
+        match def.def_site {
+            DefSite::Assignment(stmt_raw) => self
+                .body_stmt_scopes
+                .get(&StmtId::from_raw(stmt_raw))
+                .is_some_and(|s| s.may_overlap(scope)),
+            DefSite::VarDecl(binding)
+            | DefSite::ForLoop(binding)
+            | DefSite::ForEachLoop(binding) => {
+                self.body_binding_scope_stmts.get(&binding).is_none_or(|stmt| {
+                    self.body_stmt_scopes.get(stmt).is_some_and(|s| s.may_overlap(scope))
+                })
+            }
+            DefSite::Parameter(_) | DefSite::Unknown | DefSite::MayWrite(_) => true,
         }
     }
 
@@ -659,7 +715,7 @@ impl<'db> InferenceContext<'db> {
 
     /// Like [`Self::read_through_local`], also descending into `Expr::Ternary` arms for
     /// callers whose `PathWalk` expands ternaries with `weigh_possible_writes = true`.
-    fn read_through_local_or_ternary(&self, expr: ExprId) -> bool {
+    pub(super) fn read_through_local_or_ternary(&self, expr: ExprId) -> bool {
         self.read_through_local_inner(expr, true)
     }
 
@@ -789,36 +845,89 @@ fn collect_final_writes(entries: &[BranchWriteEntry]) -> Vec<(NormName, BranchFi
         .collect()
 }
 
-fn branch_always_exits_method(body: &Body, stmts: &[StmtIdx], allow_raise: bool) -> bool {
-    let mut exited = false;
-    for &stmt_idx in stmts {
-        match body.stmt_idx(stmt_idx) {
-            Stmt::Label(_) | Stmt::PreprocIf(_) => exited = false,
-            _ if exited => {}
-            _ if stmt_always_exits_method(body, stmt_idx, allow_raise) => exited = true,
-            _ => {}
-        }
+impl CompileEnvScope {
+    pub(super) fn intersect(self, other: Self) -> Self {
+        let definite = self.definite & other.definite;
+        let possible = match (self.possible, other.possible) {
+            (Some(left), Some(right)) => Some(left & right),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
+        let (server_true, server_false) = match (
+            self.server_true.is_empty() && self.server_false.is_empty(),
+            other.server_true.is_empty() && other.server_false.is_empty(),
+        ) {
+            (true, true) => (self.server_true, self.server_false),
+            (true, false) => (other.server_true, other.server_false),
+            (false, true) => (self.server_true, self.server_false),
+            (false, false) => {
+                (self.server_true & other.server_true, self.server_false & other.server_false)
+            }
+        };
+        let dead_mode = self.dead_mode || other.dead_mode || !self.may_overlap(other);
+        Self { definite, possible, server_true, server_false, dead_mode }
     }
-    exited
 }
 
-fn stmt_always_exits_method(body: &Body, stmt_idx: StmtIdx, allow_raise: bool) -> bool {
-    match body.stmt_idx(stmt_idx) {
+fn branch_always_exits_method(body: &Body, stmts: &[StmtIdx]) -> bool {
+    !stmts_may_escape_branch(body, stmts, false) && stmts_reach_method_exit(body, stmts, true)
+}
+
+fn stmts_may_escape_branch(body: &Body, stmts: &[StmtIdx], in_inner_loop: bool) -> bool {
+    stmts.iter().any(|&stmt_idx| match body.stmt_idx(stmt_idx) {
+        Stmt::Break | Stmt::Continue => !in_inner_loop,
+        Stmt::Goto(_) | Stmt::Label(_) => true,
+        Stmt::If(if_stmt) => {
+            stmts_may_escape_branch(body, &if_stmt.then_branch, in_inner_loop)
+                || if_stmt
+                    .elsif_branches
+                    .iter()
+                    .any(|(_, b)| stmts_may_escape_branch(body, b, in_inner_loop))
+                || if_stmt
+                    .else_branch
+                    .as_deref()
+                    .is_some_and(|b| stmts_may_escape_branch(body, b, in_inner_loop))
+        }
+        Stmt::PreprocIf(preproc) => {
+            stmts_may_escape_branch(body, &preproc.then_branch, in_inner_loop)
+                || preproc
+                    .elsif_branches
+                    .iter()
+                    .any(|(_, _, b)| stmts_may_escape_branch(body, b, in_inner_loop))
+                || preproc
+                    .else_branch
+                    .as_deref()
+                    .is_some_and(|b| stmts_may_escape_branch(body, b, in_inner_loop))
+        }
+        Stmt::While { body: b, .. } | Stmt::For { body: b, .. } | Stmt::ForEach { body: b, .. } => {
+            stmts_may_escape_branch(body, b, true)
+        }
+        Stmt::Try { body: b, except } => {
+            stmts_may_escape_branch(body, b, in_inner_loop)
+                || stmts_may_escape_branch(body, except, in_inner_loop)
+        }
+        _ => false,
+    })
+}
+
+fn stmts_reach_method_exit(body: &Body, stmts: &[StmtIdx], allow_raise: bool) -> bool {
+    stmts.iter().any(|&stmt_idx| match body.stmt_idx(stmt_idx) {
         Stmt::Return { .. } => true,
         Stmt::Raise { .. } => allow_raise,
         Stmt::If(if_stmt) => {
             let Some(else_branch) = &if_stmt.else_branch else { return false };
-            branch_always_exits_method(body, &if_stmt.then_branch, allow_raise)
+            stmts_reach_method_exit(body, &if_stmt.then_branch, allow_raise)
                 && if_stmt
                     .elsif_branches
                     .iter()
-                    .all(|(_, branch)| branch_always_exits_method(body, branch, allow_raise))
-                && branch_always_exits_method(body, else_branch, allow_raise)
+                    .all(|(_, branch)| stmts_reach_method_exit(body, branch, allow_raise))
+                && stmts_reach_method_exit(body, else_branch, allow_raise)
         }
         Stmt::Try { body: protected, except } => {
-            branch_always_exits_method(body, protected, false)
-                && branch_always_exits_method(body, except, allow_raise)
+            stmts_reach_method_exit(body, protected, false)
+                && stmts_reach_method_exit(body, except, allow_raise)
         }
         _ => false,
-    }
+    })
 }
