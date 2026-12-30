@@ -27,7 +27,8 @@ fn platform_method_adapter_keeps_deprecation_outside_source_docs() {
     };
 
     // When: symbol-info builds a platform method signature.first().expect("at least one signature").
-    let signature = from_platform_method(&method, Some(&docs));
+    let signature =
+        from_platform_method(bsl_platform::PlatformDataInner::instance(), &method, Some(&docs));
 
     // Then: platform prose stays descriptive; source-doc deprecation remains absent,
     // and direct adapter calls still expose the bare English member name.

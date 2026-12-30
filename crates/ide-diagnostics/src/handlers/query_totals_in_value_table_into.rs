@@ -1,6 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::LocalRange;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -19,14 +20,13 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 /// `ИТОГИ` in a statement putting a value table into a temporary table, which the platform
 /// forbids. The parameter must be proven a value table: a tabular section or a query result
 /// may be put there with totals.
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::QueryTotalsInValueTableInto;
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
     }
 
-    let mut diagnostics = Vec::new();
-    crate::sdbl_utils::for_each_executed_query(ctx, |text, package, mapper, query_text| {
+    crate::sdbl_utils::for_each_body_executed_query(ctx, |text, package, mapper, query_text| {
         let mut reported_statements = Vec::new();
         for source_use in package.parameter_sources() {
             let Some(totals) = source_use.statement_totals else {
@@ -42,7 +42,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 continue;
             }
             reported_statements.push(totals);
-            diagnostics.push(Diagnostic {
+            acc.push(Diagnostic {
                 code,
                 message: format!(
                     "ИТОГИ нельзя использовать в запросе, который помещает во временную таблицу \
@@ -51,13 +51,12 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     source_use.source.name
                 ),
                 severity: ctx.config.severity(code),
-                range: mapper.map_range(totals, query_text),
+                range: LocalRange::of_detached_node(mapper.map_range(totals, query_text)),
                 tags: ctx.config.tags(code),
                 fixes: vec![],
             });
         }
     });
-    diagnostics
 }
 
 #[cfg(test)]

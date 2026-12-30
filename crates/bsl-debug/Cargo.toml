@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 bsl-conventions.workspace = true
+bsl-metadata.workspace = true
 stdx.workspace = true
 
 quick-xml = "0.39"

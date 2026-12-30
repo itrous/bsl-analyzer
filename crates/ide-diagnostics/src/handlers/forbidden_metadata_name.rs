@@ -3,9 +3,6 @@ use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::traits::MdObject;
 use hir::ModuleMetadata;
-use once_cell::sync::Lazy;
-use rustc_hash::FxHashSet;
-use stdx::case::CaseExt;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -27,79 +24,8 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     clean_code_attribute: CleanCodeAttribute::Consistent,
 };
 
-static FORBIDDEN_NAMES: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
-    [
-        "accountingregister",
-        "accountingregisters",
-        "accumulationregister",
-        "accumulationregisters",
-        "businessprocess",
-        "businessprocesses",
-        "calculationregister",
-        "calculationregisters",
-        "catalog",
-        "catalogs",
-        "chartofaccounts",
-        "chartofcalculationtypes",
-        "chartofcharacteristictypes",
-        "chartsofaccounts",
-        "chartsofcalculationtypes",
-        "chartsofcharacteristictypes",
-        "constant",
-        "constants",
-        "document",
-        "documents",
-        "documentjournal",
-        "documentjournals",
-        "enum",
-        "enums",
-        "exchangeplan",
-        "exchangeplans",
-        "filtercriteria",
-        "filtercriterion",
-        "informationregister",
-        "informationregisters",
-        "task",
-        "tasks",
-        "бизнеспроцесс",
-        "бизнеспроцессы",
-        "документ",
-        "документы",
-        "журналдокументов",
-        "журналыдокументов",
-        "задача",
-        "задачи",
-        "константа",
-        "константы",
-        "критерииотбора",
-        "критерийотбора",
-        "перечисление",
-        "перечисления",
-        "планвидоврасчета",
-        "планвидовхарактеристик",
-        "планобмена",
-        "плансчетов",
-        "планывидоврасчета",
-        "планывидовхарактеристик",
-        "планыобмена",
-        "планысчетов",
-        "регистрбухгалтерии",
-        "регистрнакопления",
-        "регистррасчета",
-        "регистрсведений",
-        "регистрыбухгалтерии",
-        "регистрынакопления",
-        "регистрырасчета",
-        "регистрысведений",
-        "справочник",
-        "справочники",
-    ]
-    .into_iter()
-    .collect()
-});
-
 fn is_forbidden_name(name: &str) -> bool {
-    FORBIDDEN_NAMES.contains(name.fold_lower().as_str())
+    bsl_metadata::mdo_collections::is_forbidden_metadata_name(name)
 }
 
 fn make_diagnostic(
@@ -115,38 +41,6 @@ fn make_diagnostic(
         range: syntax::MODULE_RANGE,
         tags: ctx.tags(code),
         fixes: vec![],
-    }
-}
-
-fn get_mdo_type_russian(mdo_type: &bsl_metadata::MdoType) -> &'static str {
-    use bsl_metadata::MdoType;
-    match mdo_type {
-        MdoType::Catalog => "Справочник",
-        MdoType::Document => "Документ",
-        MdoType::InformationRegister => "РегистрСведений",
-        MdoType::AccumulationRegister => "РегистрНакопления",
-        MdoType::AccountingRegister => "РегистрБухгалтерии",
-        MdoType::CalculationRegister => "РегистрРасчета",
-        MdoType::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
-        MdoType::ChartOfAccounts => "ПланСчетов",
-        MdoType::ChartOfCalculationTypes => "ПланВидовРасчета",
-        MdoType::BusinessProcess => "БизнесПроцесс",
-        MdoType::Task => "Задача",
-        MdoType::Enum => "Перечисление",
-        MdoType::ExchangePlan => "ПланОбмена",
-        MdoType::Constant => "Константа",
-        MdoType::DataProcessor => "Обработка",
-        MdoType::Report => "Отчет",
-        MdoType::Queue => "Очередь",
-        MdoType::PaletteColor => "ЦветПалитры",
-        MdoType::ExternalDataProcessor => "ВнешняяОбработка",
-        MdoType::ExternalReport => "ВнешнийОтчет",
-        MdoType::CommonModule => "ОбщийМодуль",
-        MdoType::ExternalDataSource => "ВнешнийИсточникДанных",
-        MdoType::EventSubscription => "ПодпискаНаСобытие",
-        MdoType::Subsystem => "Подсистема",
-        MdoType::Role => "Роль",
-        MdoType::ScheduledJob => "РегламентноеЗадание",
     }
 }
 
@@ -193,7 +87,7 @@ fn check_metadata_object(
     ctx: &DiagnosticsContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let type_name = get_mdo_type_russian(&mdo.mdo_type);
+    let type_name = mdo.mdo_type.russian_name();
     let base_ref = format!("{}.{}", type_name, mdo.name);
 
     if is_forbidden_name(&mdo.name) {
@@ -233,7 +127,7 @@ fn check_register(
     ctx: &DiagnosticsContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let type_name = get_mdo_type_russian(&register.mdo_type());
+    let type_name = register.mdo_type().russian_name();
     let base_ref = format!("{}.{}", type_name, register.name());
 
     if is_forbidden_name(register.name()) {
@@ -306,7 +200,7 @@ fn check_metadata_object_full(
     ctx: &DiagnosticsContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let type_name = get_mdo_type_russian(&mdo.mdo_type);
+    let type_name = mdo.mdo_type.russian_name();
     let base_ref = format!("{}.{}", type_name, mdo.name);
 
     if is_forbidden_name(&mdo.name) {

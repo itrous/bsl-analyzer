@@ -6,7 +6,6 @@ use bsl_metadata::traits::MdObject;
 use bsl_metadata::{ModuleType, ReturnValueReuse};
 use hir::LocalRange;
 use hir::RedundantAccessKind;
-use stdx::case::CaseExt;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -96,9 +95,7 @@ pub fn from_hir(
             }
             let mdo = metadata.mdo.as_ref()?;
 
-            let expected_plural = get_plural_collection_name(mdo.mdo_type)?;
-
-            if !is_matching_mdo_type(mdo_type, expected_plural) {
+            if !is_matching_mdo_type(mdo_type, mdo.mdo_type) {
                 return None;
             }
 
@@ -125,45 +122,13 @@ fn create_diagnostic(
     }
 }
 
-fn get_plural_collection_name(
-    mdo_type: bsl_metadata::MdoType,
-) -> Option<(&'static str, &'static str)> {
-    use bsl_metadata::MdoType;
-    match mdo_type {
-        MdoType::Catalog => Some(("справочники", "catalogs")),
-        MdoType::Document => Some(("документы", "documents")),
-        MdoType::InformationRegister => Some(("регистрысведений", "informationregisters")),
-        MdoType::AccumulationRegister => Some(("регистрынакопления", "accumulationregisters")),
-        MdoType::AccountingRegister => Some(("регистрыбухгалтерии", "accountingregisters")),
-        MdoType::CalculationRegister => Some(("регистрырасчета", "calculationregisters")),
-        MdoType::ChartOfCharacteristicTypes => {
-            Some(("планывидовхарактеристик", "chartsofcharacteristictypes"))
-        }
-        MdoType::ChartOfAccounts => Some(("планысчетов", "chartsofaccounts")),
-        MdoType::ChartOfCalculationTypes => Some(("планывидоврасчета", "chartsofcalculationtypes")),
-        MdoType::BusinessProcess => Some(("бизнеспроцессы", "businessprocesses")),
-        MdoType::Task => Some(("задачи", "tasks")),
-        MdoType::Enum => Some(("перечисления", "enums")),
-        MdoType::ExchangePlan => Some(("планыобмена", "exchangeplans")),
-        MdoType::ExternalDataSource => Some(("внешниеисточникиданных", "externaldatasources")),
-        MdoType::Constant => Some(("константы", "constants")),
-        MdoType::DataProcessor => Some(("обработки", "dataprocessors")),
-        MdoType::Report => Some(("отчеты", "reports")),
-        MdoType::Queue => Some(("очереди", "queues")),
-        MdoType::PaletteColor => Some(("цветапалитры", "palettecolors")),
-        MdoType::ExternalDataProcessor
-        | MdoType::ExternalReport
-        | MdoType::CommonModule
-        | MdoType::EventSubscription
-        | MdoType::Subsystem
-        | MdoType::Role
-        | MdoType::ScheduledJob => None,
+fn is_matching_mdo_type(mdo_type_name: &str, expected: bsl_metadata::MdoType) -> bool {
+    if expected.russian_plural().is_none() && expected != bsl_metadata::MdoType::PaletteColor {
+        return false;
     }
-}
-
-fn is_matching_mdo_type(mdo_type: &str, expected: (&str, &str)) -> bool {
-    let lower = mdo_type.fold_lower();
-    lower == expected.0 || lower == expected.1
+    let info = bsl_metadata::mdo_collections::for_mdo_type(expected);
+    stdx::case::eq_ignore_case(mdo_type_name, info.ru_plural)
+        || mdo_type_name.eq_ignore_ascii_case(info.xml_dir)
 }
 
 /// Metadata kinds reached through a collection prefix (`Справочники.X`,

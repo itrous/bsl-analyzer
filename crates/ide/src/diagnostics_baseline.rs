@@ -1011,7 +1011,7 @@ mod tests {
             diagnostics
                 .iter()
                 .map(|d| {
-                    let out = d.to_output(text);
+                    let out = d.to_output_with_index(text, &index);
                     BaselineDiagnosticCandidate {
                         diagnostic: d.code,
                         path: "test.bsl".to_owned(),
