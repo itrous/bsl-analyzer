@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn multiline_string_newlines_in_conditions_matter() {
+    fn multiline_string_pipe_lines_and_comments_in_conditions() {
         let code = r#"
 Процедура Тест(Х)
 	Если Х = "А
@@ -315,10 +315,20 @@ mod tests {
 	ИначеЕсли Х = "А
 |Б" Тогда
 		Р = 2;
+	ИначеЕсли Х = "А
+|
+|Б" Тогда
+		Р = 3;
 	КонецЕсли;
 КонецПроцедуры
 "#;
-        check(code, expect![[r#""#]]);
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 7:12..8:4
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning"#]],
+        );
     }
 
     #[test]

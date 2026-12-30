@@ -104,50 +104,35 @@ fn split_first_significant_word(s: &str) -> (&str, &str) {
 
 /// Значимые лексемы узла для сравнения двух кусков кода. Пробелы, переводы
 /// строк и комментарии на смысл не влияют, регистр имён и ключевых слов тоже;
-/// строковые литералы берутся дословно (включая переводы строк внутри
-/// многострочного литерала), потому что `"dd.MM"` и `"DD.mm"` — разные значения.
+/// строковые литералы берутся дословно, потому что `"dd.MM"` и `"DD.mm"` —
+/// разные значения.
 pub(crate) fn comparable_tokens(node: &SyntaxNode) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut in_multiline_string = false;
-
-    for token in node.descendants_with_tokens().filter_map(|el| el.into_token()) {
-        let kind = token.kind();
-        if kind == SyntaxKind::NEWLINE
-            && in_multiline_string
-            && token.parent().is_some_and(|p| p.kind() == SyntaxKind::LITERAL)
-        {
-            tokens.push("\n".to_string());
-            continue;
-        }
-        if kind.is_trivia() {
-            continue;
-        }
-        if kind.is_string_literal() {
-            in_multiline_string =
-                matches!(kind, SyntaxKind::STRING_START | SyntaxKind::STRING_PART);
-            tokens.push(token.text().to_string());
-            continue;
-        }
-        if !token.parent_ancestors().any(|a| a.kind() == SyntaxKind::LITERAL) {
-            in_multiline_string = false;
-        }
-        let normalized = match kind {
-            SyntaxKind::DATE => token.text().chars().filter(|c| !c.is_whitespace()).collect(),
-            kind if kind.is_preprocessor() => token
-                .text()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .map(stdx::case::fold_case)
-                .collect(),
-            kind if kind.is_keyword() || kind.is_annotation() => {
+    node.descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|token| !token.kind().is_trivia())
+        .map(|token| {
+            let kind = token.kind();
+            if kind.is_string_literal() {
+                token.text().to_string()
+            } else if kind == SyntaxKind::DATE {
+                token.text().chars().filter(|c| !c.is_whitespace()).collect()
+            } else if kind.is_preprocessor() {
+                token
+                    .text()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(stdx::case::fold_case)
+                    .collect()
+            } else if (kind.is_keyword()
+                && !token.parent().is_some_and(|p| p.kind() == SyntaxKind::FIELD_EXPR))
+                || kind.is_annotation()
+            {
                 token.text().chars().map(stdx::case::fold_case).collect()
+            } else {
+                stdx::case::fold_lower_per_char(token.text())
             }
-            _ => stdx::case::fold_lower_per_char(token.text()),
-        };
-        tokens.push(normalized);
-    }
-
-    tokens
+        })
+        .collect()
 }
 
 pub(crate) fn extract_string_content(node: &SyntaxNode) -> Option<String> {

@@ -288,19 +288,24 @@ mod tests {
         }
         assert_eq!(reported_lines(&branches("// пусто", "// пусто")), Vec::<u32>::new());
         assert_eq!(reported_lines(&branches(";", ";")), Vec::<u32>::new());
-        assert_eq!(reported_lines(&branches("#Область", "")), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches("А;", "А;")), Vec::<u32>::new());
     }
 
     #[test]
-    fn multiline_strings_keep_significant_newlines() {
+    fn multiline_strings_distinguish_pipe_lines_and_ignore_comments() {
         let with_blank_line = "Сообщить(\"а\n     \n|б\");";
         let with_comment_line = "Сообщить(\"а\n// пояснение\n|б\");";
-        let with_other_comment = "Сообщить(\"а\n// другое\n|б\");";
+        let with_empty_pipe_line = "Сообщить(\"а\n|\n|б\");";
         let compact = "Сообщить(\"а\n|б\");";
 
-        assert_eq!(reported_lines(&branches(with_blank_line, compact)), Vec::<u32>::new());
-        assert_eq!(reported_lines(&branches(with_comment_line, compact)), Vec::<u32>::new());
-        assert_eq!(reported_lines(&branches(with_comment_line, with_other_comment)), [3]);
+        assert_eq!(reported_lines(&branches(with_blank_line, compact)), [3]);
+        assert_eq!(reported_lines(&branches(with_comment_line, compact)), [3]);
+        assert_eq!(reported_lines(&branches(with_empty_pipe_line, compact)), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn field_names_matching_keywords_keep_name_case_folding() {
+        assert_eq!(reported_lines(&branches("Р = Х.Falſe;", "Р = Х.False;")), Vec::<u32>::new());
     }
 
     #[test]
