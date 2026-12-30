@@ -14,10 +14,10 @@ pub use bsl_platform::deprecation::{
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
 
-use bsl_metadata::{MdoType, ModuleType};
-use bsl_platform::{ContextAvailability, PlatformDataInner, PlatformMethod, PlatformType};
-use hir_def::ty::MetadataKind;
-use hir_def::ModuleMetadata;
+use bsl_platform::{PlatformDataInner, PlatformType};
+use hir_def::compilation_context::FileCompilationContext;
+use hir_def::execution_env::{EnvFlags, EnvOptions};
+use hir_def::{MethodDecl, ModuleMetadata};
 use hir_ty::form_self::{FORM_TYPE_NAME, ORDINARY_FORM_TYPE_NAME};
 use stdx::case::fold_lower_per_char;
 
@@ -57,73 +57,41 @@ pub fn global_function_is_thick_client_only(name: &str) -> Option<bool> {
     }))
 }
 
-/// Where a method of the module's own platform type is available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OwnTypeMethod {
-    /// In the thin, web or mobile client.
-    pub on_client: bool,
-    pub on_server: bool,
-}
-
-/// The method `name` of the platform type a module belongs to: the managed form, the
-/// object, the manager, the record set or the value manager. `None` when the module has no
-/// such type or the type has no such method.
-///
-/// The compatibility mode `mode` hides no method of a type, and the catalog dates the members
-/// of a renamed type by the renaming, so their versions are not compared with it.
-pub fn own_type_method(
+/// Execution environments in which the module's own platform type defines `name`.
+pub fn own_type_method_env(
     metadata: &ModuleMetadata,
     name: &str,
-    mode: Option<PlatformVersion>,
-) -> Option<OwnTypeMethod> {
-    let type_name = own_platform_type(metadata)?;
-    let method = type_method(type_name, name)?;
-    // The platform accepts a declaration of this name in mode 8.3.10 and refuses it from
-    // 8.3.17 on.
-    if type_name == "ChartOfCharacteristicTypesObject"
-        && stdx::case::eq_ignore_case(&method.name, "ПолноеНаименование")
-        && mode.is_some_and(|mode| REFUSES_FULL_DESCRIPTION.release_newer_than(mode))
-    {
-        return None;
-    }
-    let context = ContextAvailability::effective(method.context.as_ref());
-    Some(OwnTypeMethod {
-        on_client: context.thin_client || context.web_client || context.mobile_client,
-        on_server: context.server,
-    })
+    compatibility_mode: Option<PlatformVersion>,
+    target_platform_version: Option<&str>,
+) -> Option<EnvFlags> {
+    hir_ty::this_object::own_type_method_env(
+        metadata,
+        name,
+        compatibility_mode,
+        target_platform_version,
+    )
 }
 
-const REFUSES_FULL_DESCRIPTION: PlatformVersion =
-    PlatformVersion { major: 8, minor: 3, patch: 17, build: None };
-
-fn own_platform_type(metadata: &ModuleMetadata) -> Option<&'static str> {
-    let owner = || -> Option<MdoType> {
-        let register = || metadata.register.as_ref().map(|register| register.mdo_type());
-        metadata.mdo.as_ref().map(|mdo| mdo.mdo_type).or_else(register)
-    };
-    let kind = match metadata.module_type {
-        ModuleType::FormModule => {
-            return metadata.form.as_ref()?.is_managed().then_some(FORM_TYPE_NAME);
-        }
-        ModuleType::ManagerModule => return owner()?.manager_type_prefix(),
-        ModuleType::ObjectModule => MetadataKind::object_kind_for(owner()?)?,
-        ModuleType::RecordSetModule => MetadataKind::record_set_kind_for(owner()?)?,
-        ModuleType::ValueManagerModule => MetadataKind::ConstantValueManager,
-        _ => return None,
-    };
-    kind.platform_prefix().or_else(|| kind.bare_platform_type())
-}
-
-/// A method of `type_name`, which the catalog lists either as it is or with the placeholder
-/// of the metadata object's name after a dot.
-fn type_method(type_name: &str, name: &str) -> Option<&'static PlatformMethod> {
-    let data = PlatformDataInner::instance();
-    data.get_method(type_name, name).or_else(|| {
-        data.get_manager_methods(type_name).into_iter().find(|method| {
-            stdx::case::eq_ignore_case(&method.name, name)
-                || stdx::case::eq_ignore_case(&method.english_name, name)
-        })
-    })
+/// Whether declaring `name` with `decl` in `metadata` conflicts with a method of the
+/// module's own platform type in any environment where `decl` compiles with that context.
+pub fn conflicts_with_own_type_method(
+    metadata: &ModuleMetadata,
+    name: &str,
+    decl: &MethodDecl,
+    compilation_context: Option<&FileCompilationContext>,
+    env_options: &EnvOptions,
+    compatibility_mode: Option<PlatformVersion>,
+    target_platform_version: Option<&str>,
+) -> bool {
+    hir_ty::this_object::conflicts_with_own_type_method(
+        metadata,
+        name,
+        decl,
+        compilation_context,
+        env_options,
+        compatibility_mode,
+        target_platform_version,
+    )
 }
 
 /// Folded (ru and en) names of the platform properties of the form context:
@@ -221,63 +189,27 @@ mod tests {
         }
     }
 
-    fn owned(module_type: ModuleType, mdo_type: MdoType) -> ModuleMetadata {
-        ModuleMetadata {
-            module_type,
+    #[test]
+    fn own_type_method_env_delegates_to_semantic_layer() {
+        if !built_in_facts_are_served() {
+            return;
+        }
+        let metadata = ModuleMetadata {
+            module_type: bsl_metadata::ModuleType::ObjectModule,
             execution_context: None,
             common_module: None,
-            mdo: Some(std::sync::Arc::new(bsl_metadata::MetadataObject::new(mdo_type, "Проба"))),
+            mdo: Some(std::sync::Arc::new(bsl_metadata::MetadataObject::new(
+                bsl_metadata::MdoType::Catalog,
+                "Проба",
+            ))),
             register: None,
             command: None,
             http_service: None,
             web_service: None,
             integration_service: None,
             form: None,
-        }
-    }
-
-    #[test]
-    fn a_module_knows_the_methods_of_its_own_platform_type() {
-        if !built_in_facts_are_served() {
-            return;
-        }
-        for (module_type, mdo_type, own, foreign) in [
-            (ModuleType::ObjectModule, MdoType::Catalog, "записать", "СоздатьЭлемент"),
-            (ModuleType::ObjectModule, MdoType::Document, "Write", "НайтиПоНомеру"),
-            (ModuleType::ObjectModule, MdoType::DataProcessor, "ПолучитьМакет", "Записать"),
-            (ModuleType::ObjectModule, MdoType::ExternalDataProcessor, "GetForm", "Записать"),
-            (ModuleType::ObjectModule, MdoType::ExternalReport, "СкомпоноватьРезультат", "Создать"),
-            (ModuleType::ManagerModule, MdoType::Catalog, "СоздатьЭлемент", "Записать"),
-            (ModuleType::ManagerModule, MdoType::InformationRegister, "SliceLast", "Записать"),
-            (ModuleType::RecordSetModule, MdoType::InformationRegister, "Прочитать", "Открыть"),
-            (ModuleType::ValueManagerModule, MdoType::Constant, "Записать", "Закрыть"),
-        ] {
-            let metadata = owned(module_type, mdo_type);
-            let case = format!("{module_type:?} {mdo_type:?}");
-            assert!(own_type_method(&metadata, own, None).is_some(), "{case}: {own}");
-            assert_eq!(own_type_method(&metadata, foreign, None), None, "{case}: {foreign}");
-        }
-        let common = owned(ModuleType::CommonModule, MdoType::CommonModule);
-        assert_eq!(own_type_method(&common, "Записать", None), None);
-    }
-
-    #[test]
-    fn a_compatibility_mode_frees_only_the_measured_name() {
-        if !built_in_facts_are_served() {
-            return;
-        }
-        let mode = PlatformVersion::parse_release;
-        let mut form = owned(ModuleType::FormModule, MdoType::Catalog);
-        form.form = Some(std::sync::Arc::new(bsl_metadata::Form::new(
-            "Форма".to_string(),
-            bsl_metadata::FormType::Managed,
-            Default::default(),
-        )));
-        assert!(own_type_method(&form, "Открыть", mode("8.3.10")).is_some());
-
-        let chart = owned(ModuleType::ObjectModule, MdoType::ChartOfCharacteristicTypes);
-        assert!(own_type_method(&chart, "FullDescr", mode("8.3.10")).is_none());
-        assert!(own_type_method(&chart, "ПолноеНаименование", mode("8.3.17")).is_some());
-        assert!(own_type_method(&chart, "Записать", mode("8.3.10")).is_some());
+        };
+        assert!(own_type_method_env(&metadata, "Записать", None, None).is_some());
+        assert_eq!(own_type_method_env(&metadata, "СоздатьЭлемент", None, None), None);
     }
 }

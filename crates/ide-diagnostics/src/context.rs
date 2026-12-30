@@ -351,6 +351,12 @@ impl<'a> AnalysisContext<'a> {
         hir::PlatformVersion::parse_release(&value)
     }
 
+    /// The project's `target_platform_version`, as configured; `None` uses the bundled
+    /// catalog release.
+    pub fn target_platform_version(&self) -> Option<Arc<str>> {
+        self.provider.target_platform_version()
+    }
+
     /// The compatibility mode the code compiles under; `None` when it hides
     /// nothing (unknown, `DontUse`, or not a mode).
     pub fn compatibility_mode(&self) -> Option<hir::PlatformVersion> {

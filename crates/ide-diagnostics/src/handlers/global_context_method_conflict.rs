@@ -39,7 +39,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 
     let message = if conflicts_with_global_function(ctx, &name, &decl.directives) {
         format!("Имя метода формы \"{name}\" конфликтует с глобальной функцией платформы")
-    } else if conflicts_with_own_type_method(ctx, &name, &decl.directives) {
+    } else if conflicts_with_own_type_method(ctx, &name, decl) {
         format!("Имя \"{name}\" уже занято встроенным методом этого модуля")
     } else {
         return;
@@ -98,31 +98,20 @@ fn conflicts_with_global_function(
     !(client_method_of_managed_form && thick_client_only)
 }
 
-/// The platform type behind the module already has a method of this name. In a form it counts
-/// only where the declaration is compiled with the form context: native 8.3.27 refuses
-/// `Открыть` under &НаКлиенте and accepts it under &НаСервереБезКонтекста.
-fn conflicts_with_own_type_method(
-    ctx: &BodyContext,
-    name: &str,
-    directives: &[hir::AnnotationKind],
-) -> bool {
-    use hir::AnnotationKind::*;
-
-    let mode = ctx.compatibility_mode();
-    let Some(method) = hir::platform_facts::own_type_method(&ctx.module_metadata(), name, mode)
-    else {
-        return false;
-    };
-    if module_type(ctx) != bsl_metadata::ModuleType::FormModule {
-        return true;
-    }
-    let has = |kind| directives.contains(&kind);
-    if has(AtServerNoContext) || has(AtClientAtServerNoContext) {
-        return false;
-    }
-    let on_client = has(AtClient) || has(AtClientAtServer);
-    let on_server = has(AtServer) || has(AtClientAtServer) || !on_client;
-    on_client && method.on_client || on_server && method.on_server
+/// The platform type behind the module already has a method of this name in an
+/// environment where `decl` is compiled with that type's context.
+fn conflicts_with_own_type_method(ctx: &BodyContext, name: &str, decl: &hir::MethodDecl) -> bool {
+    let metadata = ctx.module_metadata();
+    let target = ctx.target_platform_version();
+    hir::platform_facts::conflicts_with_own_type_method(
+        &metadata,
+        name,
+        decl,
+        ctx.file_compilation_context(),
+        &ctx.env_options(),
+        ctx.compatibility_mode(),
+        target.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -305,5 +294,123 @@ mod tests {
         let object =
             module_of(bsl_metadata::ModuleType::ObjectModule, bsl_metadata::MdoType::Catalog);
         assert!(conflicting_names(object, source).is_empty());
+    }
+
+    #[test]
+    fn preprocessor_regions_and_client_kinds_narrow_own_type_conflicts() {
+        // `НачатьРедактированиеЭлемента` exists only on the mobile client, so `#Если ТонкийКлиент`
+        // does not collide.
+        let thin_only = "#Если ТонкийКлиент Тогда\n&НаКлиенте\n\
+                         Процедура НачатьРедактированиеЭлемента()\nКонецПроцедуры\n#КонецЕсли\n";
+        assert!(conflicting_names(form_of(bsl_metadata::FormType::Managed), thin_only).is_empty());
+
+        // `#Если Клиент` with no compilation directive (server default) and `#Если Сервер` with
+        // `&НаКлиенте` compile in no overlapping environment.
+        let mismatched = "#Если Клиент Тогда\nПроцедура РеквизитФормыВЗначение()\nКонецПроцедуры\n#КонецЕсли\n\n\
+                          #Если Сервер Тогда\n&НаКлиенте\nПроцедура Открыть()\nКонецПроцедуры\n#КонецЕсли\n";
+        assert!(conflicting_names(form_of(bsl_metadata::FormType::Managed), mismatched).is_empty());
+
+        // Contradictory preprocessor branch in an object module compiles nowhere.
+        let dead_object =
+            "#Если Сервер И Не Сервер Тогда\nПроцедура Записать()\nКонецПроцедуры\n#КонецЕсли\n";
+        let object =
+            module_of(bsl_metadata::ModuleType::ObjectModule, bsl_metadata::MdoType::Catalog);
+        assert!(conflicting_names(object, dead_object).is_empty());
+    }
+
+    #[test]
+    fn directive_less_form_interceptors_do_not_assume_server_context() {
+        // Without a compilation directive, an extension interceptor inherits the intercepted
+        // method's directive and context, so it must not be assumed `&НаСервере`.
+        let bare = "&Перед(\"Обработка\")\nПроцедура РеквизитФормыВЗначение()\nКонецПроцедуры\n\n\
+                    &Вместо(\"Обработка\")\nПроцедура Открыть()\nКонецПроцедуры\n";
+        assert!(conflicting_names(form_of(bsl_metadata::FormType::Managed), bare).is_empty());
+
+        // An explicit compilation directive on the interceptor is checked normally.
+        let explicit = "&НаКлиенте\n&Перед(\"Обработка\")\nПроцедура Открыть()\nКонецПроцедуры\n";
+        assert_eq!(
+            conflicting_names(form_of(bsl_metadata::FormType::Managed), explicit),
+            ["Открыть"]
+        );
+    }
+
+    #[test]
+    fn register_modules_populated_via_register_metadata_are_checked() {
+        use bsl_metadata::{MdoType, ModuleType};
+
+        let mut rs = make_non_common_module_metadata(ModuleType::RecordSetModule);
+        rs.register = Some(Arc::new(
+            bsl_metadata::Register::builder()
+                .name("КурсыВалют")
+                .mdo_type(MdoType::InformationRegister)
+                .build(),
+        ));
+        assert_eq!(conflicting_names(rs, "Процедура Записать()\nКонецПроцедуры\n"), ["Записать"]);
+
+        let mut mgr = make_non_common_module_metadata(ModuleType::ManagerModule);
+        mgr.register = Some(Arc::new(
+            bsl_metadata::Register::builder()
+                .name("КурсыВалют")
+                .mdo_type(MdoType::InformationRegister)
+                .build(),
+        ));
+        assert_eq!(
+            conflicting_names(mgr, "Функция СрезПоследних()\nВозврат 1;\nКонецФункции\n"),
+            ["СрезПоследних"]
+        );
+    }
+
+    #[test]
+    fn target_platform_version_excludes_methods_added_later() {
+        const CONFIG_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+    <Configuration uuid="11111111-1111-1111-1111-111111111111">
+        <Properties>
+            <Name>Тест</Name>
+            <ScriptVariant>Russian</ScriptVariant>
+        </Properties>
+        <ChildObjects>
+            <Catalog>Валюты</Catalog>
+        </ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        const CATALOG_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.18">
+    <Catalog uuid="22222222-2222-2222-2222-222222222222">
+        <Properties>
+            <Name>Валюты</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#;
+
+        let source = "Процедура ВыбратьПоСсылкам() Экспорт\nКонецПроцедуры\n";
+        let run = |target: Option<&str>, min: Option<&str>| {
+            crate::test_utils::check_cfe_at_with_db_setup(
+                "Catalogs/Валюты/Ext/ManagerModule.bsl",
+                source,
+                test_fixture::CfeFixtureBuilder::new(CONFIG_XML).build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |fixture| {
+                    let root = fixture.root();
+                    std::fs::create_dir_all(root.join("Catalogs/Валюты/Ext")).unwrap();
+                    std::fs::write(root.join("Catalogs/Валюты.xml"), CATALOG_XML).unwrap();
+                },
+                |db| {
+                    db.set_target_platform_version(target.map(Arc::from));
+                    db.set_min_platform_version(min.map(Arc::from));
+                },
+                |db, ctx| {
+                    crate::file_diagnostics(db, ctx.file_id, ctx.config)
+                        .into_iter()
+                        .filter(|diag| diag.code == DiagnosticCode::GlobalContextMethodConflict)
+                        .collect()
+                },
+            )
+        };
+        assert!(run(Some("8.3.20"), None).is_empty());
+        assert_eq!(run(Some("8.3.26"), None).len(), 1);
+        // `min_platform_version` is a lower bound, not the target platform, so 8.3.26 still conflicts on default 8.3.27.
+        assert_eq!(run(None, Some("8.3.20")).len(), 1);
     }
 }
