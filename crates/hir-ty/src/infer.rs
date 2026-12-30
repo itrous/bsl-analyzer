@@ -1,6 +1,5 @@
 use base_db::FileIdInput;
 use bsl_platform::deprecation::{self, ElementKind, Lookup};
-use bsl_platform::security::Category as SecurityCategory;
 use bsl_platform::{CallValueEffect, CallValueEffectTarget, MemberSurface, ParamPassing};
 use bsl_types::builders::Builders;
 use bsl_types::facet::{DateComponent, FormDataFacet, MdoRefFacet, ProjectionSource};
@@ -40,6 +39,9 @@ mod branch_flow;
 pub use branch_flow::FormDataMetadataCall;
 #[path = "infer_form_self.rs"]
 mod form_self_members;
+#[path = "infer_guarded_calls.rs"]
+mod guarded_calls;
+use guarded_calls::{guarded_global_call, guarded_module_call};
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_register_records.rs"]
@@ -9385,6 +9387,7 @@ impl<'db> InferenceContext<'db> {
                 crate::this_object::coerce_to_metadata_ref_id(self.db, receiver_ty)
                     .unwrap_or(receiver_ty);
             let workspace_receiver_kind = self.db.lookup_type(workspace_receiver_ty);
+            self.report_guarded_type_call(callee, base_id, workspace_receiver_ty, &method_name);
             if let TypeKind::CommonModule(facet) = &workspace_receiver_kind {
                 let module = hir_def::Name::new(&facet.name);
                 if let Some(category) = guarded_module_call(&facet.name, method_name.as_str()) {
@@ -12068,39 +12071,6 @@ fn infer_weaving_owner_with_query_facts(
 /// lower so the bilingual case-insensitive spellings match.
 fn is_proceed_with_call_name(name: &Name) -> bool {
     matches!(name.as_str().fold_lower().as_str(), "продолжитьвызов" | "proceedwithcall")
-}
-
-/// Categories whose verdict is drawn here rather than in lowering, because it
-/// depends on who owns the name. The two surfaces keep separate lists: a
-/// category is admitted to a surface only together with the projection that
-/// reports it and with its own measure on a real configuration, and the lists
-/// differ today — the file-system category has been measured on bare calls
-/// alone, so a future library method of that category cannot slip onto the
-/// qualified path by inheriting one shared list.
-const QUALIFIED_GUARDED_CATEGORIES: &[SecurityCategory] = &[SecurityCategory::ExternalApp];
-const BARE_GUARDED_CATEGORIES: &[SecurityCategory] =
-    &[SecurityCategory::ExternalApp, SecurityCategory::FileSystem];
-
-fn guarded_category(
-    entry: &bsl_platform::security::SecurityEntry,
-    admitted: &[SecurityCategory],
-) -> Option<SecurityCategory> {
-    admitted.contains(&entry.category).then_some(entry.category)
-}
-
-/// A method of a library common module, matched only under a declared owner.
-fn guarded_module_call(receiver: &str, method: &str) -> Option<SecurityCategory> {
-    bsl_platform::security::registry()
-        .lookup_module_method(receiver, method)
-        .and_then(|entry| guarded_category(entry, QUALIFIED_GUARDED_CATEGORIES))
-}
-
-/// A global-context method. Reachable only as a bare call: a qualified one names
-/// something else that shares the spelling.
-fn guarded_global_call(name: &str) -> Option<SecurityCategory> {
-    bsl_platform::security::registry()
-        .lookup_global(name)
-        .and_then(|entry| guarded_category(entry, BARE_GUARDED_CATEGORIES))
 }
 
 /// Inference over an extension module's OWN bodies under *weaving* (`&Вместо` /
