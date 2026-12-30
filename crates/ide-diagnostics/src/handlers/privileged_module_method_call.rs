@@ -3,12 +3,10 @@ use stdx::case::CaseExt;
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{common_module_helpers, Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::call_graph::{CallEdge, CallTarget, CallerId, EdgeKind};
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::call_graph::{body_has_field_call, extract_body_qualified_module_calls};
 use hir::dataflow::guard_predicates::{default_registry, is_stmt_guarded, GuardRegistry};
-use hir::PathResolution;
-use ide_db::TextRange;
-use rustc_hash::FxHashSet;
+use hir::LocalRange;
 use std::sync::Arc;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -30,11 +28,16 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 
 const DEFAULT_VALIDATE_NESTED_CALLS: bool = true;
 
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::PrivilegedModuleMethodCall;
 
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
+    }
+
+    let body = ctx.body();
+    if !body_has_field_call(body) {
+        return;
     }
 
     let validate_nested_calls = ctx
@@ -42,121 +45,101 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         .get_bool(DiagnosticCode::PrivilegedModuleMethodCall, "validateNestedCalls")
         .unwrap_or(DEFAULT_VALIDATE_NESTED_CALLS);
 
-    let privileged_modules: FxHashSet<String> =
-        ctx.privileged_common_module_names().into_iter().map(|name| name.fold_lower()).collect();
-
+    let privileged_modules = ctx.privileged_common_module_names_folded();
     if privileged_modules.is_empty() {
-        return Vec::new();
+        return;
     }
 
-    let current_module_name = common_module_helpers::find_common_module_for_file_anywhere(ctx)
-        .map(|m| m.name().to_string());
+    let current_module_name = ctx.common_module_for_file().map(|m| m.name().to_string());
 
     let is_current_privileged = current_module_name
         .as_ref()
         .is_some_and(|name| privileged_modules.contains(&name.fold_lower()));
 
     if !validate_nested_calls && is_current_privileged {
-        return Vec::new();
+        return;
     }
 
-    let summary = ctx.call_summary(hir::ModuleId::new(ctx.file_id));
+    let calls = extract_body_qualified_module_calls(
+        body,
+        ctx.source_map(),
+        ctx.decl(),
+        ctx.module_member_shadow_scopes(),
+    );
+    if calls.is_empty() {
+        return;
+    }
 
     let guard_registry = default_registry();
-    let mut module_bodies: Option<Arc<hir::ModuleBodies>> = None;
+    let mut cfg_cache: Option<Arc<hir::cfg::ControlFlowGraph>> = None;
 
-    let mut diagnostics = Vec::new();
+    for call in calls {
+        let module_lower = call.module_name.as_str().fold_lower();
 
-    for edge in &summary.call_edges {
-        if edge.kind != EdgeKind::DirectQualifiedModule {
+        if !privileged_modules.contains(&module_lower) {
             continue;
         }
 
-        if let CallTarget::QualifiedModule { module_name, method_name } = &edge.target {
-            let module_lower = module_name.as_str().fold_lower();
+        if !validate_nested_calls {
+            if let Some(ref current) = current_module_name {
+                if current.fold_lower() == module_lower {
+                    continue;
+                }
+            }
+        }
 
-            if !privileged_modules.contains(&module_lower) {
+        if ctx.resolve_qualified_exported_method(&call.module_name, &call.method_name) {
+            if is_call_guarded(ctx, call.range, &guard_registry, &mut cfg_cache) {
                 continue;
             }
 
-            if !validate_nested_calls {
-                if let Some(ref current) = current_module_name {
-                    if current.fold_lower() == module_lower {
-                        continue;
-                    }
-                }
-            }
-
-            let resolution = ctx.resolve_qualified_path(module_name, method_name);
-            if matches!(resolution, PathResolution::Method(_)) {
-                if is_call_guarded(ctx, edge, &guard_registry, &mut module_bodies) {
-                    continue;
-                }
-
-                diagnostics.push(Diagnostic {
-                    code,
-                    message: format!(
-                        "Проверьте обращение к методу {} привилегированного модуля",
-                        method_name.as_str()
-                    ),
-                    severity: ctx.severity(code),
-                    range: edge.range,
-                    tags: ctx.tags(code),
-                    fixes: vec![],
-                });
-            }
+            acc.push(Diagnostic {
+                code,
+                message: format!(
+                    "Проверьте обращение к методу {} привилегированного модуля",
+                    call.method_name.as_str()
+                ),
+                severity: ctx.severity(code),
+                range: call.range,
+                tags: ctx.tags(code),
+                fixes: vec![],
+            });
         }
     }
-
-    diagnostics
 }
 
 fn is_call_guarded(
-    ctx: &DiagnosticsContext,
-    edge: &CallEdge,
+    ctx: &BodyContext,
+    target: LocalRange,
     registry: &GuardRegistry,
-    bodies_cache: &mut Option<Arc<hir::ModuleBodies>>,
+    cfg_cache: &mut Option<Arc<hir::cfg::ControlFlowGraph>>,
 ) -> bool {
-    let CallerId::Method(caller_local_id) = edge.caller else {
+    if ctx.is_module_code() {
+        return false;
+    }
+
+    let body = ctx.body();
+    let Some(stmt_id) = find_stmt_containing(body, ctx.source_map(), target) else {
         return false;
     };
 
-    let bodies = bodies_cache.get_or_insert_with(|| ctx.module_bodies()).clone();
-
-    let body = match bodies.body(caller_local_id) {
-        Some(b) => b,
-        None => return false,
-    };
-    let source_map = match bodies.source_map(caller_local_id) {
-        Some(s) => s,
-        None => return false,
-    };
-    let cfg = ctx.method_cfg(hir::MethodId {
-        module: hir::ModuleId::new(ctx.file_id),
-        local_id: caller_local_id,
-    });
-
-    let stmt_id = match find_stmt_containing(body, source_map, edge.range) {
-        Some(s) => s,
-        None => return false,
-    };
-
-    is_stmt_guarded(&cfg, body, stmt_id, registry)
+    let cfg = cfg_cache.get_or_insert_with(|| ctx.cfg());
+    is_stmt_guarded(cfg, body, stmt_id, registry)
 }
 
 fn find_stmt_containing(
     body: &hir::Body,
-    source_map: hir::SourceMapAt<'_>,
-    target: TextRange,
+    source_map: &hir::BodySourceMap,
+    target: LocalRange,
 ) -> Option<hir::StmtId> {
-    let mut best: Option<(hir::StmtId, TextRange)> = None;
+    let mut best: Option<(hir::StmtId, LocalRange)> = None;
     for (stmt_id, _) in body.stmts_iter() {
         let Some(stmt_range) = source_map.stmt_range(stmt_id) else { continue };
-        if !stmt_range.contains_range(target) {
+        if !stmt_range.in_root().contains_range(target.in_root()) {
             continue;
         }
         match best {
-            Some((_, best_range)) if best_range.len() <= stmt_range.len() => {}
+            Some((_, best_range)) if best_range.in_root().len() <= stmt_range.in_root().len() => {}
             _ => best = Some((stmt_id, stmt_range)),
         }
     }
@@ -167,7 +150,11 @@ fn find_stmt_containing(
 mod tests {
     use super::*;
     use crate::test_utils::{check_snapshot_with_cfe, format_diags};
-    use crate::DiagnosticsConfig;
+    use crate::{DiagnosticsConfig, DiagnosticsContext};
+
+    fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+        crate::body::for_each_body_context(ctx, check_body)
+    }
     use expect_test::expect;
     use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
     use ide_db::RootDatabaseImpl;
