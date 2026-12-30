@@ -201,12 +201,12 @@ fn collect_strings(
 
             tracing::trace!(
                 text = %text,
-                len = text.len(),
+                len = text.chars().count(),
                 min_len = config.min_text_length,
                 "Found string literal"
             );
 
-            if text.len() < config.min_text_length {
+            if text.chars().count() < config.min_text_length {
                 tracing::trace!("Filtered by min_text_length");
                 continue;
             }
@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn test_min_length_filter() {
-        // Literal length is measured in bytes with the quotes: `"ab"` is four.
+        // Literal length is measured in characters with the quotes: `"ab"` is four.
         let code = r#"Процедура Разметить(Ряд)
 	Ряд.Начало = "ab";
 	Ряд.Середина = "ab";
@@ -716,5 +716,22 @@ EndProcedure
 
         let default_file = check_ast_diagnostic(code, check);
         assert!(default_file.is_empty(), "в режиме метода файловый вход молчит");
+    }
+
+    #[test]
+    fn the_length_is_counted_in_characters() {
+        let reported = |literal: &str| {
+            let code = format!(
+                "Процедура Тест()\n\tА({literal});\n\tБ({literal});\n\tВ({literal});\nКонецПроцедуры\n"
+            );
+            check_body_diagnostic(&code, check_body).len()
+        };
+        // Порог по умолчанию — 5 знаков вместе с кавычками.
+        for short in [r#""ab""#, r#""да""#] {
+            assert_eq!(reported(short), 0, "{short}");
+        }
+        for long in [r#""abc""#, r#""нет""#] {
+            assert_eq!(reported(long), 1, "{long}");
+        }
     }
 }
