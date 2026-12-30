@@ -1,4 +1,3 @@
-use bsl_platform::PlatformDataInner;
 use ide_db::RootDatabase;
 use rustc_hash::FxHashSet;
 use stdx::case::CaseExt;
@@ -25,7 +24,7 @@ pub(super) fn new_expr_completions<DB: RootDatabase>(
         return None;
     }
 
-    let data = PlatformDataInner::instance();
+    let data = db.platform_data();
     let env_filter = EnvFilter::at(db, position.file_id, position.offset);
     let prefix_lower = prefix.fold_lower();
     let mut seen = FxHashSet::default();
