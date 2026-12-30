@@ -504,10 +504,10 @@ fn has_code_after_async(stmt: &SyntaxNode) -> bool {
     }
 
     let immediate_error = !first_stmt_is_break && has_any_stmts;
-    immediate_error || check_parent_block_for_async(&parent)
+    immediate_error || check_parent_block_for_async(&parent, first_stmt_is_break)
 }
 
-fn check_parent_block_for_async(node: &SyntaxNode) -> bool {
+fn check_parent_block_for_async(node: &SyntaxNode, mut exiting_loop: bool) -> bool {
     let mut current = node.clone();
 
     loop {
@@ -517,14 +517,28 @@ fn check_parent_block_for_async(node: &SyntaxNode) -> bool {
             | SyntaxKind::FOR_STMT
             | SyntaxKind::FOR_EACH_STMT
             | SyntaxKind::TRY_STMT => {
+                let is_loop = matches!(
+                    current.kind(),
+                    SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT | SyntaxKind::FOR_EACH_STMT
+                );
+                if exiting_loop {
+                    if !is_loop {
+                        if let Some(parent) = current.parent() {
+                            current = parent;
+                            continue;
+                        }
+                        return false;
+                    }
+                    exiting_loop = false;
+                }
+
                 let mut sibling = current.next_sibling();
                 while let Some(next) = sibling {
-                    if is_else_clause(&next) {
-                        sibling = next.next_sibling();
-                        continue;
-                    }
-
                     if is_return_or_break(&next) {
+                        if next.kind() == SyntaxKind::BREAK_STMT {
+                            exiting_loop = true;
+                            break;
+                        }
                         return false;
                     }
 
@@ -586,12 +600,6 @@ fn is_end_try_keyword(node: &SyntaxNode) -> bool {
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .any(|t| t.kind() == SyntaxKind::KW_END_TRY)
-}
-
-fn is_else_clause(node: &SyntaxNode) -> bool {
-    node.descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .any(|t| matches!(t.kind(), SyntaxKind::KW_ELSIF | SyntaxKind::KW_ELSE))
 }
 
 pub(crate) fn is_followed_by_loop_exit(expr_node: &SyntaxNode) -> bool {
