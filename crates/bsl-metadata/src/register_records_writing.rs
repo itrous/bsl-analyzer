@@ -245,6 +245,27 @@ mod tests {
         .unwrap();
         assert_eq!(designer_unknown.real_time_posting, None);
 
+        // Designer XML without `<Posting>` keeps `effective_real_time_posting()` unknown (`None`).
+        let designer_no_posting =
+            parse_document_xml(&designer(BASE_UUID, "<RealTimePosting>Allow</RealTimePosting>"))
+                .unwrap();
+        assert_eq!(designer_no_posting.posting, None);
+        assert_eq!(designer_no_posting.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(designer_no_posting.effective_real_time_posting(), None);
+
+        // Foreign-namespace `<Properties>` container must not shadow the real `<Properties>`.
+        let foreign_props_xml = designer(
+            BASE_UUID,
+            "<Posting>Allow</Posting><RealTimePosting>Deny</RealTimePosting>",
+        )
+        .replacen(
+            "<Properties>",
+            r#"<Properties xmlns="urn:vendor"><Name>Sample</Name><Posting>Allow</Posting><RealTimePosting>Allow</RealTimePosting></Properties><Properties>"#,
+            1,
+        );
+        let foreign_props_doc = parse_document_xml(&foreign_props_xml).unwrap();
+        assert_eq!(foreign_props_doc.effective_real_time_posting(), Some(DocumentPosting::Deny));
+
         // EDT: omitted `<posting>` defaults to `Allow`; omitted `<realTimePosting>` stays `None`.
         let edt_omitted = parse_document_xml(&edt(BASE_UUID, "")).unwrap();
         assert_eq!(edt_omitted.posting, Some(DocumentPosting::Allow));
@@ -273,5 +294,15 @@ mod tests {
         let ext_empty = parse_document_xml(&edt_adopts("")).unwrap();
         base.apply_extension_overlay(&ext_empty);
         assert_eq!(base.real_time_posting, Some(DocumentPosting::Deny));
+
+        // EDT adopted extension marking `<extension><realTimePosting>Extended</realTimePosting>`
+        // with an omitted `<realTimePosting>` resets it to the EMF default `Allow`.
+        let edt_ext_reset = parse_document_xml(&edt_adopts(
+            "<extension><realTimePosting>Extended</realTimePosting></extension>",
+        ))
+        .unwrap();
+        base.apply_extension_overlay(&edt_ext_reset);
+        assert_eq!(base.real_time_posting, Some(DocumentPosting::Allow));
+        assert_eq!(base.effective_real_time_posting(), Some(DocumentPosting::Allow));
     }
 }
