@@ -75,6 +75,10 @@ mod expr_tag {
     pub const INDEX: u8 = 11;
     pub const BINARY_OP: u8 = 12;
     pub const NEW: u8 = 13;
+    pub const UNARY_OP: u8 = 14;
+    pub const TERNARY: u8 = 15;
+    pub const ARRAY: u8 = 16;
+    pub const AWAIT: u8 = 17;
 }
 
 fn is_special_value(body: &Body, expr_id: ExprId) -> bool {
@@ -242,6 +246,10 @@ impl<'a> InsertionTracker<'a> {
     }
 
     fn hash_expr_into(&self, expr_id: ExprId, hasher: &mut FxHasher) {
+        if self.body.is_await_expression(expr_id.to_idx()) {
+            hasher.write_u8(expr_tag::AWAIT);
+        }
+
         match self.body.expr(expr_id) {
             Expr::Missing => {
                 hasher.write_u8(expr_tag::MISSING);
@@ -366,8 +374,30 @@ impl<'a> InsertionTracker<'a> {
                 }
             }
 
-            Expr::UnaryOp { .. } | Expr::Ternary { .. } | Expr::Array(_) | Expr::Await { .. } => {
-                hasher.write_u8(expr_tag::MISSING);
+            Expr::UnaryOp { expr, op } => {
+                hasher.write_u8(expr_tag::UNARY_OP);
+                std::mem::discriminant(op).hash(hasher);
+                self.hash_expr_into(ExprId::from_idx(*expr), hasher);
+            }
+
+            Expr::Ternary { condition, then_expr, else_expr } => {
+                hasher.write_u8(expr_tag::TERNARY);
+                for part in [condition, then_expr, else_expr] {
+                    self.hash_expr_into(ExprId::from_idx(*part), hasher);
+                }
+            }
+
+            Expr::Array(elements) => {
+                hasher.write_u8(expr_tag::ARRAY);
+                hasher.write_usize(elements.len());
+                for element in elements.iter() {
+                    self.hash_expr_into(ExprId::from_idx(*element), hasher);
+                }
+            }
+
+            Expr::Await { expr } => {
+                hasher.write_u8(expr_tag::AWAIT);
+                self.hash_expr_into(ExprId::from_idx(*expr), hasher);
             }
         }
     }
@@ -1268,5 +1298,31 @@ mod tests {
         assert!(!has_insertion_methods("Массив.Удалить(1)"));
         assert!(!has_insertion_methods("// комментарий"));
         assert!(!has_insertion_methods(""));
+    }
+
+    #[test]
+    fn values_of_unary_ternary_and_await_expressions_are_told_apart() {
+        let reported = |first: &str, second: &str| {
+            let code = format!(
+                "Асинх Процедура Тест(А, Б)\n    М = Новый Массив;\n    М.Добавить({first});\n    М.Добавить({second});\nКонецПроцедуры\n"
+            );
+            check_body_diagnostic(&code, check_body).len()
+        };
+        for (first, second) in [
+            ("-А", "-Б"),
+            ("Не А", "Не Б"),
+            ("-А", "+А"),
+            ("?(А, 1, 2)", "?(Б, 1, 2)"),
+            ("?(А, 1, 2)", "?(А, 2, 1)"),
+            ("А", "Ждать А"),
+            ("Прочитать(1)", "Ждать Прочитать(1)"),
+            ("?(А, Б, 1)", "?(А, Ждать Б, 1)"),
+            ("Ждать Прочитать(1)", "Ждать Прочитать(2)"),
+        ] {
+            assert_eq!(reported(first, second), 0, "{first} | {second}");
+        }
+        for same in ["-А", "Не А", "?(А, 1, 2)", "Ждать А"] {
+            assert_eq!(reported(same, same), 1, "{same}");
+        }
     }
 }
