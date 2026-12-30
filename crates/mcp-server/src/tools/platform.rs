@@ -1191,19 +1191,11 @@ fn syntax_help_not_found(
     let target = reference_id.or(name).unwrap_or_default();
     let short_text = format!("Сущность платформы не найдена: {target}");
     let full_text = match type_name {
-        Some(tn) => {
-            let trimmed = tn.trim();
-            if trimmed.is_empty() {
-                format!("{short_text}. Тип не указан")
-            } else {
-                match unresolved {
-                    SyntaxHelpUnresolved::TypeName => {
-                        format!("{short_text}. Тип {trimmed} неизвестен")
-                    }
-                    _ => format!("{short_text}. У типа {trimmed} нет такого метода или свойства"),
-                }
-            }
-        }
+        Some(tn) if tn.trim().is_empty() => format!("{short_text}. Тип не указан"),
+        Some(tn) => match unresolved {
+            SyntaxHelpUnresolved::TypeName => format!("{short_text}. Тип {tn} неизвестен"),
+            _ => format!("{short_text}. У типа {tn} нет такого метода или свойства"),
+        },
         None => short_text.clone(),
     };
     let mut body = serde_json::to_value(SyntaxHelpResponse::NotFound {
@@ -1489,11 +1481,18 @@ fn search_member_of_type(
         } else if !platform.is_ambiguous_type_name(type_name) {
             // Legacy English aliases (e.g. `NotifyDescription`) and unique XDTO aliases
             // resolve through `get_type` to a canonical type whose members are keyed under
-            // its canonical names rather than the alias itself.
-            if let Some(card) = lookup_direct_member(platform, &owner.english_name, member_name)
-                .or_else(|| lookup_direct_member(platform, &owner.name, member_name))
-            {
-                return Ok(card);
+            // its canonical names rather than the alias itself. Only unambiguous canonical
+            // names may be consulted so a unique name like `FormItems` never falls through
+            // a shared Russian name (`ЭлементыФормы`) onto another type's member.
+            for candidate in [&owner.english_name, &owner.name] {
+                if !candidate.is_empty()
+                    && !stdx::case::eq_ignore_case(candidate, type_name)
+                    && !platform.is_ambiguous_type_name(candidate)
+                {
+                    if let Some(card) = lookup_direct_member(platform, candidate, member_name) {
+                        return Ok(card);
+                    }
+                }
             }
         }
         return Err(SyntaxHelpUnresolved::Name);
@@ -2946,6 +2945,23 @@ mod tests {
         let schema = bsl_syntax_help("Print", Some("GraphicalSchema"), 6000).unwrap();
         assert_eq!(structured(&xdto)["kind"], "method");
         assert_eq!(structured(&xdto), structured(&schema));
+
+        // `FormItems` shares its Russian name `ЭлементыФормы` with `Controls`; a member that
+        // belongs only to `Controls` must not leak onto `FormItems`.
+        for method in ["Add", "Добавить"] {
+            let missing = bsl_syntax_help(method, Some("FormItems"), 6000).unwrap();
+            assert_eq!(structured(&missing)["status"], "not_found", "{method}");
+            assert_eq!(structured(&missing)["unresolved"], "name", "{method}");
+        }
+
+        // Surrounding spaces in `type_name` must not be silently stripped from the error text.
+        let padded = bsl_syntax_help("Add", Some(" Array "), 6000).unwrap();
+        assert_eq!(structured(&padded)["status"], "not_found");
+        assert_eq!(structured(&padded)["unresolved"], "type_name");
+        assert_ne!(
+            extract_text(&padded),
+            "Сущность платформы не найдена: Add. Тип Array неизвестен"
+        );
     }
 
     /// A `not_found` response drops its optional reason suffix to stay inside `max_output_tokens`,
