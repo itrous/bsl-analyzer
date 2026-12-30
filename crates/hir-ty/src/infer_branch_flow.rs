@@ -37,13 +37,28 @@ impl<'db> InferenceContext<'db> {
     pub(super) fn infer_if_stmt(&mut self, if_stmt: &hir_def::IfStmt) {
         self.infer_expr(ExprId::from_idx(if_stmt.condition));
 
-        // Fast path: no sibling branches to isolate from, or inside a loop where an
-        // earlier branch can reach a later one on the next iteration via the back-edge.
+        let allow_raise = !self.body_has_try;
+
+        if if_stmt.elsif_branches.is_empty() && if_stmt.else_branch.is_none() {
+            if branch_always_exits_method(&self.body, &if_stmt.then_branch, allow_raise) {
+                let mut sibling_locals = Vec::new();
+                self.run_isolated_branch(&if_stmt.then_branch, &mut sibling_locals);
+                for name in sibling_locals {
+                    if !self.var_types.contains_key(&name) {
+                        self.reset_vars.remove(&name);
+                    }
+                }
+            } else {
+                self.infer_stmts(&if_stmt.then_branch);
+            }
+            return;
+        }
+
+        // Fast path inside a loop where an earlier branch can reach a later one on the
+        // next iteration via the back-edge.
         // shortcut: inside loops (`loop_depth > 0`) sibling branches may reach each other
         // via the loop back-edge; upgrade when `infer` adopts CFG fixed-point typing.
-        if self.loop_depth > 0
-            || (if_stmt.elsif_branches.is_empty() && if_stmt.else_branch.is_none())
-        {
+        if self.loop_depth > 0 {
             self.infer_stmts(&if_stmt.then_branch);
             for (cond, branch) in if_stmt.elsif_branches.iter() {
                 self.infer_expr(ExprId::from_idx(*cond));
@@ -60,7 +75,10 @@ impl<'db> InferenceContext<'db> {
         let mut sibling_locals = Vec::new();
         let mut cond_logs: Vec<Vec<BranchWriteEntry>> = Vec::new();
 
-        steps.push(self.run_isolated_branch(&if_stmt.then_branch, &mut sibling_locals));
+        let then_writes = self.run_isolated_branch(&if_stmt.then_branch, &mut sibling_locals);
+        if !branch_always_exits_method(&self.body, &if_stmt.then_branch, allow_raise) {
+            steps.push(then_writes);
+        }
 
         for (cond, branch) in if_stmt.elsif_branches.iter() {
             // An `ИначеЕсли` condition executes on the false edge of earlier conditions:
@@ -76,11 +94,17 @@ impl<'db> InferenceContext<'db> {
                 steps.push(cond_writes);
             }
 
-            steps.push(self.run_isolated_branch(branch, &mut sibling_locals));
+            let branch_writes = self.run_isolated_branch(branch, &mut sibling_locals);
+            if !branch_always_exits_method(&self.body, branch, allow_raise) {
+                steps.push(branch_writes);
+            }
         }
 
         if let Some(else_branch) = &if_stmt.else_branch {
-            steps.push(self.run_isolated_branch(else_branch, &mut sibling_locals));
+            let else_writes = self.run_isolated_branch(else_branch, &mut sibling_locals);
+            if !branch_always_exits_method(&self.body, else_branch, allow_raise) {
+                steps.push(else_writes);
+            }
         }
 
         // Roll back `ИначеЕсли` condition writes in reverse order, then drop temporary
@@ -763,4 +787,38 @@ fn collect_final_writes(entries: &[BranchWriteEntry]) -> Vec<(NormName, BranchFi
         .into_iter()
         .filter_map(|name| final_writes.get(&name).copied().map(|w| (name, w)))
         .collect()
+}
+
+fn branch_always_exits_method(body: &Body, stmts: &[StmtIdx], allow_raise: bool) -> bool {
+    let mut exited = false;
+    for &stmt_idx in stmts {
+        match body.stmt_idx(stmt_idx) {
+            Stmt::Label(_) | Stmt::PreprocIf(_) => exited = false,
+            _ if exited => {}
+            _ if stmt_always_exits_method(body, stmt_idx, allow_raise) => exited = true,
+            _ => {}
+        }
+    }
+    exited
+}
+
+fn stmt_always_exits_method(body: &Body, stmt_idx: StmtIdx, allow_raise: bool) -> bool {
+    match body.stmt_idx(stmt_idx) {
+        Stmt::Return { .. } => true,
+        Stmt::Raise { .. } => allow_raise,
+        Stmt::If(if_stmt) => {
+            let Some(else_branch) = &if_stmt.else_branch else { return false };
+            branch_always_exits_method(body, &if_stmt.then_branch, allow_raise)
+                && if_stmt
+                    .elsif_branches
+                    .iter()
+                    .all(|(_, branch)| branch_always_exits_method(body, branch, allow_raise))
+                && branch_always_exits_method(body, else_branch, allow_raise)
+        }
+        Stmt::Try { body: protected, except } => {
+            branch_always_exits_method(body, protected, false)
+                && branch_always_exits_method(body, except, allow_raise)
+        }
+        _ => false,
+    }
 }
