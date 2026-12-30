@@ -286,6 +286,17 @@ mod tests {
 
     const MODULE: &str = "Процедура Тест()\nКонецПроцедуры\n";
 
+    /// Ensures a test that pauses a temp directory clears the process-global
+    /// `read_gate` cache on exit (including panics), so sibling tests never see
+    /// a stale cached pause.
+    struct ResumeOnDrop(std::path::PathBuf);
+
+    impl Drop for ResumeOnDrop {
+        fn drop(&mut self) {
+            let _ = stdx::read_gate::resume(&self.0);
+        }
+    }
+
     /// A session waiting for the platform help, with `uri` opened by the client.
     fn waiting_session(
         uri: &Url,
@@ -435,6 +446,7 @@ mod tests {
     #[test]
     fn a_paused_workspace_defers_open_until_unpaused_and_shutdown_drops_it() {
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
         let pause_file = stdx::read_gate::signal_path(dir.path());
         std::fs::create_dir_all(pause_file.parent().unwrap()).unwrap();
@@ -595,6 +607,7 @@ mod tests {
         use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
         std::fs::write(dir.path().join(".bsl-analyzer.json"), "{}").unwrap();
         let pause_file = stdx::read_gate::signal_path(dir.path());
@@ -674,6 +687,7 @@ mod tests {
     #[test]
     fn paused_did_save_exclusion_still_governs_subsequent_did_open() {
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::create_dir(dir.path().join("copy")).unwrap();
         let module = dir.path().join("copy").join("Module.bsl");
         std::fs::write(&module, MODULE).unwrap();
@@ -729,6 +743,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::write(dir.path().join("Module.bsl"), MODULE).unwrap();
         std::fs::write(dir.path().join(".bsl-analyzer.json"), "{}").unwrap();
         let (sender, _receiver) = crossbeam_channel::unbounded();
@@ -819,6 +834,7 @@ mod tests {
     #[test]
     fn repeated_paused_did_save_keeps_tab_and_flush_preserves_unsaved_draft() {
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::create_dir(dir.path().join("copy")).unwrap();
         let module = dir.path().join("copy").join("Module.bsl");
         std::fs::write(&module, MODULE).unwrap();
@@ -905,6 +921,7 @@ mod tests {
     #[test]
     fn paused_startup_extends_does_not_promote_tab_opened_before_first_exclusion_save() {
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::create_dir(dir.path().join("copy")).unwrap();
         let module = dir.path().join("copy").join("Module.bsl");
         std::fs::write(&module, MODULE).unwrap();
@@ -961,6 +978,7 @@ mod tests {
     #[test]
     fn paused_extends_uses_loaded_chain_not_file_extension() {
         let dir = stdx::test_temp::tempdir().unwrap();
+        let _resume = ResumeOnDrop(dir.path().to_path_buf());
         std::fs::create_dir(dir.path().join("copy")).unwrap();
         let module = dir.path().join("copy").join("Module.bsl");
         std::fs::write(&module, MODULE).unwrap();
