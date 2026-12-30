@@ -397,12 +397,21 @@ fn complete_local_symbols<DB: RootDatabase>(
                 if seen.contains(lower) {
                     continue;
                 }
+                if !info
+                    .assignments
+                    .iter()
+                    .any(|a| hir::assignment_declares_implicit_local(&routed, a.target))
+                {
+                    continue;
+                }
                 if !matcher.admits(lower) {
                     seen.insert(lower.clone());
                     continue;
                 }
                 seen.insert(lower.clone());
-                completions.push((assigned_variable_item(&info.name), Some(info.ty)));
+                let known_ty =
+                    (!matches!(db.lookup_type(info.ty), hir::TypeKind::Unknown)).then_some(info.ty);
+                completions.push((assigned_variable_item(&info.name), known_ty));
             }
         }
     }

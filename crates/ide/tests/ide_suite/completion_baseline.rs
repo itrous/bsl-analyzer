@@ -921,3 +921,110 @@ fn completion_in_method_keeps_module_body_variables_out() {
     );
     assert!(!has_label(&items, "ИтогПоСтрокам"));
 }
+
+#[test]
+fn completion_in_module_body_skips_variable_in_its_first_rhs() {
+    for fixture in [
+        "//- /test.bsl\nИтогПоСтрокам = 0 + Ито$0;\n",
+        "//- /test.bsl\nИтогПоСтрокам = Ито$0\n",
+        "//- /test.bsl\nИтогПоСтрокам = 1 + $0",
+    ] {
+        let items = complete(fixture);
+        assert!(
+            !has_label(&items, "ИтогПоСтрокам"),
+            "variable must not appear in its own initializing RHS: {fixture:?}"
+        );
+    }
+
+    let reassigned = complete("//- /test.bsl\nИтогПоСтрокам = 0;\nИтогПоСтрокам = Ито$0;\n");
+    assert!(
+        has_label(&reassigned, "ИтогПоСтрокам"),
+        "variable assigned earlier must remain visible in a later RHS"
+    );
+}
+
+#[test]
+fn completion_in_module_body_isolates_preprocessor_and_if_branches() {
+    let preproc_sibling = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ИтогСервера = 1;
+#Иначе
+    ИтогКлиента = Ито$0;
+#КонецЕсли
+"#,
+    );
+    assert!(!has_label(&preproc_sibling, "ИтогСервера"));
+    assert!(!has_label(&preproc_sibling, "ИтогКлиента"));
+
+    let preproc_disjoint = complete(
+        r#"//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+#Если Сервер Тогда
+    ТолькоСервер = 1;
+#КонецЕсли
+#Если ТонкийКлиент Тогда
+    Толь$0
+#КонецЕсли
+"#,
+    );
+    assert!(!has_label(&preproc_disjoint, "ТолькоСервер"));
+
+    let preproc_dead = complete(
+        r#"//- /test.bsl
+#Если Сервер И Не Сервер Тогда
+    МертваяПеременная = 1;
+#КонецЕсли
+Мер$0
+"#,
+    );
+    assert!(!has_label(&preproc_dead, "МертваяПеременная"));
+
+    let if_else = complete(
+        r#"//- /test.bsl
+Если Флаг Тогда
+    ВеткаА = 1;
+Иначе
+    Вет$0
+КонецЕсли;
+"#,
+    );
+    assert!(!has_label(&if_else, "ВеткаА"));
+
+    let after_if = complete(
+        r#"//- /test.bsl
+Если Флаг Тогда
+    ВеткаА = 1;
+КонецЕсли;
+Вет$0
+"#,
+    );
+    assert!(has_label(&after_if, "ВеткаА"));
+}
+
+#[test]
+fn completion_in_module_body_ranks_by_reaching_assignment_type() {
+    let items = complete(
+        r#"//- /test.bsl
+Сумма = 0;
+КандА = 1;
+КандА = "x";
+КандБ = "x";
+КандБ = 2;
+Сумма = Канд$0;
+"#,
+    );
+    assert_eq!(
+        (typematch_digit(&items, "КандА"), typematch_digit(&items, "КандБ")),
+        (Some('1'), Some('0')),
+    );
+
+    let future_type = complete(
+        r#"//- /test.bsl
+Сумма = 0;
+КандВ = Неизвестное();
+Сумма = Канд$0;
+КандВ = 1;
+"#,
+    );
+    assert_eq!(typematch_digit(&future_type, "КандВ"), Some('1'));
+}

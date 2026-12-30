@@ -26,6 +26,7 @@ pub mod method_graph;
 pub mod method_lookup;
 pub mod method_resolution;
 pub mod min_platform;
+pub mod module_code_locals;
 pub mod module_implicit;
 pub mod narrow;
 pub(crate) mod notify_array;
@@ -98,6 +99,7 @@ pub use method_environment::{
 };
 pub use method_lookup::{lookup_method, MethodInfo};
 pub use method_resolution::{resolve_qualified_call, MethodResolution};
+pub use module_code_locals::{assignment_declares_implicit_local, module_code_locals_at};
 pub use module_implicit::module_implicit_fields;
 pub use notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,
