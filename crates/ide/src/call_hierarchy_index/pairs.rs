@@ -72,7 +72,14 @@ pub(super) fn resolve_and_fold_method_pairs(
             chunk_modules,
             open_batch,
             pool,
-            |db| project_method_pairs_from_intents(pool, db, graph_index, chunk_intents),
+            |db| {
+                project_method_pairs_from_intents(
+                    &ide_db::RayonBatchExecutor(pool),
+                    db,
+                    graph_index,
+                    chunk_intents,
+                )
+            },
             |release| {
                 let resolved = match release {
                     BatchDbRelease::DatabaseDropped(resolved)
