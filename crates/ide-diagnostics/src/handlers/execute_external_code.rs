@@ -162,4 +162,30 @@ mod tests {
 "#;
         check(code, expect![[r#""#]]);
     }
+
+    #[test]
+    fn an_extension_annotation_does_not_move_a_client_method_to_the_server() {
+        let method = |annotations: &str| {
+            format!(
+                "{annotations}\nПроцедура Расш_Открыть(Формула)\n\tВыполнить(Формула);\n\tА = Вычислить(Формула);\nКонецПроцедуры\n"
+            )
+        };
+        let reported = |annotations: &str| {
+            crate::test_utils::check_diagnostics_for(
+                &method(annotations),
+                DiagnosticCode::ExecuteExternalCode,
+            )
+            .len()
+        };
+        for silent in
+            ["&НаКлиенте", "&НаКлиенте\n&После(\"Открыть\")", "&Вместо(\"Открыть\")\n&НаКлиенте"]
+        {
+            assert_eq!(reported(silent), 0, "{silent}");
+        }
+        for checked in
+            ["&После(\"Открыть\")", "&НаСервере\n&После(\"Открыть\")", "&НаКлиентеНаСервере"]
+        {
+            assert_eq!(reported(checked), 2, "{checked}");
+        }
+    }
 }
