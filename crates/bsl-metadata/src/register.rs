@@ -216,6 +216,11 @@ pub struct Register {
     #[serde(rename = "enableTotalsSliceLast", default)]
     enable_totals_slice_last: bool,
 
+    /// `РазрешитьРазделениеИтогов` of an accumulation or accounting register; `None` for the
+    /// other kinds and when the metadata does not state it.
+    #[serde(rename = "enableTotalsSplitting", default, skip_serializing_if = "Option::is_none")]
+    enable_totals_splitting: Option<bool>,
+
     /// Fields contributed by common attributes whose composition includes this register; a
     /// separator among them acts as a dimension. Kept apart from the declared members for the
     /// reason given on [`crate::MetadataObject::common_attributes`].
@@ -388,6 +393,14 @@ impl Register {
 
     pub fn enable_totals_slice_last(&self) -> bool {
         self.enable_totals_slice_last
+    }
+
+    pub fn enable_totals_splitting(&self) -> Option<bool> {
+        self.enable_totals_splitting
+    }
+
+    pub fn set_enable_totals_splitting(&mut self, value: Option<bool>) {
+        self.enable_totals_splitting = value;
     }
 
     /// Fields contributed by common attributes (see [`Self::set_common_attributes`]).
@@ -577,6 +590,9 @@ impl Register {
         }
         if overlay.period_adjustment_length.is_some() {
             self.period_adjustment_length = overlay.period_adjustment_length;
+        }
+        if overlay.enable_totals_splitting.is_some() {
+            self.enable_totals_splitting = overlay.enable_totals_splitting;
         }
         if overlay.schedule.is_some() {
             self.schedule.clone_from(&overlay.schedule);
@@ -813,6 +829,7 @@ impl RegisterBuilder {
             recorder_subordinate: self.recorder_subordinate,
             enable_totals_slice_first: self.enable_totals_slice_first,
             enable_totals_slice_last: self.enable_totals_slice_last,
+            enable_totals_splitting: None,
             common_attributes: Vec::new(),
             common_attributes_open: false,
             correspondence: self.correspondence,

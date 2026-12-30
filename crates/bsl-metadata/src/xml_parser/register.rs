@@ -30,6 +30,10 @@ pub fn parse_calculation_register_xml(xml: &str) -> Result<Register> {
     parse_register_xml_with_options(xml, MdoType::CalculationRegister, true)
 }
 
+fn keeps_totals(kind: MdoType) -> bool {
+    matches!(kind, MdoType::AccumulationRegister | MdoType::AccountingRegister)
+}
+
 pub(crate) fn parse_register_xml_with_options(
     xml: &str,
     mdo_type: MdoType,
@@ -254,6 +258,16 @@ pub(crate) fn parse_register_xml_with_options(
             .schedule(schedule)
             .schedule_value(schedule_value)
             .build();
+        if keeps_totals(mdo_type) {
+            register.set_enable_totals_splitting(
+                edt_optional_bool(root, "enableTotalsSplitting").or_else(|| {
+                    // EDT leaves a false boolean out.
+                    (edt_find_child(root, "enableTotalsSplitting").is_none()
+                        && prop_active("enableTotalsSplitting"))
+                    .then_some(false)
+                }),
+            );
+        }
         if include_read_properties {
             register.set_read_properties(super::read_properties::parse_edt_read_properties(root));
             if mdo_type == MdoType::InformationRegister {
@@ -376,6 +390,9 @@ pub(crate) fn parse_register_xml_with_options(
         .schedule(schedule)
         .schedule_value(schedule_value)
         .build();
+    if keeps_totals(mdo_type) {
+        register.set_enable_totals_splitting(optional_bool(props, "EnableTotalsSplitting"));
+    }
     if include_read_properties {
         register.set_read_properties(super::read_properties::parse_read_properties(mdo));
     } else if mdo_type == MdoType::InformationRegister {

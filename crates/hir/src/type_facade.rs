@@ -429,6 +429,22 @@ pub fn kernel_type_is_boolean(db: &dyn TypeKernelDb, id: TypeId) -> bool {
     matches!(db.lookup_type(id), TypeKind::Boolean)
 }
 
+/// The register whose records a record set holds, when the type is one record set.
+pub fn kernel_type_record_set_register(
+    db: &dyn TypeKernelDb,
+    id: TypeId,
+) -> Option<(bsl_metadata::MdoType, String)> {
+    let TypeKind::MetadataRef(facet) = db.lookup_type(id) else { return None };
+    let kind = match facet.kind {
+        MetadataKind::InformationRegisterRecordSet => bsl_metadata::MdoType::InformationRegister,
+        MetadataKind::AccumulationRegisterRecordSet => bsl_metadata::MdoType::AccumulationRegister,
+        MetadataKind::AccountingRegisterRecordSet => bsl_metadata::MdoType::AccountingRegister,
+        MetadataKind::CalculationRegisterRecordSet => bsl_metadata::MdoType::CalculationRegister,
+        _ => return None,
+    };
+    Some((kind, facet.name.as_str().to_owned()))
+}
+
 /// Whether the type is a reference to a metadata object (a catalog item, a document and the
 /// like), known by kind or only by object kind; a union is not.
 pub fn kernel_type_is_metadata_reference(db: &dyn TypeKernelDb, id: TypeId) -> bool {
