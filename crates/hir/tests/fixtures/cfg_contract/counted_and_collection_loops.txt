@@ -37,13 +37,13 @@ definitions (limit 3):
   s5: None
   s6: Some([])
 definitions (limit 10000):
-  s0: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }"])
-  s1: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }"])
-  s2: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }"])
+  s0: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }", "Definition { var_name: \"i\", def_site: ForLoop(BindingId(0)) }", "Definition { var_name: \"item\", def_site: ForEachLoop(BindingId(1)) }"])
+  s1: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }", "Definition { var_name: \"i\", def_site: ForLoop(BindingId(0)) }", "Definition { var_name: \"item\", def_site: ForEachLoop(BindingId(1)) }"])
+  s2: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }", "Definition { var_name: \"i\", def_site: ForLoop(BindingId(0)) }", "Definition { var_name: \"item\", def_site: ForEachLoop(BindingId(1)) }"])
   s3: None
   s4: None
   s5: None
-  s6: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }"])
+  s6: Some(["Definition { var_name: \"a\", def_site: Assignment(0) }", "Definition { var_name: \"deadreturn\", def_site: Assignment(2) }", "Definition { var_name: \"i\", def_site: ForLoop(BindingId(0)) }", "Definition { var_name: \"item\", def_site: ForEachLoop(BindingId(1)) }"])
 source states:
   s0: range=Some(LocalRange(106..114)); fallthrough=true; value=(true,None); security=Some(SecurityCounters { privilege: PrivilegeCounter { may: Exact(0), must: Exact(0) }, unsafe_frame: PrivilegeCounter { may: Exact(0), must: Exact(0) } })
   s1: range=Some(LocalRange(147..162)); fallthrough=false; value=(true,None); security=Some(SecurityCounters { privilege: PrivilegeCounter { may: Exact(0), must: Exact(0) }, unsafe_frame: PrivilegeCounter { may: Exact(0), must: Exact(0) } })

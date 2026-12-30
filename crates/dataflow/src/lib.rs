@@ -113,6 +113,20 @@ pub trait Transfer<L: Lattice> {
 
     fn transfer_loop_var_bind(&self, _loop_var: hir_def::BindingId, _state: &mut L, _body: &Body) {}
 
+    /// Transfer along the edge a `Для Каждого` header takes into the loop body, applied after
+    /// [`Transfer::transfer_edge`]. The header binds its variable only when the collection has
+    /// a further element, and its out-state is shared with the exit, where nothing was bound:
+    /// an analysis that tells the two apart binds here instead of in
+    /// [`Transfer::transfer_loop_var_bind`]. A `Для` header binds its counter before it tests
+    /// the bound, so both of its edges leave with the variable bound and need no such hook.
+    fn transfer_loop_element_edge(
+        &self,
+        _loop_var: hir_def::BindingId,
+        _state: &mut L,
+        _body: &Body,
+    ) {
+    }
+
     /// Whether states cross the `Exception` edges that only say a protected point
     /// may fail ([`ControlFlowGraph::is_possible_failure`]). An analysis that does
     /// not model such failures sees a handler entered from the entry of `Попытка`
@@ -654,7 +668,8 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
     }
 
     /// [`Transfer::transfer_edge`], plus [`Transfer::transfer_exception_edge`] on the
-    /// `Exception` edge of a `Попытка`. The edge state is a clone of `state`, so its
+    /// `Exception` edge of a `Попытка` and [`Transfer::transfer_loop_element_edge`] on the
+    /// edge from a `Для Каждого` header into its body. The edge state is a clone of `state`, so its
     /// work is charged before the clone.
     fn transfer_edge_state(
         &self,
@@ -673,6 +688,15 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                     condition.condition_range,
                     edge_kind == CfgEdgeType::TrueBranch,
                     &mut edge_state,
+                );
+            }
+        }
+        if edge_kind == CfgEdgeType::TrueBranch {
+            if let Some(cfg::CfgVertex::ForEachHeader(header)) = self.cfg.vertex(source) {
+                self.transfer.transfer_loop_element_edge(
+                    header.loop_var,
+                    &mut edge_state,
+                    &self.body,
                 );
             }
         }
