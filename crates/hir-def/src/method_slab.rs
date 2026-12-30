@@ -70,8 +70,37 @@ pub struct LeadingContext {
     pub prev: Option<SyntaxKind>,
 }
 
-/// Маркеры расширения, допустимые между `.` и именем свойства в выражении.
-pub fn is_inline_extension_directive(kind: SyntaxKind) -> bool {
+/// Первый активный токен в потоке `kinds` (в обратном порядке, от ближайшего к
+/// дальнему): пропускает тривию, маркеры `#Вставка`/`#КонецВставки` и целиком
+/// блоки `#Удаление … #КонецУдаления`.
+/// Возвращает `None`, если поток закончился до активного токена (в том числе
+/// внутри незакрытого при обратном обходе блока `#Удаление`).
+pub fn prev_active_kind(kinds: impl IntoIterator<Item = SyntaxKind>) -> Option<SyntaxKind> {
+    let mut delete_depth: usize = 0;
+    for kind in kinds {
+        if kind.is_trivia() {
+            continue;
+        }
+        if kind == SyntaxKind::PRE_END_DELETE {
+            delete_depth += 1;
+            continue;
+        }
+        if kind == SyntaxKind::PRE_DELETE {
+            delete_depth = delete_depth.saturating_sub(1);
+            continue;
+        }
+        if delete_depth > 0 {
+            continue;
+        }
+        if matches!(kind, SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT) {
+            continue;
+        }
+        return Some(kind);
+    }
+    None
+}
+
+fn is_inline_extension_directive(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::PRE_INSERT
@@ -446,8 +475,24 @@ impl<'a> LineFacts<'a> {
                         });
                 Some(LeadingContext { prev })
             }
-            kind if kind.is_keyword() || is_inline_extension_directive(kind) => {
-                is_member_name_after_dot(&first_significant)
+            kind if kind.is_keyword()
+                || is_inline_extension_directive(kind)
+                || enclosing_pre_delete(&first_significant).is_some() =>
+            {
+                let anchor = enclosing_pre_delete(&first_significant)
+                    .and_then(|node| node.first_token())
+                    .and_then(|tok| tok.prev_token())
+                    .or_else(|| {
+                        if kind == SyntaxKind::PRE_END_DELETE {
+                            Some(first_significant.clone())
+                        } else {
+                            first_significant.prev_token()
+                        }
+                    });
+                let prev = prev_active_kind(
+                    std::iter::successors(anchor, |t| t.prev_token()).map(|t| t.kind()),
+                );
+                (prev == Some(SyntaxKind::DOT))
                     .then_some(LeadingContext { prev: Some(SyntaxKind::DOT) })
             }
             _ => None,
@@ -455,10 +500,14 @@ impl<'a> LineFacts<'a> {
     }
 }
 
+fn enclosing_pre_delete(token: &SyntaxToken) -> Option<SyntaxNode> {
+    token.parent_ancestors().filter(|node| node.kind() == SyntaxKind::PRE_DELETE_DIR).last()
+}
+
 fn is_member_name_after_dot(token: &SyntaxToken) -> bool {
-    std::iter::successors(token.prev_token(), |t| t.prev_token())
-        .find(|t| !t.kind().is_trivia() && !is_inline_extension_directive(t.kind()))
-        .is_some_and(|t| t.kind() == SyntaxKind::DOT)
+    prev_active_kind(
+        std::iter::successors(token.prev_token(), |t| t.prev_token()).map(|t| t.kind()),
+    ) == Some(SyntaxKind::DOT)
 }
 
 fn is_method_node(node: &SyntaxNode) -> bool {

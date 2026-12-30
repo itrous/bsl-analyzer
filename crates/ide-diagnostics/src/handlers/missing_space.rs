@@ -161,10 +161,7 @@ fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> 
 }
 
 fn prev_before_member_name(block: &Block, before: usize) -> Option<SyntaxKind> {
-    (0..before)
-        .rev()
-        .map(|index| block.tokens[index].kind)
-        .find(|&kind| !kind.is_trivia() && !hir::is_inline_extension_directive(kind))
+    hir::prev_active_kind(block.tokens[..before].iter().rev().map(|token| token.kind))
         .or_else(|| block.prev_significant())
 }
 
@@ -592,6 +589,12 @@ mod tests {
             assert_eq!(reported_all(body).len(), 0, "{body}");
         }
         assert_eq!(reported_signs("В = Объект.По И -Б;"), 0);
+        assert_eq!(
+            reported_signs(
+                "Рез =\n#Удаление\nОбъект.\n#КонецУдаления\n#Вставка\nНе -А >\n#КонецВставки\nСумма;"
+            ),
+            0
+        );
         for body in [
             "В = А > 0 И А -Б > 0;",
             "Рез = А.Если -Б;",
@@ -600,6 +603,7 @@ mod tests {
             "Рез = Т.По -1;",
             "Рез = Объект.Возврат -1;",
             "Рез = Объект.\n#Вставка\nВыполнить -1\n#КонецВставки\n;",
+            "Рез = Объект.\n#Удаление\nСтароеПоле\n#КонецУдаления\n#Вставка\nВыполнить -1\n#КонецВставки\n;",
         ] {
             assert_eq!(reported_signs(body), 1, "{body}");
         }
