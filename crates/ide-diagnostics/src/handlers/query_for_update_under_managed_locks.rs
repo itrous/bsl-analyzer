@@ -186,6 +186,13 @@ mod tests {
         ] {
             assert_eq!(module_findings("Managed", module), 0, "{module}");
         }
+
+        let non_overlapping_replace = "Процедура Остатки() Экспорт\n\
+             З = Новый Запрос(\"SELECT * FROM Catalog.PDF F FOR UPDATE Catalog.PDF\");\n\
+             З.Текст = СтрЗаменить(З.Текст, \"F F\", \"F AS Files\");\n\
+             З.Выполнить();\n\
+             КонецПроцедуры\n";
+        assert_eq!(module_findings("Managed", non_overlapping_replace), 1);
     }
 
     #[test]

@@ -487,11 +487,17 @@ fn many_table_refs_in_large_sibling_query_do_not_exhaust_scan_budget() {
     let fields = (0..12).map(|i| format!("&П{i:02} КАК Ф{i}")).collect::<Vec<_>>().join(", ");
     let steps: String =
         (0..12).map(|i| format!("\tШ = СтрЗаменить(Ш, \"&П{i:02}\", \"1\");\n")).collect();
-    for pad_len in [12_000usize, 32_768] {
+    let repeated_params = (0..12).map(|i| format!("&П{i:02} ")).collect::<String>().repeat(16);
+    for (label, comment) in [
+        (
+            "12k_repeated",
+            format!("{repeated_params}{}", "a".repeat(12_000 - repeated_params.len())),
+        ),
+        ("32k_plain", "a".repeat(32_768)),
+    ] {
         let code = method(&format!(
-            "{REPLACE}\tШ = \"ВЫБРАТЬ {fields} // {}\n|ИЗ {tables} ДЛЯ ИЗМЕНЕНИЯ\";\n{steps}\tВторой = Новый Запрос(Ш);\n",
-            "a".repeat(pad_len),
+            "{REPLACE}\tШ = \"ВЫБРАТЬ {fields} // {comment}\n|ИЗ {tables} ДЛЯ ИЗМЕНЕНИЯ\";\n{steps}\tВторой = Новый Запрос(Ш);\n",
         ));
-        assert_eq!(unknown_field_count(&code), 0, "pad_len={pad_len}");
+        assert_eq!(unknown_field_count(&code), 0, "case={label}");
     }
 }

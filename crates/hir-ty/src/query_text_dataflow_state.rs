@@ -42,15 +42,26 @@ impl BitSet {
         self.0.binary_search_by_key(&word, |&(w, _)| w).is_ok_and(|pos| (self.0[pos].1 & bit) != 0)
     }
 
-    pub(crate) fn remove(&mut self, idx: usize) {
-        let word = (idx / 64) as u32;
-        let bit = 1u64 << (idx % 64);
-        if let Ok(pos) = self.0.binary_search_by_key(&word, |&(w, _)| w) {
-            self.0[pos].1 &= !bit;
-            if self.0[pos].1 == 0 {
-                self.0.remove(pos);
+    pub(crate) fn intersect_in_place(&mut self, other: &Self) {
+        let (mut i, mut j, mut write) = (0, 0, 0);
+        while i < self.0.len() && j < other.0.len() {
+            let (wa, ba) = self.0[i];
+            let (wb, bb) = other.0[j];
+            if wa < wb {
+                i += 1;
+            } else if wb < wa {
+                j += 1;
+            } else {
+                let bits = ba & bb;
+                if bits != 0 {
+                    self.0[write] = (wa, bits);
+                    write += 1;
+                }
+                i += 1;
+                j += 1;
             }
         }
+        self.0.truncate(write);
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
@@ -568,7 +579,6 @@ pub(crate) fn retire_rewritten_key_siblings(
     }
     passthrough.retain(|item_idx| {
         if touched_keys.contains(&key_of(item_idx)) {
-            templated.remove(item_idx);
             if let Some(obs) = obs.as_deref_mut() {
                 obs.mark_substituted_one(item_idx);
             }
@@ -577,6 +587,7 @@ pub(crate) fn retire_rewritten_key_siblings(
             true
         }
     });
+    templated.intersect_in_place(passthrough);
 }
 
 pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {

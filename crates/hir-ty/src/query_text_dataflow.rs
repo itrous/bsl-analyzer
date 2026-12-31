@@ -2616,11 +2616,20 @@ mod tests {
 
     use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
     use crate::query_text_dataflow_scan::{
-        slice_has_str_template_placeholder, str_replace_touches_span, StrReplaceScanCache,
+        slice_has_str_template_placeholder, StrReplaceScanCache,
     };
     use crate::query_text_dataflow_state::{
         collect_shared_key_items, retire_rewritten_key_siblings, BitSet,
     };
+
+    fn touches_span(
+        query_text: &str,
+        span: TrackedQuerySpan,
+        src_const: Option<&str>,
+        needle: &str,
+    ) -> bool {
+        StrReplaceScanCache::new(src_const, needle).touches_span(0, query_text, span, |_| true)
+    }
 
     #[test]
     fn sparse_bitset_singletons_and_union_scale_linearly() {
@@ -2648,9 +2657,9 @@ mod tests {
             match_range: (kw_s, pat_e),
             match_kind: SpanMatchKind::Overlap,
         };
-        assert!(str_replace_touches_span(q, like_span, Some(q), "NULL"));
-        assert!(str_replace_touches_span(q, like_span, Some(q), "ПОДОБНО"));
-        assert!(!str_replace_touches_span(q, like_span, Some(q), "Книги"));
+        assert!(touches_span(q, like_span, Some(q), "NULL"));
+        assert!(touches_span(q, like_span, Some(q), "ПОДОБНО"));
+        assert!(!touches_span(q, like_span, Some(q), "Книги"));
 
         let tbl_s = q.find("Справочник.Книги").unwrap() as u32;
         let tbl_e = tbl_s + "Справочник.Книги".len() as u32;
@@ -2659,10 +2668,10 @@ mod tests {
             match_range: (tbl_s, tbl_e),
             match_kind: SpanMatchKind::WholeSegment,
         };
-        assert!(str_replace_touches_span(q, table_span, Some(q), "Книги"));
-        assert!(str_replace_touches_span(q, table_span, Some(q), "Справочник.Книги"));
-        assert!(!str_replace_touches_span(q, table_span, Some(q), "Книг"));
-        assert!(!str_replace_touches_span(q, table_span, Some(q), "книги"));
+        assert!(touches_span(q, table_span, Some(q), "Книги"));
+        assert!(touches_span(q, table_span, Some(q), "Справочник.Книги"));
+        assert!(!touches_span(q, table_span, Some(q), "Книг"));
+        assert!(!touches_span(q, table_span, Some(q), "книги"));
 
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%1", 1));
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%(1)", 1));
@@ -2682,7 +2691,7 @@ mod tests {
     }
 
     #[test]
-    fn overlap_scan_cache_charges_local_window_and_respects_utf8_boundaries() {
+    fn overlap_scan_cache_scans_once_and_matches_left_to_right_non_overlapping() {
         let q = format!(
             "ВЫБРАТЬ &П00 // {}\nИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ",
             "a".repeat(32_768)
@@ -2702,26 +2711,26 @@ mod tests {
                 true
             }));
         }
-        assert!(charged < 4_096, "expected local window scan, charged={charged}");
+        assert!(charged < q.len() + 64, "expected single scan of query_text, charged={charged}");
 
-        // Cyrillic boundary precision: adjacent prefix/suffix must not falsely overlap,
-        // while a needle straddling the span start or end must match.
-        assert!(!str_replace_touches_span(&q, span, None, "ИЗ "));
-        assert!(!str_replace_touches_span(&q, span, None, " КАК"));
-        assert!(str_replace_touches_span(&q, span, None, "ИЗ Справочник"));
-        assert!(str_replace_touches_span(&q, span, None, "Товары КАК"));
+        // Adjacent Cyrillic needles must not falsely overlap while straddling needles must match.
+        assert!(!touches_span(&q, span, None, "ИЗ "));
+        assert!(!touches_span(&q, span, None, " КАК"));
+        assert!(touches_span(&q, span, None, "ИЗ Справочник"));
+        assert!(touches_span(&q, span, None, "Товары КАК"));
 
-        // Large needle (>256 bytes) scans query_text once across many Overlap spans.
-        let big_needle = "a".repeat(512);
-        let mut big_charged = 0usize;
-        let mut big_cache = StrReplaceScanCache::new(None, &big_needle);
-        for _ in 0..25 {
-            assert!(!big_cache.touches_span(0, &q, span, |b| {
-                big_charged += b;
-                true
-            }));
-        }
-        assert!(big_charged < q.len() + 64, "big needle rescanned query_text: {big_charged}");
+        // Non-overlapping left-to-right semantics: `PDF F` consumes the alias `F`, so `F F`
+        // never crosses into `FOR UPDATE`, both directly and inside a concatenated string.
+        let pdf_q = "SELECT * FROM Catalog.PDF F FOR UPDATE Catalog.PDF";
+        let for_range = (pdf_q.find("FOR UPDATE").unwrap() as u32, pdf_q.len() as u32);
+        let for_span = TrackedQuerySpan {
+            key_range: for_range,
+            match_range: for_range,
+            match_kind: SpanMatchKind::Overlap,
+        };
+        assert!(!touches_span(pdf_q, for_span, Some(pdf_q), "F F"));
+        let prefixed = format!("// header\n{pdf_q}");
+        assert!(!touches_span(pdf_q, for_span, Some(&prefixed), "F F"));
     }
 
     #[test]
