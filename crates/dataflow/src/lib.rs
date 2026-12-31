@@ -69,6 +69,12 @@ pub trait Lattice: Clone + PartialEq + Eq {
         *self = self.join(other);
     }
 
+    /// Monotone widening applied at loop headers when inflationary join activates.
+    /// Defaults to [`Lattice::join_in_place`].
+    fn widen_in_place(&mut self, old: &Self) {
+        self.join_in_place(old);
+    }
+
     fn is_more_informative_than(&self, other: &Self) -> bool {
         self == other
     }
@@ -181,6 +187,10 @@ pub struct DataflowSolver<L: Lattice, T: Transfer<L>> {
     /// with intentional non-monotone no-op arms ascends monotonically to a sound post-fixpoint
     /// instead of oscillating. For monotone transfers this is a no-op (`old_in ⊑ new_in`).
     inflationary_join: bool,
+
+    /// Optional per-loop-header visit count after which [`Lattice::widen_in_place`] activates
+    /// on that header, avoiding wasted iterations on oscillating loops.
+    header_widening_threshold: Option<usize>,
 }
 
 impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
@@ -194,6 +204,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             direction: Direction::Forward,
             inflationary_join: false,
+            header_widening_threshold: None,
         }
     }
 
@@ -207,6 +218,13 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
 
     pub fn set_inflationary_join(&mut self, enabled: bool) {
         self.inflationary_join = enabled;
+    }
+
+    /// Enables widening at loop headers (`widening_nodes`) as soon as a header has been visited
+    /// more than `threshold` times.
+    pub fn set_header_widening_threshold(&mut self, threshold: usize) {
+        self.inflationary_join = true;
+        self.header_widening_threshold = Some(threshold);
     }
 
     pub fn set_initial_state(&mut self, initial: L) {
@@ -324,6 +342,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
         let mut iterations = 0;
         let mut widening_active = false;
         let mut widening_iterations = 0;
+        let mut header_visits: FxHashMap<NodeIndex, usize> = FxHashMap::default();
         let mut converged = true;
 
         'solve: while let Some(block_idx) = worklist.pop_front() {
@@ -337,7 +356,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             }
 
             if iterations > self.max_iterations {
-                if self.inflationary_join {
+                if self.inflationary_join && !widening_nodes.is_empty() {
                     widening_active = true;
                     widening_iterations += 1;
                     if widening_iterations > self.max_iterations {
@@ -415,13 +434,21 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                 }
             };
 
-            if widening_active && widening_nodes.contains(&block_idx) {
+            let widen_here = if widening_nodes.contains(&block_idx) {
+                let visits = header_visits.entry(block_idx).or_insert(0);
+                *visits += 1;
+                widening_active
+                    || self.header_widening_threshold.is_some_and(|threshold| *visits > threshold)
+            } else {
+                false
+            };
+            if widen_here {
                 if let Some(old_in) = self.block_in.get(&block_idx) {
                     if !spend_for_state(spend, old_in) || !spend_for_state(spend, &in_state) {
                         converged = false;
                         break;
                     }
-                    in_state.join_in_place(old_in);
+                    in_state.widen_in_place(old_in);
                 }
             }
 

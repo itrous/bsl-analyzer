@@ -456,6 +456,47 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                    Счетчик = Старт;\n\
                                    Пока Счетчик < 10 Цикл\nСчетчик = Счетчик + 1;\nКонецЦикла;";
     assert_eq!(reported("Адрес, Вид1, Вид2, П1, П2, П3, Старт", loop_after_many_aliases), 1);
+
+    // Loop moving ownership across containers after an earlier overflow converges via widening.
+    let mut moving_owner_loop = String::from(
+        "Кэш = Новый Массив(1);\nНастройки = Новый Массив(1);\n\
+         Тек = Кэш;\nСлед = Настройки;\nПотом = Кэш;\n\
+         Д = ПолучитьИзВременногоХранилища(Адрес);\nКэш[0] = Адрес;\n",
+    );
+    for i in 1..=5 {
+        moving_owner_loop.push_str(&format!("Если Ф{i} Тогда\nКопия{i} = Адрес;\nКонецЕсли;\n"));
+    }
+    moving_owner_loop.push_str(
+        "Для Сч = 1 По 4 Цикл\nСтар = Тек;\nТек = След;\nСлед = Потом;\n\
+         Потом = Новый Массив(1);\nТек[0] = Адрес;\nСтар[0] = Неопределено;\nКонецЦикла;",
+    );
+    assert_eq!(reported("Адрес, Ф1, Ф2, Ф3, Ф4, Ф5", &moving_owner_loop), 1);
+
+    // Acyclic branches after a one-time overflow still stay separated when below the cap.
+    let mut fresh_branches_after_overflow = String::from(
+        "Кэш = Новый Массив(2);\nКэш[0] = Новый Массив(1);\nКэш[1] = Новый Массив(1);\n\
+         Д = ПолучитьИзВременногоХранилища(Адрес);\n",
+    );
+    for i in 1..=5 {
+        fresh_branches_after_overflow
+            .push_str(&format!("Если Ф{i} Тогда\nКопия{i} = Адрес;\nКонецЕсли;\n"));
+    }
+    fresh_branches_after_overflow.push_str(
+        "Если Флаг Тогда\nРабочий = Кэш[0];\nИначе\nРабочий = Кэш[1];\nКонецЕсли;\n\
+         Рабочий[0] = Адрес;",
+    );
+    assert_eq!(reported("Адрес, Ф1, Ф2, Ф3, Ф4, Ф5, Флаг", &fresh_branches_after_overflow), 0);
+
+    // Must-aliased names of a self-indexed target slot stay grouped so rebinding one container
+    // reference preserves the other.
+    let self_indexed_aliased_container = "Кэш = Новый Соответствие;\n\
+                                          Настройки = Кэш;\n\
+                                          Если Флаг Тогда\nКэш[Ключ] = Ключ;\n\
+                                          Иначе\nКэш[Ключ] = Запасной;\nКонецЕсли;\n\
+                                          Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                          Кэш[Кэш[Ключ]] = Адрес;\n\
+                                          Настройки = Неопределено;";
+    assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", self_indexed_aliased_container), 0);
 }
 
 #[test]
