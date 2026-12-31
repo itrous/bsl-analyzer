@@ -536,6 +536,33 @@ fn group_and_fold<T: Clone + Ord, K: Ord>(
     normalize_vec(items, dominated_by);
 }
 
+fn greedy_fold_to_limit<T: Clone + Ord, K: Ord>(
+    items: &mut Vec<T>,
+    cost_of: impl Fn(&T, &T) -> K,
+    mut fold: impl FnMut(&mut T, &T),
+    dominated_by: impl Fn(&T, &T) -> bool,
+) {
+    if items.len() > 4 * MAX_PATHS {
+        collapse_vec(items, fold);
+        return;
+    }
+    while items.len() > MAX_PATHS {
+        let mut best: Option<(K, usize, usize)> = None;
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                let cost = cost_of(&items[i], &items[j]);
+                if best.as_ref().is_none_or(|(best_cost, _, _)| cost < *best_cost) {
+                    best = Some((cost, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { break };
+        let other = items.remove(j);
+        fold(&mut items[i], &other);
+    }
+    normalize_vec(items, dominated_by);
+}
+
 fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     normalize_vec(envs, EnvState::dominated_by);
     if envs.len() <= MAX_PATHS {
@@ -559,7 +586,17 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     if envs.len() <= MAX_PATHS {
         return;
     }
-    collapse_vec(envs, EnvState::fold_in_place);
+    greedy_fold_to_limit(
+        envs,
+        |a, b| {
+            let (lost_kept, lost_edges) = a.aliases.merge_cost(&b.aliases, &compaction.kept);
+            let lost_owned = (a.owned_places.len() + b.owned_places.len())
+                .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
+            (lost_kept, lost_owned, lost_edges)
+        },
+        EnvState::fold_in_place,
+        EnvState::dominated_by,
+    );
 }
 
 fn relevant_kept_key(kept: &BTreeSet<Place>, relevant: &BTreeSet<Place>) -> BTreeSet<Place> {
@@ -594,7 +631,19 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     if states.len() <= MAX_PATHS {
         return;
     }
-    collapse_vec(states, ReadState::fold_in_place);
+    greedy_fold_to_limit(
+        states,
+        |a, b| {
+            let loses_all_kept =
+                !a.kept.is_empty() && !b.kept.is_empty() && a.kept.is_disjoint(&b.kept);
+            let lost_kept_owners = (a.kept.len() + b.kept.len())
+                .saturating_sub(2 * a.kept.intersection(&b.kept).count());
+            let (lost_kept_groups, lost_edges) = a.aliases.merge_cost(&b.aliases, &compaction.kept);
+            (loses_all_kept, lost_kept_owners, lost_kept_groups, lost_edges)
+        },
+        ReadState::fold_in_place,
+        ReadState::dominated_by,
+    );
 }
 
 impl Lattice for Addresses {

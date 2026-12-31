@@ -37,6 +37,36 @@ impl AliasState {
         other.same == self.same && self.may_alias.is_subset(&other.may_alias)
     }
 
+    /// Cost `(lost_kept_groups, lost_same_edges)` of folding `self` with `other`: measures how
+    /// many kept-linked alias groups and spanning-tree must-equalities their intersection drops.
+    pub(super) fn merge_cost(&self, other: &Self, kept: &BTreeSet<Place>) -> (usize, usize) {
+        let mut merged_kept = 0usize;
+        let mut merged_edges = 0usize;
+        for left in &self.same {
+            for right in &other.same {
+                let mut count = 0usize;
+                let mut has_kept = false;
+                for p in left.intersection(right) {
+                    count += 1;
+                    if !has_kept && kept.contains(p) {
+                        has_kept = true;
+                    }
+                }
+                if count > 1 {
+                    merged_edges += count - 1;
+                    if has_kept {
+                        merged_kept += 1;
+                    }
+                }
+            }
+        }
+        let lost_kept = (kept_links(&self.same, kept) + kept_links(&other.same, kept))
+            .saturating_sub(2 * merged_kept);
+        let lost_edges =
+            (same_edges(&self.same) + same_edges(&other.same)).saturating_sub(2 * merged_edges);
+        (lost_kept, lost_edges)
+    }
+
     pub(super) fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
         apply_same_updates(&mut self.same, targets, &[], places);
@@ -106,6 +136,14 @@ impl AliasState {
             }
         }
     }
+}
+
+fn same_edges(same: &[BTreeSet<Place>]) -> usize {
+    same.iter().map(|group| group.len().saturating_sub(1)).sum()
+}
+
+fn kept_links(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
+    same.iter().filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p))).count()
 }
 
 fn alias_pair(a: Place, b: Place) -> (Place, Place) {

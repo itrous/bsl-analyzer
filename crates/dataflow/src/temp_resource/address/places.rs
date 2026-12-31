@@ -266,12 +266,12 @@ impl Places {
             })
             .flatten();
         let mut named_set: FxHashSet<Place> = FxHashSet::default();
-        let mut heap: BinaryHeap<Reverse<(u32, u32, Place)>> = BinaryHeap::new();
+        let mut heap: BinaryHeap<Reverse<(u32, u32, u32, Place)>> = BinaryHeap::new();
         for expr in addresses.chain(assigned) {
             let Some(place) = self.by_expr.get(&expr).copied().flatten() else { continue };
             let Some(&seed_dist) = dist.get(&place) else { continue };
             if self.is_field(place) && named_set.insert(place) {
-                heap.push(Reverse((seed_dist, 0, place)));
+                heap.push(Reverse((seed_dist, 0, seed_dist, place)));
             }
         }
 
@@ -286,7 +286,7 @@ impl Places {
 
         let mut added = 0;
         let mut steps = 0;
-        while let Some(Reverse((seed_dist, hops, place))) = heap.pop() {
+        while let Some(Reverse((_, hops, seed_dist, place))) = heap.pop() {
             for &(target, source) in &copy_edges {
                 for (from, to) in [(target, source), (source, target)] {
                     if place == from || !self.mentions(place, from) {
@@ -298,7 +298,13 @@ impl Places {
                         return;
                     };
                     if named_set.insert(renamed) {
-                        heap.push(Reverse((seed_dist, hops + 1, renamed)));
+                        let next_hops = hops + 1;
+                        heap.push(Reverse((
+                            seed_dist.saturating_add(next_hops),
+                            next_hops,
+                            seed_dist,
+                            renamed,
+                        )));
                         added += 1;
                         if added >= COPIED_FIELDS_LIMIT {
                             return;
@@ -489,10 +495,16 @@ impl Places {
         None
     }
 
-    fn insert_with_parts(&self, place: Place, set: &mut BTreeSet<Place>) {
+    fn insert_observed(
+        &self,
+        place: Place,
+        observed: &mut BTreeSet<Place>,
+        worklist: &mut Vec<Place>,
+    ) {
         let mut stack = vec![place];
         while let Some(cur) = stack.pop() {
-            if set.insert(cur) {
+            if observed.insert(cur) {
+                worklist.push(cur);
                 stack.extend(&self.shape(cur).parts);
             }
         }
@@ -523,9 +535,8 @@ impl Places {
 
     /// Places that can be observed by any expression, state owner, or write-target base/index in
     /// the body: every non-LHS expression, proper sub-parts of every assignment target, and
-    /// syntactic `kept` places, closed backward (`target -> source`) along copy edges and extended
-    /// to synthesized `kept` places whose syntactic parts are all observed. Unread write-only
-    /// locals and sibling fields are excluded without conflating unrelated structures or sources.
+    /// `kept` places whose syntactic parts are observed, closed backward (`target -> source`)
+    /// along copy edges via an indexed worklist.
     /// Must be called after `add_fields_of_copies` and `add_kept_wildcards`.
     pub(super) fn relevant_places(&self, body: &Body, syntactic_count: Place) -> BTreeSet<Place> {
         let assign_targets: FxHashSet<ExprIdx> = body
@@ -537,51 +548,67 @@ impl Places {
             .collect();
 
         let mut observed = BTreeSet::new();
+        let mut worklist = Vec::new();
         for (expr_id, _) in body.exprs_iter() {
             let expr = expr_id.to_idx();
             let Some(place) = self.by_expr.get(&expr).copied().flatten() else { continue };
             if assign_targets.contains(&expr) {
                 for &part in &self.shape(place).parts {
-                    self.insert_with_parts(part, &mut observed);
+                    self.insert_observed(part, &mut observed, &mut worklist);
                 }
             } else {
-                self.insert_with_parts(place, &mut observed);
+                self.insert_observed(place, &mut observed, &mut worklist);
             }
         }
         for &place in &self.kept {
             if place < syntactic_count {
-                self.insert_with_parts(place, &mut observed);
+                self.insert_observed(place, &mut observed, &mut worklist);
             }
         }
 
-        let copy_edges = self.copy_edges(body);
-        loop {
-            let before = observed.len();
-            let snapshot: Vec<Place> = observed.iter().copied().collect();
-            for place in snapshot {
-                for &(target, source) in &copy_edges {
-                    if place != target && self.mentions(place, target) {
-                        if let Some(renamed) = self.renamed(place, target, source) {
-                            self.insert_with_parts(renamed, &mut observed);
+        let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
+        for (target, source) in self.copy_edges(body) {
+            sources_of[target as usize].push(source);
+        }
+
+        let enqueue_synthesized_kept =
+            |observed: &mut BTreeSet<Place>, worklist: &mut Vec<Place>| {
+                let ready: Vec<Place> = self
+                    .kept
+                    .iter()
+                    .copied()
+                    .filter(|&p| {
+                        p >= syntactic_count
+                            && !observed.contains(&p)
+                            && self.syntactic_parts_observed(p, syntactic_count, observed)
+                    })
+                    .collect();
+                for place in ready {
+                    self.insert_observed(place, observed, worklist);
+                }
+            };
+
+        enqueue_synthesized_kept(&mut observed, &mut worklist);
+        let mut proper_parts = Vec::new();
+        let mut seen_parts = FxHashSet::default();
+        while !worklist.is_empty() {
+            while let Some(place) = worklist.pop() {
+                proper_parts.clear();
+                seen_parts.clear();
+                proper_parts.extend(&self.shape(place).parts);
+                while let Some(part) = proper_parts.pop() {
+                    if !seen_parts.insert(part) {
+                        continue;
+                    }
+                    for &source in &sources_of[part as usize] {
+                        if let Some(renamed) = self.renamed(place, part, source) {
+                            self.insert_observed(renamed, &mut observed, &mut worklist);
                         }
                     }
+                    proper_parts.extend(&self.shape(part).parts);
                 }
             }
-            if observed.len() == before {
-                break;
-            }
-        }
-
-        let synthesized_kept: Vec<Place> = self
-            .kept
-            .iter()
-            .copied()
-            .filter(|&p| {
-                p >= syntactic_count && self.syntactic_parts_observed(p, syntactic_count, &observed)
-            })
-            .collect();
-        for place in synthesized_kept {
-            self.insert_with_parts(place, &mut observed);
+            enqueue_synthesized_kept(&mut observed, &mut worklist);
         }
         observed
     }

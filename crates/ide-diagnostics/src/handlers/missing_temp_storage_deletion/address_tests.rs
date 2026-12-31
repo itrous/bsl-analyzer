@@ -1172,6 +1172,63 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Branch-dependent writes into fields of a local container stored into state later survive
+    // compaction across unrelated conditional copies.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Пакет = Новый Структура(\"Основной,Резервный\");\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Флаг Тогда\nПакет.Основной = Адрес;\nИначе\nПакет.Резервный = Адрес;\nКонецЕсли;\n\
+                 {alias_choices}Кэш = Пакет;"
+            )
+        ),
+        0
+    );
+
+    // Conditional local copies logged via unrelated calls do not collapse alternative state
+    // owners during compaction.
+    let logged_copies: String = (1..=4)
+        .map(|i| {
+            format!("Если Ф{i} Тогда\nВариант{i} = Адрес;\nСообщить(Вариант{i});\nКонецЕсли;\n")
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 {logged_copies}Д = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // A cyclic field chain on another state object does not starve synthesis of an owner alias.
+    assert_eq!(
+        reported(
+            "Адрес",
+            "Кэш = Новый Структура(\"Адрес\");\n\
+             Копия = Кэш;\n\
+             Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+             Копия.Адрес = Адрес;\n\
+             Позиция = Настройки;\n\
+             Настройки = Позиция.Следующий;\n\
+             Настройки.Пометка = Истина;"
+        ),
+        0
+    );
+
+    // Many unrelated field reads through one temporary variable complete without quadratic scans.
+    let rows: String = (1..=256)
+        .map(|i| format!("ТекстСтроки = Источник.Поле{i};\nВывестиСтроку(ТекстСтроки);\n"))
+        .collect();
+    assert_eq!(
+        reported("Источник, Адрес", &format!("Д = ПолучитьИзВременногоХранилища(Адрес);\n{rows}")),
+        1
+    );
 }
 
 #[test]
