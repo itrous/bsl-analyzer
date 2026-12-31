@@ -128,6 +128,8 @@ pub enum HirFieldOrigin {
     RegisterResource,
     RegisterAttribute,
     MetadataReference,
+    PredefinedValue,
+    ModuleVariable,
     PlatformProperty,
 }
 
@@ -144,6 +146,8 @@ impl From<FieldOrigin> for HirFieldOrigin {
             FieldOrigin::RegisterResource => Self::RegisterResource,
             FieldOrigin::RegisterAttribute => Self::RegisterAttribute,
             FieldOrigin::MetadataReference => Self::MetadataReference,
+            FieldOrigin::PredefinedValue => Self::PredefinedValue,
+            FieldOrigin::ModuleVariable => Self::ModuleVariable,
             FieldOrigin::PlatformProperty { .. } => Self::PlatformProperty,
         }
     }
@@ -244,7 +248,7 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for type_name in chain.iter().rev() {
                 for m in PlatformData::instance().get_type_methods(type_name) {
-                    let dto = method_dto_from_platform(self.db, m);
+                    let dto = self.method_dto(m);
                     if seen.insert(dto.name.as_str().fold_lower()) {
                         methods.push(dto);
                     }
@@ -261,13 +265,13 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         if let Some(kind) = metadata_kind {
             return platform_methods_for_metadata_kind(kind)
                 .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
+                .map(|method| self.method_dto(method))
                 .collect();
         }
         if let TypeKind::ObjectManager(facet) = self.kind() {
             return platform_methods_for_manager(facet.mdo)
                 .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
+                .map(|method| self.method_dto(method))
                 .collect();
         }
 
@@ -277,8 +281,20 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         PlatformData::instance()
             .get_type_methods(&type_key)
             .into_iter()
-            .map(|m| method_dto_from_platform(self.db, m))
+            .map(|m| self.method_dto(m))
             .collect()
+    }
+
+    /// The result type comes from the lookup [`Self::method_return_type`] uses: the catalog
+    /// alone knows `СправочникОбъект`, only the receiver knows of which catalog.
+    fn method_dto(&self, method: &PlatformMethod) -> Method {
+        let mut dto = method_dto_from_platform(self.db, method);
+        if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
+            // A procedure is looked up as returning `Undefined`; listed, it returns nothing.
+            let returns = method.return_type.is_some() || info.return_ty != self.db.undefined();
+            dto.return_ty = returns.then_some(info.return_ty);
+        }
+        dto
     }
 
     pub fn fields(&self) -> Vec<Field> {
@@ -900,6 +916,49 @@ mod tests {
         assert!(t(&db, file_id, db.number(None, None)).methods().is_empty());
     }
 
+    /// The invariant of the two surfaces: a listed method and the same method looked up by
+    /// name return one type, `СправочникОбъект.X` and not a nameless `СправочникОбъект`.
+    #[test]
+    fn listed_methods_return_what_the_lookup_by_name_returns() {
+        let (db, file_id) = empty_db();
+        let manager =
+            |mdo_type| db.object_manager_with_config(mdo_type, "X".to_string(), ConfigId::Root);
+        let receivers = [
+            manager(MdoType::Catalog),
+            manager(MdoType::Document),
+            manager(MdoType::Enum),
+            manager(MdoType::InformationRegister),
+            manager(MdoType::ChartOfAccounts),
+            metadata_ref(&db, MetadataKind::CatalogRef, "X"),
+            metadata_ref(&db, MetadataKind::CatalogObject, "X"),
+            metadata_ref(&db, MetadataKind::DocumentObject, "X"),
+            metadata_ref(&db, MetadataKind::InformationRegisterRecordSet, "X"),
+            db.array(None),
+        ];
+        for receiver in receivers {
+            let receiver = t(&db, file_id, receiver);
+            let methods = receiver.methods();
+            assert!(!methods.is_empty(), "no methods on {:?}", receiver.kind());
+            for method in methods {
+                assert_eq!(
+                    method.return_ty.unwrap_or_else(|| db.undefined()),
+                    receiver.method_return_type(&method.name).id(),
+                    "{:?}.{}",
+                    receiver.kind(),
+                    method.name,
+                );
+            }
+        }
+
+        let catalog = t(&db, file_id, manager(MdoType::Catalog));
+        let create = catalog
+            .methods()
+            .into_iter()
+            .find(|method| method.name.as_str() == "СоздатьЭлемент")
+            .expect("the built-in catalog lists СоздатьЭлемент");
+        assert_eq!(create.return_ty, Some(metadata_ref(&db, MetadataKind::CatalogObject, "X")));
+    }
+
     #[test]
     fn fields_empty_without_configuration() {
         let (db, file_id) = empty_db();
@@ -931,6 +990,7 @@ mod tests {
             &RootConfigCtx,
         );
         let fields = Type::from_id(&db, file_id, id).fields();
+        assert!(Type::from_id(&db, file_id, id).has_field(&Name::new("Реквизит2")));
         assert!(
             fields.iter().any(|f| f.name == Name::new("Реквизит2")),
             "MetadataObject receiver must surface MDO custom attributes; got {:?}",
@@ -993,6 +1053,58 @@ mod tests {
             .expect("object module must expose owner MDO attributes as bare identifiers");
 
         assert_eq!(attr.ty, db.string(None, false));
+    }
+
+    /// An exported variable is a member of the object, but neither a bare name of its owner's
+    /// attributes nor a member of the form data that mirrors the object.
+    #[test]
+    fn an_exported_module_variable_belongs_to_the_object_alone() {
+        let config_path = designer_fixture_path();
+        let module_path = config_path.join("DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;");
+        let attribute = Name::new("АдресСайта");
+        let variable = Name::new("Флаг");
+        let owner = "ТестоваяОбработка";
+
+        let form_data = db.mk_form_data(
+            FormDataFacet::Structure,
+            Some(MdoRefFacet::new(MdoType::DataProcessor, owner.to_string())),
+        );
+        for (receiver, has_variable) in [
+            (metadata_ref(&db, MetadataKind::DataProcessorObject, owner), true),
+            (form_data, false),
+        ] {
+            let receiver = t(&db, file_id, receiver);
+            let fields = receiver.fields();
+            for (name, expected) in [(&attribute, true), (&variable, has_variable)] {
+                let listed = fields.iter().any(|field| field.name.eq_ignore_case(name));
+                assert_eq!(listed, expected, "{name} listed on {:?}", receiver.kind());
+                assert_eq!(receiver.has_field(name), expected, "{name} on {:?}", receiver.kind());
+            }
+        }
+
+        let implicit = module_implicit_fields(&db, file_id);
+        assert!(implicit.iter().any(|field| field.name == attribute));
+        assert!(implicit.iter().all(|field| field.name != variable));
+    }
+
+    #[test]
+    fn an_exported_variable_of_a_record_set_module_is_listed_and_found() {
+        let config_path = designer_fixture_path();
+        let module_path =
+            config_path.join("InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;\nПерем Скрытая;");
+
+        let kind = MetadataKind::InformationRegisterRecordSet;
+        let record_set = t(&db, file_id, metadata_ref(&db, kind, "РегистрСведений1"));
+        let fields = record_set.fields();
+        for (name, expected) in [("Флаг", true), ("Скрытая", false)] {
+            let name = Name::new(name);
+            assert_eq!(fields.iter().any(|field| field.name == name), expected, "{name}");
+            assert_eq!(record_set.has_field(&name), expected, "{name}");
+        }
     }
 
     #[test]
