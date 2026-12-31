@@ -48,34 +48,82 @@ impl OpenArgSuppressions {
     }
 }
 
+type OpenKey = (ExprId, bool, bool);
+
 /// Linear cycle-safe memoised walk state for [`InferenceContext::value_may_be_open`].
-#[derive(Default)]
+///
+/// Tracks the shallowest ancestor depth a subtree depended on via back-edges (`min_back`):
+/// a closed subtree whose back-edges never escape above itself is cached in `known_closed`
+/// immediately even when an enclosing root later turns out open, while back-edge-dependent
+/// nodes stay in `visited_back` for the current root DFS (linear time) and are promoted only
+/// when the root finishes closed.
 pub(super) struct OpenWalk {
-    known_open: FxHashSet<(ExprId, bool, bool)>,
-    known_closed: FxHashSet<(ExprId, bool, bool)>,
-    visited: FxHashSet<(ExprId, bool, bool)>,
+    known_open: FxHashSet<OpenKey>,
+    known_closed: FxHashSet<OpenKey>,
+    stack_depth: FxHashMap<OpenKey, usize>,
+    visited_back: FxHashMap<OpenKey, usize>,
+    min_back: usize,
+}
+
+impl Default for OpenWalk {
+    fn default() -> Self {
+        Self {
+            known_open: FxHashSet::default(),
+            known_closed: FxHashSet::default(),
+            stack_depth: FxHashMap::default(),
+            visited_back: FxHashMap::default(),
+            min_back: usize::MAX,
+        }
+    }
 }
 
 impl OpenWalk {
-    pub(super) fn enter(&mut self, key: (ExprId, bool, bool)) -> Option<bool> {
+    pub(super) fn enter(&mut self, key: OpenKey) -> Result<(usize, usize), bool> {
         if self.known_open.contains(&key) {
-            return Some(true);
+            return Err(true);
         }
-        if self.known_closed.contains(&key) || !self.visited.insert(key) {
-            return Some(false);
+        if self.known_closed.contains(&key) {
+            return Err(false);
         }
-        None
+        if let Some(&depth) = self.stack_depth.get(&key) {
+            self.min_back = self.min_back.min(depth);
+            return Err(false);
+        }
+        if let Some(&dep_depth) = self.visited_back.get(&key) {
+            self.min_back = self.min_back.min(dep_depth);
+            return Err(false);
+        }
+        let my_depth = self.stack_depth.len() + 1;
+        self.stack_depth.insert(key, my_depth);
+        let prev_min_back = self.min_back;
+        self.min_back = usize::MAX;
+        Ok((my_depth, prev_min_back))
     }
 
-    pub(super) fn mark_open(&mut self, key: (ExprId, bool, bool)) {
-        self.known_open.insert(key);
+    pub(super) fn leave(
+        &mut self,
+        key: OpenKey,
+        (my_depth, prev_min_back): (usize, usize),
+        open: bool,
+    ) {
+        self.stack_depth.remove(&key);
+        let sub_min_back = self.min_back;
+        self.min_back = prev_min_back.min(sub_min_back);
+        if open {
+            self.known_open.insert(key);
+        } else if sub_min_back >= my_depth {
+            self.known_closed.insert(key);
+        } else {
+            self.visited_back.insert(key, sub_min_back);
+        }
     }
 
     pub(super) fn finish_root(&mut self, open: bool) {
+        self.min_back = usize::MAX;
         if open {
-            self.visited.clear();
+            self.visited_back.clear();
         } else {
-            self.known_closed.extend(self.visited.drain());
+            self.known_closed.extend(self.visited_back.drain().map(|(k, _)| k));
         }
     }
 }
@@ -710,7 +758,8 @@ impl InferenceContext<'_> {
                 .any(|summand| self.value_may_be_open(summand, untyped, member_read, seen))
     }
 
-    /// Whether `expr` calls a user method/function whose return type is NOT fixed by documentation.
+    /// Whether `expr` calls a user method/function whose return type is not fixed to `expr`'s
+    /// walked type by documentation across every reachable target declaration.
     pub(super) fn is_undocumented_user_call_expr(&self, expr: ExprId) -> bool {
         let targets = match self.body.expr(expr) {
             Expr::Call { callee, .. } => self
@@ -720,12 +769,24 @@ impl InferenceContext<'_> {
             Expr::MethodCall { .. } => self.user_call_targets.get(&expr),
             _ => None,
         };
-        targets.is_some_and(|targets| {
-            targets.is_empty()
-                || targets.iter().any(|&method| {
-                    !crate::method_resolution::documented_return_decides(self.db, method)
-                })
-        })
+        let Some(targets) = targets else {
+            return false;
+        };
+        let Some(walked) = self.expr_types.get(&expr).copied() else {
+            return true;
+        };
+        targets.is_empty()
+            || targets.iter().any(|&method| {
+                !crate::method_resolution::documented_return_decides(self.db, method)
+                    || self.db.interface_method(method).is_none_or(|decl| {
+                        crate::method_resolution::materialise_signature(
+                            self.db,
+                            &decl,
+                            self.db.map_key_types_enabled(),
+                        )
+                        .ret != walked
+                    })
+            })
     }
 
     /// Whether `expr` is proven to evaluate to a `Строка` on every path reaching it.

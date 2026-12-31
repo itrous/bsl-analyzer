@@ -867,6 +867,39 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
     )
     .iter()
     .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    // Multiple preprocessor overloads where one is documented String and another Number must not
+    // be trusted as a proven string prefix for `+`.
+    let multi_overload_prefix = "Перем Буфер;
+#Если ВнешнееСоединение Тогда
+// Возвращаемое значение:
+//  Строка - код.
+Функция Основа()
+	Возврат \"код:\";
+КонецФункции
+#Иначе
+// Возвращаемое значение:
+//  Число - индекс.
+Функция Основа()
+	Возврат 0;
+КонецФункции
+#КонецЕсли
+Функция ИндексВставки(Знач Сдвиг)
+	Возврат Основа() + Сдвиг;
+КонецФункции
+Процедура Подготовить()
+	Буфер = Новый Массив;
+КонецПроцедуры
+#Если Не ВнешнееСоединение Тогда
+Процедура Читатель() Экспорт
+	Подготовить();
+	Буфер.Вставить(ИндексВставки(0), 1);
+КонецПроцедуры
+#КонецЕсли
+";
+    assert!(!hir::file_arg_diagnostics(&setup(multi_overload_prefix), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 }
 
 #[test]
