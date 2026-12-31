@@ -5,19 +5,36 @@ use ide::ModuleId;
 use rustc_hash::FxHashMap;
 use vfs::FileId;
 
-/// Marker error returned by `compute_body_patch_with_metadata` when a profiled module's
-/// readability (`unread`) on the actual reprojection pass differs from the [`ModuleProfile`]
-/// used to decide patch eligibility, requiring a fallback to a full rebuild.
+/// Marker error returned by `compute_body_patch_with_metadata` when a patch cannot reproduce
+/// what a full rebuild would write. Nothing failed: the same reload builds the graph anew.
+/// An ordinary error here would end the reload and its retries, leaving the graph stale.
 #[derive(Debug)]
-pub(crate) struct ReadabilityChangedDuringPatch;
+pub(crate) struct FullRebuildRequired {
+    reason_code: &'static str,
+    detail: String,
+}
 
-impl std::fmt::Display for ReadabilityChangedDuringPatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("module readability changed between profiling and patch reprojection")
+impl FullRebuildRequired {
+    pub(super) fn error(reason_code: &'static str, detail: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self { reason_code, detail: detail.into() })
     }
 }
 
-impl std::error::Error for ReadabilityChangedDuringPatch {}
+impl std::fmt::Display for FullRebuildRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for FullRebuildRequired {}
+
+/// Why the patch behind `error` gave way to a full rebuild, or the error itself when the
+/// patch failed for another reason.
+pub(crate) fn full_rebuild_reason(error: anyhow::Error) -> anyhow::Result<&'static str> {
+    let required = error.downcast::<FullRebuildRequired>()?;
+    tracing::info!("incremental reload: {required}; full rebuild");
+    Ok(required.reason_code)
+}
 
 /// A changed module's recomputed body-free profile: its signature hash plus the
 /// resolvable-name surface a caller-delta eligibility check needs — the lowercased
@@ -60,7 +77,10 @@ pub(super) fn ensure_readability_matches_profiles(
             .iter()
             .all(|(path, profile)| unread.contains(Path::new(path)) == profile.unread)
         {
-            return Err(anyhow::Error::new(ReadabilityChangedDuringPatch));
+            return Err(FullRebuildRequired::error(
+                "readability_changed_during_patch",
+                "module readability changed between profiling and patch reprojection",
+            ));
         }
     }
     Ok(())

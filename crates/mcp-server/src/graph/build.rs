@@ -1209,6 +1209,7 @@ impl GraphState {
         if let Some(hook) = lock_recover(&self.after_profile_hook).take() {
             hook(self);
         }
+        let mut declined = "";
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let patch = match crate::graph_db::compute_body_patch_with_metadata(
                 &project,
@@ -1223,13 +1224,11 @@ impl GraphState {
                 GRAPH_BUILD_BATCH,
             ) {
                 Ok(patch) => patch,
-                Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
-                    tracing::info!(
-                        "incremental reload: readability changed between profiling and patch; full rebuild"
-                    );
+                Err(err) => {
+                    declined = crate::graph_db::full_rebuild_reason(err)
+                        .map_err(LoadFailure::operation)?;
                     return Ok(None);
                 }
-                Err(err) => return Err(LoadFailure::operation(err)),
             };
             let post_project = crate::graph::ProjectSnapshot::load_excluding(
                 workspace_root,
@@ -1439,7 +1438,7 @@ impl GraphState {
         }));
 
         match outcome {
-            Ok(Ok(None)) => self.note_incremental("readability_changed_during_patch"),
+            Ok(Ok(None)) => self.note_incremental(declined),
             Ok(Ok(Some((
                 files,
                 reprojected,
@@ -3190,7 +3189,7 @@ fn catch_up_straddled_candidate(
             GRAPH_BUILD_BATCH,
         ) {
             Ok(patch) => patch,
-            Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
+            Err(err) if err.is::<crate::graph_db::FullRebuildRequired>() => {
                 pending.resumable = false;
                 return Ok(None);
             }
@@ -12376,6 +12375,42 @@ extensions = [
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
         assert!(result.is_err(), "casing drift must bail to full rebuild, got {result:?}");
+    }
+
+    /// A patch that cannot reproduce the full build is no failure of the reload: the same
+    /// reload builds the graph anew. As a failure it would close the retries, and the graph
+    /// would stay stale until something else asked for a full build.
+    #[test]
+    fn a_patch_that_cannot_match_the_full_build_leads_to_one() {
+        let body =
+            |text: &str| format!("&НаСервере\nПроцедура Читать() Экспорт\n{text}\nКонецПроцедуры");
+        let reads = body("Запрос = \"ВЫБРАТЬ Код ИЗ Справочник.Виды\";");
+        for (edited, expected) in [
+            (body(""), "object_owner_dropped"),
+            (body("Запрос = \"ВЫБРАТЬ Код ИЗ Справочник.ВИДЫ\";"), "object_casing_drift"),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_catalog(&root, "Виды", 1);
+            write_common_module(&root, "Первый", true, &reads);
+            write_common_module(&root, "Второй", true, &reads);
+            let graph = GraphState::for_workspace(root.clone());
+            graph.ensure_loading();
+            wait_ready(&graph);
+
+            write(&root, "CommonModules/Первый/Ext/Module.bsl", &edited);
+            lock_recover(&graph.incremental_decisions).clear();
+            assert!(
+                matches!(
+                    graph.try_incremental_reload(&root, 2, 0),
+                    PublishAttemptOutcome::FallBack
+                ),
+                "{expected}"
+            );
+            let decisions = lock_recover(&graph.incremental_decisions).clone();
+            assert!(decisions.contains(&expected), "{decisions:?}");
+        }
     }
 
     /// A changed module dropping its last reference to an object that survives via an

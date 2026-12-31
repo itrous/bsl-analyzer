@@ -17,7 +17,7 @@
 mod profiles;
 #[cfg(test)]
 pub use profiles::recompute_module_profiles;
-pub(crate) use profiles::ReadabilityChangedDuringPatch;
+pub(crate) use profiles::{full_rebuild_reason, FullRebuildRequired};
 pub use profiles::{recompute_module_profiles_aliased, ModuleProfile};
 
 use std::collections::BTreeSet;
@@ -1580,14 +1580,18 @@ fn incremental_safety_check(
         .chain(rows.edges.iter().map(|e| e.to_id.as_str()));
     for id in reprojected_aux {
         if touches_variant(id) {
-            anyhow::bail!("incremental update: touches casing-variant object {id}; full rebuild");
+            return Err(FullRebuildRequired::error(
+                "touches_casing_variant",
+                format!("the patch touches casing-variant object {id}"),
+            ));
         }
         if let Some((etype, obj)) = aux_object(id) {
             if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
                 if stored != obj {
-                    anyhow::bail!(
-                        "incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild"
-                    );
+                    return Err(FullRebuildRequired::error(
+                        "object_casing_drift",
+                        format!("the patch spells object {obj}, the graph stores {stored}"),
+                    ));
                 }
             }
         }
@@ -1606,9 +1610,10 @@ fn incremental_safety_check(
     };
     for id in &old_aux {
         if touches_variant(id) {
-            anyhow::bail!(
-                "incremental update: drops/keeps a casing-variant object {id}; full rebuild"
-            );
+            return Err(FullRebuildRequired::error(
+                "touches_casing_variant",
+                format!("a changed module referenced casing-variant object {id}"),
+            ));
         }
     }
     let new_aux: HashSet<&str> = rows
@@ -1627,9 +1632,10 @@ fn incremental_safety_check(
     for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
-            anyhow::bail!(
-                "incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild"
-            );
+            return Err(FullRebuildRequired::error(
+                "object_owner_dropped",
+                format!("dropped object {dropped} is still referenced by an unchanged module"),
+            ));
         }
     }
     Ok(())
