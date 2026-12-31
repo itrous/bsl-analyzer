@@ -429,7 +429,7 @@ pub fn apply_extension_merge_with_suppressed<'db>(
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
             if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
-                || d.code == DiagnosticCode::SelfAssign
+                || matches!(d.code, DiagnosticCode::SelfAssign | DiagnosticCode::AwaitOutsideAsync)
             {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
@@ -625,6 +625,10 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     // in the paired base module.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
+    }
+    // `#Вставка` code inside `&ИзменениеИКонтроль` methods materializes only in the effective module.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::AwaitOutsideAsync) {
+        result.extend(body::for_each_body_context(ctx, handlers::await_outside_async::check_body));
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result.extend(handlers::chained_in_predicate_in_query::check(ctx));

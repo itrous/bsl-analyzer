@@ -20,7 +20,12 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 };
 
 /// `Ждать` in a method declared without `Асинх`. Silent where the operator is not compiled:
-/// in a module or a method no environment compiles and in an uncompiled `#Если` branch.
+/// in a module or a method no environment compiles, in an uncompiled `#Если` branch, and
+/// inside torn `#Если` expression fragments whose selected branch depends on the target
+/// environment.
+///
+/// shortcut: module-level initialization code (`ctx.is_module_code()`) is intentionally
+/// skipped until platform semantics for top-level `Ждать` are verified separately.
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::AwaitOutsideAsync;
     if ctx.is_disabled_with_metadata(code) || ctx.is_module_code() || is_async(ctx.root()) {
@@ -38,12 +43,14 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if infer.owner_is_dead() {
         return;
     }
+    let uncompiled = super::platform_member_newer_than_min_version::UncompiledStmts::new(
+        infer.uncompiled_stmts(),
+    );
+    let torn = ctx.body().has_torn_conditionals().then(|| hir::TornGroups::new(ctx.root()));
     for (node, token) in awaits {
-        if super::platform_member_newer_than_min_version::in_uncompiled_stmt(
-            ctx,
-            &node,
-            infer.uncompiled_stmts(),
-        ) {
+        if uncompiled.contains_node(ctx, &node)
+            || torn.as_ref().is_some_and(|groups| groups.overlaps(token.text_range()))
+        {
             continue;
         }
         let word = token.text();
@@ -60,12 +67,20 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 }
 
 fn is_async(method: &SyntaxNode) -> bool {
-    method.children_with_tokens().any(|child| child.kind() == SyntaxKind::KW_ASYNC)
+    for child in method.children_with_tokens() {
+        match child.kind() {
+            SyntaxKind::KW_ASYNC => return true,
+            SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The keyword of `node`, when it is certainly the operator. `Ждать` is not a reserved word:
 /// a variable or a method may carry this name, so `Ждать(А)`, `Ждать.Поле` and `Ждать + 1`
-/// are left alone, and only a name, `Новый` or another `Ждать` after it settles the reading.
+/// are left alone, while any expression starter that cannot follow a variable or method name
+/// settles the reading.
 fn operator(node: &SyntaxNode) -> Option<SyntaxToken> {
     let keyword = node
         .children_with_tokens()
@@ -74,8 +89,23 @@ fn operator(node: &SyntaxNode) -> Option<SyntaxToken> {
     let operand = std::iter::successors(keyword.next_token(), SyntaxToken::next_token)
         .find(|token| !token.kind().is_trivia())?;
     let inside = node.text_range().contains_range(operand.text_range());
-    let starts_operand =
-        matches!(operand.kind(), SyntaxKind::IDENT | SyntaxKind::KW_NEW | SyntaxKind::KW_AWAIT);
+    let starts_operand = matches!(
+        operand.kind(),
+        SyntaxKind::IDENT
+            | SyntaxKind::KW_NEW
+            | SyntaxKind::KW_AWAIT
+            | SyntaxKind::QUESTION
+            | SyntaxKind::KW_NOT
+            | SyntaxKind::FLOAT
+            | SyntaxKind::DECIMAL
+            | SyntaxKind::STRING
+            | SyntaxKind::STRING_START
+            | SyntaxKind::DATE
+            | SyntaxKind::KW_TRUE
+            | SyntaxKind::KW_FALSE
+            | SyntaxKind::KW_UNDEFINED
+            | SyntaxKind::KW_NULL
+    );
     (inside && starts_operand).then_some(keyword)
 }
 
@@ -112,6 +142,9 @@ mod tests {
             ("Сообщить(Ждать Обещание);", "Ждать"),
             ("Ждать Новый Обещание(1);", "Ждать"),
             ("Ждать // пауза\n Обещание;", "Ждать"),
+            ("Ответ = Ждать ?(Истина, Обещание, Обещание);", "Ждать"),
+            ("Ответ = Ждать Не Обещание;", "Ждать"),
+            ("Ответ = Ждать \"текст\";", "Ждать"),
             ("Await Обещание;", "Await"),
         ] {
             let source = method(body);
@@ -120,6 +153,18 @@ mod tests {
                 let source = format!("{keyword} {source}");
                 assert!(check(&source).is_empty(), "{keyword}: {body}");
             }
+        }
+    }
+
+    #[test]
+    fn a_method_named_async_is_not_async() {
+        for (source, word) in [
+            ("Процедура Асинх(П)\n    Ждать П;\nКонецПроцедуры\n", "Ждать"),
+            ("Функция Асинх(П)\n    Возврат Ждать П;\nКонецФункции\n", "Ждать"),
+            ("Procedure Async(P)\n    Await P;\nEndProcedure\n", "Await"),
+            ("Function Async(P)\n    Return Await P;\nEndFunction\n", "Await"),
+        ] {
+            assert_eq!(check(source), [(2, word.to_string())], "{source}");
         }
     }
 
@@ -177,5 +222,41 @@ mod tests {
         assert!(in_server_module(&branch).is_empty());
         let whole = format!("#Если ВебКлиент Тогда\n{plain}#КонецЕсли\n");
         assert!(in_server_module(&whole).is_empty());
+
+        let torn_rhs = method(
+            "    Ответ =\n#Если ВебКлиент Тогда\n        Ждать Обещание\n#Иначе\n        Обещание\n#КонецЕсли\n    ;",
+        );
+        assert!(in_server_module(&torn_rhs).is_empty());
+
+        let await_before_torn_tail = method(
+            "    Ответ = Ждать Обещание +\n#Если ВебКлиент Тогда\n        1\n#Иначе\n        2\n#КонецЕсли\n    ;",
+        );
+        assert_eq!(in_server_module(&await_before_torn_tail), [(2, "Ждать".to_string())]);
+    }
+
+    #[test]
+    fn extension_insert_is_judged_by_its_effective_method() {
+        let check_insert = |base_header: &str| {
+            let mut builder = test_fixture::CfeFixtureBuilder::new("");
+            builder.add_base_module(
+                "Сервер",
+                &format!("{base_header} Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n"),
+            );
+            builder.add_extension("Расш", "");
+            let ext = "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель(А)\n\tБ = 1;\n\
+                       #Вставка\n\tЖдать А;\n#КонецВставки\nКонецПроцедуры\n";
+            let diagnostics = crate::test_utils::check_cfe_at_with_db(
+                "CommonModules/Сервер/Ext/Module.bsl",
+                ext,
+                builder.build(),
+                &[],
+                crate::DiagnosticsConfig::all_enabled(),
+                |_| {},
+                |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+            );
+            reported(ext, diagnostics)
+        };
+        assert_eq!(check_insert("Процедура"), [(5, "Ждать".to_string())]);
+        assert!(check_insert("Асинх Процедура").is_empty());
     }
 }

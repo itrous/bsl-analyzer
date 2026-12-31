@@ -78,6 +78,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if infer.owner_is_dead() {
         return;
     }
+    let uncompiled = UncompiledStmts::new(infer.uncompiled_stmts());
     for token in ctx.tokens() {
         let Some(parent) = token.parent() else {
             continue;
@@ -85,8 +86,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         let owned = match token.kind() {
             SyntaxKind::KW_ASYNC => crate::body_context::is_method_node(&parent),
             SyntaxKind::KW_AWAIT => {
-                parent.kind() == SyntaxKind::AWAIT_EXPR
-                    && !in_uncompiled_stmt(ctx, &parent, infer.uncompiled_stmts())
+                parent.kind() == SyntaxKind::AWAIT_EXPR && !uncompiled.contains_node(ctx, &parent)
             }
             _ => false,
         };
@@ -104,19 +104,22 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     }
 }
 
-/// Whether the innermost statement around `node` is one inference walked inside
-/// an uncompiled `#Если` branch.
-pub(crate) fn in_uncompiled_stmt(
-    ctx: &BodyContext,
-    node: &SyntaxNode,
-    uncompiled: &[hir::StmtId],
-) -> bool {
-    if uncompiled.is_empty() {
-        return false;
+/// Statements inference walked inside uncompiled `#Если` branches, indexed for O(1) lookup.
+pub(crate) struct UncompiledStmts(rustc_hash::FxHashSet<hir::StmtId>);
+
+impl UncompiledStmts {
+    pub(crate) fn new(uncompiled: &[hir::StmtId]) -> Self {
+        Self(uncompiled.iter().copied().collect())
     }
-    node.ancestors()
-        .find_map(|ancestor| ctx.source_map().stmt_at_range(ctx.range_of(&ancestor)))
-        .is_some_and(|stmt| uncompiled.contains(&stmt))
+
+    pub(crate) fn contains_node(&self, ctx: &BodyContext, node: &SyntaxNode) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        node.ancestors()
+            .find_map(|ancestor| ctx.source_map().stmt_at_range(ctx.range_of(&ancestor)))
+            .is_some_and(|stmt| self.0.contains(&stmt))
+    }
 }
 
 #[cfg(test)]

@@ -96,7 +96,7 @@ pub use hir_def::symbol_tree::{MethodSymbol, VariableSymbol};
 pub use hir_def::{
     file_exported_members_query, is_bsl_source, module_key_for_path, module_path_segment_modes,
     module_structure, parse_form_module_path, ConditionalTree, FileExportedMembers, FormKey,
-    ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
+    ItemTree, ModuleIndex, ModuleKey, SymbolTree, TornGroups, WorkspaceMembers,
 };
 
 pub use hir_def::resolver::{
