@@ -56,10 +56,14 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     {
         return Vec::new();
     }
-    // The session module of `own.root` carries the finding; without one, its managed application
-    // module does. Anchor both lookups to `own.root` so nested copies/fixtures stay silent, and
-    // defer to `OrdinaryAppSupport` only on the session module where that rule actually runs.
-    if let Some(session_id) = resolve_config_module(ctx, &own.root, ConventionalName::SessionModule)
+    // The session module of `own.root` in its active storage format carries the finding; without
+    // one, its managed application module does. Anchor both lookups to `own.root` (falling back
+    // to its canonical path when configured through a symlink) so nested copies and stale files
+    // from another layout stay silent, and defer to `OrdinaryAppSupport` only on the session
+    // module where that rule actually runs.
+    let format = active_root_format(ctx, &own.root);
+    if let Some(session_id) =
+        resolve_config_module(ctx, &own.root, format, ConventionalName::SessionModule)
     {
         if session_id != ctx.file_id {
             return Vec::new();
@@ -69,8 +73,12 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         {
             return Vec::new();
         }
-    } else if resolve_config_module(ctx, &own.root, ConventionalName::ManagedApplicationModule)
-        != Some(ctx.file_id)
+    } else if resolve_config_module(
+        ctx,
+        &own.root,
+        format,
+        ConventionalName::ManagedApplicationModule,
+    ) != Some(ctx.file_id)
     {
         return Vec::new();
     }
@@ -89,32 +97,49 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     }]
 }
 
+fn active_root_format(
+    ctx: &DiagnosticsContext,
+    root: &std::path::Path,
+) -> bsl_metadata::SourceFormat {
+    if ctx.has_metadata_source_root() {
+        let probe = |base: &std::path::Path| {
+            bsl_metadata::source_layout::active_root_format_with_probe(base, |cand, modes| {
+                ctx.resolve_vfs_path_ci(base_db::METADATA_SOURCE_ROOT, cand, modes).is_some()
+            })
+        };
+        if let Some(format) = probe(root).or_else(|| {
+            std::fs::canonicalize(root).ok().filter(|canon| canon != root).and_then(|c| probe(&c))
+        }) {
+            return format;
+        }
+    }
+    bsl_metadata::source_layout::detect_root_format_in(root, &bsl_conventions::RealFs)
+}
+
 fn resolve_config_module(
     ctx: &DiagnosticsContext,
     root: &std::path::Path,
+    format: bsl_metadata::SourceFormat,
     name: ConventionalName,
 ) -> Option<vfs::FileId> {
     let source_root_id = ctx.source_root_id();
-    [bsl_metadata::SourceFormat::Designer, bsl_metadata::SourceFormat::Edt].into_iter().find_map(
-        |format| {
-            let (candidate, modes) = bsl_metadata::source_layout::application_module_candidate(
-                root,
-                format,
-                name.canonical(),
-            );
-            ctx.resolve_vfs_path_ci(source_root_id, &candidate, modes)
-        },
-    )
+    let resolve_in = |base: &std::path::Path| {
+        let (candidate, modes) = bsl_metadata::source_layout::application_module_candidate(
+            base,
+            format,
+            name.canonical(),
+        );
+        ctx.resolve_vfs_path_ci(source_root_id, &candidate, modes)
+    };
+    resolve_in(root).or_else(|| {
+        std::fs::canonicalize(root).ok().filter(|canon| canon != root).and_then(|c| resolve_in(&c))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::check_config_files;
+    use crate::test_utils::{check_config_files, check_config_files_with_config};
     use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig};
-    use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
-    use ide_db::metadata::intern_configuration_path;
-    use ide_db::RootDatabaseImpl;
-    use vfs::{FileId, FileSet, VfsPath};
 
     const SESSION: &str = "Ext/SessionModule.bsl";
     const APPLICATION: &str = "Ext/ManagedApplicationModule.bsl";
@@ -131,51 +156,6 @@ mod tests {
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
             .collect()
-    }
-
-    fn check_with_config(
-        files: &[(&str, &str)],
-        checked: &str,
-        config: DiagnosticsConfig,
-    ) -> Vec<Diagnostic> {
-        let temp = tempfile::tempdir().expect("create temp config dir");
-        let root = temp.path().to_path_buf();
-        for (relative, content) in files {
-            let path = root.join(relative);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
-            std::fs::write(&path, content).expect("write file");
-        }
-        let modules: Vec<(FileId, &str, &str)> = files
-            .iter()
-            .filter(|(rel, _)| rel.to_ascii_lowercase().ends_with(".bsl"))
-            .enumerate()
-            .map(|(i, (rel, content))| (FileId(i as u32), *rel, *content))
-            .collect();
-        let checked_id = modules
-            .iter()
-            .find(|(_, rel, _)| *rel == checked)
-            .map(|(fid, _, _)| *fid)
-            .expect("checked module in fixture");
-
-        let mut db = RootDatabaseImpl::new();
-        db.set_all_config_paths(vec![(None, root.clone())], None);
-        let mut file_set = FileSet::default();
-        for (fid, rel, _) in &modules {
-            file_set.insert(*fid, VfsPath::new(root.join(rel).to_string_lossy().into_owned()));
-        }
-        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-        for (fid, _, content) in &modules {
-            db.set_file_source_root(*fid, SourceRootId(0));
-            db.set_file_text(*fid, content);
-        }
-        let config_path_input = intern_configuration_path(
-            &db,
-            &root.to_string_lossy(),
-            db.config_root_revision_for_path(&root),
-        );
-        let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
-        let ctx = crate::DiagnosticsContext::new(&config, checked_id, &provider);
-        crate::diagnostics(&ctx)
     }
 
     const MANAGED: &str = "<DefaultRunMode>ManagedApplication</DefaultRunMode>";
@@ -222,16 +202,14 @@ mod tests {
             );
             let files =
                 [("Configuration.xml", header.as_str()), (session, CODE), (APPLICATION, CODE)];
-            let on_session: Vec<_> =
-                check_with_config(&files, session, DiagnosticsConfig::all_enabled())
-                    .into_iter()
-                    .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
-                    .collect();
-            let on_app: Vec<_> =
-                check_with_config(&files, APPLICATION, DiagnosticsConfig::all_enabled())
-                    .into_iter()
-                    .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
-                    .collect();
+            let on_session: Vec<_> = check_config_files(&files, session)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
+                .collect();
+            let on_app: Vec<_> = check_config_files(&files, APPLICATION)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
+                .collect();
             assert_eq!((on_session.len(), on_app.len()), (1, 0), "{session}");
         }
     }
@@ -246,10 +224,10 @@ mod tests {
             DiagnosticsConfig { ordinary_app_support: true, ..DiagnosticsConfig::all_enabled() };
 
         // Session module present: `OrdinaryAppSupport` reports the setting, this rule stays silent.
-        let on_session = check_with_config(
+        let on_session = check_config_files_with_config(
             &[("Configuration.xml", header.as_str()), (SESSION, CODE)],
             SESSION,
-            with_support.clone(),
+            &with_support,
         );
         assert!(on_session.iter().any(|d| d.code == DiagnosticCode::OrdinaryAppSupport));
         assert!(on_session
@@ -258,10 +236,10 @@ mod tests {
 
         // No session module: `OrdinaryAppSupport` cannot run on `ManagedApplicationModule`,
         // so `OrdinaryFormsInManagedApplication` still reports the setting there.
-        let on_app_only = check_with_config(
+        let on_app_only = check_config_files_with_config(
             &[("Configuration.xml", header.as_str()), (APPLICATION, CODE)],
             APPLICATION,
-            with_support.clone(),
+            &with_support,
         );
         assert!(on_app_only.iter().all(|d| d.code != DiagnosticCode::OrdinaryAppSupport));
         assert_eq!(
@@ -275,10 +253,10 @@ mod tests {
         // `OrdinaryAppSupport` explicitly disabled: this rule reports on `SessionModule`.
         let mut support_disabled = with_support;
         support_disabled.disabled.push(DiagnosticCode::OrdinaryAppSupport);
-        let on_session_disabled = check_with_config(
+        let on_session_disabled = check_config_files_with_config(
             &[("Configuration.xml", header.as_str()), (SESSION, CODE)],
             SESSION,
-            support_disabled,
+            &support_disabled,
         );
         assert_eq!(
             on_session_disabled
@@ -307,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_once_in_edt_layout() {
+    fn reports_only_in_active_storage_format() {
         let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
 <mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
   <name>Тест</name>
@@ -316,17 +294,97 @@ mod tests {
 </mdclass:Configuration>"#;
         let edt_session = "Configuration/sessionmodule.bsl";
         let edt_app = "Configuration/ManagedApplicationModule.bsl";
-        let files =
-            [("Configuration/Configuration.mdo", mdo), (edt_session, CODE), (edt_app, CODE)];
-        let on_session: Vec<_> =
-            check_with_config(&files, edt_session, DiagnosticsConfig::all_enabled())
+
+        // EDT root with leftover Designer `Ext/SessionModule.bsl`: active EDT session module wins.
+        let with_leftover_session = [
+            ("Configuration/Configuration.mdo", mdo),
+            (edt_session, CODE),
+            (edt_app, CODE),
+            (SESSION, CODE),
+        ];
+        let counts = [edt_session, edt_app, SESSION].map(|p| {
+            check_config_files(&with_leftover_session, p)
                 .into_iter()
                 .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
-                .collect();
-        let on_app: Vec<_> = check_with_config(&files, edt_app, DiagnosticsConfig::all_enabled())
+                .count()
+        });
+        assert_eq!(counts, [1, 0, 0]);
+
+        // EDT root without session module, with leftover Designer `Ext/ManagedApplicationModule.bsl`:
+        // active EDT managed application module carries the finding even with `ordinaryAppSupport`.
+        let with_leftover_app =
+            [("Configuration/Configuration.mdo", mdo), (edt_app, CODE), (APPLICATION, CODE)];
+        let with_support =
+            DiagnosticsConfig { ordinary_app_support: true, ..DiagnosticsConfig::all_enabled() };
+        let app_counts = [edt_app, APPLICATION].map(|p| {
+            check_config_files_with_config(&with_leftover_app, p, &with_support)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
+                .count()
+        });
+        assert_eq!(app_counts, [1, 0]);
+
+        // Designer root with leftover EDT `Configuration/SessionModule.bsl`: active Designer module wins.
+        let header = format!(
+            "<MetaDataObject><Configuration><Properties><Name>Тест</Name>{ORDINARY_FORMS}{MANAGED}\
+             </Properties><ChildObjects/></Configuration></MetaDataObject>"
+        );
+        let designer_with_leftover_edt =
+            [("Configuration.xml", header.as_str()), (APPLICATION, CODE), (edt_session, CODE)];
+        let designer_counts = [APPLICATION, edt_session].map(|p| {
+            check_config_files(&designer_with_leftover_edt, p)
+                .into_iter()
+                .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
+                .count()
+        });
+        assert_eq!(designer_counts, [1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_carrier_when_configured_root_is_a_symlink() {
+        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+        use ide_db::metadata::intern_configuration_path;
+        use ide_db::RootDatabaseImpl;
+        use vfs::{FileId, FileSet, VfsPath};
+
+        let real_dir = tempfile::tempdir().expect("create real config dir");
+        let alias_dir = tempfile::tempdir().expect("create alias dir");
+        let real_root = real_dir.path().to_path_buf();
+        let link_root = alias_dir.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink config root");
+
+        let header = format!(
+            "<MetaDataObject><Configuration><Properties><Name>Тест</Name>{ORDINARY_FORMS}{MANAGED}\
+             </Properties><ChildObjects/></Configuration></MetaDataObject>"
+        );
+        std::fs::write(real_root.join("Configuration.xml"), &header).expect("write config");
+        std::fs::create_dir_all(real_root.join("Ext")).expect("create Ext");
+        std::fs::write(real_root.join(SESSION), CODE).expect("write session module");
+
+        let mut db = RootDatabaseImpl::new();
+        db.set_all_config_paths(vec![(None, link_root.clone())], None);
+        let mut file_set = FileSet::default();
+        file_set.insert(
+            FileId(0),
+            VfsPath::new(real_root.join(SESSION).to_string_lossy().into_owned()),
+        );
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+        db.set_file_source_root(FileId(0), SourceRootId(0));
+        db.set_file_text(FileId(0), CODE);
+
+        let config_path_input = intern_configuration_path(
+            &db,
+            &link_root.to_string_lossy(),
+            db.config_root_revision_for_path(&link_root),
+        );
+        let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
+        let config = DiagnosticsConfig::all_enabled();
+        let ctx = crate::DiagnosticsContext::new(&config, FileId(0), &provider);
+        let found: Vec<_> = crate::diagnostics(&ctx)
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
             .collect();
-        assert_eq!((on_session.len(), on_app.len()), (1, 0));
+        assert_eq!(found.len(), 1, "{found:#?}");
     }
 }
