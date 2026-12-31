@@ -148,7 +148,7 @@ impl Places {
             AddressCall::Read(address)
             | AddressCall::Release(address)
             | AddressCall::Put(address)
-            | AddressCall::Check(address) => Some(address),
+            | AddressCall::Check { address, .. } => Some(address),
             AddressCall::Allocate => None,
         });
         let assigned = body

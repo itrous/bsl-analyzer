@@ -35,8 +35,10 @@ pub enum AddressCall {
     Put(ExprIdx),
     /// Allocates a fresh temp-storage address on every invocation (1-arg Put or Put with a UUID).
     Allocate,
-    /// Answers `Истина` only for an address that has something to release.
-    Check(ExprIdx),
+    /// Answers `Истина` only for an address that has something to release. When `proves_address`
+    /// is true (e.g. `ЭтоАдресВременногоХранилища`), a true result also proves the argument is a
+    /// temp-storage address string rather than an owner UUID.
+    Check { address: ExprIdx, proves_address: bool },
 }
 
 /// What the names of a body mean.
@@ -82,10 +84,11 @@ pub fn unreleased_reads(
     let Some(Addresses(Some(end))) = result.block_out(cfg.exit()) else {
         return Some(Vec::new());
     };
+    let empty_owner = BTreeSet::new();
     Some(
         end.open
             .iter()
-            .filter(|(_, state)| state.kept_paths.is_none())
+            .filter(|(_, state)| state.kept_paths.contains_key(&empty_owner))
             .map(|(&read, _)| read)
             .collect(),
     )
@@ -254,16 +257,17 @@ fn update_may_alias(
 }
 
 /// Tracking state of one open read across all paths where this read is currently open.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenRead {
     /// Places that hold this read's exact address on EVERY path where this read is open.
     holders: BTreeSet<Place>,
     /// May-aliases valid on paths where this read is open (used to invalidate `holders`).
     may_alias: AliasSet,
-    /// Kept owners across reaching paths where this read is open: `None` means some path has no
-    /// kept owner (leaking); `Some(paths)` maps each distinct kept-owner set to the may-aliases
-    /// observed on the paths carrying that kept-owner set.
-    kept_paths: Option<KeptPaths>,
+    /// Maps each distinct kept-owner set across reaching paths to the may-aliases observed on
+    /// paths carrying that owner set. An empty key `BTreeSet::new()` represents paths that
+    /// currently have no kept owner, while preserving their own alias set separately from other
+    /// branches.
+    kept_paths: KeptPaths,
 }
 
 impl OpenRead {
@@ -278,7 +282,7 @@ impl OpenRead {
         if owned {
             kept.insert(EXTERNALLY_OWNED);
         }
-        let kept_paths = (!kept.is_empty()).then(|| BTreeMap::from([(kept, may_alias.clone())]));
+        let kept_paths = BTreeMap::from([(kept, may_alias.clone())]);
         Self { holders, may_alias, kept_paths }
     }
 
@@ -286,44 +290,31 @@ impl OpenRead {
         if extra_kept.is_empty() {
             return;
         }
-        match &mut self.kept_paths {
-            Some(paths) => {
-                let mut next = KeptPaths::new();
-                for (mut set, aliases) in std::mem::take(paths) {
-                    set.extend(extra_kept.iter().copied());
-                    next.entry(set)
-                        .and_modify(|existing| existing.extend(aliases.iter().copied()))
-                        .or_insert(aliases);
-                }
-                normalize_kept_paths(&mut next);
-                *paths = next;
-            }
-            None => {
-                self.kept_paths =
-                    Some(BTreeMap::from([(extra_kept.clone(), self.may_alias.clone())]));
-            }
+        let mut next = KeptPaths::new();
+        for (mut set, aliases) in std::mem::take(&mut self.kept_paths) {
+            set.extend(extra_kept.iter().copied());
+            next.entry(set)
+                .and_modify(|existing| existing.extend(aliases.iter().copied()))
+                .or_insert(aliases);
         }
+        normalize_kept_paths(&mut next);
+        self.kept_paths = next;
     }
 
     fn overwrite_direct(&mut self, targets: &[Place], same: &[BTreeSet<Place>], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
         self.holders.retain(stays);
         self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
-        let Some(paths) = &mut self.kept_paths else { return };
         let mut next = KeptPaths::new();
-        for (set, mut aliases) in std::mem::take(paths) {
+        for (set, mut aliases) in std::mem::take(&mut self.kept_paths) {
             aliases.retain(|&(a, b)| stays(&a) && stays(&b));
             let updated = overwrite_kept_set(&set, targets, same, places);
-            if updated.is_empty() {
-                self.kept_paths = None;
-                return;
-            }
             next.entry(updated)
                 .and_modify(|existing| existing.extend(aliases.iter().copied()))
                 .or_insert(aliases);
         }
         normalize_kept_paths(&mut next);
-        *paths = next;
+        self.kept_paths = next;
     }
 
     fn apply_assign(
@@ -335,9 +326,8 @@ impl OpenRead {
         let holder_may_targets = update_may_alias(&mut self.may_alias, step, places);
         self.holders.retain(|place| !places.mentions_any(*place, &holder_may_targets));
 
-        let Some(paths) = &mut self.kept_paths else { return };
         let mut next = KeptPaths::new();
-        for (set, mut aliases) in std::mem::take(paths) {
+        for (set, mut aliases) in std::mem::take(&mut self.kept_paths) {
             let extra: BTreeSet<Place> = step
                 .must_copies
                 .iter()
@@ -348,22 +338,18 @@ impl OpenRead {
             let branch_may_targets = update_may_alias(&mut aliases, step, places);
             let mut updated = overwrite_kept_set(&set, &branch_may_targets, same_before, places);
             updated.extend(extra);
-            if updated.is_empty() {
-                self.kept_paths = None;
-                return;
-            }
             next.entry(updated)
                 .and_modify(|existing| existing.extend(aliases.iter().copied()))
                 .or_insert(aliases);
         }
         normalize_kept_paths(&mut next);
-        *paths = next;
+        self.kept_paths = next;
     }
 
     fn join(&mut self, other: &Self) {
         self.holders.retain(|place| other.holders.contains(place));
         self.may_alias.extend(other.may_alias.iter().copied());
-        self.kept_paths = join_kept_paths(self.kept_paths.as_ref(), other.kept_paths.as_ref());
+        self.kept_paths = join_kept_paths(&self.kept_paths, &other.kept_paths);
     }
 }
 
@@ -396,7 +382,7 @@ fn overwrite_kept_set(
     next
 }
 
-/// Drops entries strictly dominated by a stricter entry (`k1 ⊂ k2` and `a2 ⊆ a1`).
+/// Drops entries strictly dominated by a weaker entry (`k1 ⊂ k2` and `a2 ⊆ a1`).
 fn normalize_kept_paths(paths: &mut KeptPaths) {
     let entries: Vec<(BTreeSet<Place>, AliasSet)> = std::mem::take(paths).into_iter().collect();
     for (k, a) in &entries {
@@ -408,10 +394,9 @@ fn normalize_kept_paths(paths: &mut KeptPaths) {
     }
 }
 
-fn join_kept_paths(left: Option<&KeptPaths>, right: Option<&KeptPaths>) -> Option<KeptPaths> {
-    let (Some(l), Some(r)) = (left, right) else { return None };
-    let mut combined = l.clone();
-    for (k, a) in r {
+fn join_kept_paths(left: &KeptPaths, right: &KeptPaths) -> KeptPaths {
+    let mut combined = left.clone();
+    for (k, a) in right {
         combined
             .entry(k.clone())
             .and_modify(|existing| existing.extend(a.iter().copied()))
@@ -419,16 +404,18 @@ fn join_kept_paths(left: Option<&KeptPaths>, right: Option<&KeptPaths>) -> Optio
     }
     normalize_kept_paths(&mut combined);
     if combined.len() <= MAX_KEPT_PATHS {
-        return Some(combined);
+        return combined;
     }
     // Past the cap, fall back to the intersection of kept owners paired with the union of aliases.
     let mut iter = combined.into_iter();
-    let (mut common_kept, mut all_aliases) = iter.next()?;
+    let Some((mut common_kept, mut all_aliases)) = iter.next() else {
+        return KeptPaths::new();
+    };
     for (k, a) in iter {
         common_kept.retain(|place| k.contains(place));
         all_aliases.extend(a);
     }
-    (!common_kept.is_empty()).then(|| BTreeMap::from([(common_kept, all_aliases)]))
+    BTreeMap::from([(common_kept, all_aliases)])
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -447,11 +434,13 @@ struct Held {
     checked: Checked,
 }
 
-/// Places that hold nothing to release when a condition holds and when it does not.
+/// Facts established by the last evaluated condition on its two outgoing edges.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Checked {
     when_true: Vec<Place>,
     when_false: Vec<Place>,
+    known_when_true: Vec<Place>,
+    known_when_false: Vec<Place>,
 }
 
 impl Held {
@@ -495,11 +484,8 @@ impl Held {
         self.known_addresses.retain(stays);
     }
 
-    /// Updates global must/may state and every open read for an assignment `target = source`.
-    fn apply_assign(&mut self, step: &AssignStep<'_>, places: &Places) -> Vec<Place> {
-        for state in self.open.values_mut() {
-            state.apply_assign(step, &self.same, places);
-        }
+    /// Updates global must/may state for an assignment `target = source` without touching `open`.
+    fn apply_global_assign(&mut self, step: &AssignStep<'_>, places: &Places) -> Vec<Place> {
         let global_may_targets = update_may_alias(&mut self.may_alias, step, places);
         let stays = |place: &Place| !places.mentions_any(*place, &global_may_targets);
         for group in &mut self.same {
@@ -509,6 +495,14 @@ impl Held {
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
         global_may_targets
+    }
+
+    /// Updates global must/may state and every open read for an assignment `target = source`.
+    fn apply_assign(&mut self, step: &AssignStep<'_>, places: &Places) -> Vec<Place> {
+        for state in self.open.values_mut() {
+            state.apply_assign(step, &self.same, places);
+        }
+        self.apply_global_assign(step, places)
     }
 
     fn join(&mut self, other: &Held) {
@@ -595,48 +589,88 @@ impl AddressTransfer<'_> {
                     }
                 }
             }
-            Some(AddressCall::Put(_) | AddressCall::Allocate | AddressCall::Check(_)) | None => {}
+            Some(AddressCall::Put(_) | AddressCall::Allocate | AddressCall::Check { .. })
+            | None => {}
         }
+    }
+
+    /// Collects `named_through[source]` entries that do not depend on any target in `targets`
+    /// outside `source` itself (so `А = А.Адрес` retains `А.Адрес` while `Курсор.Ряд = Колонка`
+    /// excludes `Ячейки[Позиция.Ряд][Колонка]` when `Позиция.Ряд` is a target).
+    fn unaffected_sources(&self, source: Place, targets: &[Place]) -> Vec<Place> {
+        self.named_through[source as usize]
+            .iter()
+            .copied()
+            .filter(|&place| {
+                let through_target =
+                    |&t: &Place| self.places.mentions(place, t) && !self.places.mentions(source, t);
+                !targets.iter().any(through_target)
+            })
+            .collect()
     }
 
     fn assign(&self, body: &Body, target: ExprIdx, value: ExprIdx, held: &mut Held) {
         let Some(target) = self.place(target) else { return };
         let must_targets: Vec<Place> =
             held.must_slot_aliases(target, &self.places).into_iter().collect();
+        let global_may_before: Vec<Place> =
+            slot_aliases_with(target, &self.places, &|p| may_group_in(&held.may_alias, p))
+                .into_iter()
+                .collect();
 
         if let Some(AddressCall::Put(address)) = self.calls.get(&value) {
-            let addr_place = self.place(*address);
-            if let Some(addr_place) = addr_place {
+            if let Some(addr_place) = self.place(*address) {
                 if !held.known_addresses.contains(&addr_place) {
-                    // The 2nd argument is not proven to be a temp-storage address on every path,
-                    // so never equate it globally in `same`; still propagate it for reads where
-                    // it is already an open holder (and therefore proven to be an address on that
-                    // read's paths).
-                    let matching_reads: Vec<ExprIdx> = held
-                        .open
+                    // `addr_place` is not globally proven to be a temp-storage address (it could
+                    // be a UUID on branches without a read), so overwrite globally without
+                    // equating `target` and `addr_place` in `held.same`. For reads where
+                    // `addr_place` is already an open holder, `Put` is proven to return
+                    // `addr_place`, so apply copy semantics inside those reads.
+                    let may_sources = self.unaffected_sources(addr_place, &must_targets);
+                    let must_sources = self.unaffected_sources(addr_place, &global_may_before);
+                    let must_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = must_sources
                         .iter()
-                        .filter(|(_, state)| state.holders.contains(&addr_place))
-                        .map(|(&read, _)| read)
+                        .filter_map(|&place| {
+                            let to: BTreeSet<_> = must_targets
+                                .iter()
+                                .filter_map(|&t| self.places.renamed(place, addr_place, t))
+                                .collect();
+                            (!to.is_empty()).then(|| (held.group(place), to))
+                        })
                         .collect();
-                    let step = AssignStep {
+                    let overwrite_step = AssignStep {
                         target,
                         source: None,
                         sources: &[],
                         must_targets: &must_targets,
                         must_copies: &[],
                     };
-                    held.apply_assign(&step, &self.places);
+                    let put_step = AssignStep {
+                        target,
+                        source: Some(addr_place),
+                        sources: &may_sources,
+                        must_targets: &must_targets,
+                        must_copies: &must_copies,
+                    };
+                    let self_put = held.group(target).contains(&addr_place);
+                    let same_before = held.same.clone();
                     let extra_kept: BTreeSet<Place> = must_targets
                         .iter()
                         .copied()
                         .filter(|p| self.places.kept.contains(p))
                         .collect();
-                    for read in matching_reads {
-                        if let Some(state) = held.open.get_mut(&read) {
-                            state.holders.extend(must_targets.iter().copied());
-                            state.add_kept(&extra_kept);
+                    for state in held.open.values_mut() {
+                        if state.holders.contains(&addr_place) {
+                            if !self_put {
+                                state.apply_assign(&put_step, &same_before, &self.places);
+                                state.holders.extend(must_targets.iter().copied());
+                                state.add_kept(&extra_kept);
+                            }
+                        } else {
+                            state.apply_assign(&overwrite_step, &same_before, &self.places);
                         }
                     }
+                    held.apply_global_assign(&overwrite_step, &self.places);
                     return;
                 }
             }
@@ -676,18 +710,12 @@ impl AddressTransfer<'_> {
             value_owned_field || source_group.iter().any(|p| held.owned_places.contains(p));
         let source_is_known = source_group.iter().any(|p| held.known_addresses.contains(p));
 
-        // The value is computed before the target changes: `А = А.Адрес` loses the object only.
-        let sources: Vec<Place> = self.named_through[source as usize]
-            .iter()
-            .copied()
-            .filter(|&place| {
-                let through_target =
-                    |&t: &Place| self.places.mentions(place, t) && !self.places.mentions(source, t);
-                !must_targets.iter().any(through_target)
-            })
-            .collect();
+        // May-copies keep places unaffected by strong targets; must-copies exclude any place
+        // that mentions a weak target outside `source`, since that part of the path may change.
+        let may_sources = self.unaffected_sources(source, &must_targets);
+        let must_sources = self.unaffected_sources(source, &global_may_before);
         let mut must_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = Vec::new();
-        for &place in &sources {
+        for &place in &must_sources {
             let must_to: BTreeSet<_> = must_targets
                 .iter()
                 .filter_map(|&t| self.places.renamed(place, source, t))
@@ -718,7 +746,7 @@ impl AddressTransfer<'_> {
         let step = AssignStep {
             target,
             source: Some(source),
-            sources: &sources,
+            sources: &may_sources,
             must_targets: &must_targets,
             must_copies: &must_copies,
         };
@@ -759,24 +787,47 @@ impl AddressTransfer<'_> {
     }
 
     fn checked(&self, body: &Body, condition: ExprIdx) -> Checked {
-        if let Some(AddressCall::Check(address)) = self.calls.get(&condition) {
-            let when_false = self.place(*address).into_iter().collect();
-            return Checked { when_false, when_true: Vec::new() };
+        if let Some(&AddressCall::Check { address, proves_address }) = self.calls.get(&condition) {
+            let places: Vec<Place> = self.place(address).into_iter().collect();
+            return Checked {
+                when_false: places.clone(),
+                when_true: Vec::new(),
+                known_when_true: if proves_address { places } else { Vec::new() },
+                known_when_false: Vec::new(),
+            };
         }
         match body.expr_idx(condition) {
             Expr::UnaryOp { expr, op: UnaryOp::Not } => {
-                let Checked { when_true, when_false } = self.checked(body, *expr);
-                Checked { when_true: when_false, when_false: when_true }
+                let Checked { when_true, when_false, known_when_true, known_when_false } =
+                    self.checked(body, *expr);
+                Checked {
+                    when_true: when_false,
+                    when_false: when_true,
+                    known_when_true: known_when_false,
+                    known_when_false: known_when_true,
+                }
             }
             Expr::BinaryOp { lhs, rhs, op: BinaryOp::And } => {
                 let (mut left, right) = (self.checked(body, *lhs), self.checked(body, *rhs));
                 left.when_true.extend(right.when_true);
-                Checked { when_true: left.when_true, when_false: Vec::new() }
+                left.known_when_true.extend(right.known_when_true);
+                Checked {
+                    when_true: left.when_true,
+                    when_false: Vec::new(),
+                    known_when_true: left.known_when_true,
+                    known_when_false: Vec::new(),
+                }
             }
             Expr::BinaryOp { lhs, rhs, op: BinaryOp::Or } => {
                 let (mut left, right) = (self.checked(body, *lhs), self.checked(body, *rhs));
                 left.when_false.extend(right.when_false);
-                Checked { when_true: Vec::new(), when_false: left.when_false }
+                left.known_when_false.extend(right.known_when_false);
+                Checked {
+                    when_true: Vec::new(),
+                    when_false: left.when_false,
+                    known_when_true: Vec::new(),
+                    known_when_false: left.known_when_false,
+                }
             }
             _ => Checked::default(),
         }
@@ -824,8 +875,18 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
         if let Some(held) = &mut next.0 {
             let checked = std::mem::take(&mut held.checked);
             let nothing_to_release = match edge_kind {
-                CfgEdgeType::TrueBranch => checked.when_true,
-                CfgEdgeType::FalseBranch => checked.when_false,
+                CfgEdgeType::TrueBranch => {
+                    for place in checked.known_when_true {
+                        held.known_addresses.extend(held.group(place));
+                    }
+                    checked.when_true
+                }
+                CfgEdgeType::FalseBranch => {
+                    for place in checked.known_when_false {
+                        held.known_addresses.extend(held.group(place));
+                    }
+                    checked.when_false
+                }
                 _ => Vec::new(),
             };
             for place in nothing_to_release {

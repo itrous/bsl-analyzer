@@ -58,8 +58,8 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 const READ: [&str; 2] = ["ПолучитьИзВременногоХранилища", "GetFromTempStorage"];
 const DELETE: [&str; 2] = ["УдалитьИзВременногоХранилища", "DeleteFromTempStorage"];
 const PUT: [&str; 2] = ["ПоместитьВоВременноеХранилище", "PutToTempStorage"];
-const CHECKS: [&str; 4] =
-    ["ЭтоАдресВременногоХранилища", "IsTempStorageURL", "ЗначениеЗаполнено", "ValueIsFilled"];
+const ADDRESS_CHECKS: [&str; 2] = ["ЭтоАдресВременногоХранилища", "IsTempStorageURL"];
+const FILLED_CHECKS: [&str; 2] = ["ЗначениеЗаполнено", "ValueIsFilled"];
 /// The data of a report's details stay in use by the details description, not by its reader.
 const DETAILS_DESCRIPTION: [&str; 2] =
     ["ОписаниеОбработкиРасшифровкиКомпоновкиДанных", "DataCompositionDetailsProcessDescription"];
@@ -139,8 +139,10 @@ impl AddressProvider for Names<'_, '_> {
             Some(AddressCall::Read(address))
         } else if is(&DELETE) {
             Some(AddressCall::Release(address))
-        } else if is(&CHECKS) {
-            Some(AddressCall::Check(address))
+        } else if is(&ADDRESS_CHECKS) {
+            Some(AddressCall::Check { address, proves_address: true })
+        } else if is(&FILLED_CHECKS) {
+            Some(AddressCall::Check { address, proves_address: false })
         } else {
             None
         }

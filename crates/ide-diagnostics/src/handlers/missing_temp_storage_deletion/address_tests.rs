@@ -348,6 +348,31 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                       Номер = Номер + 1;\n\
                                       Кэш[Старый] = Другой;";
     assert_eq!(reported("Адрес, Флаг, Номер, Другой", key_copy_after_branch_join), 1);
+
+    // Temporarily losing one branch's kept owner preserves per-branch alias separation once a new
+    // shared owner is assigned.
+    let temp_lost_owner_keeps_branch_aliases = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                                Если Флаг Тогда\nКопия = Кэш;\nАдресСхемы = Адрес;\n\
+                                                Иначе\nКопия = Новый Массив(1);\nНастройки = Адрес;\n\
+                                                КонецЕсли;\n\
+                                                Настройки = Неопределено;\n\
+                                                Кэш[0] = Адрес;\n\
+                                                Копия[0] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Другой", temp_lost_owner_keeps_branch_aliases), 0);
+
+    // Writing through a conditional alias cannot revive a holder path whose base may have changed.
+    let weak_target_invalidates_compound_holder =
+        "Если Флаг Тогда\nКурсор = Позиция;\nИначе\nКурсор = Запасная;\nКонецЕсли;\n\
+         Д = ПолучитьИзВременногоХранилища(Ячейки[Позиция.Ряд][Колонка]);\n\
+         Курсор.Ряд = Колонка;\n\
+         УдалитьИзВременногоХранилища(Ячейки[Позиция.Ряд][Курсор.Ряд]);";
+    assert_eq!(
+        reported(
+            "Флаг, Позиция, Запасная, Ячейки, Колонка",
+            weak_target_invalidates_compound_holder
+        ),
+        1
+    );
 }
 
 #[test]
@@ -463,6 +488,14 @@ fn put_to_existing_address_returns_that_address() {
                               Возврат ПоместитьВоВременноеХранилище(1);";
     assert_eq!(reported("", inline_put_no_addr), 1);
 
+    // IsTempStorageURL proves the argument is a temp-storage address on its true branch.
+    let checked_temp_storage_url = "Если ЭтоАдресВременногоХранилища(Адрес) Тогда\n\
+                                    Копия = ПоместитьВоВременноеХранилище(1, Адрес);\n\
+                                    Д = ПолучитьИзВременногоХранилища(Копия);\n\
+                                    УдалитьИзВременногоХранилища(Адрес);\n\
+                                    КонецЕсли;";
+    assert_eq!(reported("Адрес", checked_temp_storage_url), 0);
+
     // ValueIsFilled does not prove an untyped argument is a temp-storage address rather than UUID.
     let filled_uuid_param = "Если ЗначениеЗаполнено(ИдФормы) Тогда\n\
                              Адрес1 = ПоместитьВоВременноеХранилище(1, ИдФормы);\n\
@@ -484,6 +517,15 @@ fn put_to_existing_address_returns_that_address() {
                                            КонецЕсли;\n\
                                            АдресСхемы = ПоместитьВоВременноеХранилище(1, Адрес);";
     assert_eq!(reported("Адрес, Флаг", conditional_read_then_store_put), 0);
+
+    // Conditional read's Put result aliases the address as a collection key inside that read.
+    let conditional_put_key_alias = "Если Флаг Тогда\n\
+                                     Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                     КонецЕсли;\n\
+                                     Копия = ПоместитьВоВременноеХранилище(1, Адрес);\n\
+                                     Кэш[Копия] = Копия;\n\
+                                     Кэш[Адрес] = Неопределено;";
+    assert_eq!(reported("Адрес, Флаг", conditional_put_key_alias), 1);
 
     // Identical inline Put expressions in Read and Release refer to the same address.
     let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\
