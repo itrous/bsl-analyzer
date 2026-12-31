@@ -293,9 +293,8 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
             if emit_diagnostics
                 && !should_skip_one_statement_per_line(&child)
-                && !(ctx.in_module_code
-                    && preproc::is_module_top_level_preproc(stmt_list)
-                    && is_compound_block_stmt(&child))
+                && !preproc::is_torn_expression_tail(&child)
+                && !(ctx.in_module_code && is_compound_block_stmt(&child))
             {
                 ctx.track_statement_line(child.text_range());
             }
@@ -303,10 +302,13 @@ pub(super) fn lower_stmt_list_with_unreachable(
             if emit_diagnostics
                 && !should_skip_semicolon_check(&child)
                 && !has_trailing_semicolon(&child)
-                && !preproc::statement_continues_after_directive(stmt_list, &child, ctx.current_env)
             {
-                let range = last_token_range(&child);
-                ctx.emit(BodyDiagnostic::MissingSemicolon { range });
+                let uncovered_envs =
+                    preproc::missing_semicolon_uncovered_envs(stmt_list, &child, ctx.current_env);
+                if !uncovered_envs.is_dead() {
+                    let range = last_token_range(&child);
+                    ctx.emit(BodyDiagnostic::MissingSemicolon { range, uncovered_envs });
+                }
             }
         }
     }

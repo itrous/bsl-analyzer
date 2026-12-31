@@ -31,6 +31,12 @@ use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
 use crate::Name;
 
+pub(crate) struct TrackedStatement {
+    range: TextRange,
+    env: crate::common_module_ref::EnvScope,
+    arms: Box<[(u32, u32)]>,
+}
+
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
     pub(crate) has_torn_conditionals: bool,
@@ -63,8 +69,7 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
 
-    pub(crate) statements_by_line:
-        FxHashMap<u32, Vec<(TextRange, crate::common_module_ref::EnvScope, Box<[(u32, u32)]>)>>,
+    pub(crate) statements_by_line: FxHashMap<u32, Vec<TrackedStatement>>,
 
     pub(crate) current_env: crate::common_module_ref::EnvScope,
     pub(crate) preproc_arm_stack: Vec<(u32, u32)>,
@@ -148,9 +153,9 @@ impl LoweringCtx {
         id
     }
 
-    pub(crate) fn track_statement_line(&mut self, range: TextRange) -> bool {
+    pub(crate) fn track_statement_line(&mut self, range: TextRange) {
         let Some(ref line_index) = self.line_index else {
-            return false;
+            return;
         };
 
         let line = line_index.line_col(range.start()).line;
@@ -159,13 +164,11 @@ impl LoweringCtx {
         } else {
             self.preproc_arm_stack.as_slice().into()
         };
-        let statements = self.statements_by_line.entry(line).or_default();
-        let overlaps = statements.iter().any(|(_, prev_env, prev_arms)| {
-            prev_env.may_overlap(self.current_env) && !arms_conflict(prev_arms, &arms)
+        self.statements_by_line.entry(line).or_default().push(TrackedStatement {
+            range,
+            env: self.current_env,
+            arms,
         });
-        statements.push((range, self.current_env, arms));
-
-        overlaps
     }
 
     pub(crate) fn emit_one_statement_per_line_diagnostics(&mut self) {
@@ -177,11 +180,11 @@ impl LoweringCtx {
             if entries.len() <= 1 {
                 continue;
             }
-            for (idx, (range, env, arms)) in entries.iter().enumerate().skip(1) {
-                if entries[..idx].iter().any(|(_, prev_env, prev_arms)| {
-                    prev_env.may_overlap(*env) && !arms_conflict(prev_arms, arms)
+            for (idx, entry) in entries.iter().enumerate().skip(1) {
+                if entries[..idx].iter().any(|prev| {
+                    prev.env.may_overlap(entry.env) && !arms_conflict(&prev.arms, &entry.arms)
                 }) {
-                    self.emit(BodyDiagnostic::OneStatementPerLine { range: *range });
+                    self.emit(BodyDiagnostic::OneStatementPerLine { range: entry.range });
                 }
             }
         }
@@ -772,7 +775,10 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
 
             if !stmt::should_skip_semicolon_check(&node) && !stmt::has_trailing_semicolon(&node) {
                 let range = stmt::last_token_range(&node);
-                ctx.emit(BodyDiagnostic::MissingSemicolon { range });
+                ctx.emit(BodyDiagnostic::MissingSemicolon {
+                    range,
+                    uncovered_envs: ctx.current_env,
+                });
             }
         }
     }

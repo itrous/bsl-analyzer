@@ -1,6 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
 
@@ -18,11 +18,22 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
+pub fn from_hir(
+    range: LocalRange,
+    uncovered_envs: hir::EnvScope,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
     let code = DiagnosticCode::SemicolonPresence;
 
     if ctx.is_disabled_with_metadata(code) {
         return None;
+    }
+
+    if let Some(decl) = ctx.decl() {
+        let decl_scope = hir::EnvScope::from_mode_envs(decl.preproc_modes);
+        if !uncovered_envs.may_overlap(decl_scope) {
+            return None;
+        }
     }
 
     Some(Diagnostic {
@@ -161,6 +172,7 @@ mod tests {
             "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры",
             "Процедура Тест()\n#Если Сервер Тогда\nТекст = \"А\"\n#Иначе\nТекст = \"Б\"\n#КонецЕсли\n\"В\";\nКонецПроцедуры",
             "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Тогда\nСумма = 2\n#Иначе\n// пусто\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
+            "#Если Сервер Тогда\nПроцедура Тест()\n#Если Не ВнешнееСоединение Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Или ВнешнееСоединение Тогда\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры\n#КонецЕсли",
         ] {
             assert!(
                 check_diagnostics_for(code, DiagnosticCode::SemicolonPresence).is_empty(),

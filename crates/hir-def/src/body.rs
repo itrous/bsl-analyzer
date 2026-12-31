@@ -827,6 +827,7 @@ pub enum BodyDiagnostic<R = TextRange> {
 
     MissingSemicolon {
         range: R,
+        uncovered_envs: crate::common_module_ref::EnvScope,
     },
 
     IfElseDuplicatedCondition {
@@ -1123,8 +1124,8 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::EmptyStatement { range } => {
                 BodyDiagnostic::EmptyStatement { range: f(range) }
             }
-            BodyDiagnostic::MissingSemicolon { range } => {
-                BodyDiagnostic::MissingSemicolon { range: f(range) }
+            BodyDiagnostic::MissingSemicolon { range, uncovered_envs } => {
+                BodyDiagnostic::MissingSemicolon { range: f(range), uncovered_envs }
             }
             BodyDiagnostic::IfElseDuplicatedCondition { first_occurrence_index, range } => {
                 BodyDiagnostic::IfElseDuplicatedCondition {
@@ -1452,7 +1453,7 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::GetFormMethod { range, .. } => *range,
             BodyDiagnostic::GlobalContextMethodCollision8312 { range, .. } => *range,
             BodyDiagnostic::EmptyStatement { range } => *range,
-            BodyDiagnostic::MissingSemicolon { range } => *range,
+            BodyDiagnostic::MissingSemicolon { range, .. } => *range,
             BodyDiagnostic::IfElseDuplicatedCondition { range, .. } => *range,
             BodyDiagnostic::IfElseIfEndsWithElse { range } => *range,
             BodyDiagnostic::OneStatementPerLine { range } => *range,

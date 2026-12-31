@@ -260,8 +260,8 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::EmptyStatement { range } => {
             handlers::empty_statement::from_hir(*range, ctx)
         }
-        BodyDiagnostic::MissingSemicolon { range } => {
-            handlers::semicolon_presence::from_hir(*range, ctx)
+        BodyDiagnostic::MissingSemicolon { range, uncovered_envs } => {
+            handlers::semicolon_presence::from_hir(*range, *uncovered_envs, ctx)
         }
         BodyDiagnostic::IfElseDuplicatedCondition { first_occurrence_index, range } => {
             handlers::if_else_duplicated_condition::from_hir(*first_occurrence_index, *range, ctx)

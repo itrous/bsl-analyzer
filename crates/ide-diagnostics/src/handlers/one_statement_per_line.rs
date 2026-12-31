@@ -154,8 +154,16 @@ mod tests {
 
     #[test]
     fn module_level_oneline_compound_inside_preproc_matches_top_level() {
-        let clean = "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; КонецЕсли;\n#КонецЕсли";
-        assert!(check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty());
+        for clean in [
+            "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; КонецЕсли;\n#КонецЕсли",
+            "Если Условие1 Тогда\n    Если Истина Тогда А = 1; КонецЕсли;\nКонецЕсли",
+            "Если Условие1 Тогда\n    #Если Сервер Тогда\n        Если Истина Тогда А = 1; КонецЕсли;\n    #КонецЕсли\nКонецЕсли",
+        ] {
+            assert!(
+                check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty(),
+                "{clean}"
+            );
+        }
 
         let crowded = "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; Б = 2; КонецЕсли;\n#КонецЕсли";
         check_diagnostics_snapshot_for(
@@ -170,8 +178,16 @@ mod tests {
 
     #[test]
     fn mutually_exclusive_preproc_branches_on_one_line_are_not_crowded() {
-        let clean = "Процедура Тест()\n    #Если Сервер Тогда А = 1; #Иначе А = 2; #КонецЕсли\nКонецПроцедуры";
-        assert!(check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty());
+        for clean in [
+            "Процедура Тест()\n    #Если Сервер Тогда А = 1; #Иначе А = 2; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n    #Если Сервер Тогда А = 1; #КонецЕсли #Если Не Сервер Тогда Б = 2; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2 #КонецЕсли + 3;\nКонецПроцедуры",
+        ] {
+            assert!(
+                check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty(),
+                "{clean}"
+            );
+        }
 
         let crowded = "Процедура Тест()\n    #Если Сервер Тогда А = 1; Б = 2; #Иначе В = 3; #КонецЕсли\nКонецПроцедуры";
         check_diagnostics_snapshot_for(

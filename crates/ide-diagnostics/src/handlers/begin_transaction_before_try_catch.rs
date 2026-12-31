@@ -28,7 +28,7 @@ pub fn from_hir(
 ) -> Option<Diagnostic<LocalRange>> {
     if let Some(decl) = ctx.decl() {
         let decl_scope = hir::EnvScope::from_mode_envs(decl.preproc_modes);
-        if !decl_scope.is_dead() && !uncovered_envs.may_overlap(decl_scope) {
+        if !uncovered_envs.may_overlap(decl_scope) {
             return None;
         }
     }
@@ -713,6 +713,24 @@ EndProcedure"#;
             block.repeat(15),
         );
         assert!(check_diagnostics_for(&many_empty, DiagnosticCode::BeginTransactionBeforeTryCatch)
+            .is_empty());
+
+        let nested_empty = "#Если Сервер Тогда\n#Если Клиент Тогда\n#КонецЕсли\n#КонецЕсли\n";
+        let many_nested_empty = format!(
+            "Процедура Тест()\n#Если Сервер Тогда\nНачатьТранзакцию();\n#КонецЕсли\n{}Действие();\nКонецПроцедуры",
+            nested_empty.repeat(16),
+        );
+        assert_eq!(
+            check_diagnostics_for(
+                &many_nested_empty,
+                DiagnosticCode::BeginTransactionBeforeTryCatch
+            )
+            .len(),
+            1
+        );
+
+        let dead_method = "#Если Сервер И Не Сервер Тогда\nПроцедура Тест()\n#Если Сервер Тогда\nНачатьТранзакцию();\n#КонецЕсли\nКонецПроцедуры\n#КонецЕсли";
+        assert!(check_diagnostics_for(dead_method, DiagnosticCode::BeginTransactionBeforeTryCatch)
             .is_empty());
     }
 }
