@@ -769,7 +769,10 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             // A compound block statement shares its header line with its first
             // body statement, which is tracked during lowering; tracking the
             // header too would double-count it as a second statement on the line.
-            if !stmt::should_skip_one_statement_per_line(&node) && !is_compound_block_stmt(&node) {
+            if !stmt::should_skip_one_statement_per_line(&node)
+                && !preproc::is_torn_expression_tail(&node)
+                && !is_compound_block_stmt(&node)
+            {
                 ctx.track_statement_line(node.text_range());
             }
 

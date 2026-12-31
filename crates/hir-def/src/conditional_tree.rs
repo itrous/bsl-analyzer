@@ -399,14 +399,13 @@ impl ConditionalTreeBuilder {
     }
 
     fn extract_condition(&self, node: &SyntaxNode) -> (String, TextRange) {
-        let text = node.text().to_string();
-        let first_line = text.lines().next().unwrap_or(&text);
+        let first_line = crate::body::lower::preproc::directive_header_line(node);
 
         // The shared header parser strips the directive keyword and the
         // trailing `Тогда` in any case and around any whitespace; fall back
         // to the raw line for malformed headers so the display text stays
         // non-empty (such a condition never parses as a valid one anyway).
-        let condition = crate::preproc_condition::extract_condition_text(first_line)
+        let condition = crate::preproc_condition::extract_condition_text(&first_line)
             .unwrap_or(first_line.trim())
             .to_string();
 

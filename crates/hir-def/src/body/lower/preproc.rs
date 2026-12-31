@@ -79,12 +79,10 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
     })))
 }
 
-/// Parse the branch condition from the directive's raw header text up through `Тогда`/`Then`.
-///
-/// The raw header — not the `PRE_EXPR` node — is authoritative so parser error recovery cannot
-/// turn a malformed condition into a valid prefix, while stopping at `KW_THEN` keeps single-line
-/// directives (`#Если Сервер Тогда А = 1; #КонецЕсли`) parseable.
-pub(crate) fn parse_header_condition(node: &SyntaxNode) -> PreprocCondition {
+/// Raw header text of a `#Если`/`#ИначеЕсли` directive up through `Тогда`/`Then` on its first
+/// line, so single-line directives (`#Если Сервер Тогда ... #КонецЕсли`) parse the same header
+/// in both lowering and `ConditionalTree` while malformed/multi-line headers stay rejected.
+pub(crate) fn directive_header_line(node: &SyntaxNode) -> String {
     let start = node.text_range().start();
     let full = node.text().to_string();
     let prefix = if let Some(then_tok) = node
@@ -97,8 +95,17 @@ pub(crate) fn parse_header_condition(node: &SyntaxNode) -> PreprocCondition {
     } else {
         full.as_str()
     };
-    let header = prefix.lines().next().unwrap_or("");
-    PreprocCondition::parse_directive_header(header)
+    prefix.lines().next().unwrap_or("").to_owned()
+}
+
+/// Parse the branch condition from the directive's raw header text up through `Тогда`/`Then`.
+///
+/// The raw header — not the `PRE_EXPR` node — is authoritative so parser error recovery cannot
+/// turn a malformed condition into a valid prefix, while stopping at `KW_THEN` keeps single-line
+/// directives (`#Если Сервер Тогда А = 1; #КонецЕсли`) parseable.
+pub(crate) fn parse_header_condition(node: &SyntaxNode) -> PreprocCondition {
+    let header = directive_header_line(node);
+    PreprocCondition::parse_directive_header(&header)
 }
 
 fn get_directive_header_range(node: &SyntaxNode) -> TextRange {
@@ -118,10 +125,82 @@ fn is_preproc_branch(node: &SyntaxNode) -> bool {
     )
 }
 
-/// Whether `node` is a torn expression continuation parsed as a `CALL_STMT` after a preprocessor
-/// boundary (e.g. `+ 3;` or an adjacent string literal `"В";` after `#КонецЕсли`).
+/// Whether `node` is a torn expression continuation parsed as a `CALL_STMT` immediately after a
+/// preprocessor boundary (e.g. `+ 3;` or `"В";` after `#КонецЕсли`). Standalone parenthesized
+/// calls like `(А).Добавить(1);` without a preceding unterminated preprocessor boundary return
+/// `false`.
 pub(super) fn is_torn_expression_tail(node: &SyntaxNode) -> bool {
-    node.kind() == SyntaxKind::CALL_STMT && node_starts_with_expr_continuation(node, true)
+    if node.kind() != SyntaxKind::CALL_STMT || !node_starts_with_expr_continuation(node, true) {
+        return false;
+    }
+    let mut prev = node.prev_sibling_or_token();
+    while let Some(element) = prev {
+        match &element {
+            SyntaxElement::Token(tok) if tok.kind().is_trivia() => {}
+            SyntaxElement::Token(_) => return false,
+            SyntaxElement::Node(sib) => match sib.kind() {
+                SyntaxKind::PRE_REGION_DIR => {}
+                SyntaxKind::PRE_INSERT_DIR
+                | SyntaxKind::PRE_DELETE_DIR
+                | SyntaxKind::PRE_TORN_IF_PART => return true,
+                SyntaxKind::PRE_IF_DIR => {
+                    let (unterminated, may_be_empty) = pre_if_tail_state(sib, 0);
+                    if unterminated {
+                        return true;
+                    }
+                    if !may_be_empty {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+        }
+        prev = element.prev_sibling_or_token();
+    }
+    false
+}
+
+/// Returns `(has_unterminated_branch, may_fall_through_empty)` for a `#Если` directive.
+fn pre_if_tail_state(node: &SyntaxNode, depth: usize) -> (bool, bool) {
+    if depth >= MAX_NESTED_PREPROC_DEPTH {
+        return (false, false);
+    }
+    let Some(pre_if) = PreIfDir::cast(node.clone()) else {
+        return (false, false);
+    };
+    let inspect = |nodes: Vec<SyntaxNode>| -> (bool, bool) {
+        let mut iter = nodes
+            .into_iter()
+            .rev()
+            .filter(|n| is_statement_node(n) || n.kind() == SyntaxKind::PRE_IF_DIR);
+        for last in &mut iter {
+            if last.kind() == SyntaxKind::PRE_IF_DIR {
+                let (unterm, empty) = pre_if_tail_state(&last, depth + 1);
+                if unterm {
+                    return (true, false);
+                }
+                if !empty {
+                    return (false, false);
+                }
+            } else {
+                return (!super::stmt::has_trailing_semicolon(&last), false);
+            }
+        }
+        (false, true)
+    };
+
+    let mut any_empty = pre_if.else_clause().is_none();
+    for nodes in std::iter::once(pre_if.then_body_nodes().collect::<Vec<_>>())
+        .chain(pre_if.elsif_clauses().map(|c| c.body_nodes().collect()))
+        .chain(pre_if.else_clause().map(|c| c.body_nodes().collect()))
+    {
+        let (unterm, empty) = inspect(nodes);
+        if unterm {
+            return (true, false);
+        }
+        any_empty |= empty;
+    }
+    (false, any_empty)
 }
 
 /// Environments within `scope` where `child` (without its own trailing `;`) is NOT continued by
