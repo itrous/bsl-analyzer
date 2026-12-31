@@ -575,6 +575,43 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Copying an indexed element after correlated branch assignments does not pair a container
+    // from one branch with an index from the other, while still tracking the reachable branches.
+    let correlated_branch_prefix = "Левый = Новый Массив(2);\n\
+                                    Правый = Новый Массив(2);\n\
+                                    ИндексА = 0;\n\
+                                    ИндексБ = 1;\n\
+                                    Если Флаг Тогда\nРабочий = Левый;\nНомер = ИндексБ;\n\
+                                    Иначе\nРабочий = Правый;\nНомер = ИндексА;\nКонецЕсли;\n\
+                                    Левый[ИндексА] = Новый Структура(\"Адрес\", Адрес);\n\
+                                    Левый[ИндексБ] = Новый Структура(\"Адрес\", Адрес);\n\
+                                    Правый[ИндексА] = Новый Структура(\"Адрес\");\n\
+                                    Копия = Рабочий[Номер];";
+    assert_eq!(
+        reported(
+            "Адрес, Флаг",
+            &format!(
+                "{correlated_branch_prefix}\n\
+                 Д = ПолучитьИзВременногоХранилища(Левый[ИндексА].Адрес);\n\
+                 Копия.Адрес = Неопределено;\n\
+                 УдалитьИзВременногоХранилища(Левый[ИндексА].Адрес);"
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        reported(
+            "Адрес, Флаг",
+            &format!(
+                "{correlated_branch_prefix}\n\
+                 Д = ПолучитьИзВременногоХранилища(Левый[ИндексБ].Адрес);\n\
+                 Копия.Адрес = Неопределено;\n\
+                 УдалитьИзВременногоХранилища(Левый[ИндексБ].Адрес);"
+            )
+        ),
+        1
+    );
 }
 
 #[test]

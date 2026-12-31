@@ -94,6 +94,24 @@ pub(super) fn may_group_in(aliases: &AliasSet, place: Place) -> BTreeSet<Place> 
     group
 }
 
+fn insert_index_aliases(
+    places: &Places,
+    aliases: &mut BTreeSet<Place>,
+    objects: &BTreeSet<Place>,
+    indices: &BTreeSet<Place>,
+) {
+    for &obj_alias in objects {
+        for &idx_alias in indices {
+            if let Some(&aliased) = places
+                .numbers
+                .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
+            {
+                aliases.insert(aliased);
+            }
+        }
+    }
+}
+
 fn expand_slot_parts(
     place: Place,
     places: &Places,
@@ -111,16 +129,7 @@ fn expand_slot_parts(
         if let [object, index] = shape.parts[..] {
             let objects = expand(object, false);
             let indices = expand(index, true);
-            for &obj_alias in &objects {
-                for &idx_alias in &indices {
-                    if let Some(&aliased) = places
-                        .numbers
-                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
-                    {
-                        aliases.insert(aliased);
-                    }
-                }
-            }
+            insert_index_aliases(places, aliases, &objects, &indices);
         }
     }
 }
@@ -262,12 +271,55 @@ pub(super) fn compute_must_copies(
         .collect()
 }
 
+/// Expands `place` using at most one `may_alias` step (plus arbitrary `same` steps) so copying
+/// a nested place propagates parent-induced may-aliases without forming a cross-branch Cartesian
+/// product of independently may-aliased containers and indices.
+fn one_may_aliases_memo(
+    place: Place,
+    same: &[BTreeSet<Place>],
+    may_alias: &AliasSet,
+    places: &Places,
+    must_memo: &mut FxHashMap<Place, BTreeSet<Place>>,
+    one_may_memo: &mut FxHashMap<Place, BTreeSet<Place>>,
+) -> BTreeSet<Place> {
+    if let Some(cached) = one_may_memo.get(&place) {
+        return cached.clone();
+    }
+    let mut aliases = may_group_in(may_alias, place);
+    let shape = places.shape(place);
+    if shape.head.starts_with('.') {
+        if let [object] = shape.parts[..] {
+            for alias in
+                one_may_aliases_memo(object, same, may_alias, places, must_memo, one_may_memo)
+            {
+                aliases.extend(places.renamed(place, object, alias));
+            }
+        }
+    } else if shape.head == "[]" {
+        if let [object, index] = shape.parts[..] {
+            let must_objects =
+                container_aliases_memo(object, places, &|p| group_in(same, p), must_memo);
+            let must_indices =
+                container_aliases_memo(index, places, &|p| group_in(same, p), must_memo);
+            let may_objects =
+                one_may_aliases_memo(object, same, may_alias, places, must_memo, one_may_memo);
+            let may_indices =
+                one_may_aliases_memo(index, same, may_alias, places, must_memo, one_may_memo);
+            insert_index_aliases(places, &mut aliases, &may_objects, &must_indices);
+            insert_index_aliases(places, &mut aliases, &must_objects, &may_indices);
+        }
+    }
+    one_may_memo.insert(place, aliases.clone());
+    aliases
+}
+
 /// Updates a `may_alias` set for an assignment `target = source` (where `must_targets` are the
 /// definite write targets) and returns the `may_targets` that could be overwritten under this
 /// alias relation. Strong writes (`must_targets`) kill old may-aliases; weak writes (`may_targets`)
 /// leave existing may-aliases intact and add new possible aliases.
 pub(super) fn update_may_alias(
     may_alias: &mut AliasSet,
+    same: &[BTreeSet<Place>],
     target: Place,
     source: Option<Place>,
     must_targets: &[Place],
@@ -276,12 +328,21 @@ pub(super) fn update_may_alias(
 ) -> Vec<Place> {
     let may_targets: Vec<Place> =
         slot_aliases_with(target, places, &|p| may_group_in(may_alias, p)).into_iter().collect();
-    apply_may_alias_updates(may_alias, source, must_targets, &may_targets, named_through, places);
+    apply_may_alias_updates(
+        may_alias,
+        same,
+        source,
+        must_targets,
+        &may_targets,
+        named_through,
+        places,
+    );
     may_targets
 }
 
 pub(super) fn apply_may_alias_updates(
     may_alias: &mut AliasSet,
+    same: &[BTreeSet<Place>],
     source: Option<Place>,
     must_targets: &[Place],
     may_targets: &[Place],
@@ -293,7 +354,8 @@ pub(super) fn apply_may_alias_updates(
         .copied()
         .filter(|&t| !places.parts_mention_any(t, must_targets))
         .collect();
-    let mut memo = FxHashMap::default();
+    let mut must_memo = FxHashMap::default();
+    let mut one_may_memo = FxHashMap::default();
     let may_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = source
         .map(|src| {
             unaffected_sources(named_through, src, must_targets, places)
@@ -305,11 +367,13 @@ pub(super) fn apply_may_alias_updates(
                         .collect();
                     (!to_may.is_empty()).then(|| {
                         (
-                            container_aliases_memo(
+                            one_may_aliases_memo(
                                 place,
+                                same,
+                                may_alias,
                                 places,
-                                &|p| may_group_in(may_alias, p),
-                                &mut memo,
+                                &mut must_memo,
+                                &mut one_may_memo,
                             ),
                             to_may,
                         )
@@ -318,8 +382,24 @@ pub(super) fn apply_may_alias_updates(
                 .collect()
         })
         .unwrap_or_default();
+    let preserved_slot_aliases: Vec<(Place, Place)> = must_targets
+        .iter()
+        .copied()
+        .filter(|&m| !places.parts_mention_any(m, must_targets))
+        .flat_map(|m| {
+            let prev = may_group_in(may_alias, m);
+            gen_may_targets
+                .iter()
+                .copied()
+                .filter(move |&t| t != m && prev.contains(&t))
+                .map(move |t| (m, t))
+        })
+        .collect();
     let must_stays = |place: &Place| !places.mentions_any(*place, must_targets);
     may_alias.retain(|&(a, b)| must_stays(&a) && must_stays(&b));
+    for (m, t) in preserved_slot_aliases {
+        add_may_pair(may_alias, m, t);
+    }
     for (from_may, to_may) in may_copies {
         let surviving: Vec<Place> = from_may.into_iter().filter(must_stays).collect();
         for &t in &to_may {

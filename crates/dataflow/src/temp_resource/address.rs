@@ -224,6 +224,7 @@ impl OpenRead {
             slot_aliases_with(target, places, &|p| group_in(&self.same, p)).into_iter().collect();
         let holder_may_targets = update_may_alias(
             &mut self.may_alias,
+            &self.same,
             target,
             source,
             &must_targets,
@@ -353,6 +354,7 @@ impl OpenRead {
             }
             apply_may_alias_updates(
                 &mut branch.aliases.may_alias,
+                &branch.aliases.same,
                 source,
                 &branch_must_targets,
                 &branch_may_targets,
@@ -547,6 +549,7 @@ impl Held {
         let Some(source) = source else {
             let may_targets = update_may_alias(
                 &mut self.may_alias,
+                &self.same,
                 target,
                 None,
                 &must_targets,
@@ -572,6 +575,7 @@ impl Held {
 
         let may_targets = update_may_alias(
             &mut self.may_alias,
+            &self.same,
             target,
             Some(source),
             &must_targets,
