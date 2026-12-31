@@ -75,6 +75,7 @@ mod infer_method;
 mod infer_method_cache;
 mod infer_min_max_return;
 mod infer_module_code;
+mod infer_module_variable_types;
 mod infer_new_arity;
 mod infer_new_expr;
 mod infer_new_for_method;
