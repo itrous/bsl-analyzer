@@ -47,15 +47,24 @@ async fn serve_state(state: SharedState) -> Client {
 }
 
 async fn call_tool(client: &Client, name: &'static str, args: Value) -> Value {
-    client
-        .call_tool(
-            CallToolRequestParams::new(name)
-                .with_arguments(args.as_object().expect("args object").clone()),
-        )
-        .await
-        .expect("tool call succeeded")
-        .structured_content
-        .expect("structured content")
+    let params = CallToolRequestParams::new(name)
+        .with_arguments(args.as_object().expect("args object").clone());
+    let mut deadline = common::Patience::new(common::STATE_CEILING, Duration::from_millis(100));
+    loop {
+        match client.call_tool(params.clone()).await {
+            Ok(result) => return result.structured_content.expect("structured content"),
+            // Live filesystem mutations trigger asynchronous graph replacement whose admission
+            // wait can return a transient `graph_busy` under heavy parallel test load.
+            Err(rmcp::ServiceError::McpError(err))
+                if err.data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                    == Some("graph_busy")
+                    && deadline.allows() =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => panic!("tool call succeeded: {err:?}"),
+        }
+    }
 }
 
 async fn wait_ready(client: &Client) {

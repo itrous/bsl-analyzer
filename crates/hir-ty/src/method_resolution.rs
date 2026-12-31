@@ -652,6 +652,12 @@ fn reconcile_documented_metadata_return(
             _ => vec![ty],
         }
     };
+    // While summarizing module variables we cannot inspect the callee's body without risking
+    // cycles, so a documented metadata return cannot be reconciled against the body and must
+    // not produce a closed type that the normal walk would reject.
+    if crate::method_graph::return_inference_suspended() {
+        return db.unknown();
+    }
     if crate::method_graph::return_type_depth_exceeded() {
         return documented;
     }

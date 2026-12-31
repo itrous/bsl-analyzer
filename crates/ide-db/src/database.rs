@@ -58,6 +58,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "method_cyclomatic_query",
     "method_effect_summary_query",
     "method_arg_diagnostics_query",
+    "method_variable_writes_query",
 ];
 
 /// The config roots visible to one file: the base configuration plus the
