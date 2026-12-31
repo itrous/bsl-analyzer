@@ -25,21 +25,175 @@ use crate::{DataflowSolver, Lattice, Transfer};
 /// Maximum distinct kept-owner alternatives tracked per open read across joined branches.
 const MAX_KEPT_PATHS: usize = 16;
 
-type KeptPaths = Vec<KeptBranch>;
+/// Per-path kept-owner tracking in a 3-tier monotone lattice (`Exact -> ByKept -> Summary`).
+/// Once promoted to a coarser tier (e.g. across a loop back-edge), a state never demotes back,
+/// guaranteeing fixpoint convergence while preserving exact per-branch aliases below the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeptPaths {
+    Exact(Vec<KeptBranch>),
+    ByKept(BTreeMap<BTreeSet<Place>, BranchAliases>),
+    Summary(KeptBranch),
+}
+
+/// Must- and may-alias relations observed on a family of paths sharing one kept-owner set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct BranchAliases {
+    same: Vec<BTreeSet<Place>>,
+    may_alias: AliasSet,
+}
+
+impl BranchAliases {
+    fn join_in_place(&mut self, other: &Self) {
+        intersect_same(&mut self.same, &other.same);
+        self.may_alias.extend(other.may_alias.iter().copied());
+    }
+}
 
 /// Kept-owner set paired with the must- and may-alias relations observed on that path family.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct KeptBranch {
     kept: BTreeSet<Place>,
-    same: Vec<BTreeSet<Place>>,
-    may_alias: AliasSet,
+    aliases: BranchAliases,
 }
 
 impl KeptBranch {
-    fn join_aliases_in_place(&mut self, other: &Self) {
-        intersect_same(&mut self.same, &other.same);
-        self.may_alias.extend(other.may_alias.iter().copied());
+    fn fold_in_place(&mut self, other: &Self) {
+        self.kept.retain(|place| other.kept.contains(place));
+        self.aliases.join_in_place(&other.aliases);
     }
+}
+
+impl KeptPaths {
+    fn single(kept: BTreeSet<Place>, same: Vec<BTreeSet<Place>>, may_alias: AliasSet) -> Self {
+        Self::Exact(vec![KeptBranch { kept, aliases: BranchAliases { same, may_alias } }])
+    }
+
+    fn has_empty_owner(&self) -> bool {
+        match self {
+            Self::Exact(branches) => branches.iter().any(|b| b.kept.is_empty()),
+            Self::ByKept(map) => map.contains_key(&BTreeSet::new()),
+            Self::Summary(branch) => branch.kept.is_empty(),
+        }
+    }
+
+    fn from_exact(mut branches: Vec<KeptBranch>) -> Self {
+        normalize_exact(&mut branches);
+        if branches.len() <= MAX_KEPT_PATHS {
+            return Self::Exact(branches);
+        }
+        let mut by_kept: BTreeMap<BTreeSet<Place>, BranchAliases> = BTreeMap::new();
+        for branch in branches {
+            insert_by_kept(&mut by_kept, branch);
+        }
+        Self::from_by_kept(by_kept)
+    }
+
+    fn from_by_kept(mut by_kept: BTreeMap<BTreeSet<Place>, BranchAliases>) -> Self {
+        normalize_by_kept(&mut by_kept);
+        if by_kept.len() <= MAX_KEPT_PATHS {
+            return Self::ByKept(by_kept);
+        }
+        let mut iter = by_kept.into_iter().map(|(kept, aliases)| KeptBranch { kept, aliases });
+        let Some(mut merged) = iter.next() else {
+            return Self::Summary(KeptBranch::default());
+        };
+        for branch in iter {
+            merged.fold_in_place(&branch);
+        }
+        Self::Summary(merged)
+    }
+
+    fn fold_into_summary(mut summary: KeptBranch, other: &Self) -> Self {
+        match other {
+            Self::Exact(branches) => {
+                for branch in branches {
+                    summary.fold_in_place(branch);
+                }
+            }
+            Self::ByKept(map) => {
+                for (kept, aliases) in map {
+                    summary.kept.retain(|place| kept.contains(place));
+                    summary.aliases.join_in_place(aliases);
+                }
+            }
+            Self::Summary(branch) => summary.fold_in_place(branch),
+        }
+        Self::Summary(summary)
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Exact(l), Self::Exact(r)) => {
+                let mut combined = Vec::with_capacity(l.len() + r.len());
+                combined.extend(l.iter().cloned());
+                combined.extend(r.iter().cloned());
+                Self::from_exact(combined)
+            }
+            (Self::ByKept(l), Self::Exact(r)) => {
+                let mut combined = l.clone();
+                for branch in r {
+                    insert_by_kept(&mut combined, branch.clone());
+                }
+                Self::from_by_kept(combined)
+            }
+            (Self::Exact(l), Self::ByKept(r)) => {
+                let mut combined = r.clone();
+                for branch in l {
+                    insert_by_kept(&mut combined, branch.clone());
+                }
+                Self::from_by_kept(combined)
+            }
+            (Self::ByKept(l), Self::ByKept(r)) => {
+                let mut combined = l.clone();
+                for (kept, aliases) in r {
+                    combined
+                        .entry(kept.clone())
+                        .and_modify(|existing| existing.join_in_place(aliases))
+                        .or_insert_with(|| aliases.clone());
+                }
+                Self::from_by_kept(combined)
+            }
+            (Self::Summary(s), other) => Self::fold_into_summary(s.clone(), other),
+            (other, Self::Summary(s)) => Self::fold_into_summary(s.clone(), other),
+        }
+    }
+
+    fn map_branches(self, mut f: impl FnMut(KeptBranch, bool) -> Vec<KeptBranch>) -> Self {
+        match self {
+            Self::Exact(branches) => {
+                let mut next = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    next.extend(f(branch, false));
+                }
+                Self::from_exact(next)
+            }
+            Self::ByKept(map) => {
+                let mut next = BTreeMap::new();
+                for (kept, aliases) in map {
+                    for updated in f(KeptBranch { kept, aliases }, false) {
+                        insert_by_kept(&mut next, updated);
+                    }
+                }
+                Self::from_by_kept(next)
+            }
+            Self::Summary(branch) => {
+                let mut iter = f(branch, true).into_iter();
+                let Some(mut merged) = iter.next() else {
+                    return Self::Summary(KeptBranch::default());
+                };
+                for extra in iter {
+                    merged.fold_in_place(&extra);
+                }
+                Self::Summary(merged)
+            }
+        }
+    }
+}
+
+fn insert_by_kept(map: &mut BTreeMap<BTreeSet<Place>, BranchAliases>, branch: KeptBranch) {
+    map.entry(branch.kept)
+        .and_modify(|existing| existing.join_in_place(&branch.aliases))
+        .or_insert(branch.aliases);
 }
 
 /// What a call does with the address in one of its arguments.
@@ -106,7 +260,7 @@ pub fn unreleased_reads(
     Some(
         end.open
             .iter()
-            .filter(|(_, state)| state.kept_paths.iter().any(|branch| branch.kept.is_empty()))
+            .filter(|(_, state)| state.kept_paths.has_empty_owner())
             .map(|(&read, _)| read)
             .collect(),
     )
@@ -145,22 +299,19 @@ impl OpenRead {
         if owned {
             kept.insert(EXTERNALLY_OWNED);
         }
-        let kept_paths =
-            vec![KeptBranch { kept, same: same.clone(), may_alias: may_alias.clone() }];
+        let kept_paths = KeptPaths::single(kept, same.clone(), may_alias.clone());
         Self { holders, same, may_alias, kept_paths }
     }
 
     fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
-        let mut next = KeptPaths::with_capacity(self.kept_paths.len());
-        for mut branch in std::mem::take(&mut self.kept_paths) {
-            branch.kept = overwrite_kept_set(&branch.kept, targets, &branch.same, places);
-            apply_same_updates(&mut branch.same, targets, &[], places);
-            branch.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
-            next.push(branch);
-        }
-        compact_kept_paths(&mut next);
-        self.kept_paths = next;
+        let kept_paths = std::mem::replace(&mut self.kept_paths, KeptPaths::Exact(Vec::new()));
+        self.kept_paths = kept_paths.map_branches(|mut branch, _| {
+            branch.kept = overwrite_kept_set(&branch.kept, targets, &branch.aliases.same, places);
+            apply_same_updates(&mut branch.aliases.same, targets, &[], places);
+            branch.aliases.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
+            vec![branch]
+        });
         self.holders.retain(stays);
         apply_same_updates(&mut self.same, targets, &[], places);
         self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
@@ -207,20 +358,20 @@ impl OpenRead {
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
 
-        let mut next = KeptPaths::with_capacity(self.kept_paths.len());
-        for mut branch in std::mem::take(&mut self.kept_paths) {
+        let holders = &self.holders;
+        let kept_paths = std::mem::replace(&mut self.kept_paths, KeptPaths::Exact(Vec::new()));
+        self.kept_paths = kept_paths.map_branches(|mut branch, is_summary| {
             if let Some(src) = source {
-                if group_in(&branch.same, target).contains(&src) {
-                    next.push(branch);
-                    continue;
+                if group_in(&branch.aliases.same, target).contains(&src) {
+                    return vec![branch];
                 }
             }
             let branch_must_targets: Vec<Place> =
-                slot_aliases_with(target, places, &|p| group_in(&branch.same, p))
+                slot_aliases_with(target, places, &|p| group_in(&branch.aliases.same, p))
                     .into_iter()
                     .collect();
             let branch_may_targets = update_may_alias(
-                &mut branch.may_alias,
+                &mut branch.aliases.may_alias,
                 target,
                 source,
                 &branch_must_targets,
@@ -235,7 +386,7 @@ impl OpenRead {
                         src,
                         &branch_gen_targets,
                         &branch_may_targets,
-                        &branch.same,
+                        &branch.aliases.same,
                         named_through,
                         places,
                     )
@@ -243,21 +394,43 @@ impl OpenRead {
                 .unwrap_or_default();
             let mut extra_kept: BTreeSet<Place> = branch_must_copies
                 .iter()
-                .filter(|(from, _)| {
-                    !from.is_disjoint(&branch.kept) || !from.is_disjoint(&self.holders)
-                })
+                .filter(|(from, _)| !from.is_disjoint(&branch.kept) || !from.is_disjoint(holders))
                 .flat_map(|(_, to)| to.iter().copied())
                 .filter(|p| places.kept.contains(p))
                 .collect();
+            let mut split_kept: Vec<Place> = Vec::new();
             if extra_kept.is_empty() {
                 if let Some(src) = source {
-                    let src_group = group_in(&branch.same, src);
-                    if !src_group.is_disjoint(&branch.kept) || !src_group.is_disjoint(&self.holders)
-                    {
-                        for &t in &branch_must_targets {
-                            if places.kept.contains(&t)
+                    let src_group = group_in(&branch.aliases.same, src);
+                    let writes_address =
+                        !src_group.is_disjoint(&branch.kept) || !src_group.is_disjoint(holders);
+                    let self_indexed_kept: Vec<Place> = branch_must_targets
+                        .iter()
+                        .copied()
+                        .filter(|&t| {
+                            places.kept.contains(&t)
                                 && places.parts_mention_any(t, &branch_may_targets)
-                            {
+                        })
+                        .collect();
+                    if writes_address && !self_indexed_kept.is_empty() {
+                        // When a write into a kept container may alter its own index expression,
+                        // track each stable possible target element as its own branch so clearing
+                        // those elements later still exposes a leak; fall back to container[*]
+                        // only when no concrete stable targets exist or in Summary mode.
+                        let stable_may_kept: Vec<Place> = branch_may_targets
+                            .iter()
+                            .copied()
+                            .filter(|&t| {
+                                places.kept.contains(&t)
+                                    && !places.parts_mention_any(t, &branch_may_targets)
+                            })
+                            .collect();
+                        if !is_summary && !stable_may_kept.is_empty() {
+                            split_kept = stable_may_kept;
+                        } else if stable_may_kept.len() == 1 {
+                            extra_kept.insert(stable_may_kept[0]);
+                        } else {
+                            for t in self_indexed_kept {
                                 if let Some(wildcard) =
                                     places.degrade_written_target(t, &branch_may_targets)
                                 {
@@ -269,15 +442,29 @@ impl OpenRead {
                 }
             }
             let mut updated =
-                overwrite_kept_set(&branch.kept, &branch_may_targets, &branch.same, places);
+                overwrite_kept_set(&branch.kept, &branch_may_targets, &branch.aliases.same, places);
             updated.extend(extra_kept);
-            branch.kept = updated;
-            apply_same_updates(&mut branch.same, &branch_may_targets, &branch_must_copies, places);
-            sync_same_into_may(&branch.same, &mut branch.may_alias);
-            next.push(branch);
-        }
-        compact_kept_paths(&mut next);
-        self.kept_paths = next;
+            apply_same_updates(
+                &mut branch.aliases.same,
+                &branch_may_targets,
+                &branch_must_copies,
+                places,
+            );
+            sync_same_into_may(&branch.aliases.same, &mut branch.aliases.may_alias);
+            if split_kept.is_empty() {
+                branch.kept = updated;
+                vec![branch]
+            } else {
+                split_kept
+                    .into_iter()
+                    .map(|slot| {
+                        let mut kept = updated.clone();
+                        kept.insert(slot);
+                        KeptBranch { kept, aliases: branch.aliases.clone() }
+                    })
+                    .collect()
+            }
+        });
 
         self.holders.retain(|place| !places.mentions_any(*place, &holder_may_targets));
         self.holders.extend(new_holders);
@@ -289,7 +476,7 @@ impl OpenRead {
         self.holders.retain(|place| other.holders.contains(place));
         intersect_same(&mut self.same, &other.same);
         self.may_alias.extend(other.may_alias.iter().copied());
-        self.kept_paths = join_kept_paths(&self.kept_paths, &other.kept_paths);
+        self.kept_paths = self.kept_paths.join(&other.kept_paths);
     }
 }
 
@@ -323,59 +510,36 @@ fn overwrite_kept_set(
 }
 
 /// Drops duplicate and strictly dominated entries (`ok ⊆ k`, same must-aliases, `a ⊆ oa`).
-fn normalize_kept_paths(paths: &mut KeptPaths) {
-    paths.sort();
-    paths.dedup();
-    let entries = std::mem::take(paths);
+fn normalize_exact(branches: &mut Vec<KeptBranch>) {
+    branches.sort();
+    branches.dedup();
+    let entries = std::mem::take(branches);
     for (idx, branch) in entries.iter().enumerate() {
         let dominated = entries.iter().enumerate().any(|(other_idx, other)| {
             other_idx != idx
                 && other.kept.is_subset(&branch.kept)
-                && other.same == branch.same
-                && branch.may_alias.is_subset(&other.may_alias)
+                && other.aliases.same == branch.aliases.same
+                && branch.aliases.may_alias.is_subset(&other.aliases.may_alias)
         });
         if !dominated {
-            paths.push(branch.clone());
+            branches.push(branch.clone());
         }
     }
 }
 
-/// Keeps distinct `(kept, same, may_alias)` branches separated up to `MAX_KEPT_PATHS`. Past the
-/// cap, first merges branches sharing the same kept-owner set (preserving shared owners across
-/// unrelated local aliases), and only if still over the cap falls back to a single intersected
-/// owner set.
-fn compact_kept_paths(paths: &mut KeptPaths) {
-    normalize_kept_paths(paths);
-    if paths.len() <= MAX_KEPT_PATHS {
-        return;
+fn normalize_by_kept(map: &mut BTreeMap<BTreeSet<Place>, BranchAliases>) {
+    let entries: Vec<(BTreeSet<Place>, BranchAliases)> = std::mem::take(map).into_iter().collect();
+    for (k, ba) in &entries {
+        let dominated = entries.iter().any(|(ok, oba)| {
+            ok.len() < k.len()
+                && ok.is_subset(k)
+                && oba.same == ba.same
+                && ba.may_alias.is_subset(&oba.may_alias)
+        });
+        if !dominated {
+            map.insert(k.clone(), ba.clone());
+        }
     }
-    let mut by_kept: BTreeMap<BTreeSet<Place>, KeptBranch> = BTreeMap::new();
-    for branch in std::mem::take(paths) {
-        by_kept
-            .entry(branch.kept.clone())
-            .and_modify(|existing| existing.join_aliases_in_place(&branch))
-            .or_insert(branch);
-    }
-    *paths = by_kept.into_values().collect();
-    normalize_kept_paths(paths);
-    if paths.len() <= MAX_KEPT_PATHS {
-        return;
-    }
-    let mut iter = std::mem::take(paths).into_iter();
-    let Some(mut merged) = iter.next() else { return };
-    for branch in iter {
-        merged.kept.retain(|place| branch.kept.contains(place));
-        merged.join_aliases_in_place(&branch);
-    }
-    paths.push(merged);
-}
-
-fn join_kept_paths(left: &KeptPaths, right: &KeptPaths) -> KeptPaths {
-    let mut combined = Vec::with_capacity(left.len() + right.len());
-    combined.extend(left.iter().cloned());
-    combined.extend(right.iter().cloned());
-    compact_kept_paths(&mut combined);
-    combined
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

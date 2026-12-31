@@ -443,6 +443,19 @@ fn different_state_owners_on_each_branch_keep_the_address() {
     let self_indexed_container_replaced =
         format!("{self_indexed_container_kept}\nКэш = Новый Соответствие;");
     assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", &self_indexed_container_replaced), 1);
+
+    let self_indexed_container_cleared = format!(
+        "{self_indexed_container_kept}\nКэш[Ключ] = Неопределено;\nКэш[Запасной] = Неопределено;"
+    );
+    assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", &self_indexed_container_cleared), 1);
+
+    // Compacting branches past MAX_KEPT_PATHS across a loop back-edge converges monotonically.
+    let loop_after_many_aliases = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                   Если Вид1 = 1 Тогда\nХ = П1;\nИначеЕсли Вид1 = 2 Тогда\nХ = П2;\nИначе\nХ = П3;\nКонецЕсли;\n\
+                                   Если Вид2 = 1 Тогда\nУ = П1;\nИначеЕсли Вид2 = 2 Тогда\nУ = П2;\nИначе\nУ = П3;\nКонецЕсли;\n\
+                                   Счетчик = Старт;\n\
+                                   Пока Счетчик < 10 Цикл\nСчетчик = Счетчик + 1;\nКонецЦикла;";
+    assert_eq!(reported("Адрес, Вид1, Вид2, П1, П2, П3, Старт", loop_after_many_aliases), 1);
 }
 
 #[test]
