@@ -1,6 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode};
 use hir::LocalRange;
 
@@ -19,7 +19,20 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     clean_code_attribute: CleanCodeAttribute::Intentional,
 };
 
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
+pub fn from_hir(
+    method_name: &str,
+    callee_range: LocalRange,
+    range: LocalRange,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
+    if super::wrong_use_of_rollback_transaction_method::is_shadowed_by_module_method(
+        method_name,
+        callee_range,
+        ctx,
+    ) {
+        return None;
+    }
+
     crate::simple_hir_diagnostic(
         DiagnosticCode::CommitTransactionOutsideTryCatch,
         "Вызов 'ЗафиксироватьТранзакцию'/'CommitTransaction' должен быть размещен в блоке 'Попытка' с обработчиком 'Исключение'",
@@ -366,5 +379,20 @@ EndProcedure"#;
             DiagnosticCode::CommitTransactionOutsideTryCatch,
             expect![[r#""#]],
         );
+    }
+
+    #[test]
+    fn module_defined_commit_transaction_inside_preproc_is_not_flagged() {
+        let code = r#"Процедура ЗафиксироватьТранзакцию(Соединение)
+    Соединение.ЗафиксироватьТранзакцию();
+КонецПроцедуры
+
+Процедура Тест(Соединение)
+#Если Сервер Тогда
+    ЗафиксироватьТранзакцию(Соединение);
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(check_diagnostics_for(code, DiagnosticCode::CommitTransactionOutsideTryCatch)
+            .is_empty());
     }
 }

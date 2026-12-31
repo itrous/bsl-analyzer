@@ -1,6 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode};
 use hir::LocalRange;
 
@@ -18,7 +18,19 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
+pub fn from_hir(
+    range: LocalRange,
+    overlap_envs: hir::EnvScope,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
+    if !overlap_envs.is_dead() {
+        if let Some(decl) = ctx.decl() {
+            let decl_scope = hir::EnvScope::from_mode_envs(decl.preproc_modes);
+            if !decl_scope.is_dead() && !overlap_envs.may_overlap(decl_scope) {
+                return None;
+            }
+        }
+    }
     crate::simple_hir_diagnostic(
         DiagnosticCode::OneStatementPerLine,
         "Несколько операторов в одной строке",
@@ -150,5 +162,101 @@ mod tests {
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::OneStatementPerLine, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn module_level_oneline_compound_inside_preproc_matches_top_level() {
+        for clean in [
+            "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; КонецЕсли;\n#КонецЕсли",
+            "Если Условие1 Тогда\n    Если Истина Тогда А = 1; КонецЕсли;\nКонецЕсли",
+            "Если Условие1 Тогда\n    #Если Сервер Тогда\n        Если Истина Тогда А = 1; КонецЕсли;\n    #КонецЕсли\nКонецЕсли",
+        ] {
+            assert!(
+                check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty(),
+                "{clean}"
+            );
+        }
+
+        let crowded = "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; Б = 2; КонецЕсли;\n#КонецЕсли";
+        check_diagnostics_snapshot_for(
+            crowded,
+            DiagnosticCode::OneStatementPerLine,
+            expect![[r#"
+                OneStatementPerLine @ 2:26..2:31
+                  message: Несколько операторов в одной строке
+                  severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_preproc_branches_on_one_line_are_not_crowded() {
+        for clean in [
+            "Процедура Тест()\n    #Если Сервер Тогда А = 1; #Иначе А = 2; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n    #Если Сервер Тогда А = 1; #КонецЕсли #Если Не Сервер Тогда Б = 2; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2 #КонецЕсли + 3;\nКонецПроцедуры",
+            "#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2 #КонецЕсли + 3;",
+            "Процедура Тест()\n    Сумма = \"А\"\n    #Если Сервер Тогда\n    #КонецЕсли\n    \"Б\"; Сумма = 2;\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\n    Возврат 1 +\n#КонецЕсли\n+ 2; Б = 3;\nКонецПроцедуры",
+            "#Если ВебКлиент Тогда\nФункция Тест(А)\n#Если ВебКлиент Тогда\nВозврат\n#КонецЕсли\n#Если Клиент Тогда\n(А).Количество(); Б = 1;\n#КонецЕсли\nВозврат 0;\nКонецФункции\n#КонецЕсли",
+            "Процедура Тест()\n#Если Сервер И Не Сервер Тогда\n#Если Клиент Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n+ 3; Б = 1;\n#КонецЕсли\nКонецПроцедуры",
+        ] {
+            assert!(
+                check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty(),
+                "{clean}"
+            );
+        }
+
+        for (src, expected) in [
+            (
+                "А = Новый Массив;\n#Если Сервер Тогда Сумма = 1 #КонецЕсли #Если Сервер Тогда + 3; #КонецЕсли\n(А).Добавить(1); Б = 1;",
+                vec!["Б = 1"],
+            ),
+            (
+                "Функция Тест(А)\n#Если ВебКлиент Тогда\nВозврат\n#КонецЕсли\n#Если Клиент Тогда\n(А).Количество(); Б = 1;\n#КонецЕсли\nВозврат 0;\nКонецФункции",
+                vec!["Б = 1"],
+            ),
+            (
+                "Процедура Тест(А)\n#Вставка\nА.Очистить();\n#КонецВставки\n#Если Сервер Тогда\n(А).Добавить(1); Б = 1;\n#КонецЕсли\nКонецПроцедуры",
+                vec!["Б = 1"],
+            ),
+            (
+                "Процедура Тест()\n#Если Сервер И Не Сервер Тогда\n    А = 1; (Б).В();\n#КонецЕсли\nКонецПроцедуры",
+                vec!["(Б).В()"],
+            ),
+        ] {
+            let diags = check_diagnostics_for(src, DiagnosticCode::OneStatementPerLine);
+            assert_eq!(
+                diags
+                    .iter()
+                    .map(|d| &src[std::ops::Range::<usize>::from(d.range)])
+                    .collect::<Vec<_>>(),
+                expected,
+                "{src}"
+            );
+        }
+
+        let crowded = "Процедура Тест()\n    #Если Сервер Тогда А = 1; Б = 2; #Иначе В = 3; #КонецЕсли\nКонецПроцедуры";
+        check_diagnostics_snapshot_for(
+            crowded,
+            DiagnosticCode::OneStatementPerLine,
+            expect![[r#"
+                OneStatementPerLine @ 2:31..2:36
+                  message: Несколько операторов в одной строке
+                  severity: Information"#]],
+        );
+
+        for mixed in [
+            "Процедура Тест()\n    А = 0; #Если Сервер Тогда Б = 1; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n    #Если Сервер Тогда А = 1; #КонецЕсли Б = 2;\nКонецПроцедуры",
+            "Процедура Тест()\n    #Если Сервер Тогда #Если Клиент Тогда А = 1; #КонецЕсли Б = 2; #КонецЕсли\nКонецПроцедуры",
+            "Процедура Тест()\n    А = Новый Массив; (А).Добавить(1);\nКонецПроцедуры",
+            "Процедура Тест()\n    (Получить()).Метод(); Б = 1;\nКонецПроцедуры",
+        ] {
+            assert_eq!(
+                check_diagnostics_for(mixed, DiagnosticCode::OneStatementPerLine).len(),
+                1,
+                "{mixed}"
+            );
+        }
     }
 }
