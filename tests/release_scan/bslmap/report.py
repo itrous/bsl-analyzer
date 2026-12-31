@@ -296,6 +296,8 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
             tools[k] = tools.get(k, 0) + 1
         for k, v in sorted(tools.items(), key=lambda x: -x[1]):
             lines.append(f"  отвалилось  {k}: {v}")
+        if new := diff["appeared"]:
+            lines.append(f"  новые сбои  {', '.join(new[:10])}" + (f" и ещё {len(new) - 10}" if len(new) > 10 else ""))
     for i in verdict["down"]:
         lines.append(f"  сервер упал  {by[i]['title']}. {by[i].get('note', '')}".rstrip())
         lines += [f"    {x}" for x in by[i].get("actual", "")[-600:].splitlines()[-8:]]

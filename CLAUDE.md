@@ -89,6 +89,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
    python tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source .
    ```
    Code `1` means that something that worked has stopped working: fix it. If the change is intended, record it as `tests/release_scan/README.md` says. The other codes are described there too.
+   Code `0` can still come with new failures (`новые сбои` in the summary): a check the previous release did not have has failed. Fix the answer or the check in the same change, the README says how.
 
 ## BSL language
 
