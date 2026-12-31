@@ -63,10 +63,12 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
 
-    pub(crate) statements_by_line: FxHashMap<(u32, u32), Vec<TextRange>>,
+    pub(crate) statements_by_line:
+        FxHashMap<u32, Vec<(TextRange, crate::common_module_ref::EnvScope, Box<[(u32, u32)]>)>>,
 
-    pub(crate) preproc_branch_id: u32,
-    pub(crate) next_preproc_branch_id: u32,
+    pub(crate) current_env: crate::common_module_ref::EnvScope,
+    pub(crate) preproc_arm_stack: Vec<(u32, u32)>,
+    pub(crate) next_preproc_directive_id: u32,
 
     pub(crate) in_module_code: bool,
 
@@ -117,8 +119,9 @@ impl LoweringCtx {
             external_refs: Vec::new(),
             line_index: None,
             statements_by_line: FxHashMap::default(),
-            preproc_branch_id: 0,
-            next_preproc_branch_id: 1,
+            current_env: crate::common_module_ref::EnvScope::all(),
+            preproc_arm_stack: Vec::new(),
+            next_preproc_directive_id: 0,
             in_module_code: false,
             current_method_name: None,
             return_statements: Vec::new(),
@@ -139,9 +142,9 @@ impl LoweringCtx {
         self.line_index = Some(line_index);
     }
 
-    pub(crate) fn alloc_preproc_branch_id(&mut self) -> u32 {
-        let id = self.next_preproc_branch_id;
-        self.next_preproc_branch_id += 1;
+    pub(crate) fn alloc_preproc_directive_id(&mut self) -> u32 {
+        let id = self.next_preproc_directive_id;
+        self.next_preproc_directive_id += 1;
         id
     }
 
@@ -151,10 +154,18 @@ impl LoweringCtx {
         };
 
         let line = line_index.line_col(range.start()).line;
-        let statements = self.statements_by_line.entry((line, self.preproc_branch_id)).or_default();
-        statements.push(range);
+        let arms: Box<[(u32, u32)]> = if self.preproc_arm_stack.is_empty() {
+            Box::default()
+        } else {
+            self.preproc_arm_stack.as_slice().into()
+        };
+        let statements = self.statements_by_line.entry(line).or_default();
+        let overlaps = statements.iter().any(|(_, prev_env, prev_arms)| {
+            prev_env.may_overlap(self.current_env) && !arms_conflict(prev_arms, &arms)
+        });
+        statements.push((range, self.current_env, arms));
 
-        statements.len() > 1
+        overlaps
     }
 
     pub(crate) fn emit_one_statement_per_line_diagnostics(&mut self) {
@@ -162,10 +173,15 @@ impl LoweringCtx {
             return;
         }
 
-        for (_line, ranges) in std::mem::take(&mut self.statements_by_line) {
-            if ranges.len() > 1 {
-                for range in ranges.into_iter().skip(1) {
-                    self.emit(BodyDiagnostic::OneStatementPerLine { range });
+        for (_line, entries) in std::mem::take(&mut self.statements_by_line) {
+            if entries.len() <= 1 {
+                continue;
+            }
+            for (idx, (range, env, arms)) in entries.iter().enumerate().skip(1) {
+                if entries[..idx].iter().any(|(_, prev_env, prev_arms)| {
+                    prev_env.may_overlap(*env) && !arms_conflict(prev_arms, arms)
+                }) {
+                    self.emit(BodyDiagnostic::OneStatementPerLine { range: *range });
                 }
             }
         }
@@ -692,6 +708,10 @@ fn finalize_await_exprs(ctx: &mut LoweringCtx) {
         ctx.opaque_raises.dedup();
         ctx.body.opaque_raises = Some(std::mem::take(&mut ctx.opaque_raises).into_boxed_slice());
     }
+}
+
+fn arms_conflict(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    a.iter().any(|&(dir_a, arm_a)| b.iter().any(|&(dir_b, arm_b)| dir_a == dir_b && arm_a != arm_b))
 }
 
 pub(crate) fn is_compound_block_stmt(node: &SyntaxNode) -> bool {

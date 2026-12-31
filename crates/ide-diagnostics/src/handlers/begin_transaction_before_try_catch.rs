@@ -23,8 +23,16 @@ pub fn from_hir(
     method_name: &str,
     callee_range: LocalRange,
     range: LocalRange,
+    uncovered_envs: hir::EnvScope,
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
+    if let Some(decl) = ctx.decl() {
+        let decl_scope = hir::EnvScope::from_mode_envs(decl.preproc_modes);
+        if !decl_scope.is_dead() && !uncovered_envs.may_overlap(decl_scope) {
+            return None;
+        }
+    }
+
     if super::wrong_use_of_rollback_transaction_method::is_shadowed_by_module_method(
         method_name,
         callee_range,
@@ -625,5 +633,86 @@ EndProcedure"#;
         assert!(
             check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
         );
+    }
+
+    #[test]
+    fn mobile_server_begin_before_server_try_is_valid() {
+        let code = r#"Процедура Тест()
+#Если Сервер Или МобильноеПриложениеСервер Тогда
+    НачатьТранзакцию();
+#КонецЕсли
+#Если Сервер Тогда
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        ОтменитьТранзакцию();
+    КонецПопытки;
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
+        );
+    }
+
+    #[test]
+    fn method_enclosing_preproc_condition_narrows_uncovered_begin() {
+        let code = r#"#Если Сервер Тогда
+Процедура Тест()
+#Если Не ВнешнееСоединение Тогда
+    НачатьТранзакцию();
+#КонецЕсли
+#Если Сервер И Не ВнешнееСоединение Тогда
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        ОтменитьТранзакцию();
+    КонецПопытки;
+#КонецЕсли
+КонецПроцедуры
+#КонецЕсли"#;
+        assert!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_semicolon_after_preproc_endif_is_not_treated_as_statement_before_try() {
+        let code = r#"Процедура Тест()
+#Если Сервер Тогда
+    НачатьТранзакцию()
+#Иначе
+    Подготовить()
+#КонецЕсли
+;
+#Если Сервер Тогда
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        ОтменитьТранзакцию();
+    КонецПопытки;
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
+        );
+    }
+
+    #[test]
+    fn deep_plain_if_nesting_and_many_empty_preproc_blocks_before_try() {
+        let deep_if = format!(
+            "Процедура Тест(Флаг)\n{}НачатьТранзакцию();\n{}Попытка\nЗафиксироватьТранзакцию();\nИсключение\nОтменитьТранзакцию();\nКонецПопытки;\nКонецПроцедуры",
+            "Если Флаг Тогда\n".repeat(18),
+            "КонецЕсли;\n".repeat(18),
+        );
+        assert!(check_diagnostics_for(&deep_if, DiagnosticCode::BeginTransactionBeforeTryCatch)
+            .is_empty());
+
+        let block = "#Если X Тогда\n#ИначеЕсли Y Тогда\n#ИначеЕсли Z Тогда\n#Иначе\n#КонецЕсли\n";
+        let many_empty = format!(
+            "Процедура Тест()\nНачатьТранзакцию();\n{}Попытка\nЗафиксироватьТранзакцию();\nИсключение\nОтменитьТранзакцию();\nКонецПопытки;\nКонецПроцедуры",
+            block.repeat(15),
+        );
+        assert!(check_diagnostics_for(&many_empty, DiagnosticCode::BeginTransactionBeforeTryCatch)
+            .is_empty());
     }
 }

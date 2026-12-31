@@ -65,7 +65,7 @@ pub struct EnvScope {
 }
 
 impl EnvScope {
-    pub(crate) fn from_mode_envs(modes: crate::execution_env::ModeEnvs) -> Self {
+    pub fn from_mode_envs(modes: crate::execution_env::ModeEnvs) -> Self {
         Self {
             server_true: modes.possible[1],
             server_false: modes.possible[0],
@@ -89,7 +89,7 @@ impl EnvScope {
         Self { server_true: EnvFlags::EMPTY, server_false: EnvFlags::EMPTY, mobile: 0 }
     }
 
-    pub(crate) fn is_dead(self) -> bool {
+    pub fn is_dead(self) -> bool {
         self.server_true.is_empty() && self.server_false.is_empty() && self.mobile == 0
     }
 
@@ -126,7 +126,7 @@ impl EnvScope {
         Self { server_true, server_false, mobile }
     }
 
-    pub(crate) fn may_overlap(self, other: Self) -> bool {
+    pub fn may_overlap(self, other: Self) -> bool {
         match (self.is_dead(), other.is_dead()) {
             (true, true) => true,
             (true, false) | (false, true) => false,

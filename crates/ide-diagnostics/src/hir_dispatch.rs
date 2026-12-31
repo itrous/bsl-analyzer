@@ -146,14 +146,18 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::DeprecatedTypeManagedForm { type_name, range } => {
             handlers::deprecated_type_managed_form::from_hir(type_name, *range, ctx)
         }
-        BodyDiagnostic::BeginTransactionBeforeTryCatch { method_name, callee_range, range } => {
-            handlers::begin_transaction_before_try_catch::from_hir(
-                method_name,
-                *callee_range,
-                *range,
-                ctx,
-            )
-        }
+        BodyDiagnostic::BeginTransactionBeforeTryCatch {
+            method_name,
+            callee_range,
+            range,
+            uncovered_envs,
+        } => handlers::begin_transaction_before_try_catch::from_hir(
+            method_name,
+            *callee_range,
+            *range,
+            *uncovered_envs,
+            ctx,
+        ),
         BodyDiagnostic::MisplacedLoopControl { range, is_continue } => {
             handlers::misplaced_loop_control::from_hir(*range, *is_continue, ctx)
         }

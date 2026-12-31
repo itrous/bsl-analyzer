@@ -18,7 +18,7 @@ use super::diagnostics::{
 use super::expr::lower_expr_node;
 use super::is_compound_block_stmt;
 use super::preproc::{
-    self, begin_followed_by_pre_if_try, branch_end_is_followed_by_try, lower_preproc_if,
+    self, begin_pre_if_uncovered_by_try, branch_end_uncovered_by_try, lower_preproc_if,
 };
 use super::utils::{comparable_tokens, exprs_are_equal};
 use super::LoweringCtx;
@@ -229,11 +229,15 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
     for child in stmt_list.children() {
         if child.kind() == SyntaxKind::PRE_IF_DIR {
-            if emit_diagnostics && pending_begin_transaction.is_some() {
-                if begin_followed_by_pre_if_try(stmt_list, &child) {
-                    pending_begin_transaction = None;
-                } else if let Some(pending_node) = pending_begin_transaction.take() {
-                    emit_begin_transaction(ctx, &pending_node);
+            if emit_diagnostics {
+                if let Some(pending_node) = pending_begin_transaction.take() {
+                    let uncovered = begin_pre_if_uncovered_by_try(
+                        stmt_list,
+                        &child,
+                        ctx.current_env,
+                        !has_trailing_semicolon(&pending_node),
+                    );
+                    emit_begin_transaction(ctx, &pending_node, uncovered);
                 }
             }
 
@@ -259,7 +263,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
             if is_begin_trans {
                 if let Some(pending_node) = pending_begin_transaction.take() {
-                    emit_begin_transaction(ctx, &pending_node);
+                    emit_begin_transaction(ctx, &pending_node, ctx.current_env);
                 }
 
                 // An enclosing `Попытка` is not the one the standard places the begin
@@ -271,7 +275,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
                 pending_begin_transaction = None;
             } else if pending_begin_transaction.is_some() {
                 if let Some(pending_node) = pending_begin_transaction.take() {
-                    emit_begin_transaction(ctx, &pending_node);
+                    emit_begin_transaction(ctx, &pending_node, ctx.current_env);
                 }
             }
 
@@ -289,7 +293,9 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
             if emit_diagnostics
                 && !should_skip_one_statement_per_line(&child)
-                && !(ctx.in_module_code && is_compound_block_stmt(&child))
+                && !(ctx.in_module_code
+                    && preproc::is_module_top_level_preproc(stmt_list)
+                    && is_compound_block_stmt(&child))
             {
                 ctx.track_statement_line(child.text_range());
             }
@@ -297,7 +303,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
             if emit_diagnostics
                 && !should_skip_semicolon_check(&child)
                 && !has_trailing_semicolon(&child)
-                && !preproc::statement_continues_after_directive(stmt_list, &child)
+                && !preproc::statement_continues_after_directive(stmt_list, &child, ctx.current_env)
             {
                 let range = last_token_range(&child);
                 ctx.emit(BodyDiagnostic::MissingSemicolon { range });
@@ -307,9 +313,12 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
     if emit_diagnostics {
         if let Some(pending_node) = pending_begin_transaction {
-            if !branch_end_is_followed_by_try(stmt_list) {
-                emit_begin_transaction(ctx, &pending_node);
-            }
+            let uncovered = branch_end_uncovered_by_try(
+                stmt_list,
+                ctx.current_env,
+                !has_trailing_semicolon(&pending_node),
+            );
+            emit_begin_transaction(ctx, &pending_node, uncovered);
         }
     }
 
@@ -849,10 +858,22 @@ fn lower_for_each_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt>
     Some(Stmt::ForEach { var, collection, body })
 }
 
-fn emit_begin_transaction(ctx: &mut LoweringCtx, call: &SyntaxNode) {
+fn emit_begin_transaction(
+    ctx: &mut LoweringCtx,
+    call: &SyntaxNode,
+    uncovered_envs: crate::common_module_ref::EnvScope,
+) {
+    if uncovered_envs.is_dead() {
+        return;
+    }
     let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
     let range = extend_range_with_semicolon(call, call.text_range());
-    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch { method_name, callee_range, range });
+    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch {
+        method_name,
+        callee_range,
+        range,
+        uncovered_envs,
+    });
 }
 
 fn emit_commit_transaction(ctx: &mut LoweringCtx, call: &SyntaxNode) {

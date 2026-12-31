@@ -719,6 +719,7 @@ pub enum BodyDiagnostic<R = TextRange> {
         method_name: String,
         callee_range: R,
         range: R,
+        uncovered_envs: crate::common_module_ref::EnvScope,
     },
 
     MisplacedLoopControl {
@@ -1021,13 +1022,17 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::FunctionShouldHaveReturn { range } => {
                 BodyDiagnostic::FunctionShouldHaveReturn { range: f(range) }
             }
-            BodyDiagnostic::BeginTransactionBeforeTryCatch { method_name, callee_range, range } => {
-                BodyDiagnostic::BeginTransactionBeforeTryCatch {
-                    method_name,
-                    callee_range: f(callee_range),
-                    range: f(range),
-                }
-            }
+            BodyDiagnostic::BeginTransactionBeforeTryCatch {
+                method_name,
+                callee_range,
+                range,
+                uncovered_envs,
+            } => BodyDiagnostic::BeginTransactionBeforeTryCatch {
+                method_name,
+                callee_range: f(callee_range),
+                range: f(range),
+                uncovered_envs,
+            },
             BodyDiagnostic::MisplacedLoopControl { range, is_continue } => {
                 BodyDiagnostic::MisplacedLoopControl { range: f(range), is_continue }
             }

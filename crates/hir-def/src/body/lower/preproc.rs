@@ -5,15 +5,15 @@ use syntax::{
 };
 use text_size::TextRange;
 
-use crate::execution_env::EnvFlags;
+use crate::common_module_ref::EnvScope;
 use crate::hir::{PreprocIfStmt, Stmt};
-use crate::preproc_condition::{PreprocCondition, PreprocSymbol};
+use crate::preproc_condition::PreprocCondition;
 
 use super::control_flow::is_statement_node;
 use super::stmt::lower_stmt_list;
 use super::LoweringCtx;
 
-const MAX_PREPROC_TRY_DEPTH: usize = 16;
+const MAX_NESTED_PREPROC_DEPTH: usize = 16;
 
 pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let condition_node = node.children().find(|n| n.kind() == SyntaxKind::PRE_EXPR);
@@ -23,11 +23,15 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
 
     let directive_range = get_directive_header_range(node);
 
-    // Mutually exclusive `#Если` branches never compile together, so statements on the same
-    // source line in different branches must not trigger `OneStatementPerLine`.
-    let outer_branch = ctx.preproc_branch_id;
-    ctx.preproc_branch_id = ctx.alloc_preproc_branch_id();
+    let outer_env = ctx.current_env;
+    let mut remaining = outer_env;
+    let directive_id = ctx.alloc_preproc_directive_id();
+    let mut arm_idx = 0u32;
+
+    ctx.current_env = remaining.take_branch(&condition);
+    ctx.preproc_arm_stack.push((directive_id, arm_idx));
     let then_branch = lower_stmt_list(ctx, node);
+    ctx.preproc_arm_stack.pop();
 
     let mut elsif_branches = Vec::new();
     let mut elsif_conditions = Vec::new();
@@ -35,11 +39,15 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
         let elsif_cond_node = elsif.children().find(|n| n.kind() == SyntaxKind::PRE_EXPR);
         let elsif_cond_range =
             elsif_cond_node.as_ref().map(|n| n.text_range()).unwrap_or_else(|| elsif.text_range());
-        elsif_conditions.push(parse_header_condition(&elsif));
+        let elsif_cond = parse_header_condition(&elsif);
 
         let elsif_directive_range = get_directive_header_range(&elsif);
-        ctx.preproc_branch_id = ctx.alloc_preproc_branch_id();
+        arm_idx += 1;
+        ctx.current_env = remaining.take_branch(&elsif_cond);
+        ctx.preproc_arm_stack.push((directive_id, arm_idx));
         let elsif_body = lower_stmt_list(ctx, &elsif);
+        ctx.preproc_arm_stack.pop();
+        elsif_conditions.push(elsif_cond);
         elsif_branches.push((
             LocalRange::of_detached_node(elsif_cond_range),
             LocalRange::of_detached_node(elsif_directive_range),
@@ -49,10 +57,14 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
 
     let else_branch =
         node.children().find(|n| n.kind() == SyntaxKind::PRE_ELSE_CLAUSE).map(|else_node| {
-            ctx.preproc_branch_id = ctx.alloc_preproc_branch_id();
-            lower_stmt_list(ctx, &else_node).into_boxed_slice()
+            arm_idx += 1;
+            ctx.current_env = remaining;
+            ctx.preproc_arm_stack.push((directive_id, arm_idx));
+            let stmts = lower_stmt_list(ctx, &else_node).into_boxed_slice();
+            ctx.preproc_arm_stack.pop();
+            stmts
         });
-    ctx.preproc_branch_id = outer_branch;
+    ctx.current_env = outer_env;
 
     let local = LocalRange::of_detached_node;
     Some(Stmt::PreprocIf(Box::new(PreprocIfStmt {
@@ -87,124 +99,223 @@ fn get_directive_header_range(node: &SyntaxNode) -> TextRange {
     }
 }
 
-/// Whether `child`, sitting at the end of a `#Если`/`#ИначеЕсли`/`#Иначе` branch, is continued
-/// by an expression tail or shared `;` after `#КонецЕсли` (e.g. `#Если ... Сумма = 1 #Иначе
-/// Сумма = 2 #КонецЕсли + 3;`).
+/// Whether `stmt_list` is a module-level `#Если`/`#ИначеЕсли`/`#Иначе` branch not enclosed in any
+/// runtime compound statement (`Если`, loop, `Попытка`).
+pub(super) fn is_module_top_level_preproc(stmt_list: &SyntaxNode) -> bool {
+    if !is_preproc_branch(stmt_list) {
+        return false;
+    }
+    stmt_list
+        .ancestors()
+        .all(|node| is_preproc_branch(&node) || node.kind() == SyntaxKind::SOURCE_FILE)
+}
+
+fn is_preproc_branch(node: &SyntaxNode) -> bool {
+    matches!(
+        node.kind(),
+        SyntaxKind::PRE_IF_DIR | SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
+    )
+}
+
+/// Whether `child`, sitting in a `#Если`/`#ИначеЕсли`/`#Иначе` branch compiled under `scope`, is
+/// continued past `#КонецЕсли` by an expression tail (including adjacent string literals) or a
+/// shared `;` in every live compilation environment.
 pub(super) fn statement_continues_after_directive(
     stmt_list: &SyntaxNode,
     child: &SyntaxNode,
+    scope: EnvScope,
 ) -> bool {
-    if preproc_if_of(stmt_list).is_none() {
+    if !is_preproc_branch(stmt_list) || scope.is_dead() {
         return false;
     }
+    let allow_adjacent_string = ends_with_string_literal(child);
+    let (uncovered, any_expr_cont) = tail_continuation_outcome(
+        child.next_sibling_or_token(),
+        stmt_list,
+        scope,
+        allow_adjacent_string,
+        0,
+    );
+    uncovered.is_dead() || any_expr_cont
+}
 
-    // Only the last statement of a branch can continue past `#КонецЕсли`.
-    let mut after_child = child.next_sibling();
-    while let Some(sibling) = after_child {
-        if matches!(sibling.kind(), SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE) {
-            break;
-        }
-        if is_statement_node(&sibling) || sibling.kind() == SyntaxKind::PRE_IF_DIR {
-            return false;
-        }
-        if matches!(
-            sibling.kind(),
-            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
-        ) {
-            return true;
-        }
-        after_child = sibling.next_sibling();
-    }
+/// Walks forward from `start_elem` inside `container` (and out through enclosing `#Если` branches)
+/// under `scope`, returning `(uncovered_envs, any_expr_continuation)`:
+/// - `uncovered_envs` holds the environments where `child` is followed by a new statement or block
+///   end without `;` or an expression tail;
+/// - `any_expr_continuation` is `true` if any live environment continues the expression itself
+///   (where inserting `;` via `Fix::safe` would break that compilation variant).
+fn tail_continuation_outcome(
+    mut start_elem: Option<SyntaxElement>,
+    container: &SyntaxNode,
+    mut scope: EnvScope,
+    allow_adjacent_string: bool,
+    depth: usize,
+) -> (EnvScope, bool) {
+    let mut current_container = container.clone();
+    let mut total_uncovered = EnvScope::empty();
+    let mut any_expr_cont = false;
 
-    let mut branch = stmt_list.clone();
     loop {
-        let Some(pre_if) = preproc_if_of(&branch) else {
-            return false;
-        };
-        let mut next = pre_if.next_sibling_or_token();
+        if scope.is_dead() {
+            return (total_uncovered, any_expr_cont);
+        }
+
+        let mut next = start_elem.take();
+        let mut exited_branch = false;
+        let mut next_pre_if: Option<SyntaxNode> = None;
+
         while let Some(element) = next {
             match &element {
                 SyntaxElement::Token(tok) if tok.kind().is_trivia() => {}
-                SyntaxElement::Token(tok) if tok.kind() == SyntaxKind::SEMICOLON => return true,
-                SyntaxElement::Token(tok) if tok.kind() == SyntaxKind::PRE_END_IF => break,
-                SyntaxElement::Token(_) => return false,
+                SyntaxElement::Token(tok) if tok.kind() == SyntaxKind::SEMICOLON => {
+                    return (total_uncovered, any_expr_cont);
+                }
+                SyntaxElement::Token(tok) if tok.kind() == SyntaxKind::PRE_END_IF => {
+                    exited_branch = true;
+                    break;
+                }
+                SyntaxElement::Token(_) => {
+                    return (total_uncovered.union(scope), any_expr_cont);
+                }
                 SyntaxElement::Node(node) => match node.kind() {
                     SyntaxKind::PRE_REGION_DIR => {}
-                    SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE => break,
-                    SyntaxKind::EMPTY_STMT
-                    | SyntaxKind::PRE_INSERT_DIR
-                    | SyntaxKind::PRE_DELETE_DIR
-                    | SyntaxKind::PRE_TORN_IF_PART => return true,
-                    SyntaxKind::PRE_IF_DIR => {
-                        if pre_if_has_continuation_start(node, 0) {
-                            return true;
-                        }
-                        if PreIfDir::cast(node.clone())
-                            .is_some_and(|dir| dir.else_clause().is_some())
-                        {
-                            return false;
-                        }
+                    SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE => {
+                        exited_branch = true;
+                        break;
                     }
-                    _ => return node_starts_with_expr_continuation(node),
+                    SyntaxKind::EMPTY_STMT => {
+                        return (total_uncovered, any_expr_cont);
+                    }
+                    SyntaxKind::PRE_INSERT_DIR
+                    | SyntaxKind::PRE_DELETE_DIR
+                    | SyntaxKind::PRE_TORN_IF_PART => {
+                        return (total_uncovered, true);
+                    }
+                    SyntaxKind::PRE_IF_DIR => {
+                        next_pre_if = Some(node.clone());
+                        break;
+                    }
+                    _ => {
+                        if node_starts_with_expr_continuation(node, allow_adjacent_string) {
+                            return (total_uncovered, true);
+                        }
+                        return (total_uncovered.union(scope), any_expr_cont);
+                    }
                 },
             }
             next = element.next_sibling_or_token();
         }
-        let Some(parent) = pre_if.parent() else {
-            return false;
-        };
-        branch = parent;
+
+        if let Some(pre_if_node) = next_pre_if {
+            if depth >= MAX_NESTED_PREPROC_DEPTH {
+                return (total_uncovered, any_expr_cont);
+            }
+            let Some(pre_if) = PreIfDir::cast(pre_if_node.clone()) else {
+                return (total_uncovered.union(scope), any_expr_cont);
+            };
+            let mut remaining = scope;
+            let mut fallthrough = EnvScope::empty();
+
+            let mut visit_branch = |branch_node: &SyntaxNode, branch_scope: EnvScope| {
+                if branch_scope.is_dead() {
+                    return;
+                }
+                match first_body_element(branch_node) {
+                    Some(first) => {
+                        let (unc, expr_cont) = tail_continuation_outcome(
+                            Some(first),
+                            branch_node,
+                            branch_scope,
+                            allow_adjacent_string,
+                            depth + 1,
+                        );
+                        total_uncovered = total_uncovered.union(unc);
+                        any_expr_cont |= expr_cont;
+                    }
+                    None => fallthrough = fallthrough.union(branch_scope),
+                }
+            };
+
+            let then_scope = remaining.take_branch(&parse_header_condition(&pre_if_node));
+            visit_branch(&pre_if_node, then_scope);
+
+            for elsif in pre_if.elsif_clauses() {
+                let elsif_scope = remaining.take_branch(&parse_header_condition(elsif.syntax()));
+                visit_branch(elsif.syntax(), elsif_scope);
+            }
+
+            if let Some(else_clause) = pre_if.else_clause() {
+                visit_branch(else_clause.syntax(), remaining);
+            } else {
+                fallthrough = fallthrough.union(remaining);
+            }
+
+            scope = fallthrough;
+            start_elem = pre_if_node.next_sibling_or_token();
+            continue;
+        }
+
+        if exited_branch || start_elem.is_none() {
+            if !is_preproc_branch(&current_container) {
+                return (total_uncovered.union(scope), any_expr_cont);
+            }
+            let Some(pre_if) = branching_of(&current_container) else {
+                return (total_uncovered.union(scope), any_expr_cont);
+            };
+            let Some(parent) = pre_if.parent() else {
+                return (total_uncovered.union(scope), any_expr_cont);
+            };
+            start_elem = pre_if.next_sibling_or_token();
+            current_container = parent;
+        }
     }
 }
 
-fn preproc_if_of(branch: &SyntaxNode) -> Option<SyntaxNode> {
-    match branch.kind() {
-        SyntaxKind::PRE_IF_DIR => Some(branch.clone()),
-        SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE => {
-            branch.parent().filter(|parent| parent.kind() == SyntaxKind::PRE_IF_DIR)
+/// First significant element inside a `#Если`/`#ИначеЕсли`/`#Иначе` branch body (after its header
+/// keyword `Тогда` / `#Иначе`, stopping before sibling clauses or `#КонецЕсли`).
+fn first_body_element(branch: &SyntaxNode) -> Option<SyntaxElement> {
+    let mut after_header = branch.kind() == SyntaxKind::PRE_ELSE_CLAUSE;
+    for element in branch.children_with_tokens() {
+        if !after_header {
+            if element.as_token().is_some_and(|tok| tok.kind() == SyntaxKind::KW_THEN) {
+                after_header = true;
+            }
+            continue;
         }
-        _ => None,
+        match &element {
+            SyntaxElement::Token(tok) if tok.kind().is_trivia() => continue,
+            SyntaxElement::Token(tok) if tok.kind() == SyntaxKind::PRE_END_IF => return None,
+            SyntaxElement::Token(tok)
+                if branch.kind() == SyntaxKind::PRE_ELSE_CLAUSE
+                    && tok.kind() == SyntaxKind::PRE_ELSE =>
+            {
+                continue
+            }
+            SyntaxElement::Node(node) if node.kind() == SyntaxKind::PRE_REGION_DIR => continue,
+            SyntaxElement::Node(node)
+                if matches!(
+                    node.kind(),
+                    SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
+                ) =>
+            {
+                return None
+            }
+            _ => return Some(element),
+        }
     }
+    None
 }
 
-fn pre_if_has_continuation_start(node: &SyntaxNode, depth: usize) -> bool {
-    if depth >= MAX_PREPROC_TRY_DEPTH {
-        return false;
-    }
-    let Some(pre_if) = PreIfDir::cast(node.clone()) else {
-        return false;
-    };
-    let branch_continues = |mut nodes: Box<dyn Iterator<Item = SyntaxNode> + '_>| {
-        let Some(first) = nodes.find(|n| n.kind() != SyntaxKind::PRE_REGION_DIR) else {
-            return false;
-        };
-        match first.kind() {
-            SyntaxKind::EMPTY_STMT
-            | SyntaxKind::PRE_INSERT_DIR
-            | SyntaxKind::PRE_DELETE_DIR
-            | SyntaxKind::PRE_TORN_IF_PART => true,
-            SyntaxKind::PRE_IF_DIR => pre_if_has_continuation_start(&first, depth + 1),
-            _ => node_starts_with_expr_continuation(&first),
-        }
-    };
-
-    if branch_continues(Box::new(pre_if.then_body_nodes())) {
-        return true;
-    }
-    for elsif in pre_if.elsif_clauses() {
-        if branch_continues(Box::new(elsif.body_nodes())) {
-            return true;
-        }
-    }
-    if let Some(else_clause) = pre_if.else_clause() {
-        if branch_continues(Box::new(else_clause.body_nodes())) {
-            return true;
-        }
-    }
-    false
+fn ends_with_string_literal(node: &SyntaxNode) -> bool {
+    node.descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .filter(|tok| !tok.kind().is_trivia())
+        .last()
+        .is_some_and(|tok| matches!(tok.kind(), SyntaxKind::STRING | SyntaxKind::STRING_TAIL))
 }
 
-fn node_starts_with_expr_continuation(node: &SyntaxNode) -> bool {
+fn node_starts_with_expr_continuation(node: &SyntaxNode, allow_adjacent_string: bool) -> bool {
     let Some(first_token) = node
         .descendants_with_tokens()
         .filter_map(|el| el.into_token())
@@ -212,173 +323,188 @@ fn node_starts_with_expr_continuation(node: &SyntaxNode) -> bool {
     else {
         return false;
     };
-    matches!(
-        first_token.kind(),
-        SyntaxKind::SEMICOLON
-            | SyntaxKind::PLUS
-            | SyntaxKind::MINUS
-            | SyntaxKind::STAR
-            | SyntaxKind::SLASH
-            | SyntaxKind::PERCENT
-            | SyntaxKind::EQ
-            | SyntaxKind::NEQ
-            | SyntaxKind::LT
-            | SyntaxKind::LE
-            | SyntaxKind::GT
-            | SyntaxKind::GE
-            | SyntaxKind::KW_AND
-            | SyntaxKind::KW_OR
-            | SyntaxKind::DOT
-            | SyntaxKind::L_BRACKET
-            | SyntaxKind::L_PAREN
-            | SyntaxKind::COMMA
-            | SyntaxKind::R_PAREN
-            | SyntaxKind::R_BRACKET
+    let kind = first_token.kind();
+    kind.is_operator()
+        || matches!(
+            kind,
+            SyntaxKind::SEMICOLON
+                | SyntaxKind::KW_AND
+                | SyntaxKind::KW_OR
+                | SyntaxKind::DOT
+                | SyntaxKind::L_BRACKET
+                | SyntaxKind::L_PAREN
+                | SyntaxKind::COMMA
+                | SyntaxKind::R_PAREN
+                | SyntaxKind::R_BRACKET
+        )
+        || (allow_adjacent_string && matches!(kind, SyntaxKind::STRING | SyntaxKind::STRING_START))
+}
+
+/// Environments within `scope` where a `НачатьТранзакцию()` immediately preceding `pre_if` in
+/// `stmt_list` is NOT immediately followed by `Попытка`.
+pub(super) fn begin_pre_if_uncovered_by_try(
+    stmt_list: &SyntaxNode,
+    pre_if: &SyntaxNode,
+    scope: EnvScope,
+    consume_shared_semicolon: bool,
+) -> EnvScope {
+    continuation_uncovered_by_try(
+        Some(pre_if.clone()),
+        stmt_list,
+        scope,
+        consume_shared_semicolon,
+        0,
     )
 }
 
-/// Whether a `НачатьТранзакцию()` immediately preceding `pre_if` in `stmt_list` is guaranteed to
-/// enter `Попытка` in every compilation environment where `stmt_list` itself compiles.
-pub(super) fn begin_followed_by_pre_if_try(stmt_list: &SyntaxNode, pre_if: &SyntaxNode) -> bool {
-    let active = enclosing_branch_condition(stmt_list);
-    continuation_opens_with_try(Some(pre_if.clone()), stmt_list, active.as_ref(), 0)
+/// Environments within `scope` where a `НачатьТранзакцию()` closing `stmt_list` is NOT
+/// immediately followed by `Попытка` after exiting enclosing `Если` / `#Если` branches.
+pub(super) fn branch_end_uncovered_by_try(
+    stmt_list: &SyntaxNode,
+    scope: EnvScope,
+    consume_shared_semicolon: bool,
+) -> EnvScope {
+    continuation_uncovered_by_try(None, stmt_list, scope, consume_shared_semicolon, 0)
 }
 
-/// `НачатьТранзакцию()` that closes a branch of `Если` hands control straight to the
-/// statement after `КонецЕсли`: in `Если СвояТранзакция Тогда НачатьТранзакцию(); КонецЕсли;
-/// Попытка` nothing runs between the begin and its `Попытка`. The same holds for a branch of
-/// `#Если`. Nested `Если` and `#Если` whose closers also close the enclosing branch are followed
-/// outward under the active preprocessor branch condition.
-pub(super) fn branch_end_is_followed_by_try(stmt_list: &SyntaxNode) -> bool {
-    let active = enclosing_branch_condition(stmt_list);
-    continuation_opens_with_try(None, stmt_list, active.as_ref(), 0)
-}
-
-fn continuation_opens_with_try(
-    start_sibling: Option<SyntaxNode>,
+fn continuation_uncovered_by_try(
+    mut start_sibling: Option<SyntaxNode>,
     container: &SyntaxNode,
-    active: Option<&PreprocCondition>,
+    mut scope: EnvScope,
+    mut consume_shared_semicolon: bool,
     depth: usize,
-) -> bool {
-    if depth >= MAX_PREPROC_TRY_DEPTH {
-        return false;
-    }
+) -> EnvScope {
+    let mut current_container = container.clone();
+    let mut total_uncovered = EnvScope::empty();
 
-    let mut next = start_sibling;
-    while let Some(node) = &next {
-        if matches!(node.kind(), SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE) {
-            next = None;
-            break;
+    loop {
+        if scope.is_dead() {
+            return total_uncovered;
         }
-        if is_statement_node(node) || node.kind() == SyntaxKind::PRE_IF_DIR {
-            break;
-        }
-        next = node.next_sibling();
-    }
 
-    match next {
-        Some(node) if node.kind() == SyntaxKind::TRY_STMT => true,
-        Some(node) if node.kind() == SyntaxKind::PRE_IF_DIR => {
-            let Some(pre_if) = PreIfDir::cast(node.clone()) else {
-                return false;
-            };
-
-            let c0 = parse_header_condition(&node);
-            let then_active = conjoin(active, &c0);
-            if is_satisfiable(&then_active)
-                && !branch_or_fallthrough_opens_with_try(
-                    pre_if.then_body_nodes(),
-                    &node,
-                    &node,
-                    container,
-                    &then_active,
-                    depth + 1,
-                )
-            {
-                return false;
+        let mut next = start_sibling.take();
+        while let Some(node) = &next {
+            if matches!(node.kind(), SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE) {
+                next = None;
+                break;
             }
-            let mut negated = PreprocCondition::Not(Box::new(c0));
+            if consume_shared_semicolon && node.kind() == SyntaxKind::EMPTY_STMT {
+                consume_shared_semicolon = false;
+                next = node.next_sibling();
+                continue;
+            }
+            if is_statement_node(node) || node.kind() == SyntaxKind::PRE_IF_DIR {
+                break;
+            }
+            next = node.next_sibling();
+        }
 
-            for elsif in pre_if.elsif_clauses() {
-                let ci = parse_header_condition(elsif.syntax());
-                let branch_cond =
-                    PreprocCondition::And(Box::new(negated.clone()), Box::new(ci.clone()));
-                let elsif_active = conjoin(active, &branch_cond);
-                if is_satisfiable(&elsif_active)
-                    && !branch_or_fallthrough_opens_with_try(
-                        elsif.body_nodes(),
-                        elsif.syntax(),
-                        &node,
-                        container,
-                        &elsif_active,
-                        depth + 1,
-                    )
-                {
-                    return false;
+        match next {
+            Some(node) if node.kind() == SyntaxKind::TRY_STMT => return total_uncovered,
+            Some(node) if node.kind() == SyntaxKind::PRE_IF_DIR => {
+                if depth >= MAX_NESTED_PREPROC_DEPTH {
+                    return total_uncovered;
                 }
-                negated = PreprocCondition::And(
-                    Box::new(negated),
-                    Box::new(PreprocCondition::Not(Box::new(ci))),
-                );
-            }
+                let Some(pre_if) = PreIfDir::cast(node.clone()) else {
+                    return total_uncovered.union(scope);
+                };
 
-            let else_active = conjoin(active, &negated);
-            if is_satisfiable(&else_active) {
-                if let Some(else_clause) = pre_if.else_clause() {
-                    if !branch_or_fallthrough_opens_with_try(
-                        else_clause.body_nodes(),
-                        else_clause.syntax(),
-                        &node,
-                        container,
-                        &else_active,
-                        depth + 1,
-                    ) {
-                        return false;
+                let mut remaining = scope;
+                let mut fallthrough = EnvScope::empty();
+
+                let mut inspect_branch =
+                    |first: Option<SyntaxNode>,
+                     skipped_semi: bool,
+                     branch_container: &SyntaxNode,
+                     branch_scope: EnvScope| {
+                        if branch_scope.is_dead() {
+                            return;
+                        }
+                        match first {
+                            Some(first_node) => {
+                                let unc = continuation_uncovered_by_try(
+                                    Some(first_node),
+                                    branch_container,
+                                    branch_scope,
+                                    consume_shared_semicolon && !skipped_semi,
+                                    depth + 1,
+                                );
+                                total_uncovered = total_uncovered.union(unc);
+                            }
+                            None if skipped_semi => {
+                                let unc = continuation_uncovered_by_try(
+                                    node.next_sibling(),
+                                    &current_container,
+                                    branch_scope,
+                                    false,
+                                    depth + 1,
+                                );
+                                total_uncovered = total_uncovered.union(unc);
+                            }
+                            None => fallthrough = fallthrough.union(branch_scope),
+                        }
+                    };
+
+                let then_scope = remaining.take_branch(&parse_header_condition(&node));
+                if !then_scope.is_dead() {
+                    let (first, skipped) =
+                        first_branch_stmt(pre_if.then_body_nodes(), consume_shared_semicolon);
+                    inspect_branch(first, skipped, &node, then_scope);
+                }
+
+                for elsif in pre_if.elsif_clauses() {
+                    let elsif_scope =
+                        remaining.take_branch(&parse_header_condition(elsif.syntax()));
+                    if !elsif_scope.is_dead() {
+                        let (first, skipped) =
+                            first_branch_stmt(elsif.body_nodes(), consume_shared_semicolon);
+                        inspect_branch(first, skipped, elsif.syntax(), elsif_scope);
                     }
-                } else if !continuation_opens_with_try(
-                    node.next_sibling(),
-                    container,
-                    Some(&else_active),
-                    depth + 1,
-                ) {
-                    return false;
                 }
-            }
 
-            true
-        }
-        Some(_) => false,
-        None => {
-            let Some(branching) = branching_of(container) else {
-                return false;
-            };
-            let Some(outer) = branching.parent() else {
-                return false;
-            };
-            continuation_opens_with_try(branching.next_sibling(), &outer, active, depth + 1)
+                if let Some(else_clause) = pre_if.else_clause() {
+                    if !remaining.is_dead() {
+                        let (first, skipped) =
+                            first_branch_stmt(else_clause.body_nodes(), consume_shared_semicolon);
+                        inspect_branch(first, skipped, else_clause.syntax(), remaining);
+                    }
+                } else {
+                    fallthrough = fallthrough.union(remaining);
+                }
+
+                // All empty/fallthrough arms of this `#Если` merge into one `EnvScope`, keeping
+                // sequential empty `#Если` directives linear in the number of blocks.
+                scope = fallthrough;
+                start_sibling = node.next_sibling();
+            }
+            Some(_) => return total_uncovered.union(scope),
+            None => {
+                let Some(branching) = branching_of(&current_container) else {
+                    return total_uncovered.union(scope);
+                };
+                let Some(outer) = branching.parent() else {
+                    return total_uncovered.union(scope);
+                };
+                start_sibling = branching.next_sibling();
+                current_container = outer;
+            }
         }
     }
 }
 
-fn branch_or_fallthrough_opens_with_try(
+fn first_branch_stmt(
     mut branch_nodes: impl Iterator<Item = SyntaxNode>,
-    branch_container: &SyntaxNode,
-    pre_if_node: &SyntaxNode,
-    outer_container: &SyntaxNode,
-    branch_active: &PreprocCondition,
-    depth: usize,
-) -> bool {
-    match branch_nodes.find(|n| is_statement_node(n) || n.kind() == SyntaxKind::PRE_IF_DIR) {
-        Some(first) => {
-            continuation_opens_with_try(Some(first), branch_container, Some(branch_active), depth)
+    consume_shared_semicolon: bool,
+) -> (Option<SyntaxNode>, bool) {
+    let mut skipped_semi = false;
+    let first = branch_nodes.find(|n| {
+        if consume_shared_semicolon && !skipped_semi && n.kind() == SyntaxKind::EMPTY_STMT {
+            skipped_semi = true;
+            return false;
         }
-        None => continuation_opens_with_try(
-            pre_if_node.next_sibling(),
-            outer_container,
-            Some(branch_active),
-            depth,
-        ),
-    }
+        is_statement_node(n) || n.kind() == SyntaxKind::PRE_IF_DIR
+    });
+    (first, skipped_semi)
 }
 
 /// The `Если` or `#Если` whose branch holds the statements of `list`. The branches of `#Если`
@@ -401,100 +527,4 @@ fn branching_of(list: &SyntaxNode) -> Option<SyntaxNode> {
         }
         _ => None,
     }
-}
-
-/// Conjunction of all enclosing `#Если`/`#ИначеЕсли`/`#Иначе` branch conditions active at `node`.
-fn enclosing_branch_condition(node: &SyntaxNode) -> Option<PreprocCondition> {
-    let mut combined: Option<PreprocCondition> = None;
-    let mut prev: Option<SyntaxNode> = None;
-    for ancestor in node.ancestors() {
-        let clause_cond = match ancestor.kind() {
-            SyntaxKind::PRE_IF_DIR => {
-                let from_other_clause = prev.as_ref().is_some_and(|child| {
-                    matches!(
-                        child.kind(),
-                        SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
-                    )
-                });
-                if from_other_clause {
-                    None
-                } else {
-                    Some(parse_header_condition(&ancestor))
-                }
-            }
-            SyntaxKind::PRE_ELSIF_CLAUSE => ancestor.parent().and_then(|parent| {
-                let pre_if = PreIfDir::cast(parent.clone())?;
-                let mut cond = PreprocCondition::Not(Box::new(parse_header_condition(&parent)));
-                for elsif in pre_if.elsif_clauses() {
-                    if elsif.syntax() == &ancestor {
-                        return Some(PreprocCondition::And(
-                            Box::new(cond),
-                            Box::new(parse_header_condition(&ancestor)),
-                        ));
-                    }
-                    cond = PreprocCondition::And(
-                        Box::new(cond),
-                        Box::new(PreprocCondition::Not(Box::new(parse_header_condition(
-                            elsif.syntax(),
-                        )))),
-                    );
-                }
-                None
-            }),
-            SyntaxKind::PRE_ELSE_CLAUSE => ancestor.parent().and_then(|parent| {
-                let pre_if = PreIfDir::cast(parent.clone())?;
-                let mut cond = PreprocCondition::Not(Box::new(parse_header_condition(&parent)));
-                for elsif in pre_if.elsif_clauses() {
-                    cond = PreprocCondition::And(
-                        Box::new(cond),
-                        Box::new(PreprocCondition::Not(Box::new(parse_header_condition(
-                            elsif.syntax(),
-                        )))),
-                    );
-                }
-                Some(cond)
-            }),
-            _ => None,
-        };
-        if let Some(cond) = clause_cond {
-            combined = Some(conjoin(combined.as_ref(), &cond));
-        }
-        prev = Some(ancestor);
-    }
-    combined
-}
-
-fn conjoin(lhs: Option<&PreprocCondition>, rhs: &PreprocCondition) -> PreprocCondition {
-    match lhs {
-        Some(left) => PreprocCondition::And(Box::new(left.clone()), Box::new(rhs.clone())),
-        None => rhs.clone(),
-    }
-}
-
-/// Whether `cond` can hold in at least one 1C execution environment. Unrecognized symbols or
-/// malformed conditions return `true` conservatively unless recognized operands contradict.
-fn is_satisfiable(cond: &PreprocCondition) -> bool {
-    if cond.is_contradiction() {
-        return false;
-    }
-    if !cond.is_env_modelled() {
-        return true;
-    }
-    for env in EnvFlags::ALL.iter() {
-        if cond.eval_with(env, Some(false)) != Some(false)
-            || cond.eval_with(env, Some(true)) != Some(false)
-        {
-            return true;
-        }
-    }
-    for runtime in [
-        PreprocSymbol::MobileAppClient,
-        PreprocSymbol::MobileAppServer,
-        PreprocSymbol::MobileStandaloneServer,
-    ] {
-        if cond.eval_mobile_app(runtime) != Some(false) {
-            return true;
-        }
-    }
-    false
 }

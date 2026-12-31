@@ -159,6 +159,8 @@ mod tests {
         for code in [
             "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
             "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nТекст = \"А\"\n#Иначе\nТекст = \"Б\"\n#КонецЕсли\n\"В\";\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Тогда\nСумма = 2\n#Иначе\n// пусто\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
         ] {
             assert!(
                 check_diagnostics_for(code, DiagnosticCode::SemicolonPresence).is_empty(),
@@ -171,6 +173,12 @@ mod tests {
             check_diagnostics_for(missing_before_next_stmt, DiagnosticCode::SemicolonPresence)
                 .len(),
             2
+        );
+
+        let compatible_next_branch = "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#КонецЕсли\n#Если Клиент Тогда\nХ = 2\n#КонецЕсли;\nКонецПроцедуры";
+        assert_eq!(
+            check_diagnostics_for(compatible_next_branch, DiagnosticCode::SemicolonPresence).len(),
+            1
         );
     }
 }
