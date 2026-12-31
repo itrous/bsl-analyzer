@@ -18,7 +18,9 @@ use super::common;
 type Client = RunningService<RoleClient, ()>;
 
 async fn workspace_client(root: &Path) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     serve_state(state).await
 }
 
@@ -27,8 +29,12 @@ async fn workspace_client_with_fresh_cache(root: &Path, cache_base: &Path) -> Cl
     let cache =
         mcp_server::WorkspaceCacheLayout::for_project(&project, Some(cache_base), root, None)
             .expect("fresh cache layout");
-    let state =
-        SharedState::workspace_with_cache(root.to_path_buf(), cache).expect("valid workspace");
+    let state = SharedState::workspace_with_cache(
+        root.to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("valid workspace");
     serve_state(state).await
 }
 

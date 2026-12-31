@@ -288,6 +288,7 @@ pub(crate) struct GraphState {
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) cache: Option<crate::cache::WorkspaceCacheLayout>,
+    pub(super) platform: Option<bsl_platform::ProcessPlatform>,
     pub(super) drift_interval: Duration,
     /// The daemon's change hub, when this profile has one. The graph does NOT apply
     /// drift in place (its fast path deliberately full-rebuilds on a metadata touch); the
@@ -563,9 +564,21 @@ pub(super) struct PendingCandidate {
 }
 
 impl GraphState {
+    pub(crate) fn platform_help_fingerprint(&self) -> u64 {
+        self.platform.map_or(0, |platform| platform.snapshot_fingerprint())
+    }
+
+    pub(super) fn fingerprint_of(
+        &self,
+        stats: &[super::scan::FileStat],
+        project: &super::input::ProjectSnapshot,
+    ) -> Option<crate::graph_db::GraphFp> {
+        super::scan::fingerprint_of_project(stats, project, self.platform_help_fingerprint())
+    }
+
     /// A disabled graph (reference / shared profiles).
     pub(crate) fn disabled() -> Self {
-        Self::with_status(GraphStatus::Disabled, None)
+        Self::with_status(GraphStatus::Disabled, None, None)
     }
 
     /// A workspace graph that loads lazily on first use.
@@ -576,16 +589,35 @@ impl GraphState {
     }
 
     /// A workspace graph whose derived database lives in `cache`.
+    #[cfg(test)]
     pub(crate) fn for_workspace_with_cache(
         workspace_root: PathBuf,
         cache: crate::cache::WorkspaceCacheLayout,
     ) -> Self {
-        let mut state = Self::with_status(GraphStatus::Idle, Some(workspace_root));
+        Self::for_workspace_with_cache_and_platform(
+            workspace_root,
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+    }
+
+    /// A workspace graph whose derived database lives in `cache`, bound to an explicit
+    /// platform-help snapshot.
+    pub(crate) fn for_workspace_with_cache_and_platform(
+        workspace_root: PathBuf,
+        cache: crate::cache::WorkspaceCacheLayout,
+        platform: bsl_platform::ProcessPlatform,
+    ) -> Self {
+        let mut state = Self::with_status(GraphStatus::Idle, Some(workspace_root), Some(platform));
         state.cache = Some(cache);
         state
     }
 
-    fn with_status(status: GraphStatus, workspace_root: Option<PathBuf>) -> Self {
+    fn with_status(
+        status: GraphStatus,
+        workspace_root: Option<PathBuf>,
+        platform: Option<bsl_platform::ProcessPlatform>,
+    ) -> Self {
         Self {
             disk_gate: Default::default(),
             inner: Arc::new(Mutex::new(Inner {
@@ -601,6 +633,7 @@ impl GraphState {
             scan: Arc::new(Mutex::new(None)),
             workspace_root,
             cache: None,
+            platform,
             drift_interval: DRIFT_CHECK_INTERVAL,
             change_hub: None,
             hub_cursor: Arc::new(Mutex::new(ScanCursorSlot::default())),
@@ -5099,7 +5132,11 @@ mod tests {
     #[test]
     fn indexing_owner_lifecycles_graph() {
         use crate::indexing::{Reason, State};
-        let mut graph = GraphState::with_status(GraphStatus::Idle, None);
+        let mut graph = GraphState::with_status(
+            GraphStatus::Idle,
+            None,
+            Some(bsl_platform::ProcessPlatform::instance()),
+        );
         assert_eq!(graph.indexing_snapshot().state, State::Waiting);
         {
             let _held = graph.watch.lock().unwrap();

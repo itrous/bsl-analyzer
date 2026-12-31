@@ -70,9 +70,13 @@ fn worktree_close_cancels_waiters_and_growth_failure_keeps_the_neighbor_live() {
     let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let limit = 5 * pool::INITIAL;
@@ -211,9 +215,13 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     let project = project_model::Project::new(&root).unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let pool = Pool::new(8 * pool::INITIAL, 1, Duration::MAX);
@@ -350,9 +358,13 @@ fn with_saved_module_budget(
     let project = project_model::Project::new(&root).unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let owner =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let owner = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = owner.workspace_handle();
     wait(|| ready(&base));
     let ttl = if provider.is_some() { Duration::from_secs(60) } else { Duration::from_secs(3) };
@@ -741,9 +753,13 @@ fn worktree_close_cancels_read_gate_wait_and_releases_pool() {
     let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let pool = Pool::new(5 * pool::INITIAL, 1, Duration::from_secs(1));

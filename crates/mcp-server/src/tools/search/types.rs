@@ -503,7 +503,13 @@ mod tests {
     /// schema admits, and nothing but this holds the two together.
     #[test]
     fn the_schema_of_an_action_admits_the_version_its_answer_carries() {
-        let listing = crate::tools::platform::list_platform(None, Some("НетТакого"), 1000).unwrap();
+        let listing = crate::tools::platform::list_platform(
+            bsl_platform::PlatformDataInner::instance(),
+            None,
+            Some("НетТакого"),
+            1000,
+        )
+        .unwrap();
         let listing = listing.structured_content.unwrap()["schema_version"].clone();
         let docs = ["find_docs", "list_platform", "search_docs", "status"];
         let code = ["find_docs", "list_platform", "search_code", "search_docs", "status"];

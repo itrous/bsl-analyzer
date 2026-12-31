@@ -649,6 +649,7 @@ mod shared_owner_tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -695,6 +696,7 @@ mod shared_owner_tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -802,6 +804,7 @@ mod shared_owner_tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();

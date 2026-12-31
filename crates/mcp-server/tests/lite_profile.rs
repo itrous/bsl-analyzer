@@ -103,7 +103,8 @@ impl Session {
 
 async fn session(root: &Path) -> Session {
     let _ = isolated_cache_home();
-    let state = SharedState::lite(root.to_path_buf()).expect("lite state");
+    let state = SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+        .expect("lite state");
     state.wait_for_initialization();
     let server = McpServer::new(McpProfile::Lite, state.clone());
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
@@ -515,7 +516,12 @@ async fn lite_cfe_semantics_match_workspace_for_the_same_roots() {
     let layout =
         mcp_server::WorkspaceCacheLayout::for_project(&project, Some(&cache_dir), &workspace, None)
             .unwrap();
-    let state = SharedState::workspace_with_cache(workspace.clone(), layout).expect("workspace");
+    let state = SharedState::workspace_with_cache(
+        workspace.clone(),
+        layout,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("workspace");
     state.wait_for_initialization();
     let stop_state = state.clone();
     let server = McpServer::new(McpProfile::Workspace, state);

@@ -36,7 +36,8 @@ fn fixture() -> tempfile::TempDir {
 async fn mcp_client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid fixture workspace"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid fixture workspace"),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));
@@ -598,8 +599,12 @@ async fn effective_settings_compatibility_and_execution_context_match_live_adapt
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_parent.path()), root.path(), None)
             .expect("owned workspace cache");
-    let state = SharedState::workspace_with_cache(root.path().to_path_buf(), cache)
-        .expect("MCP workspace from fixture settings");
+    let state = SharedState::workspace_with_cache(
+        root.path().to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("MCP workspace from fixture settings");
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     let server_task = tokio::spawn(serve_stream(server, server_io));

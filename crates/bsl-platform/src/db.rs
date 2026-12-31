@@ -1592,6 +1592,26 @@ impl PlatformDataInner {
             .filter(|method| self.method_matches_folded_name(method, &method_lower))
             .min_by_key(|method| method.id)
     }
+
+    pub fn method_display_names(&self, method: &PlatformMethod) -> (String, String) {
+        method_display_names_with(method, |id| self.get_method_docs(id))
+    }
+}
+
+fn method_display_names_with(
+    method: &PlatformMethod,
+    docs: impl FnOnce(u32) -> Option<MethodDocs>,
+) -> (String, String) {
+    let en = method.english_name.as_str();
+    let english = en.rsplit_once('.').map_or(en, |(_, name)| name).to_owned();
+    if !method.name.starts_with("&lt;") && !method.name.starts_with('<') {
+        return (method.name.to_string(), english);
+    }
+    let russian = docs(method.id)
+        .and_then(|d| d.syntax.split('(').next().map(|s| s.trim().to_owned()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| english.clone());
+    (russian, english)
 }
 
 pub type PlatformData = PlatformDataInner;
@@ -1670,21 +1690,7 @@ fn recover_template_method_names(
 /// английское при этом написано целиком, вместе с владельцем. Правило нужно и поиску
 /// метода по имени, и любому показу члена, поэтому живёт рядом с самим каталогом.
 pub fn method_display_names(method: &PlatformMethod) -> (String, String) {
-    let english = method
-        .english_name
-        .rsplit_once('.')
-        .map(|(_, name)| name)
-        .unwrap_or(method.english_name.as_str())
-        .to_owned();
-    if !method.name.starts_with("&lt;") && !method.name.starts_with('<') {
-        return (method.name.to_string(), english);
-    }
-    let russian = PlatformDataInner::instance()
-        .get_method_docs(method.id)
-        .and_then(|docs| docs.syntax.split('(').next().map(str::trim).map(str::to_owned))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| english.clone());
-    (russian, english)
+    method_display_names_with(method, |id| PlatformDataInner::instance().get_method_docs(id))
 }
 
 pub fn find_prefixed_methods(prefix: &str, method_name: &str) -> Vec<PlatformMethod> {
