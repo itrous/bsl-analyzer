@@ -2,6 +2,7 @@
 //! path, and which addresses reach the end of the body with nobody left to release them.
 
 mod aliases;
+mod compact;
 mod places;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,9 +16,10 @@ use la_arena::RawIdx;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
-    compute_must_copies, group_in, must_container_may_index_targets, slot_aliases_with,
-    stable_targets, AliasState,
+    compute_must_copies, group_in, kept_same_key, must_container_may_index_targets,
+    relevant_same_key, root_owners_key, slot_aliases_with, stable_targets, AliasState,
 };
+use self::compact::{collapse_vec, greedy_fold_to_limit, group_and_fold, normalize_vec};
 use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
 use crate::{DataflowSolver, Lattice, Transfer};
@@ -84,8 +86,29 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
+    let mut address_roots = BTreeSet::new();
+    for call in calls.values() {
+        let expr = match *call {
+            AddressCall::Read(e)
+            | AddressCall::Release(e)
+            | AddressCall::Put(e)
+            | AddressCall::Check { address: e, .. } => e,
+            AddressCall::Allocate => continue,
+        };
+        if let Some(Some(place)) = places.by_expr.get(&expr) {
+            address_roots.insert(*place);
+        }
+    }
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::Return { value: Some(value) } = stmt {
+            if let Some(Some(place)) = places.by_expr.get(value) {
+                address_roots.insert(*place);
+            }
+        }
+    }
     let named_through = places.named_through();
-    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone() });
+    let compaction =
+        Arc::new(CompactionSets { relevant, kept: places.kept.clone(), address_roots });
     let transfer = AddressTransfer { calls, places, named_through, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
     solver.set_header_widening_threshold(HEADER_WIDENING_THRESHOLD);
@@ -113,6 +136,7 @@ struct Addresses(Option<AnalysisState>);
 struct CompactionSets {
     relevant: BTreeSet<Place>,
     kept: BTreeSet<Place>,
+    address_roots: BTreeSet<Place>,
 }
 
 /// Program-point analysis state: a bounded set of alias/ownership environments for starting new
@@ -470,99 +494,6 @@ fn overwrite_kept_set(
     next
 }
 
-fn collapse_vec<T>(items: &mut Vec<T>, mut fold: impl FnMut(&mut T, &T)) {
-    let mut iter = std::mem::take(items).into_iter();
-    let Some(mut merged) = iter.next() else { return };
-    for item in iter {
-        fold(&mut merged, &item);
-    }
-    items.push(merged);
-}
-
-fn normalize_vec<T: Clone + Ord>(items: &mut Vec<T>, dominated_by: impl Fn(&T, &T) -> bool) {
-    items.sort();
-    items.dedup();
-    let entries = std::mem::take(items);
-    for (idx, item) in entries.iter().enumerate() {
-        let dominated = entries
-            .iter()
-            .enumerate()
-            .any(|(other_idx, other)| other_idx != idx && dominated_by(item, other));
-        if !dominated {
-            items.push(item.clone());
-        }
-    }
-}
-
-fn relevant_same_key(same: &[BTreeSet<Place>], relevant: &BTreeSet<Place>) -> Vec<BTreeSet<Place>> {
-    let mut key: Vec<BTreeSet<Place>> = same
-        .iter()
-        .filter_map(|group| {
-            let projected: BTreeSet<Place> =
-                group.iter().copied().filter(|p| relevant.contains(p)).collect();
-            (projected.len() > 1).then_some(projected)
-        })
-        .collect();
-    key.sort();
-    key
-}
-
-fn kept_same_key(same: &[BTreeSet<Place>], compaction: &CompactionSets) -> Vec<BTreeSet<Place>> {
-    let mut key: Vec<BTreeSet<Place>> = same
-        .iter()
-        .filter_map(|group| {
-            let projected: BTreeSet<Place> =
-                group.iter().copied().filter(|p| compaction.relevant.contains(p)).collect();
-            (projected.len() > 1 && projected.iter().any(|p| compaction.kept.contains(p)))
-                .then_some(projected)
-        })
-        .collect();
-    key.sort();
-    key
-}
-
-fn group_and_fold<T: Clone + Ord, K: Ord>(
-    items: &mut Vec<T>,
-    key_of: impl Fn(&T) -> K,
-    mut fold: impl FnMut(&mut T, &T),
-    dominated_by: impl Fn(&T, &T) -> bool,
-) {
-    let mut grouped: BTreeMap<K, T> = BTreeMap::new();
-    for item in std::mem::take(items) {
-        let key = key_of(&item);
-        grouped.entry(key).and_modify(|existing| fold(existing, &item)).or_insert(item);
-    }
-    *items = grouped.into_values().collect();
-    normalize_vec(items, dominated_by);
-}
-
-fn greedy_fold_to_limit<T: Clone + Ord, K: Ord>(
-    items: &mut Vec<T>,
-    cost_of: impl Fn(&T, &T) -> K,
-    mut fold: impl FnMut(&mut T, &T),
-    dominated_by: impl Fn(&T, &T) -> bool,
-) {
-    if items.len() > 4 * MAX_PATHS {
-        collapse_vec(items, fold);
-        return;
-    }
-    while items.len() > MAX_PATHS {
-        let mut best: Option<(K, usize, usize)> = None;
-        for i in 0..items.len() {
-            for j in (i + 1)..items.len() {
-                let cost = cost_of(&items[i], &items[j]);
-                if best.as_ref().is_none_or(|(best_cost, _, _)| cost < *best_cost) {
-                    best = Some((cost, i, j));
-                }
-            }
-        }
-        let Some((_, i, j)) = best else { break };
-        let other = items.remove(j);
-        fold(&mut items[i], &other);
-    }
-    normalize_vec(items, dominated_by);
-}
-
 fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     normalize_vec(envs, EnvState::dominated_by);
     if envs.len() <= MAX_PATHS {
@@ -579,7 +510,16 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     }
     group_and_fold(
         envs,
-        |env| kept_same_key(&env.aliases.same, compaction),
+        |env| kept_same_key(&env.aliases.same, &compaction.relevant, &compaction.kept),
+        EnvState::fold_in_place,
+        EnvState::dominated_by,
+    );
+    if envs.len() <= MAX_PATHS {
+        return;
+    }
+    group_and_fold(
+        envs,
+        |env| root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots),
         EnvState::fold_in_place,
         EnvState::dominated_by,
     );
@@ -589,10 +529,11 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     greedy_fold_to_limit(
         envs,
         |a, b| {
-            let (lost_kept, lost_edges) = a.aliases.merge_cost(&b.aliases, &compaction.kept);
+            let (lost_root_kept, lost_kept, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.address_roots);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
-            (lost_kept, lost_owned, lost_edges)
+            (lost_root_kept, lost_kept, lost_owned, lost_edges)
         },
         EnvState::fold_in_place,
         EnvState::dominated_by,
@@ -624,7 +565,12 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     }
     group_and_fold(
         states,
-        |state| relevant_kept_key(&state.kept, &compaction.relevant),
+        |state| {
+            (
+                relevant_kept_key(&state.kept, &compaction.relevant),
+                relevant_kept_key(&state.holders, &compaction.relevant),
+            )
+        },
         ReadState::fold_in_place,
         ReadState::dominated_by,
     );
@@ -638,8 +584,18 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
                 !a.kept.is_empty() && !b.kept.is_empty() && a.kept.is_disjoint(&b.kept);
             let lost_kept_owners = (a.kept.len() + b.kept.len())
                 .saturating_sub(2 * a.kept.intersection(&b.kept).count());
-            let (lost_kept_groups, lost_edges) = a.aliases.merge_cost(&b.aliases, &compaction.kept);
-            (loses_all_kept, lost_kept_owners, lost_kept_groups, lost_edges)
+            let lost_holders = (a.holders.len() + b.holders.len())
+                .saturating_sub(2 * a.holders.intersection(&b.holders).count());
+            let (lost_root_kept, lost_kept_groups, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.address_roots);
+            (
+                loses_all_kept,
+                lost_kept_owners,
+                lost_holders,
+                lost_root_kept,
+                lost_kept_groups,
+                lost_edges,
+            )
         },
         ReadState::fold_in_place,
         ReadState::dominated_by,

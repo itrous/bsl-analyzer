@@ -165,10 +165,9 @@ impl Places {
         self.shape(place).head.starts_with('=')
     }
 
-    /// Breadth-first distance from kept places, temp-storage call arguments, and return values
-    /// across non-literal place/assignment edges. Equal literals (`0`, `""`, `Неопределено`) are
-    /// excluded from graph edges so unrelated code assigning the same constant cannot bridge into
-    /// owner copy chains.
+    /// Breadth-first distance from temp-storage call arguments across non-literal place/assignment
+    /// edges. Unrelated state attributes and equal literals (`0`, `""`, `Неопределено`) are
+    /// excluded so unrelated copy chains cannot compete for the synthesis budget.
     fn root_distances(
         &self,
         body: &Body,
@@ -202,14 +201,6 @@ impl Places {
         }
         let mut dist = FxHashMap::default();
         let mut queue = VecDeque::new();
-        let mut seed = |place: Place| {
-            if !self.is_literal(place) && dist.insert(place, 0).is_none() {
-                queue.push_back(place);
-            }
-        };
-        for &place in &self.kept {
-            seed(place);
-        }
         for call in calls.values() {
             let expr = match *call {
                 AddressCall::Read(e)
@@ -219,13 +210,8 @@ impl Places {
                 AddressCall::Allocate => continue,
             };
             if let Some(Some(place)) = self.by_expr.get(&expr) {
-                seed(*place);
-            }
-        }
-        for (_, stmt) in body.stmts_iter() {
-            if let Stmt::Return { value: Some(value) } = stmt {
-                if let Some(Some(place)) = self.by_expr.get(value) {
-                    seed(*place);
+                if !self.is_literal(*place) && dist.insert(*place, 0).is_none() {
+                    queue.push_back(*place);
                 }
             }
         }

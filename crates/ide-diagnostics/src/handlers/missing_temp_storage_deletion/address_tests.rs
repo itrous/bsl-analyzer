@@ -1229,6 +1229,79 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         reported("Источник, Адрес", &format!("Д = ПолучитьИзВременногоХранилища(Адрес);\n{rows}")),
         1
     );
+
+    // Extra conditional fields filled on the same local package do not collapse branch-dependent
+    // holders of an open read before the package is stored into state.
+    let extra_fields: String = (1..=4)
+        .map(|i| format!("Если Ф{i} Тогда\nПакет.Вариант{i} = ЗначениеПоля;\nКонецЕсли;\n"))
+        .collect();
+    assert_eq!(
+        reported(
+            "Адрес, ЗначениеПоля, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Пакет = Новый Структура(\"Основной,Резервный,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Флаг Тогда\nПакет.Основной = Адрес;\nИначе\nПакет.Резервный = Адрес;\nКонецЕсли;\n\
+                 Сообщить(Пакет.Основной);\n\
+                 Сообщить(Пакет.Резервный);\n\
+                 {extra_fields}Кэш = Пакет;"
+            )
+        ),
+        0
+    );
+
+    // Preserves the address's kept owner even when both alternative owners have permanent local
+    // aliases and conditional logging branches choose between the address and fallback state fields.
+    let fallback_logs: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nВариант{i} = Адрес;\nИначе\nВариант{i} = Настройки.Адрес{i};\nКонецЕсли;\nСообщить(Вариант{i});\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Первый = АдресСхемы;\nВторой = Кэш;\n\
+                 Если Флаг Тогда\nАдрес = Первый;\nИначе\nАдрес = Второй;\nКонецЕсли;\n\
+                 {fallback_logs}Д = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Unrelated indexed state copies do not starve synthesis of an address container's copy chain.
+    let state_matrix_fields: String =
+        (1..=8).map(|i| format!("Таб[Ряд][Кол].Поле{i} = Настройки.Поле{i};\n")).collect();
+    assert_eq!(
+        reported(
+            "Пакет, Ф1, Ф2, Т1, Т2, Т3, Р1, Р2, Р3, К1, К2, К3",
+            &format!(
+                "Если Ф1 Тогда\nТаб = Т1; Ряд = Р1; Кол = К1;\n\
+                 ИначеЕсли Ф2 Тогда\nТаб = Т2; Ряд = Р2; Кол = К2;\n\
+                 Иначе\nТаб = Т3; Ряд = Р3; Кол = К3;\nКонецЕсли;\n\
+                 {state_matrix_fields}\
+                 Пром = Пакет;\nРабочий = Пром;\nКэш = Рабочий;\n\
+                 Д = ПолучитьИзВременногоХранилища(Пакет.Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Compaction with many shared object fields and logged conditional copies stays fast.
+    let shared_fields: String = (1..=50).map(|i| format!("Копия.Поле{i} = 0;\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Копия = Настройки;\n\
+                 Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 {logged_copies}Д = ПолучитьИзВременногоХранилища(Адрес);\n{shared_fields}"
+            )
+        ),
+        0
+    );
 }
 
 #[test]
