@@ -130,6 +130,7 @@ pub(crate) fn is_generic_bridge_target_name(name: &str) -> bool {
         || FORM_DATA_NAMES.iter().any(pair)
         || name_eq_ci(name, "ТабличнаяЧасть", "TabularSection")
         || is_tabular_row_name(name)
+        || hir_def::ty::MetadataKind::is_selection_type_name(name)
 }
 
 use hir_def::docs::NON_CORPUS_SINGLETONS;

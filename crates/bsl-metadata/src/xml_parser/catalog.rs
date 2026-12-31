@@ -335,29 +335,26 @@ fn build_ext_dimension_types_section(
 /// depend on calculation types, which the caller already gated on.
 fn build_calculation_type_dependency_sections(chart_name: &str) -> Vec<TabularSection> {
     let nil_uuid = uuid::Uuid::nil();
-    [
-        ("ВытесняющиеВидыРасчета", "DisplacingCalculationTypes"),
-        ("ВедущиеВидыРасчета", "LeadingCalculationTypes"),
-        ("БазовыеВидыРасчета", "BaseCalculationTypes"),
-    ]
-    .into_iter()
-    .map(|(name, name_en)| {
-        let mut section = TabularSection::new(nil_uuid, name);
-        section.set_name_en(Some(name_en.to_string()));
+    crate::CALCULATION_TYPE_DEPENDENCY_SECTIONS
+        .iter()
+        .copied()
+        .map(|(name, name_en)| {
+            let mut section = TabularSection::new(nil_uuid, name);
+            section.set_name_en(Some(name_en.to_string()));
 
-        let mut column = TabularSectionAttribute::new(
-            nil_uuid,
-            "ВидРасчета",
-            AttributeType::Ref {
-                mdo_type: MdoType::ChartOfCalculationTypes,
-                name: chart_name.to_string(),
-            },
-        );
-        column.set_name_en(Some("CalculationType".to_string()));
-        section.set_attributes(vec![column]);
-        section
-    })
-    .collect()
+            let mut column = TabularSectionAttribute::new(
+                nil_uuid,
+                "ВидРасчета",
+                AttributeType::Ref {
+                    mdo_type: MdoType::ChartOfCalculationTypes,
+                    name: chart_name.to_string(),
+                },
+            );
+            column.set_name_en(Some("CalculationType".to_string()));
+            section.set_attributes(vec![column]);
+            section
+        })
+        .collect()
 }
 
 fn parse_register_records(props_node: roxmltree::Node<'_, '_>) -> Vec<(MdoType, String)> {

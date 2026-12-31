@@ -247,7 +247,14 @@ fn push_platform_prefix_properties(
     for prop in properties {
         let en_tail =
             prop.english_name.as_str().rsplit('.').next().unwrap_or(prop.english_name.as_str());
-        if name_in_spec(&spec_names, prop.name.as_str(), en_tail) {
+        if name_in_spec(&spec_names, prop.name.as_str(), en_tail)
+            || bsl_platform::is_placeholder_property_name(prop.name.as_str(), en_tail)
+            || (mdo_type == MdoType::ChartOfCalculationTypes
+                && bsl_metadata::is_calculation_type_dependency_section(
+                    prop.name.as_str(),
+                    Some(en_tail),
+                ))
+        {
             continue;
         }
         let res = crate::platform_property_lookup::to_resolution(db, prop);
@@ -411,6 +418,12 @@ fn enumerate_mdo_fields(
         &mut seen,
         |_| None,
     );
+
+    if matches!(kind, MetadataKind::Selection { .. }) {
+        for field in &mut out {
+            field.is_readonly = true;
+        }
+    }
 
     out
 }
@@ -842,6 +855,7 @@ pub(crate) fn mdo_type_for_kind(kind: MetadataKind) -> Option<MdoType> {
         MetadataKind::ChartOfCalculationTypesRef | MetadataKind::ChartOfCalculationTypesObject => {
             Some(MdoType::ChartOfCalculationTypes)
         }
+        MetadataKind::Selection { parent } => Some(parent),
         MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecord

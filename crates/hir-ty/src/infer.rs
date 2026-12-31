@@ -7792,7 +7792,14 @@ impl<'db> InferenceContext<'db> {
                                 );
                                 self.check_compat_mode_type_member(target_id, base_ty, field);
                             }
-                            if info.is_readonly {
+                            if info.is_readonly
+                                && (!self.needs_readonly_path_proof(base_ty)
+                                    || self.readonly_field_holds_on_every_write(
+                                        ExprId::from_idx(*base),
+                                        base_ty,
+                                        field,
+                                    ))
+                            {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {
                                         lhs: target_id,
@@ -11454,6 +11461,11 @@ fn mdo_kind_to_receiver_label(kind: hir_def::ty::MetadataKind) -> Option<&'stati
         | MetadataKind::RegisterResource { .. }
         | MetadataKind::RegisterAttribute { .. }
         | MetadataKind::RegisterFilter { .. } => return None,
+        // shortcut: bundled platform facts list only a subset of selection methods
+        // (omitting e.g. `Сбросить` / `НайтиСледующий`), so closing the method surface
+        // for `Selection` would report false `UnresolvedMethodCall` until the corpus
+        // covers the full selection method set.
+        MetadataKind::Selection { .. } => return None,
     };
     mdo_receiver_label(mdo)
 }
