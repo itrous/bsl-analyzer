@@ -81,7 +81,7 @@ pub fn unreleased_reads(
         places.of_expr(body, provider, &calls, expr.to_idx());
     }
     let mut relevant = places.relevant_places(body, &calls);
-    places.add_fields_of_copies(body, &calls);
+    places.add_fields_of_copies(body, &calls, &relevant);
     places.add_kept_wildcards();
     places.extend_relevant_kept(&mut relevant);
     let named_through = places.named_through();
@@ -562,6 +562,10 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     collapse_vec(envs, EnvState::fold_in_place);
 }
 
+fn relevant_kept_key(kept: &BTreeSet<Place>, relevant: &BTreeSet<Place>) -> BTreeSet<Place> {
+    kept.iter().copied().filter(|p| relevant.contains(p)).collect()
+}
+
 fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     normalize_vec(states, ReadState::dominated_by);
     if states.len() <= MAX_PATHS {
@@ -569,7 +573,12 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     }
     group_and_fold(
         states,
-        |state| (state.kept.clone(), relevant_same_key(&state.aliases.same, &compaction.relevant)),
+        |state| {
+            (
+                relevant_kept_key(&state.kept, &compaction.relevant),
+                relevant_same_key(&state.aliases.same, &compaction.relevant),
+            )
+        },
         ReadState::fold_in_place,
         ReadState::dominated_by,
     );
@@ -578,7 +587,7 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     }
     group_and_fold(
         states,
-        |state| state.kept.clone(),
+        |state| relevant_kept_key(&state.kept, &compaction.relevant),
         ReadState::fold_in_place,
         ReadState::dominated_by,
     );

@@ -139,11 +139,13 @@ impl Places {
 
     /// After `Копия = Настройки` a field named through one of them belongs to both, so an address
     /// needs a place under the other name as well. Iterates to a bounded fixpoint so transitive
-    /// copy chains (`Первая = Настройки; Вторая = Первая; Вторая.Адрес`) are also linked.
+    /// copy chains (`Первая = Настройки; Вторая = Первая; Вторая.Адрес`) are also linked, while
+    /// ignoring assignments to observationally dead locals outside `relevant`.
     pub(super) fn add_fields_of_copies(
         &mut self,
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
+        relevant: &BTreeSet<Place>,
     ) {
         let addresses = calls.values().filter_map(|call| match *call {
             AddressCall::Read(address)
@@ -179,6 +181,9 @@ impl Places {
             }
             let place = |expr: &ExprIdx| self.by_expr.get(expr).copied().flatten();
             let (Some(target), Some(source)) = (place(target), place(value)) else { continue };
+            if !relevant.contains(&target) || !relevant.contains(&source) {
+                continue;
+            }
             if self.mentions(source, target) || self.mentions(target, source) {
                 continue;
             }
@@ -402,18 +407,44 @@ impl Places {
         None
     }
 
+    fn insert_with_parts(&self, place: Place, set: &mut BTreeSet<Place>) {
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if set.insert(cur) {
+                stack.extend(&self.shape(cur).parts);
+            }
+        }
+    }
+
+    fn root_container(&self, mut place: Place) -> Place {
+        loop {
+            let shape = self.shape(place);
+            if (shape.head.starts_with('.') || shape.head == "[]") && !shape.parts.is_empty() {
+                place = shape.parts[0];
+            } else {
+                return place;
+            }
+        }
+    }
+
     /// Places whose alias relations can affect container/index resolution, kept ownership, or
-    /// temp-storage operations. Must be called before `add_fields_of_copies` so synthesized
-    /// places for unrelated local copies do not pull those copies into the compaction key.
+    /// temp-storage operations, closed backward along syntactic assignments so intermediate copy
+    /// chains stay relevant while observationally dead locals stay excluded. Must be called
+    /// before `add_fields_of_copies`.
     pub(super) fn relevant_places(
         &self,
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
     ) -> BTreeSet<Place> {
-        let mut relevant = self.kept.clone();
+        let mut relevant = BTreeSet::new();
+        for &place in &self.kept {
+            self.insert_with_parts(place, &mut relevant);
+        }
         for shape in &self.shapes {
             if shape.head.starts_with('.') || shape.head == "[]" {
-                relevant.extend(shape.parts.iter().copied());
+                for &part in &shape.parts {
+                    self.insert_with_parts(part, &mut relevant);
+                }
             }
         }
         for call in calls.values() {
@@ -425,30 +456,65 @@ impl Places {
                 AddressCall::Allocate => continue,
             };
             if let Some(Some(place)) = self.by_expr.get(&expr) {
-                relevant.insert(*place);
+                self.insert_with_parts(*place, &mut relevant);
             }
         }
         for (_, stmt) in body.stmts_iter() {
             if let Stmt::Return { value: Some(value) } = stmt {
                 if let Some(Some(place)) = self.by_expr.get(value) {
-                    relevant.insert(*place);
+                    self.insert_with_parts(*place, &mut relevant);
                 }
+            }
+        }
+        let assign_edges: Vec<(Place, Option<Place>, Option<Place>)> = body
+            .stmts_iter()
+            .filter_map(|(_, stmt)| {
+                let Stmt::Assign { target, value } = stmt else { return None };
+                let target_place = self.by_expr.get(target).copied().flatten()?;
+                let value_place = self.by_expr.get(value).copied().flatten();
+                let put_addr = match calls.get(value) {
+                    Some(AddressCall::Put(addr)) => self.by_expr.get(addr).copied().flatten(),
+                    _ => None,
+                };
+                Some((target_place, value_place, put_addr))
+            })
+            .collect();
+        loop {
+            let before = relevant.len();
+            for &(target, value, put_addr) in &assign_edges {
+                if relevant.contains(&target) || relevant.contains(&self.root_container(target)) {
+                    self.insert_with_parts(target, &mut relevant);
+                    if let Some(v) = value {
+                        self.insert_with_parts(v, &mut relevant);
+                    }
+                    if let Some(a) = put_addr {
+                        self.insert_with_parts(a, &mut relevant);
+                    }
+                }
+            }
+            if relevant.len() == before {
+                break;
             }
         }
         relevant
     }
 
-    /// Extends `relevant` with kept places synthesized by `add_fields_of_copies` whose base
-    /// sub-places are already relevant (e.g. `Настройки.Адрес` from `Копия = Настройки`),
-    /// without adding places that mention irrelevant local copies (e.g. `Таблица[Вариант1]`).
+    /// Extends `relevant` with kept places synthesized by `add_fields_of_copies` and
+    /// `add_kept_wildcards` whose base sub-places are already relevant.
     pub(super) fn extend_relevant_kept(&self, relevant: &mut BTreeSet<Place>) {
-        for &place in &self.kept {
-            if relevant.contains(&place) {
-                continue;
+        loop {
+            let before = relevant.len();
+            for &place in &self.kept {
+                if relevant.contains(&place) {
+                    continue;
+                }
+                let shape = self.shape(place);
+                if !shape.parts.is_empty() && shape.parts.iter().all(|p| relevant.contains(p)) {
+                    relevant.insert(place);
+                }
             }
-            let shape = self.shape(place);
-            if !shape.parts.is_empty() && shape.parts.iter().all(|p| relevant.contains(p)) {
-                relevant.insert(place);
+            if relevant.len() == before {
+                break;
             }
         }
     }
