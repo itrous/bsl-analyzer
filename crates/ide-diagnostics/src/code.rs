@@ -101,6 +101,7 @@ pub enum DiagnosticCode {
     MissingTemporaryFileDeletion,
     MisplacedLoopControl,
     LockForUpdateWithoutTotalsSplitting,
+    AwaitOutsideAsync,
     ObjectModifiedInOnWrite,
     PostingWhileDataExchangeLoading,
     StructureKeyIsNotIdentifier,

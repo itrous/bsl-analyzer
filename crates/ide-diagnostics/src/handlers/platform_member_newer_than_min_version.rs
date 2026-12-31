@@ -106,7 +106,11 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
 
 /// Whether the innermost statement around `node` is one inference walked inside
 /// an uncompiled `#Если` branch.
-fn in_uncompiled_stmt(ctx: &BodyContext, node: &SyntaxNode, uncompiled: &[hir::StmtId]) -> bool {
+pub(crate) fn in_uncompiled_stmt(
+    ctx: &BodyContext,
+    node: &SyntaxNode,
+    uncompiled: &[hir::StmtId],
+) -> bool {
     if uncompiled.is_empty() {
         return false;
     }
