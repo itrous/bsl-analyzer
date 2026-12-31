@@ -216,6 +216,11 @@ pub struct Register {
     #[serde(rename = "enableTotalsSliceLast", default)]
     enable_totals_slice_last: bool,
 
+    /// `РазрешитьРазделениеИтогов` of an accumulation or accounting register; `None` for the
+    /// other kinds and when the metadata does not state it.
+    #[serde(rename = "enableTotalsSplitting", default, skip_serializing_if = "Option::is_none")]
+    enable_totals_splitting: Option<bool>,
+
     /// Fields contributed by common attributes whose composition includes this register; a
     /// separator among them acts as a dimension. Kept apart from the declared members for the
     /// reason given on [`crate::MetadataObject::common_attributes`].
@@ -240,9 +245,6 @@ pub struct Register {
     /// state it. Zero means the records carry no `УточнениеПериода`.
     #[serde(rename = "periodAdjustmentLength", default)]
     period_adjustment_length: Option<u32>,
-
-    #[serde(rename = "dataLockControlMode", default, skip_serializing_if = "Option::is_none")]
-    data_lock_control_mode: Option<crate::DataLockControlMode>,
 
     /// Name of the schedule information register for a calculation register, without the
     /// `InformationRegister.` prefix.
@@ -393,6 +395,14 @@ impl Register {
         self.enable_totals_slice_last
     }
 
+    pub fn enable_totals_splitting(&self) -> Option<bool> {
+        self.enable_totals_splitting
+    }
+
+    pub fn set_enable_totals_splitting(&mut self, value: Option<bool>) {
+        self.enable_totals_splitting = value;
+    }
+
     /// Fields contributed by common attributes (see [`Self::set_common_attributes`]).
     pub fn common_attributes(&self) -> &[crate::common_attribute::CommonAttributeField] {
         &self.common_attributes
@@ -423,16 +433,6 @@ impl Register {
 
     pub fn period_adjustment_length(&self) -> Option<u32> {
         self.period_adjustment_length
-    }
-
-    /// How the register's own transactions lock data; it counts only in a configuration of the
-    /// mixed mode. `None` when the metadata does not state it.
-    pub fn data_lock_control_mode(&self) -> Option<crate::DataLockControlMode> {
-        self.data_lock_control_mode
-    }
-
-    pub fn set_data_lock_control_mode(&mut self, mode: Option<crate::DataLockControlMode>) {
-        self.data_lock_control_mode = mode;
     }
 
     pub fn schedule(&self) -> Option<&str> {
@@ -591,8 +591,8 @@ impl Register {
         if overlay.period_adjustment_length.is_some() {
             self.period_adjustment_length = overlay.period_adjustment_length;
         }
-        if overlay.data_lock_control_mode.is_some() {
-            self.data_lock_control_mode = overlay.data_lock_control_mode;
+        if overlay.enable_totals_splitting.is_some() {
+            self.enable_totals_splitting = overlay.enable_totals_splitting;
         }
         if overlay.schedule.is_some() {
             self.schedule.clone_from(&overlay.schedule);
@@ -829,12 +829,12 @@ impl RegisterBuilder {
             recorder_subordinate: self.recorder_subordinate,
             enable_totals_slice_first: self.enable_totals_slice_first,
             enable_totals_slice_last: self.enable_totals_slice_last,
+            enable_totals_splitting: None,
             common_attributes: Vec::new(),
             common_attributes_open: false,
             correspondence: self.correspondence,
             chart_of_accounts: self.chart_of_accounts,
             period_adjustment_length: self.period_adjustment_length,
-            data_lock_control_mode: None,
             schedule: self.schedule,
             schedule_value: self.schedule_value,
         }

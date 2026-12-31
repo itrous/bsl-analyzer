@@ -1,8 +1,8 @@
 //! Per-file context from the owner's published roots and source-backed configuration header.
 
 use crate::{metadata, vfs_helpers, RootDatabase, RootDatabaseImpl};
+use bsl_config::ExternalConfigurationOwner;
 use hir::{CompilationContextOrigin, FileCompilationContext};
-use project_model::ExternalConfigurationOwner;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -135,11 +135,11 @@ impl RootDatabaseImpl {
     pub(crate) fn data_lock_control_mode_across_designer_roots(
         &self,
     ) -> Option<bsl_metadata::DataLockControlMode> {
-        self.designer_config_roots()
-            .iter()
-            .filter_map(|root| self.compilation_configuration_header(Path::new(root)))
-            .find(|header| !header.is_extension())?
-            .data_lock_control_mode()
+        // The main configuration is the root without a label: an extension is labelled even
+        // when its header does not say that it is one.
+        let (_, root) =
+            self.designer_config_paths().into_iter().find(|(label, _)| label.is_none())?;
+        self.compilation_configuration_header(&root)?.data_lock_control_mode()
     }
 
     /// Parsed `Configuration.xml` / `Configuration.mdo` header for `root` (including
@@ -260,7 +260,7 @@ fn compilation_header<'db>(
 mod tests {
     use super::*;
     use base_db::{SourceDatabase, SourceRoot, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
-    use project_model::OwnerConfigurationRoot;
+    use bsl_config::OwnerConfigurationRoot;
     use vfs::{file_set::FileSet, VfsPath};
 
     #[test]

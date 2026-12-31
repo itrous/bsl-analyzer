@@ -101,7 +101,7 @@ fn changing_only_source_exclusions_invalidates_the_whole_configuration_loader() 
 
     let mut scoped = WorkspaceConfigsSnapshot::from_paths(vec![(None, root.clone())]);
     scoped.source_exclusions =
-        project_model::ExcludedPaths::new([root.join("CommonModules/Hidden")]);
+        stdx::path_exclusion::ExcludedPaths::new([root.join("CommonModules/Hidden")]);
     db.set_workspace_configs_snapshot(scoped);
     {
         let path_input = intern_configuration_path(&db, &root_str, revision);
@@ -3478,8 +3478,10 @@ fn project_batch_method_pairs_include_resolved_callbacks_and_exclude_non_methods
     let index = GraphIndex::build(&base, &modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
 
+    let executor = crate::RayonBatchExecutor(&pool);
+
     // When: the index-backed batch projection resolves the caller module.
-    let pairs = project_batch_method_call_pairs(&pool, &base, &index, &modules);
+    let pairs = project_batch_method_call_pairs(&executor, &base, &index, &modules);
     fn nth_method_key(db: &dyn hir::DefDatabase, file: FileId, n: usize) -> hir::MethodKey {
         let tree = db.item_tree(file);
         let key = tree.methods().nth(n).expect("the fixture declares that many methods").key();
@@ -3541,7 +3543,7 @@ fn project_batch_method_pairs_include_resolved_callbacks_and_exclude_non_methods
 
     // When/Then: ignored graph domains cannot change the method-pair digest.
     assert_eq!(
-        project_batch_method_call_pairs(&pool, &ignored, &index, &modules),
+        project_batch_method_call_pairs(&executor, &ignored, &index, &modules),
         pairs,
         "module code, MDO, query, and SetAction additions must not alter the method-pair digest",
     );
@@ -3628,7 +3630,8 @@ fn client_common_module_named_thisobject_is_not_treated_as_form_self() {
     let modules = [caller_module, target_module];
     let index = GraphIndex::build(&db, &modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
-    let pairs = project_batch_method_call_pairs(&pool, &db, &index, &modules);
+    let pairs =
+        project_batch_method_call_pairs(&crate::RayonBatchExecutor(&pool), &db, &index, &modules);
     let caller_method =
         MethodId { module: caller_module, local_id: hir::MethodKey::first("Главная") };
     let module_handler =
@@ -4746,10 +4749,11 @@ fn compact_call_hierarchy_index<DB: hir::ConfigsDatabase + Clone + Send>(
 
     let graph_index = GraphIndex::build(db, modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
+    let executor = crate::RayonBatchExecutor(&pool);
 
     let mut reverse_index = hir::CallHierarchyReverseIndex::new();
     for batch in modules.chunks(batch_size.max(1)) {
-        let pairs = project_batch_method_call_pairs(&pool, db, &graph_index, batch);
+        let pairs = project_batch_method_call_pairs(&executor, db, &graph_index, batch);
         for &module in batch {
             let layout_hash = graph_index
                 .module_layout_hash(module)
@@ -5759,10 +5763,11 @@ fn project_batch_edges_resolves_across_batches() {
     let db0 = make_db(&[(a, files[0].1)]);
     let db1 = make_db(&[(b, files[1].1)]);
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let executor = crate::RayonBatchExecutor(&pool);
     let mut state = GraphBuildState::new();
     let mut batched: Vec<WorkspaceCallEdge> = Vec::new();
-    batched.extend(project_batch_edges(&pool, &db0, &[module_a], &index, &mut state));
-    batched.extend(project_batch_edges(&pool, &db1, &[module_b], &index, &mut state));
+    batched.extend(project_batch_edges(&executor, &db0, &[module_a], &index, &mut state));
+    batched.extend(project_batch_edges(&executor, &db1, &[module_b], &index, &mut state));
 
     let salsa = full.workspace_call_graph(SourceRootId(0));
     let folded: Vec<WorkspaceCallEdge> = salsa.edges().cloned().collect();
@@ -5833,7 +5838,7 @@ fn event_subscription_links_to_its_exported_handler() {
     let modules = [ModuleId::new(file_id)];
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     let mut index = GraphIndex::new();
-    index.add_batch(&pool, &db, &modules);
+    index.add_batch(&crate::RayonBatchExecutor(&pool), &db, &modules);
 
     let mut state = GraphBuildState::new();
     let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);
@@ -6088,7 +6093,7 @@ fn event_subscription_with_missing_handler_yields_no_edge() {
     let modules = [ModuleId::new(file_id)];
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     let mut index = GraphIndex::new();
-    index.add_batch(&pool, &db, &modules);
+    index.add_batch(&crate::RayonBatchExecutor(&pool), &db, &modules);
 
     let mut state = GraphBuildState::new();
     let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);
@@ -7515,9 +7520,11 @@ fn effective_module_exports_cover_composition_matrix_for_all_module_roles() {
 fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     use crate::metadata::WorkspaceConfigsSnapshot;
     use bsl_metadata::MdoType;
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
     use hir::{Builders, HirDatabase, InferenceDiagnostic, MetadataKind, Name};
-    use hir_ty::{lookup_field, lookup_manager_field, DbObjectResolver};
+    use hir_ty::{
+        enumerate_fields, lookup_field, lookup_manager_field, DbObjectResolver, FieldOrigin,
+    };
 
     const BASE_OBJECT: &str = "Перем БазоваяОбъекта Экспорт; Перем ПриватнаяБазоваяОбъекта;";
     const EARLY_OBJECT: &str = "Перем РанняяОбъекта Экспорт; Перем ПриватнаяРанняяОбъекта;";
@@ -7578,7 +7585,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     }
 
     let object_ty =
-        db.metadata_ref(MetadataKind::CatalogObject, "Товары".to_string(), &RootConfigCtx);
+        db.metadata_ref(MetadataKind::CatalogObject, "Товары".to_string(), &FixedConfigCtx::ROOT);
     let late_object_resolver = DbObjectResolver::new(&db, FileId(2));
     for name in ["БазоваяОбъекта", "РанняяОбъекта", "ПоздняяОбъекта"]
     {
@@ -7615,7 +7622,8 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
         "non-exported base object-module variable stays private too"
     );
 
-    let manager_ty = db.object_manager(MdoType::Catalog, "Товары".to_string(), &RootConfigCtx);
+    let manager_ty =
+        db.object_manager(MdoType::Catalog, "Товары".to_string(), &FixedConfigCtx::ROOT);
     let late_manager_resolver = DbObjectResolver::new(&db, FileId(5));
     for name in ["БазоваяМенеджера", "РанняяМенеджера", "ПоздняяМенеджера"]
     {
@@ -7635,6 +7643,31 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
         .is_none(),
         "base manager facet must not see an extension variable"
     );
+
+    // What a lookup finds is listed, and a private or an unseen variable is not.
+    let listed = |file: FileId, receiver| -> Vec<String> {
+        enumerate_fields(&db, &DbObjectResolver::new(&db, file), receiver)
+            .into_iter()
+            .filter(|field| field.origin == FieldOrigin::ModuleVariable)
+            .map(|field| field.name.to_string())
+            .collect()
+    };
+    let this_object = db.mk_this_object(
+        bsl_types::kind::ConfigId::Root,
+        bsl_types::facet::MdoRefFacet::new(MdoType::Catalog, "Товары".to_string()),
+    );
+    let all_object = ["БазоваяОбъекта", "РанняяОбъекта", "ПоздняяОбъекта"];
+    assert_eq!(listed(FileId(2), object_ty), all_object);
+    assert_eq!(listed(FileId(2), this_object), all_object);
+    assert_eq!(listed(FileId(0), object_ty), ["БазоваяОбъекта"]);
+    assert_eq!(
+        listed(FileId(5), manager_ty),
+        ["БазоваяМенеджера", "РанняяМенеджера", "ПоздняяМенеджера"]
+    );
+    assert_eq!(listed(FileId(3), manager_ty), ["БазоваяМенеджера"]);
+    let object_ref =
+        db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &FixedConfigCtx::ROOT);
+    assert!(listed(FileId(2), object_ref).is_empty(), "a reference has no module variables");
 
     let unresolved: Vec<_> = db
         .infer(FileId(2))
@@ -8740,7 +8773,7 @@ fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
         paths: vec![(Some("АРМ".into()), root.clone())],
         canonical_paths: vec![root.clone()],
         kinds: vec![RootKind::External(ExternalObjectKind::DataProcessor)],
-        external_owners: vec![(0, project_model::ExternalConfigurationOwner::Unknown)],
+        external_owners: vec![(0, bsl_config::ExternalConfigurationOwner::Unknown)],
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
         closures: vec![vec![]],
@@ -10050,13 +10083,13 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn navigation_resolves_a_platform_method_on_an_external_object() {
-    use bsl_types::builders::Builders;
+    use bsl_types::builders::{Builders, FixedConfigCtx};
     use bsl_types::kind::MetadataKind;
-    use bsl_types::testing::RootConfigCtx;
 
     let db = RootDatabaseImpl::new();
     let name = hir::Name::new("ПолучитьФорму");
-    let receiver = |kind: MetadataKind| db.metadata_ref(kind, "АРМ".to_string(), &RootConfigCtx);
+    let receiver =
+        |kind: MetadataKind| db.metadata_ref(kind, "АРМ".to_string(), &FixedConfigCtx::ROOT);
 
     hir_ty::resolve_method(&db, receiver(MetadataKind::DataProcessorObject), &name)
         .expect("control: an internal object's method resolves");

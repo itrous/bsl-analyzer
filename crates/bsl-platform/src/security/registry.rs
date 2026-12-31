@@ -1,6 +1,8 @@
 use super::types::{Category, EntryKind, ParamRole, Role, SecurityEntry, Severity};
 
 const PATH_ARG0: &[ParamRole] = &[ParamRole { index: 0, role: Role::Path }];
+/// The asynchronous `Начать…` methods take the callback first.
+const PATH_ARG1: &[ParamRole] = &[ParamRole { index: 1, role: Role::Path }];
 const URL_ARG0: &[ParamRole] = &[ParamRole { index: 0, role: Role::Url }];
 const CMD_ARG0: &[ParamRole] = &[ParamRole { index: 0, role: Role::Cmd }];
 
@@ -68,6 +70,24 @@ pub const ENTRIES: &[SecurityEntry] = &[
     fs_method_path("СоздатьДвоичныеДанныеИзФайлаАсинх", "CreateBinaryDataFromFileAsync"),
     fs_method_path("СоздатьКаталогАсинх", "CreateDirectoryAsync"),
     fs_method_path("УдалитьФайлыАсинх", "DeleteFilesAsync"),
+    fs_streams_method("НачатьСоздание", "BeginCreate", PATH_ARG1),
+    fs_streams_method("НачатьСозданиеВременногоФайла", "BeginCreateTempFile", NO_PARAMS),
+    fs_streams_method("НачатьОткрытие", "BeginOpen", PATH_ARG1),
+    fs_streams_method("НачатьОткрытиеДляДописывания", "BeginOpenForAppend", PATH_ARG1),
+    fs_streams_method("НачатьОткрытиеДляЧтения", "BeginOpenForRead", PATH_ARG1),
+    fs_streams_method("НачатьОткрытиеДляЗаписи", "BeginOpenForWrite", PATH_ARG1),
+    fs_streams_method("Создать", "Create", PATH_ARG0),
+    fs_streams_method("СоздатьАсинх", "CreateAsync", PATH_ARG0),
+    fs_streams_method("СоздатьВременныйФайл", "CreateTempFile", NO_PARAMS),
+    fs_streams_method("СоздатьВременныйФайлАсинх", "CreateTempFileAsync", NO_PARAMS),
+    fs_streams_method("Открыть", "Open", PATH_ARG0),
+    fs_streams_method("ОткрытьАсинх", "OpenAsync", PATH_ARG0),
+    fs_streams_method("ОткрытьДляДописывания", "OpenForAppend", PATH_ARG0),
+    fs_streams_method("ОткрытьДляДописыванияАсинх", "OpenForAppendAsync", PATH_ARG0),
+    fs_streams_method("ОткрытьДляЧтения", "OpenForRead", PATH_ARG0),
+    fs_streams_method("ОткрытьДляЧтенияАсинх", "OpenForReadAsync", PATH_ARG0),
+    fs_streams_method("ОткрытьДляЗаписи", "OpenForWrite", PATH_ARG0),
+    fs_streams_method("ОткрытьДляЗаписиАсинх", "OpenForWriteAsync", PATH_ARG0),
     net_ctor("FTPСоединение", "FTPConnection"),
     net_ctor("HTTPСоединение", "HTTPConnection"),
     net_ctor("WSОпределения", "WSDefinitions"),
@@ -178,7 +198,22 @@ pub const ENTRIES: &[SecurityEntry] = &[
     SecurityEntry {
         ru: "СообщитьПользователю",
         en: "MessageToUser",
-        kind: EntryKind::GlobalMethod,
+        kind: EntryKind::ModuleMethod {
+            ru_owners: MESSAGE_TO_USER_RU_MODULES,
+            en_owners: MESSAGE_TO_USER_EN_MODULES,
+        },
+        category: Category::Logging,
+        severity: Severity::Minor,
+        params: NO_PARAMS,
+        lifetime: None,
+    },
+    SecurityEntry {
+        ru: "ДобавитьСообщениеДляЖурналаРегистрации",
+        en: "AddMessageForEventLog",
+        kind: EntryKind::ModuleMethod {
+            ru_owners: EVENT_LOG_RU_MODULES,
+            en_owners: EVENT_LOG_EN_MODULES,
+        },
         category: Category::Logging,
         severity: Severity::Minor,
         params: NO_PARAMS,
@@ -222,6 +257,27 @@ const fn fs_method_no_arg(ru: &'static str, en: &'static str) -> SecurityEntry {
     }
 }
 
+/// `МенеджерФайловыхПотоков` has no constructor: the only way to it is the global property
+/// `ФайловыеПотоки`, so its methods are the whole surface.
+const fn fs_streams_method(
+    ru: &'static str,
+    en: &'static str,
+    params: &'static [ParamRole],
+) -> SecurityEntry {
+    SecurityEntry {
+        ru,
+        en,
+        kind: EntryKind::TypeMethod {
+            owner_ru: "МенеджерФайловыхПотоков",
+            owner_en: "FileStreamsManager",
+        },
+        category: Category::FileSystem,
+        severity: Severity::Major,
+        params,
+        lifetime: None,
+    }
+}
+
 const fn net_ctor(ru: &'static str, en: &'static str) -> SecurityEntry {
     SecurityEntry {
         ru,
@@ -255,11 +311,28 @@ const RUN_PROGRAM_MODULES: &[&str] = &["ФайловаяСистема", "Фай
 const OPEN_EXPLORER_MODULES: &[&str] = &["ФайловаяСистемаКлиент"];
 const OPEN_FILE_MODULES: &[&str] = &["ФайловаяСистемаКлиент", "РаботаСФайламиКлиент"];
 
+/// The library exports the method from three modules, the client-server one being kept for
+/// compatibility, and has English editions: `Common*` in the current one, `CommonUse*` before.
+/// Russian and English editions pair their own module names with their own method spelling,
+/// since configuration code does not synthesize cross-language synonyms.
+const MESSAGE_TO_USER_RU_MODULES: &[&str] =
+    &["ОбщегоНазначения", "ОбщегоНазначенияКлиент", "ОбщегоНазначенияКлиентСервер"];
+const MESSAGE_TO_USER_EN_MODULES: &[&str] = &[
+    "Common",
+    "CommonClient",
+    "CommonClientServer",
+    "CommonUse",
+    "CommonUseClient",
+    "CommonUseClientServer",
+];
+const EVENT_LOG_RU_MODULES: &[&str] = &["ЖурналРегистрации", "ЖурналРегистрацииКлиент"];
+const EVENT_LOG_EN_MODULES: &[&str] = &["EventLog", "EventLogClient"];
+
 const fn ext_app_module_method(ru: &'static str, owners: &'static [&'static str]) -> SecurityEntry {
     SecurityEntry {
         ru,
         en: "",
-        kind: EntryKind::ModuleMethod { owners },
+        kind: EntryKind::ModuleMethod { ru_owners: owners, en_owners: &[] },
         category: Category::ExternalApp,
         severity: Severity::Major,
         params: CMD_ARG0,

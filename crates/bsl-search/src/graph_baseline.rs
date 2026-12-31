@@ -1,5 +1,5 @@
 //! Centralized PostgreSQL Graph Baseline storage, migrations, bulk COPY publisher,
-//! and batched server-side SQL query adapter (card #252).
+//! and batched server-side SQL query adapter.
 //!
 //! Shares the same PostgreSQL 18 database (`bsl_search`), per-project `schema`,
 //! `_schema_metadata_` table, `credential_helper` (`bsl-analyzer.postgres-helper.v1`),

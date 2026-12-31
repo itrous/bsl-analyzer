@@ -15,7 +15,6 @@ syntax.workspace = true
 vfs.workspace = true
 intern.workspace = true
 salsa.workspace = true
-rayon.workspace = true
 rustc-hash.workspace = true
 la-arena.workspace = true
 ordered-float.workspace = true
@@ -30,7 +29,6 @@ bsl-config.workspace = true
 bsl-metadata.workspace = true
 bsl-platform.workspace = true
 bsl-types.workspace = true
-project-model.workspace = true
 line-index.workspace = true
 indexmap.workspace = true
 

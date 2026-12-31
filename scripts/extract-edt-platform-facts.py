@@ -7,7 +7,8 @@ Reads ONLY versioned `com._1c.g5.v8.dt.platform_v<ver>*.jar` archives (never
 
 Run `--verify-against <prev_facts.json> --overlays <platform_overlays.json>` to
 enforce the equivalence diff-gate across all attested member surfaces and
-8.3.27 / 8.5.1 platform coverage.
+8.3.27 / 8.5.1 platform coverage. Records the previous facts date later than the
+newest archive are carried over: EDT follows the platform with a delay.
 """
 
 from __future__ import annotations
@@ -30,6 +31,10 @@ TYPE_REF_RE = re.compile(r"/types/([^/#]+)\.type")
 FORMER_TYPE_NAMES = {"NotifyDescription"}
 FORMER_PROPERTY_KEYS = {("FileDialog", "checkfileexist")}
 CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
+
+# The result type of an asynchronous call: `Promise` or a generic one over the type of
+# its value (`$String$Promise`). None of them has a Russian name in the archives.
+PROMISE_RE = re.compile(r"(?:\$.+\$)?Promise")
 
 # The first platform version there is an EDT archive for.
 OLDEST_ARCHIVE = "8.3.8"
@@ -158,6 +163,11 @@ def parse_param(p: ET.Element, stem_to_ru: dict[str, str]) -> dict[str, Any]:
     if p.get("varargs") == "true":
         out["is_variadic"] = True
     return out
+
+
+def mandatory_count(params: list[dict[str, Any]]) -> int:
+    """How many leading parameters of a call cannot be left out."""
+    return max((i + 1 for i, p in enumerate(params) if not p.get("is_optional")), default=0)
 
 
 def parse_param_list(
@@ -299,6 +309,8 @@ def load_jar_version(
         clean_ru = ru.replace("&lt;", "<").replace("&gt;", ">")
         stem_to_iter_ru[stem] = clean_ru
         stem_to_ru[stem] = clean_ru.split(".<", 1)[0]
+        if PROMISE_RE.fullmatch(edt_en) or PROMISE_RE.fullmatch(stem_to_ru[stem]):
+            stem_to_ru[stem] = "Обещание"
 
     enum_values_by_base: dict[str, list[ET.Element]] = {}
     for stem, root in raw_types.items():
@@ -474,8 +486,17 @@ def load_jar_version(
             if en == "CallbackDescription":
                 for p in c_params:
                     p["is_optional"] = True
-            sig_key = tuple(p["name"].lower() for p in c_params)
+            sig_key = tuple(
+                (p["name"].lower(), (p.get("param_type") or "").lower()) for p in c_params
+            )
             ru_clean = ru.replace("&lt;", "<").replace("&gt;", ">")
+            # Two constructors of the same parameter names and types may differ only in
+            # what is mandatory (`CryptoManager`): the less demanding one admits every call.
+            known = ctors_out.get((en, sig_key))
+            if known is not None and mandatory_count(known["parameters"]) < mandatory_count(
+                c_params
+            ):
+                continue
             syntax = f"Новый {ru_clean}({', '.join('<' + p['name'] + '>' for p in c_params)})"
             ctors_out[(en, sig_key)] = {
                 "type_name": en,
@@ -615,22 +636,23 @@ def introduced_versions(
                 if owner_en not in FORMER_TYPE_NAMES:
                     kept.setdefault(owner, set()).add(key[1])
                 names[key] = (owner, key[1])
-                req = max(
-                    (i + 1 for i, p in enumerate(rec["parameters"]) if not p["is_optional"]),
-                    default=0,
-                )
+                req = mandatory_count(rec["parameters"])
                 if owner_en not in FORMER_TYPE_NAMES or (key[1], owner) not in mandatory:
                     mandatory[key[1], owner] = req
             else:
                 names[key] = (owner, rec["name"].lower())
         for key, name in names.items():
             if name not in by_name:
-                extended = [
-                    by_name[name[0], old]
-                    for old in previous.get(name[0], set()) - kept.get(name[0], set())
-                    if name[1][: len(old)] == old
-                    and mandatory[name[1], name[0]] <= len(old)
-                ]
+                if section == "constructors":
+                    new_names = tuple(p_name for p_name, _ in name[1])
+                    extended = [
+                        by_name[name[0], old]
+                        for old in previous.get(name[0], set()) - kept.get(name[0], set())
+                        if new_names[: len(old)] == tuple(p_name for p_name, _ in old)
+                        and mandatory[name[1], name[0]] <= len(old)
+                    ]
+                else:
+                    extended = []
                 by_name[name] = min(extended, key=version_tuple, default=vs)
             by_key.setdefault(key, by_name[name])
         previous = current
@@ -759,12 +781,164 @@ def merge_versions(
     }
 
 
+def bare_method_name(rec: dict[str, Any]) -> dict[str, Any]:
+    """The method of a template type the help files under `<Имя очереди>.Метод`."""
+    if rec["name"].startswith(("&lt;", "<")):
+        syntax = (rec.get("documentation") or {}).get("syntax") or ""
+        if syntax:
+            rec["name"] = syntax.split("(", 1)[0].strip()
+        rec["english_name"] = rec["english_name"].rsplit(".", 1)[-1]
+    return rec
+
+
+def shared_russian_type_names(*corpora: dict[str, Any]) -> set[str]:
+    """Russian type names shared by more than one distinct English type name."""
+    shared_ru: set[str] = set()
+    for corpus in corpora:
+        holders: dict[str, str] = {}
+        for t in corpus["types"]:
+            ru_key = t["name"].lower()
+            en_key = t["english_name"].lower()
+            if holders.setdefault(ru_key, en_key) != en_key:
+                shared_ru.add(ru_key)
+    return shared_ru
+
+
+def owner_type_identity(
+    type_ru: dict[str, str], shared_ru: set[str], owner: str
+) -> str:
+    if not owner:
+        return ""
+    ru_key = type_ru.get(owner.lower(), owner).lower()
+    return owner.lower() if ru_key in shared_ru else ru_key
+
+
+def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str) -> int:
+    """Append the records `prev` dates later than `latest`, the newest archive.
+
+    One the archives do have, under either of its names, is left to them (types sharing
+    a Russian name stay distinguished by English name). The records go last, so the ids
+    of the extracted ones do not depend on them.
+    """
+    shared_ru = shared_russian_type_names(prev, facts)
+    prev_type_ru = {t["english_name"].lower(): t["name"] for t in prev["types"]}
+
+    def cross_keys(section: str, rec: dict[str, Any]) -> set[tuple[Any, ...]]:
+        owner = (rec.get("type_name") or "").lower()
+        if section == "constructors":
+            return set()
+        ru_key = (rec.get("name") or "").lower()
+        en_key = (rec.get("english_name") or "").lower()
+        if section == "types" and ru_key in shared_ru:
+            return {("", en_key)} if en_key else set()
+        return {(owner, k) for k in (ru_key, en_key) if k}
+
+    def exact_key(section: str, rec: dict[str, Any]) -> tuple[Any, ...]:
+        owner = (rec.get("type_name") or "").lower()
+        if section == "constructors":
+            return (
+                owner,
+                tuple(
+                    (
+                        p["name"].lower(),
+                        (p.get("param_type") or "").lower(),
+                        bool(p.get("is_optional")),
+                    )
+                    for p in (rec.get("parameters") or [])
+                ),
+            )
+        return (owner, (rec.get("name") or "").lower(), (rec.get("english_name") or "").lower())
+
+    carried = 0
+
+    def carry_section(
+        section: str,
+        resolve_owner: Any = None,
+    ) -> None:
+        nonlocal carried
+        records = facts[section]
+        archive_exact = {exact_key(section, rec) for rec in records}
+        prev_exact: set[tuple[Any, ...]] = set()
+        for prev_rec in prev[section]:
+            r = dict(prev_rec)
+            if section == "methods":
+                r = bare_method_name(r)
+            if resolve_owner is not None:
+                resolved = resolve_owner(r.get("type_name") or "")
+                if resolved is None:
+                    continue
+                r["type_name"] = resolved
+            prev_exact.add(exact_key(section, r))
+        # Only archive records absent under their exact key in `prev` can be renames of
+        # a `prev` record; a record already present verbatim in `prev` is a distinct sibling.
+        archive_renamed_cross = {
+            key
+            for rec in records
+            if exact_key(section, rec) not in prev_exact
+            for key in cross_keys(section, rec)
+        }
+        carried_exact: dict[tuple[Any, ...], int] = {}
+        for rec in prev[section]:
+            version = rec.get("min_version")
+            if not re.fullmatch(r"\d+(\.\d+)*", version or ""):
+                continue
+            if version_tuple(version) <= version_tuple(latest):
+                continue
+            rec = dict(rec)
+            if section == "methods":
+                rec = bare_method_name(rec)
+            if resolve_owner is not None:
+                resolved = resolve_owner(rec.get("type_name") or "")
+                if resolved is None:
+                    continue
+                rec["type_name"] = resolved
+            rec_exact = exact_key(section, rec)
+            if rec_exact in archive_exact or (cross_keys(section, rec) & archive_renamed_cross):
+                continue
+            existing_idx = carried_exact.get(rec_exact)
+            if existing_idx is not None:
+                existing = records[existing_idx]
+                existing["min_version"] = min(existing["min_version"], version, key=version_tuple)
+                continue
+            if section != "types":
+                rec["id"] = len(records)
+            carried_exact[rec_exact] = len(records)
+            records.append(rec)
+            carried += 1
+
+    # Carry types first so newly carried member owners exist in `facts["types"]`.
+    carry_section("types")
+
+    facts_owners_exact = {t["english_name"].lower(): t["english_name"] for t in facts["types"]}
+    facts_type_ru = {t["english_name"].lower(): t["name"] for t in facts["types"]}
+    facts_owner_by_id = {
+        owner_type_identity(facts_type_ru, shared_ru, t["english_name"]): t["english_name"]
+        for t in facts["types"]
+    }
+
+    def resolve_member_owner(owner: str, allow_global_context: bool) -> str | None:
+        if allow_global_context and owner == "Global context":
+            return owner
+        exact = facts_owners_exact.get(owner.lower())
+        if exact is not None:
+            return exact
+        owner_id = owner_type_identity(prev_type_ru, shared_ru, owner)
+        return facts_owner_by_id.get(owner_id)
+
+    carry_section("global_functions")
+    carry_section("methods", lambda o: resolve_member_owner(o, False))
+    carry_section("properties", lambda o: resolve_member_owner(o, True))
+    carry_section("constructors", lambda o: resolve_member_owner(o, False))
+    return carried
+
+
 def verify_equivalence(
     facts: dict[str, Any],
     prev_facts_path: Path,
     overlays_path: Path,
+    prev_facts: dict[str, Any] | None = None,
 ) -> None:
-    prev = json.loads(prev_facts_path.read_text())
+    prev = prev_facts if prev_facts is not None else json.loads(prev_facts_path.read_text())
     overlays = json.loads(overlays_path.read_text())
 
     # 1. Verify all 105 attested member surfaces have 0 missing methods/properties
@@ -817,20 +991,10 @@ def verify_equivalence(
     # than it was: a later date makes the analyzer call an old element unavailable.
     # An element is looked for by both its names, so two members of one Russian
     # name do not hide each other, and types sharing a Russian name stay apart.
-    shared_ru: set[str] = set()
-    for corpus in (prev, facts):
-        holders: dict[str, str] = {}
-        for t in corpus["types"]:
-            ru_key = t["name"].lower()
-            en_key = t["english_name"].lower()
-            if holders.setdefault(ru_key, en_key) != en_key:
-                shared_ru.add(ru_key)
+    shared_ru = shared_russian_type_names(prev, facts)
 
     def owner_identity(type_ru: dict[str, str], owner: str) -> str:
-        if not owner:
-            return ""
-        ru_key = type_ru.get(owner.lower(), owner).lower()
-        return owner.lower() if ru_key in shared_ru else ru_key
+        return owner_type_identity(type_ru, shared_ru, owner)
 
     def dates(
         corpus: dict[str, Any],
@@ -849,8 +1013,9 @@ def verify_equivalence(
                 owner_id = owner_identity(type_ru, owner)
                 en = rec.get("english_name") or ""
                 if section == "constructors":
-                    name_key: Any = tuple(p["name"].lower() for p in rec["parameters"])
-                    display = "(" + ", ".join(p["name"] for p in rec["parameters"]) + ")"
+                    params = rec.get("parameters") or []
+                    name_key: Any = tuple(p["name"].lower() for p in params)
+                    display = "(" + ", ".join(p["name"] for p in params) + ")"
                     title = f"{owner_ru}{display}" if owner_ru else display
                 else:
                     ru_key = rec["name"].lower()
@@ -861,10 +1026,7 @@ def verify_equivalence(
                     out[key] = version
                     titles[key] = title
                 if section == "constructors":
-                    req = max(
-                        (i + 1 for i, p in enumerate(rec["parameters"]) if not p.get("is_optional")),
-                        default=0,
-                    )
+                    req = mandatory_count(params)
                     ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
         return out, titles, ctor_mandatory
 
@@ -895,6 +1057,47 @@ def verify_equivalence(
         allowed = max(before, OLDEST_ARCHIVE, key=version_tuple)
         if after and version_tuple(after) > version_tuple(allowed):
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
+
+    # 4. Verify that a constructor of the same canonical signature has not come to demand
+    # more arguments (case-insensitive parameter names, matching by exact English owner
+    # first and falling back to rename-aware owner identity).
+    def fewest_arguments(
+        corpus: dict[str, Any],
+    ) -> tuple[
+        dict[tuple[Any, ...], int],
+        dict[tuple[Any, ...], int],
+        list[tuple[tuple[Any, ...], tuple[Any, ...], str]],
+    ]:
+        type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
+        by_en: dict[tuple[Any, ...], int] = {}
+        by_id: dict[tuple[Any, ...], int] = {}
+        entries: dict[tuple[Any, ...], tuple[tuple[Any, ...], str]] = {}
+        for c in corpus["constructors"]:
+            params = c.get("parameters") or []
+            owner = c.get("type_name") or ""
+            params_lc = tuple(p["name"].lower() for p in params)
+            en_key = (owner.lower(), params_lc)
+            id_key = (owner_identity(type_ru, owner), params_lc)
+            req = mandatory_count(params)
+            if en_key not in by_en or req < by_en[en_key]:
+                by_en[en_key] = req
+                entries[en_key] = (id_key, f"{owner}({', '.join(p['name'] for p in params)})")
+            by_id[id_key] = min(by_id.get(id_key, req), req)
+        ordered = [(en_key, id_key, label) for en_key, (id_key, label) in sorted(entries.items())]
+        return by_en, by_id, ordered
+
+    before_by_en, before_by_id, _ = fewest_arguments(prev)
+    after_by_en, _, after_entries = fewest_arguments(facts)
+    for en_key, id_key, label in after_entries:
+        req = after_by_en[en_key]
+        before = before_by_en.get(en_key)
+        if before is None:
+            before = before_by_id.get(id_key, req)
+        if req > before:
+            failures.append(
+                f"constructors: {label} takes at least {req} "
+                f"arguments instead of {before}"
+            )
 
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
@@ -927,7 +1130,10 @@ def main() -> None:
     if args.verify_against is not None:
         if args.overlays is None:
             raise SystemExit("--verify-against requires --overlays")
-        verify_equivalence(facts, args.verify_against, args.overlays)
+        previous = json.loads(args.verify_against.read_text())
+        carried = carry_newer_records(facts, previous, version_str(jars[-1][0]))
+        print(f"Carried over {carried} records newer than {version_str(jars[-1][0])}")
+        verify_equivalence(facts, args.verify_against, args.overlays, prev_facts=previous)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(facts, ensure_ascii=False, indent=1) + "\n")
 

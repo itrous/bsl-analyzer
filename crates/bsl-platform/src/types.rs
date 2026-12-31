@@ -78,14 +78,13 @@ impl PlatformType {
                 .any(|word| stdx::case::eq_ignore_case(word, "расширение"))
     }
 
-    /// Heap bytes owned by this type, memoised by `bsl-platform`'s
-    /// `platform_type_query` for Salsa's `heap_size` hook: its name/version/XDTO
-    /// `SmolStr`s (spilled ones only) plus the element-type vec. `context` is
-    /// `Copy` and owns no heap. New heap-owning fields must be added here too.
     pub fn is_removed_in(&self, target: Option<&str>) -> bool {
         crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
     }
 
+    /// Approximate heap bytes owned by this type: its spilled name/version/XDTO
+    /// `SmolStr`s plus the element-type vec. `context` is `Copy` and owns no
+    /// heap. New heap-owning fields must be added here too.
     pub fn estimated_heap_size(&self) -> usize {
         stdx::heap::smol_str_bytes(self.name.len())
             + stdx::heap::smol_str_bytes(self.english_name.len())
@@ -126,12 +125,9 @@ impl PlatformMethod {
         crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
     }
 
-    /// Heap bytes owned by this method, memoised by `bsl-platform`'s
-    /// `platform_method_query`/`type_methods_query`/`manager_methods_query`/
-    /// `prefixed_method_query`/`global_member_method_query` for Salsa's
-    /// `heap_size` hook: its name/version `SmolStr`s plus the parameter and
-    /// overload-variant vecs. `id`/`context` are `Copy` and own no heap. New
-    /// heap-owning fields must be added here too.
+    /// Approximate heap bytes owned by this method: its name/version `SmolStr`s
+    /// plus the parameter and overload-variant vecs. `id`/`context` are `Copy`
+    /// and own no heap. New heap-owning fields must be added here too.
     pub fn estimated_heap_size(&self) -> usize {
         stdx::heap::smol_str_bytes(self.type_name.len())
             + stdx::heap::smol_str_bytes(self.name.len())
@@ -180,8 +176,25 @@ impl GlobalFunction {
         crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
     }
 
-    /// Heap bytes owned by this global function, memoised by `bsl-platform`'s
-    /// `global_function_query` for Salsa's `heap_size` hook: its name/version
+    /// Zero-based index of the source-path parameter when this global function moves a file
+    /// (leaving the destination path as a created file rather than a deleted one).
+    pub fn move_source_param_index(&self) -> Option<usize> {
+        if self.english_name.eq_ignore_ascii_case("MoveFile")
+            || self.english_name.eq_ignore_ascii_case("MoveFileAsync")
+            || stdx::case::eq_ignore_case(&self.name, "ПереместитьФайл")
+            || stdx::case::eq_ignore_case(&self.name, "ПереместитьФайлАсинх")
+        {
+            Some(0)
+        } else if self.english_name.eq_ignore_ascii_case("BeginMovingFile")
+            || stdx::case::eq_ignore_case(&self.name, "НачатьПеремещениеФайла")
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Approximate heap bytes owned by this global function: its name/version
     /// `SmolStr`s plus the parameter and overload-variant vecs. New
     /// heap-owning fields must be added here too.
     pub fn estimated_heap_size(&self) -> usize {
@@ -218,10 +231,9 @@ pub struct PlatformConstructor {
 }
 
 impl PlatformConstructor {
-    /// Heap bytes owned by this constructor overload, memoised by
-    /// `bsl-platform`'s `platform_constructors_query` for Salsa's `heap_size`
-    /// hook: its name/version `SmolStr`s plus the parameter vec. New
-    /// heap-owning fields must be added here too.
+    /// Approximate heap bytes owned by this constructor overload: its
+    /// name/version `SmolStr`s plus the parameter vec. New heap-owning fields
+    /// must be added here too.
     pub fn estimated_heap_size(&self) -> usize {
         stdx::heap::smol_str_bytes(self.type_name.len())
             + self.variant_name.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))
@@ -237,6 +249,8 @@ pub struct PlatformProperty {
     pub type_name: SmolStr,
     pub name: SmolStr,
     pub english_name: SmolStr,
+    /// Additional English lookup names the platform recognizes for this property.
+    pub english_aliases: Vec<SmolStr>,
     pub property_types: Vec<SmolStr>,
     pub is_readonly: bool,
     pub min_version: Option<SmolStr>,
@@ -248,15 +262,19 @@ impl PlatformProperty {
     pub fn is_removed_in(&self, target: Option<&str>) -> bool {
         crate::PlatformVersion::is_removed_in_target(self.removed_in.as_deref(), target)
     }
-    /// Heap bytes owned by this property, memoised by `bsl-platform`'s
-    /// `platform_property_query`/`type_properties_query`/`global_property_query`
-    /// for Salsa's `heap_size` hook: its name/version `SmolStr`s plus the
-    /// property-type vec. `id`/`is_readonly`/`context` are `Copy` and own no
-    /// heap. New heap-owning fields must be added here too.
+    /// Approximate heap bytes owned by this property: its name/version
+    /// `SmolStr`s plus the property-type vec. `id`/`is_readonly`/`context` are
+    /// `Copy` and own no heap. New heap-owning fields must be added here too.
     pub fn estimated_heap_size(&self) -> usize {
         stdx::heap::smol_str_bytes(self.type_name.len())
             + stdx::heap::smol_str_bytes(self.name.len())
             + stdx::heap::smol_str_bytes(self.english_name.len())
+            + stdx::heap::vec_bytes::<SmolStr>(self.english_aliases.len())
+            + self
+                .english_aliases
+                .iter()
+                .map(|s| stdx::heap::smol_str_bytes(s.len()))
+                .sum::<usize>()
             + stdx::heap::vec_bytes::<SmolStr>(self.property_types.len())
             + self.property_types.iter().map(|s| stdx::heap::smol_str_bytes(s.len())).sum::<usize>()
             + self.min_version.as_ref().map_or(0, |s| stdx::heap::smol_str_bytes(s.len()))

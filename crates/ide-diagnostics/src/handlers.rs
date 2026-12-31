@@ -2,12 +2,14 @@ pub mod all_function_path_must_have_return;
 pub mod ambiguous_field_in_query;
 pub mod assign_alias_fields_in_query;
 pub mod at_client_at_server_form_method;
+pub mod await_outside_async;
 pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
 pub mod builtin_function_name_as_declaration;
 pub mod cached_public;
 pub mod calculation_register_virtual_table_without_recorder;
 pub mod canonical_spelling_keywords;
+pub mod chained_in_predicate_in_query;
 pub mod code_after_async_call;
 pub mod code_block_before_sub;
 pub mod code_out_of_region;
@@ -50,8 +52,13 @@ pub mod doc_comment_complex_type_with_link;
 pub mod doc_comment_description_ends_on_dot;
 pub mod doc_comment_field_in_description_suggestion;
 pub mod doc_comment_field_name;
+pub mod doc_comment_field_type;
 pub mod doc_comment_parameter_in_description_suggestion;
+pub mod doc_comment_ref_link;
+pub mod doc_comment_type;
 pub mod doc_comment_use_minus;
+pub mod document_real_time_posting_of_calculations;
+pub mod document_writes_modified_register_records;
 pub mod double_negatives;
 pub mod duplicate_alias_in_query;
 pub mod duplicate_interception;
@@ -105,6 +112,7 @@ pub mod latin_and_cyrillic_symbol_in_word;
 pub mod line_length;
 pub mod link_part_comment_space;
 pub mod local_call_with_query_in_cycle;
+pub mod lock_for_update_without_totals_splitting;
 pub mod logical_or_in_join_query_section;
 pub mod logical_or_in_the_where_section_of_query;
 pub mod magic_date;
@@ -149,6 +157,7 @@ pub mod one_statement_per_line;
 pub mod order_of_params;
 pub mod ordinary_app_support;
 pub mod ordinary_form_dialog_unread;
+pub mod ordinary_forms_in_managed_application;
 pub mod os_users_method;
 pub mod pairing_broken_transaction;
 pub mod parse_error;
@@ -266,7 +275,13 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::BadWords => Some(&bad_words::METADATA),
         DiagnosticCode::CodeAfterAsyncCall => Some(&code_after_async_call::METADATA),
         DiagnosticCode::DenyIncompleteValues => Some(&deny_incomplete_values::METADATA),
+        DiagnosticCode::DocumentRealTimePostingOfCalculations => {
+            Some(&document_real_time_posting_of_calculations::METADATA)
+        }
         DiagnosticCode::ForbiddenMetadataName => Some(&forbidden_metadata_name::METADATA),
+        DiagnosticCode::DocumentWritesModifiedRegisterRecords => {
+            Some(&document_writes_modified_register_records::METADATA)
+        }
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => {
             Some(&fields_from_joins_without_is_null::METADATA)
         }
@@ -387,9 +402,12 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&doc_comment_field_in_description_suggestion::METADATA)
         }
         DiagnosticCode::DocCommentFieldName => Some(&doc_comment_field_name::METADATA),
+        DiagnosticCode::DocCommentFieldType => Some(&doc_comment_field_type::METADATA),
         DiagnosticCode::DocCommentParameterInDescriptionSuggestion => {
             Some(&doc_comment_parameter_in_description_suggestion::METADATA)
         }
+        DiagnosticCode::DocCommentRefLink => Some(&doc_comment_ref_link::METADATA),
+        DiagnosticCode::DocCommentType => Some(&doc_comment_type::METADATA),
         DiagnosticCode::DocCommentUseMinus => Some(&doc_comment_use_minus::METADATA),
         DiagnosticCode::LinkPartCommentSpace => Some(&link_part_comment_space::METADATA),
         DiagnosticCode::ReservedParameterNames => Some(&reserved_parameter_names::METADATA),
@@ -415,6 +433,10 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&missing_temporary_file_deletion::METADATA)
         }
         DiagnosticCode::MisplacedLoopControl => Some(&misplaced_loop_control::METADATA),
+        DiagnosticCode::LockForUpdateWithoutTotalsSplitting => {
+            Some(&lock_for_update_without_totals_splitting::METADATA)
+        }
+        DiagnosticCode::AwaitOutsideAsync => Some(&await_outside_async::METADATA),
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)
@@ -520,6 +542,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::MultilineStringInQuery => Some(&multiline_string_in_query::METADATA),
         DiagnosticCode::OrdinaryAppSupport => Some(&ordinary_app_support::METADATA),
         DiagnosticCode::OrdinaryFormDialogUnread => Some(&ordinary_form_dialog_unread::METADATA),
+        DiagnosticCode::OrdinaryFormsInManagedApplication => {
+            Some(&ordinary_forms_in_managed_application::METADATA)
+        }
         DiagnosticCode::PrivilegedModuleMethodCall => {
             Some(&privileged_module_method_call::METADATA)
         }
@@ -559,6 +584,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::CalculationRegisterVirtualTableWithoutRecorder => {
             Some(&calculation_register_virtual_table_without_recorder::METADATA)
         }
+        DiagnosticCode::ChainedInPredicateInQuery => Some(&chained_in_predicate_in_query::METADATA),
         DiagnosticCode::UnknownFieldInQuery => Some(&unknown_field_in_query::METADATA),
         DiagnosticCode::UnionFieldCountMismatch => Some(&union_field_count_mismatch::METADATA),
         DiagnosticCode::UnknownPredefinedValueInQuery => {

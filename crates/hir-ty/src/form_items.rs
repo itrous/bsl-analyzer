@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
 use bsl_metadata::{Form, FormElement};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{
     FormBindingFacet, FormBindingTargetFacet, FormDataFacet, FormElementFacet, MdoRefFacet,
 };
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::resolver::Resolver;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
@@ -355,7 +354,7 @@ pub(crate) fn row_typeid_of_tabular_section_target(
             Some(db.metadata_ref(
                 MetadataKind::TabularSectionRow { parent: mdo_ref.mdo_type },
                 qualified,
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             ))
         }
         FormBindingTargetFacet::Attribute { .. } => None,
@@ -615,6 +614,7 @@ mod tests {
                 name: "Контрагенты".to_string(),
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });
@@ -659,6 +659,7 @@ mod tests {
                 mdo_type: MdoType::Document, name: "ПКО".to_string()
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });
@@ -928,6 +929,7 @@ mod tests {
                 mdo_type: MdoType::Document, name: "ПКО".to_string()
             },
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });

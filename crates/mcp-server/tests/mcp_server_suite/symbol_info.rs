@@ -71,7 +71,8 @@ fn copy_fixture_into(dst: &Path) {
 async fn workspace_client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid workspace project"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project"),
     );
     // The buffer must exceed the largest single response: an in-process duplex has no kernel
     // backpressure, so an oversized frame would wedge the pipe (a harness artifact, not the
@@ -362,7 +363,10 @@ async fn symbol_info_serves_semantic_cards_over_the_transport() {
 async fn symbol_info_is_workspace_only() {
     // The reference profile has no resident analysis host, so `symbol_info` is not part of
     // its tool surface — a call must be rejected, not served.
-    let server = McpServer::new(McpProfile::Reference, SharedState::reference(None));
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    );
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(serve_stream(server, server_io));
     let client = ().serve(client_io).await.expect("reference session initialized");

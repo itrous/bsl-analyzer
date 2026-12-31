@@ -1,13 +1,12 @@
 use bsl_metadata::MdoType;
 use bsl_platform::split_type_alternatives;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
-use crate::lower::type_string::lower_platform_type_name_typeid;
+use crate::lower::type_string::{lower_platform_type_name_typeid, lower_return_type_string_typeid};
 
 /// Lowers the documented return type of a metadata method.
 ///
@@ -26,7 +25,7 @@ pub(super) fn lower_metadata_return_type(
     let kinds: Vec<Option<MetadataKind>> =
         alternatives.iter().map(|name| map_generic_metadata_return_type(name, mdo_type)).collect();
     if kinds.iter().all(Option::is_none) {
-        return lower_platform_type_name_typeid(db, raw);
+        return lower_return_type_string_typeid(db, raw);
     }
     let arms: Vec<TypeId> = alternatives
         .iter()
@@ -50,67 +49,23 @@ pub(crate) fn map_generic_metadata_return_type_typeid(
     mdo_name: &Name,
 ) -> Option<TypeId> {
     let kind = map_generic_metadata_return_type(raw, mdo_type)?;
-    Some(db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx))
+    Some(db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub(crate) fn metadata_kind_to_prefix_and_mdo(
     kind: MetadataKind,
 ) -> Option<(&'static str, MdoType)> {
     let prefix = kind.platform_prefix()?;
-    let parent_mdo = match kind {
-        MetadataKind::CatalogObject | MetadataKind::CatalogRef => MdoType::Catalog,
-        MetadataKind::DocumentObject | MetadataKind::DocumentRef => MdoType::Document,
-        MetadataKind::EnumRef => MdoType::Enum,
-        MetadataKind::TaskRef | MetadataKind::TaskObject => MdoType::Task,
-        MetadataKind::BusinessProcessRef | MetadataKind::BusinessProcessObject => {
-            MdoType::BusinessProcess
-        }
-        MetadataKind::DataProcessorObject => MdoType::DataProcessor,
-        MetadataKind::ReportObject => MdoType::Report,
-        MetadataKind::ExchangePlanRef | MetadataKind::ExchangePlanObject => MdoType::ExchangePlan,
-        MetadataKind::ChartOfAccountsRef | MetadataKind::ChartOfAccountsObject => {
-            MdoType::ChartOfAccounts
-        }
-        MetadataKind::ChartOfCharacteristicTypesRef
-        | MetadataKind::ChartOfCharacteristicTypesObject => MdoType::ChartOfCharacteristicTypes,
-        MetadataKind::ChartOfCalculationTypesRef | MetadataKind::ChartOfCalculationTypesObject => {
-            MdoType::ChartOfCalculationTypes
-        }
-        MetadataKind::InformationRegisterRecordManager
-        | MetadataKind::InformationRegisterRecordSet
-        | MetadataKind::InformationRegisterRecord => MdoType::InformationRegister,
-        MetadataKind::AccumulationRegisterRecordSet | MetadataKind::AccumulationRegisterRecord => {
-            MdoType::AccumulationRegister
-        }
-        MetadataKind::AccountingRegisterRecordSet | MetadataKind::AccountingRegisterRecord => {
-            MdoType::AccountingRegister
-        }
-        MetadataKind::CalculationRegisterRecordSet | MetadataKind::CalculationRegisterRecord => {
-            MdoType::CalculationRegister
-        }
-        MetadataKind::ConstantValueManager => MdoType::Constant,
-        MetadataKind::QueueMessage => MdoType::Queue,
-        // The external kinds have no prefix; `?` above already answered for them.
-        MetadataKind::ExternalDataProcessorObject
-        | MetadataKind::ExternalReportObject
-        | MetadataKind::InformationRegisterRef
-        | MetadataKind::AccumulationRegisterRef
-        | MetadataKind::AccountingRegisterRef
-        | MetadataKind::CalculationRegisterRef
-        | MetadataKind::RegisterDimension { .. }
-        | MetadataKind::RegisterResource { .. }
-        | MetadataKind::RegisterAttribute { .. }
-        | MetadataKind::RegisterFilter { .. }
-        | MetadataKind::TabularSection { .. }
-        | MetadataKind::TabularSectionRow { .. } => return None,
-    };
-    Some((prefix, parent_mdo))
+    Some((prefix, kind.owner_mdo_type()))
 }
 
 pub(crate) fn map_generic_metadata_return_type(
     raw: &str,
     mdo_type: MdoType,
 ) -> Option<MetadataKind> {
+    if MetadataKind::selection_type_names(mdo_type).is_some_and(|(ru, en)| raw == ru || raw == en) {
+        return MetadataKind::selection_kind_for(mdo_type);
+    }
     let kind = match (raw, mdo_type) {
         ("СправочникОбъект" | "CatalogObject", MdoType::Catalog) => {
             MetadataKind::CatalogObject

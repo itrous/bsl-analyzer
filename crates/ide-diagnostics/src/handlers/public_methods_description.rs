@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{MethodDocs, MethodId, ModItem, RegionTree};
+use hir::{MethodDocs, ModItem, RegionTree};
 use ide_db::TextRange;
 use stdx::case::CaseExt;
 
@@ -42,19 +42,40 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let region_tree = ctx.region_tree();
     let item_tree = ctx.item_tree();
+    let interface = ctx.module_interface();
     let module_data = ctx.module_data();
 
     let mut diagnostics = Vec::new();
 
     for method_id in module_data.procedures.iter().chain(module_data.functions.iter()) {
+        let Some((is_export, name_range, source_range)) =
+            item_tree.item_of(method_id.local_id).and_then(|item| match item {
+                ModItem::Function(func_idx) => {
+                    let func = item_tree.function(*func_idx);
+                    Some((func.is_export, func.name_range, func.source_range))
+                }
+                ModItem::Procedure(proc_idx) => {
+                    let proc = item_tree.procedure(*proc_idx);
+                    Some((proc.is_export, proc.name_range, proc.source_range))
+                }
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if !is_export {
+            continue;
+        }
+        let docs =
+            interface.find_method_by_key(method_id.local_id).and_then(|decl| decl.docs.as_deref());
         if let Some(diag) = check_method(
             ctx,
-            *method_id,
-            &item_tree,
+            name_range,
+            source_range,
+            docs,
             &region_tree,
             check_all_region,
             check_empty_purpose,
-            code,
         ) {
             diagnostics.push(diag);
         }
@@ -65,32 +86,15 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
 fn check_method(
     ctx: &DiagnosticsContext,
-    method_id: MethodId,
-    item_tree: &hir::ItemTree,
+    name_range: TextRange,
+    source_range: TextRange,
+    docs: Option<&MethodDocs>,
     region_tree: &RegionTree,
     check_all_region: bool,
     check_empty_purpose: bool,
-    code: DiagnosticCode,
 ) -> Option<Diagnostic> {
-    let (is_export, name_range, source_range) =
-        item_tree.item_of(method_id.local_id).and_then(|item| match item {
-            ModItem::Function(func_idx) => {
-                let func = item_tree.function(*func_idx);
-                Some((func.is_export, func.name_range, func.source_range))
-            }
-            ModItem::Procedure(proc_idx) => {
-                let proc = item_tree.procedure(*proc_idx);
-                Some((proc.is_export, proc.name_range, proc.source_range))
-            }
-            _ => None,
-        })?;
-
-    if !is_export {
-        return None;
-    }
-
-    let docs = ctx.method_docs(method_id);
-    let message = match docs.as_deref().filter(|docs| !docs.raw.is_empty()) {
+    let code = DiagnosticCode::PublicMethodsDescription;
+    let message = match docs.filter(|docs| !docs.raw.is_empty()) {
         None => "Добавьте описание метода программного интерфейса",
         Some(docs) if check_empty_purpose && lacks_purpose(docs) => {
             "Опишите назначение метода: в его комментарии есть только служебные секции"
@@ -618,6 +622,26 @@ EndFunction
 КонецПроцедуры
 
 #КонецОбласти
+"#;
+        assert_eq!(check_empty_purpose(code), "");
+    }
+
+    #[test]
+    fn test_purpose_that_starts_with_a_negative_number() {
+        let code = r#"
+#Region Public
+
+// Returns -1 if A is less than B, 0 if equal, and 1 otherwise.
+// Parameters:
+//  A - Number - First operand.
+//  B - Number - Second operand.
+// Returns:
+//  Number - Comparison result.
+Function CompareNumbers(A, B) Export
+    Return ?(A < B, -1, ?(A > B, 1, 0));
+EndFunction
+
+#EndRegion
 "#;
         assert_eq!(check_empty_purpose(code), "");
     }

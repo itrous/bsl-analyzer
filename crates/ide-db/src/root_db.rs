@@ -188,6 +188,17 @@ pub trait RootDatabase:
     /// roots are registered or the file's path is unknown.
     fn visible_roots_for_file(&self, file_id: FileId) -> Option<crate::VisibleRoots>;
 
+    /// Resolve the indexed XML declaration `FileId` for a metadata reference
+    /// inside `config_root`, verifying that the declaration parses in that root.
+    fn indexed_metadata_reference_file_id(
+        &self,
+        _config_root: &str,
+        _kind: bsl_types::kind::MetadataReferenceKind,
+        _name: &str,
+    ) -> Option<FileId> {
+        None
+    }
+
     /// Whether metadata queries must stay strictly inside the prepared/frozen
     /// `METADATA_SOURCE_ROOT` snapshot and never probe live disk for absent files.
     fn metadata_snapshot_only(&self) -> bool {

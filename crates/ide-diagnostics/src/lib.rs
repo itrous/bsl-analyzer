@@ -244,7 +244,7 @@ pub fn diagnostics_completeness(
     if notify.incomplete_reason().is_some() {
         return notify;
     }
-    if config.is_disabled(DiagnosticCode::IncorrectUseLikeInQuery) {
+    if !config.any_enabled(&result::QUERY_TEXT_FLOW_CONSUMERS) {
         return DiagnosticsCompleteness::Complete;
     }
     let config_path_input = ide_db::configuration_path_for_file(db, file_id);
@@ -300,6 +300,13 @@ pub fn diagnostics_completeness(
     DiagnosticsCompleteness::Complete
 }
 
+/// A file's final findings, and the ones its in-code directives hid.
+#[derive(Debug, Clone, Default)]
+pub struct MergedDiagnostics {
+    pub reported: Vec<Diagnostic>,
+    pub suppressed: Vec<Diagnostic>,
+}
+
 /// Augment a file's already-computed standalone diagnostics with the configuration-extension
 /// merge, when `file_id` is an extension module paired to a base. Two complementary base-aware
 /// passes supersede the standalone (base-blind) inference diagnostics: the *weaving* pass
@@ -326,8 +333,30 @@ pub fn apply_extension_merge<'db>(
     config: &DiagnosticsConfig,
     config_path_input: Option<ide_db::metadata::ConfigurationPathInput<'db>>,
     file_set: Option<&'db vfs::file_set::FileSet>,
-    mut standalone: Vec<Diagnostic>,
+    standalone: Vec<Diagnostic>,
 ) -> Vec<Diagnostic> {
+    apply_extension_merge_with_suppressed(
+        db,
+        file_id,
+        config,
+        config_path_input,
+        file_set,
+        standalone,
+    )
+    .reported
+}
+
+/// [`apply_extension_merge`] that also returns the findings in-code directives hid, for a
+/// report that has to count or mark them. They passed the same steps as the reported ones, so
+/// with `config.defer_scope_line_gate` the caller applies [`diagnostic_in_scope`] to both.
+pub fn apply_extension_merge_with_suppressed<'db>(
+    db: &'db dyn ide_db::RootDatabase,
+    file_id: vfs::FileId,
+    config: &DiagnosticsConfig,
+    config_path_input: Option<ide_db::metadata::ConfigurationPathInput<'db>>,
+    file_set: Option<&'db vfs::file_set::FileSet>,
+    mut standalone: Vec<Diagnostic>,
+) -> MergedDiagnostics {
     let weaving = ide_db::weaving_target(db, file_id);
     let effective = ide_db::effective_target(db, file_id)
         .and_then(|eid| hir::effective_module_text(db, eid).map(|effmod| (eid, effmod)));
@@ -335,8 +364,8 @@ pub fn apply_extension_merge<'db>(
     // Ordinary module (and any extension file with no resolvable base): byte-identical to the
     // standalone pass, minus any in-code suppression directives.
     if weaving.is_none() && effective.is_none() {
-        finalize_diagnostics(db, file_id, config, file_set, &mut standalone);
-        return standalone;
+        let suppressed = finalize_diagnostics(db, file_id, config, file_set, &mut standalone);
+        return MergedDiagnostics { reported: standalone, suppressed };
     }
 
     let root = db.parse(file_id).syntax_node();
@@ -364,16 +393,17 @@ pub fn apply_extension_merge<'db>(
     let mut std_base_sensitive =
         safe_collect("merge:standalone_base_sensitive", || collect_base_sensitive(&std_ctx));
     if effective.is_some() {
-        std_base_sensitive.extend(
-            safe_collect("merge:standalone_sdbl", || collect_sdbl_hir_diagnostics(&std_ctx))
-                .into_iter()
-                .filter(|diagnostic| {
-                    // Already collected by `collect_base_sensitive`; skip here to avoid
-                    // double-stripping it from `standalone`.
-                    diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery
-                        && effective::range_inside_any(diagnostic.range, &cav_bodies)
-                }),
-        );
+        let mut standalone_sdbl =
+            safe_collect("merge:standalone_sdbl", || collect_sdbl_hir_diagnostics(&std_ctx));
+        standalone_sdbl.extend(safe_collect("merge:standalone_body_sdbl", || {
+            collect_body_sdbl_diagnostics(&std_ctx)
+        }));
+        std_base_sensitive.extend(standalone_sdbl.into_iter().filter(|diagnostic| {
+            // Already collected by `collect_base_sensitive`; skip here to avoid
+            // double-stripping it from `standalone`.
+            !result::QUERY_TEXT_FLOW_CONSUMERS.contains(&diagnostic.code)
+                && effective::range_inside_any(diagnostic.range, &cav_bodies)
+        }));
     }
     standalone.retain(|d| match std_base_sensitive.iter().position(|s| s == d) {
         Some(pos) => {
@@ -398,10 +428,9 @@ pub fn apply_extension_merge<'db>(
         let mut w_base_sensitive =
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
-            if matches!(
-                d.code,
-                DiagnosticCode::IncorrectUseLikeInQuery | DiagnosticCode::SelfAssign
-            ) {
+            if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
+                || d.code == DiagnosticCode::SelfAssign
+            {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
                 !effective::range_inside_any(d.range, &cav_bodies)
@@ -445,17 +474,35 @@ pub fn apply_extension_merge<'db>(
             safe_collect("merge:effective_sdbl", || collect_sdbl_hir_diagnostics(&eff_ctx))
                 .into_iter()
                 // Already collected by `collect_base_sensitive`; skip here to avoid duplicates.
-                .filter(|diagnostic| diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery),
+                .filter(|diagnostic| !result::QUERY_TEXT_FLOW_CONSUMERS.contains(&diagnostic.code)),
         );
-        standalone.extend(effective::remap_inserted(eff_base_sensitive, &effmod.segments));
+        eff_base_sensitive.extend(safe_collect("merge:effective_body_sdbl", || {
+            collect_body_sdbl_diagnostics(&eff_ctx)
+        }));
+        // A directive of the effective text may stand in the base module, where the finalizer
+        // does not look: what it hides is kept only if the extension's own directive hides it too.
+        let eff_directives = suppression::SuppressionLookup::of(&eff_ctx);
+        let (hidden, visible): (Vec<_>, Vec<_>) = eff_base_sensitive.into_iter().partition(|d| {
+            d.code == DiagnosticCode::CreateQueryInCycle
+                && eff_directives.is_suppressed(d.range.start(), d.code)
+        });
+        standalone.extend(effective::remap_inserted(visible, &effmod.segments));
+        if !hidden.is_empty() {
+            let own_directives = suppression::SuppressionLookup::of(&std_ctx);
+            standalone.extend(
+                effective::remap_inserted(hidden, &effmod.segments)
+                    .into_iter()
+                    .filter(|d| own_directives.is_suppressed(d.range.start(), d.code)),
+            );
+        }
         // Already on the extension method's name, so not remapped.
         standalone.extend(safe_collect("merge:data_exchange_change_and_validate", || {
             handlers::data_exchange_loading::check_change_and_validate(&eff_ctx, &std_ctx)
         }));
     }
 
-    finalize_diagnostics(db, file_id, config, file_set, &mut standalone);
-    standalone
+    let suppressed = finalize_diagnostics(db, file_id, config, file_set, &mut standalone);
+    MergedDiagnostics { reported: standalone, suppressed }
 }
 
 /// The single finalization sequence every surface reaches its answer through: both exits
@@ -489,28 +536,64 @@ pub fn apply_extension_merge<'db>(
 ///
 /// A configuration without quick fixes then drops the fixes producers still attached;
 /// none of the steps reads them, so the findings themselves stay as they are.
+///
+/// Returns the findings step 3 hid, in the same order and form.
 fn finalize_diagnostics(
     db: &dyn ide_db::RootDatabase,
     file_id: vfs::FileId,
     config: &DiagnosticsConfig,
     file_set: Option<&vfs::file_set::FileSet>,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> Vec<Diagnostic> {
     // Callers file-gate before computing anything, but the metas of step 3 are born after
     // the line gate, so the finalization re-checks it itself rather than trust every caller.
     if !scope_gate::file_in_scope(db, file_set, file_id, config) {
         diagnostics.clear();
-        return;
+        return Vec::new();
     }
     supersede_dominated(diagnostics);
     if !config.defer_scope_line_gate {
         scope_gate::apply(db, file_set, file_id, config, diagnostics);
     }
-    suppression::apply(db, file_id, config, diagnostics);
+    let mut suppressed = suppression::apply(db, file_id, config, diagnostics);
     normalize_diagnostics(diagnostics);
+    normalize_diagnostics(&mut suppressed);
     if !config.quick_fixes {
-        diagnostics.iter_mut().for_each(|diagnostic| diagnostic.fixes.clear());
+        diagnostics
+            .iter_mut()
+            .chain(&mut suppressed)
+            .for_each(|diagnostic| diagnostic.fixes.clear());
     }
+    suppressed
+}
+
+/// Body-level SDBL diagnostics that must be stripped from standalone `&ИзменениеИКонтроль`
+/// bodies and recomputed against the spliced effective module.
+fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+    let check_param_source =
+        !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterSourceWithoutInto);
+    let check_totals = !ctx.is_disabled_with_metadata(DiagnosticCode::QueryTotalsInValueTableInto);
+    if !check_param_source && !check_totals {
+        return Vec::new();
+    }
+    let sdbl = ctx.sdbl_hir_in_file();
+    if sdbl.is_empty() {
+        return Vec::new();
+    }
+    let owners: rustc_hash::FxHashSet<hir::DefWithBodyId> =
+        sdbl.iter().map(|(id, _)| id.owner).collect();
+    body::for_each_body_context_matching(
+        ctx,
+        |owner| owners.contains(&owner),
+        |body_ctx, acc| {
+            if check_param_source {
+                handlers::query_parameter_source_without_into::check_body(body_ctx, acc);
+            }
+            if check_totals {
+                handlers::query_totals_in_value_table_into::check_body(body_ctx, acc);
+            }
+        },
+    )
 }
 
 /// The layer a paired base module can overturn, and therefore the layer every
@@ -526,6 +609,10 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut result = collect_inference_diagnostics(ctx);
     result.extend(handlers::missing_notify_handler::check(ctx));
     result.extend(handlers::unused_local_variable::check(ctx));
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UnusedLocalVariable) {
+        result
+            .extend(body::for_each_body_context(ctx, handlers::unused_local_variable::check_body));
+    }
     result.extend(handlers::create_query_in_cycle::check(ctx));
     // The base can shadow a platform call even when the extension alone cannot.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::TypeNameComparedAsText) {
@@ -540,6 +627,7 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
+    result.extend(handlers::chained_in_predicate_in_query::check(ctx));
     result
 }
 
@@ -591,7 +679,7 @@ fn safe_collect(name: &str, f: impl FnOnce() -> Vec<Diagnostic>) -> Vec<Diagnost
 const SUPERSEDED_ON_THE_SAME_STATEMENT: &[(DiagnosticCode, DiagnosticCode)] =
     &[(DiagnosticCode::SelfAssign, DiagnosticCode::GlobalPropertyNotWritable)];
 
-/// Drop findings that a more precise finding on the same statement supersedes.
+/// Drop findings that a more precise finding on the same statement or call supersedes.
 ///
 /// Runs at the pipeline exit and nowhere else: the winner may be a base-sensitive
 /// diagnostic that a paired base module later withdraws, and a loser dropped before
@@ -605,6 +693,23 @@ fn supersede_dominated(diagnostics: &mut Vec<Diagnostic>) {
         }
         diagnostics.retain(|d| {
             d.code != *superseded || !winners.iter().any(|w| d.range.contains_range(*w))
+        });
+    }
+    // `FormDataHasNoMetadataMethod` spans the whole call (`Объект.Метаданные()`) and gives
+    // the exact explanation for why `Метаданные()` is missing; drop the general
+    // `UnresolvedMethodCall` on the same call's callee (`Объект.Метаданные`, same start
+    // offset inside the call) so only the specialized finding is shown when both are enabled.
+    let metadata_calls: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::FormDataHasNoMetadataMethod)
+        .map(|d| d.range)
+        .collect();
+    if !metadata_calls.is_empty() {
+        diagnostics.retain(|d| {
+            d.code != DiagnosticCode::UnresolvedMethodCall
+                || !metadata_calls
+                    .iter()
+                    .any(|w| d.range.start() == w.start() && w.contains_range(d.range))
         });
     }
 }

@@ -1,14 +1,14 @@
 use std::sync::Arc;
 use stdx::case::CaseExt;
 
+#[cfg(test)]
 use bsl_metadata::MdoType;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{DateComponent, ProjectionSource, SdblTypeShadowFacet, TableSource};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{
     Projection, ProjectionField, ProjectionFieldSource, ProjectionOrigin, TypeId,
 };
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
@@ -44,29 +44,10 @@ pub fn sdbl_type_to_typeid(db: &dyn TypeKernelDb, t: &sdbl_hir::SdblType) -> Typ
 }
 
 fn mdo_ref_to_typeid(db: &dyn TypeKernelDb, mdo: &sdbl_hir::MdoRef) -> TypeId {
-    match ref_kind_for(mdo.mdo_type) {
-        Some(kind) => db.metadata_ref(kind, mdo.name.clone(), &RootConfigCtx),
+    match MetadataKind::ref_kind_for(mdo.mdo_type) {
+        Some(kind) => db.metadata_ref(kind, mdo.name.clone(), &FixedConfigCtx::ROOT),
         None => db.any_metadata_ref(mdo.mdo_type),
     }
-}
-
-fn ref_kind_for(mdo: MdoType) -> Option<MetadataKind> {
-    Some(match mdo {
-        MdoType::Catalog => MetadataKind::CatalogRef,
-        MdoType::Document => MetadataKind::DocumentRef,
-        MdoType::Enum => MetadataKind::EnumRef,
-        MdoType::Task => MetadataKind::TaskRef,
-        MdoType::BusinessProcess => MetadataKind::BusinessProcessRef,
-        MdoType::ExchangePlan => MetadataKind::ExchangePlanRef,
-        MdoType::ChartOfAccounts => MetadataKind::ChartOfAccountsRef,
-        MdoType::ChartOfCharacteristicTypes => MetadataKind::ChartOfCharacteristicTypesRef,
-        MdoType::ChartOfCalculationTypes => MetadataKind::ChartOfCalculationTypesRef,
-        MdoType::InformationRegister => MetadataKind::InformationRegisterRef,
-        MdoType::AccumulationRegister => MetadataKind::AccumulationRegisterRef,
-        MdoType::AccountingRegister => MetadataKind::AccountingRegisterRef,
-        MdoType::CalculationRegister => MetadataKind::CalculationRegisterRef,
-        _ => return None,
-    })
 }
 
 pub fn query_to_projection(
@@ -229,7 +210,11 @@ mod tests {
             ),
             (
                 SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Catalog, "Товары")),
-                db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx),
+                db.metadata_ref(
+                    MetadataKind::CatalogRef,
+                    "Товары".to_string(),
+                    &FixedConfigCtx::ROOT,
+                ),
             ),
             (
                 SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::CommonModule, "Х")),
@@ -310,13 +295,13 @@ mod tests {
         let r = SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Catalog, "Товары"));
         assert_eq!(
             sdbl_type_to_typeid(&db, &r),
-            db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &FixedConfigCtx::ROOT),
         );
 
         let r = SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Document, "ПКО"));
         assert_eq!(
             sdbl_type_to_typeid(&db, &r),
-            db.metadata_ref(MetadataKind::DocumentRef, "ПКО".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::DocumentRef, "ПКО".to_string(), &FixedConfigCtx::ROOT),
         );
     }
 
@@ -380,7 +365,7 @@ mod tests {
 
     #[test]
     fn ref_kind_for_returns_none_for_managerless_mdo() {
-        assert_eq!(ref_kind_for(MdoType::CommonModule), None);
+        assert_eq!(MetadataKind::ref_kind_for(MdoType::CommonModule), None);
     }
 
     #[test]
@@ -403,7 +388,7 @@ mod tests {
             db.metadata_ref(
                 MetadataKind::ChartOfCalculationTypesRef,
                 "ОсновныеНачисления".to_string(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             ),
         );
     }
@@ -420,7 +405,7 @@ mod tests {
             db.metadata_ref(
                 MetadataKind::ChartOfCharacteristicTypesRef,
                 "ВидыНоменклатуры".to_string(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             ),
         );
     }

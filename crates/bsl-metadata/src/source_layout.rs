@@ -350,7 +350,7 @@ fn is_collection_dir_under_config_root(dir: &Path, tree: &dyn DirTree) -> bool {
     let is_collection = crate::module_path::is_known_collection_dir(name)
         || crate::read_object::ReadObjectKind::parse(name).is_some()
         || matches!(
-            name.to_lowercase().as_str(),
+            stdx::case::fold_lower_per_char(name).as_str(),
             "commonforms"
                 | "общиеформы"
                 | "commontemplates"

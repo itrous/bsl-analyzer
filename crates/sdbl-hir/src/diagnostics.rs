@@ -254,11 +254,15 @@ pub enum SdblDiagnostic {
         range: TextRange,
     },
 
-    /// `ДЛЯ ИЗМЕНЕНИЯ` where data is locked under managed control, so the clause locks nothing.
-    /// `table_name` is the locked table when its own mode decided it, and `None` when the mode of
-    /// the whole configuration did.
+    /// `В (...)`, `В ИЕРАРХИИ (...)` or `МЕЖДУ` over a positive `В (...)`: the query parses and
+    /// ends with «Ошибка SDBL» when it runs. `range` covers the outer predicate.
+    ChainedInPredicate {
+        range: TextRange,
+    },
+
+    /// `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed: the clause
+    /// locks nothing there.
     ForUpdateUnderManagedLocks {
-        table_name: Option<String>,
         range: TextRange,
     },
 }
@@ -600,9 +604,8 @@ impl SdblDiagnostic {
             Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
                 complex_subquery_in_vt_params_message(table_name, reasons)
             }
-            Self::ForUpdateUnderManagedLocks { table_name, .. } => {
-                for_update_under_managed_locks_message(table_name.as_deref())
-            }
+            Self::ForUpdateUnderManagedLocks { .. } => FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE.to_owned(),
+            Self::ChainedInPredicate { .. } => CHAINED_IN_PREDICATE_MESSAGE.to_owned(),
         }
     }
 
@@ -645,7 +648,8 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
             Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
-            Self::ForUpdateUnderManagedLocks { range, .. } => *range,
+            Self::ForUpdateUnderManagedLocks { range } => *range,
+            Self::ChainedInPredicate { range } => *range,
         }
     }
 
@@ -691,21 +695,19 @@ impl SdblDiagnostic {
             Self::TempTableWithoutIndex { .. } => false,
             Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
             Self::ForUpdateUnderManagedLocks { .. } => false,
+            Self::ChainedInPredicate { .. } => true,
         }
     }
 }
 
-pub fn for_update_under_managed_locks_message(table_name: Option<&str>) -> String {
-    let where_managed = match table_name {
-        Some(name) => format!("у таблицы «{name}»"),
-        None => "у конфигурации".to_owned(),
-    };
-    format!(
-        "«ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а \
-         {where_managed} режим управляемый: установите блокировку объектом `БлокировкаДанных` \
-         до выполнения запроса"
-    )
-}
+pub const FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE: &str =
+    "«ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а у \
+     конфигурации режим управляемый: установите блокировку объектом `БлокировкаДанных` до \
+     выполнения запроса";
+
+pub const CHAINED_IN_PREDICATE_MESSAGE: &str =
+    "Запрос завершится ошибкой выполнения «Ошибка SDBL»: слева от предиката стоит условие \
+     «В (...)». Сравните его результат через «=» или разделите условия";
 
 pub fn parameter_source_forbidden_clause_message(
     parameter_name: &str,

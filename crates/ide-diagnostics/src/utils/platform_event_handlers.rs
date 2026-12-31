@@ -85,6 +85,54 @@ const SETTINGS_STORAGE_MANAGER_MODULE_HANDLERS: &[&str] = &[
     "обработкаустановкиописания",
 ];
 
+/// Execution events, exposed only by the object module of a task.
+const TASK_OBJECT_MODULE_HANDLERS: &[&str] = &[
+    "передвыполнением",
+    "beforeexecute",
+    "перединтерактивнымвыполнением",
+    "beforeexecuteinteractively",
+    "привыполнении",
+    "onexecute",
+    "обработкапроверкивыполнения",
+    "oncheckexecutionprocessing",
+];
+
+/// Interactive activation, exposed by the object modules of a task and a business process.
+const INTERACTIVE_ACTIVATION_HANDLERS: &[&str] =
+    &["обработкаинтерактивнойактивации", "interactiveactivationprocessing"];
+
+/// Data exchange events, exposed only by the object module of an exchange plan.
+/// English aliases for the two 8.3.22 `ПередНачаломОтправкиДанных*` handlers are omitted
+/// until verified against HBK rather than risk minting a wrong alias.
+const EXCHANGE_PLAN_OBJECT_MODULE_HANDLERS: &[&str] = &[
+    "передначаломотправкиданныхглавному",
+    "передначаломотправкиданныхподчиненному",
+    "передсозданиемначальногообраза",
+    "beforecreateinitialimage",
+    "приавтоматическомсозданииновогоузла",
+    "onautocreatenewnode",
+    "приотправкеданныхглавному",
+    "onsenddatatomaster",
+    "приотправкеданныхподчиненному",
+    "onsenddatatoslave",
+    "приотправкеданныхузлаподчиненному",
+    "onsendnodedatatoslave",
+    "приполученииданныхотглавного",
+    "onreceivedatafrommaster",
+    "приполученииданныхотподчиненного",
+    "onreceivedatafromslave",
+    "приполученииданныхузлаотглавного",
+    "onreceivenodedatafrommaster",
+];
+
+/// Restoring an object from a data history version, exposed by the modules of the data itself.
+const DATA_HISTORY_OBJECT_HANDLERS: &[&str] =
+    &["обработкаформированияповерсииисторииданных", "generatefromdatahistoryversionprocessing"];
+
+/// Reaction to written data history versions, exposed by the manager modules of the same kinds.
+const DATA_HISTORY_MANAGER_HANDLERS: &[&str] =
+    &["обработкапослезаписиверсийисторииданных", "afterwritedatahistoryversionsprocessing"];
+
 /// The module the platform is looking at: its kind plus the metadata object that owns it.
 /// Both facts together decide which events can be raised here at all.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,13 +149,71 @@ impl ModuleOwner {
     pub(crate) fn new(ctx: &DiagnosticsContext, metadata: &hir::ModuleMetadata) -> Self {
         Self {
             module_type: metadata.module_type,
-            mdo_type: metadata.mdo.as_ref().map(|mdo| mdo.mdo_type),
+            mdo_type: metadata
+                .mdo
+                .as_ref()
+                .map(|mdo| mdo.mdo_type)
+                .or_else(|| metadata.register.as_ref().map(|reg| reg.mdo_type())),
             is_settings_storage: metadata.module_type == bsl_metadata::ModuleType::ManagerModule
                 && ctx.file_path().is_some_and(|path| {
                     bsl_metadata::module_path::is_settings_storage_manager_module(
                         &path.replace('\\', "/"),
                     )
                 }),
+        }
+    }
+
+    /// The events only this kind of object raises in this kind of module.
+    fn own_events(self) -> &'static [&'static [&'static str]] {
+        use bsl_metadata::{MdoType, ModuleType};
+
+        if self.module_type == ModuleType::ManagerModule && self.is_settings_storage {
+            return &[SETTINGS_STORAGE_MANAGER_MODULE_HANDLERS];
+        }
+        let Some(mdo_type) = self.mdo_type else {
+            return &[];
+        };
+        match (self.module_type, mdo_type) {
+            (ModuleType::ObjectModule, MdoType::Report | MdoType::ExternalReport) => {
+                &[REPORT_OBJECT_MODULE_HANDLERS]
+            }
+            (ModuleType::ObjectModule, MdoType::Task) => &[
+                TASK_OBJECT_MODULE_HANDLERS,
+                INTERACTIVE_ACTIVATION_HANDLERS,
+                DATA_HISTORY_OBJECT_HANDLERS,
+            ],
+            (ModuleType::ObjectModule, MdoType::BusinessProcess) => {
+                &[INTERACTIVE_ACTIVATION_HANDLERS, DATA_HISTORY_OBJECT_HANDLERS]
+            }
+            (ModuleType::ObjectModule, MdoType::ExchangePlan) => {
+                &[EXCHANGE_PLAN_OBJECT_MODULE_HANDLERS, DATA_HISTORY_OBJECT_HANDLERS]
+            }
+            (
+                ModuleType::ObjectModule,
+                MdoType::Catalog
+                | MdoType::Document
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCalculationTypes,
+            )
+            | (ModuleType::RecordSetModule, MdoType::InformationRegister)
+            | (ModuleType::ValueManagerModule, MdoType::Constant) => {
+                &[DATA_HISTORY_OBJECT_HANDLERS]
+            }
+            (
+                ModuleType::ManagerModule,
+                MdoType::Catalog
+                | MdoType::Document
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::BusinessProcess
+                | MdoType::Task
+                | MdoType::ExchangePlan
+                | MdoType::InformationRegister
+                | MdoType::Constant,
+            ) => &[DATA_HISTORY_MANAGER_HANDLERS],
+            _ => &[],
         }
     }
 
@@ -147,22 +253,16 @@ pub fn is_external_connection_module_event_handler(name: &str) -> bool {
     APP_RUN_LIFECYCLE_HANDLERS.contains(&lower.as_str())
 }
 
-pub fn is_report_object_module_event_handler(name: &str, owner: ModuleOwner) -> bool {
-    if !owner.is_report_object_module() {
+/// An event raised only for specific kinds of metadata objects (reports, settings storages,
+/// task execution, data exchange, data history).
+pub fn is_event_handler_of_owner(name: &str, owner: ModuleOwner) -> bool {
+    let events = owner.own_events();
+    if events.is_empty() {
         return false;
     }
 
     let lower = name.fold_lower();
-    REPORT_OBJECT_MODULE_HANDLERS.contains(&lower.as_str())
-}
-
-pub fn is_settings_storage_manager_module_event_handler(name: &str, owner: ModuleOwner) -> bool {
-    if owner.module_type != bsl_metadata::ModuleType::ManagerModule || !owner.is_settings_storage {
-        return false;
-    }
-
-    let lower = name.fold_lower();
-    SETTINGS_STORAGE_MANAGER_MODULE_HANDLERS.contains(&lower.as_str())
+    events.iter().any(|names| names.contains(&lower.as_str()))
 }
 
 pub fn is_session_module_event_handler(name: &str) -> bool {
@@ -208,14 +308,72 @@ mod tests {
     }
 
     #[test]
+    fn events_of_a_metadata_kind_belong_to_its_module_only() {
+        use bsl_metadata::{MdoType, ModuleType};
+
+        let object = |mdo_type| owner(ModuleType::ObjectModule, Some(mdo_type));
+        let manager = |mdo_type| owner(ModuleType::ManagerModule, Some(mdo_type));
+        let task = object(MdoType::Task);
+        let process = object(MdoType::BusinessProcess);
+        let plan = object(MdoType::ExchangePlan);
+        let catalog = object(MdoType::Catalog);
+        let register = owner(ModuleType::RecordSetModule, Some(MdoType::InformationRegister));
+        let constant = owner(ModuleType::ValueManagerModule, Some(MdoType::Constant));
+
+        let history = [task, process, plan, catalog, register, constant];
+        let cases: [(&str, &str, &[ModuleOwner]); 6] = [
+            ("ПередВыполнением", "BeforeExecute", &[task]),
+            ("ОбработкаПроверкиВыполнения", "OnCheckExecutionProcessing", &[task]),
+            (
+                "ОбработкаИнтерактивнойАктивации",
+                "InteractiveActivationProcessing",
+                &[task, process],
+            ),
+            ("ПриОтправкеДанныхПодчиненному", "OnSendDataToSlave", &[plan]),
+            ("ПриПолученииДанныхОтГлавного", "OnReceiveDataFromMaster", &[plan]),
+            (
+                "ОбработкаФормированияПоВерсииИсторииДанных",
+                "GenerateFromDataHistoryVersionProcessing",
+                &history,
+            ),
+        ];
+        let others = [
+            manager(MdoType::Task),
+            object(MdoType::DataProcessor),
+            owner(ModuleType::ObjectModule, None),
+            owner(ModuleType::RecordSetModule, Some(MdoType::AccumulationRegister)),
+        ];
+        for (ru, en, owners) in cases {
+            for name in [ru, en, &ru.to_uppercase()] {
+                for module in history {
+                    let expected = owners.contains(&module);
+                    assert_eq!(is_event_handler_of_owner(name, module), expected, "{name}");
+                }
+                assert!(others.iter().all(|&other| !is_event_handler_of_owner(name, other)));
+            }
+            assert!(!is_platform_event_handler(ru));
+        }
+
+        for name in
+            ["ОбработкаПослеЗаписиВерсийИсторииДанных", "AfterWriteDataHistoryVersionsProcessing"]
+        {
+            assert!(is_event_handler_of_owner(name, manager(MdoType::Task)));
+            assert!(is_event_handler_of_owner(name, manager(MdoType::InformationRegister)));
+            assert!(!is_event_handler_of_owner(name, manager(MdoType::Report)));
+            assert!(!is_event_handler_of_owner(name, task));
+        }
+        assert!(!is_event_handler_of_owner("Забытая", task));
+    }
+
+    #[test]
     fn test_report_object_module_handlers() {
         let report =
             owner(bsl_metadata::ModuleType::ObjectModule, Some(bsl_metadata::MdoType::Report));
 
-        assert!(is_report_object_module_event_handler("ПриКомпоновкеРезультата", report));
-        assert!(is_report_object_module_event_handler("OnComposeResult", report));
-        assert!(is_report_object_module_event_handler("прикомпоновкерезультата", report));
-        assert!(!is_report_object_module_event_handler("МойМетод", report));
+        assert!(is_event_handler_of_owner("ПриКомпоновкеРезультата", report));
+        assert!(is_event_handler_of_owner("OnComposeResult", report));
+        assert!(is_event_handler_of_owner("прикомпоновкерезультата", report));
+        assert!(!is_event_handler_of_owner("МойМетод", report));
 
         assert!(is_platform_event_handler("ОбработкаПроверкиЗаполнения"));
         assert!(is_platform_event_handler("FillCheckProcessing"));
@@ -231,10 +389,10 @@ mod tests {
             Some(bsl_metadata::MdoType::ExternalReport),
         );
 
-        assert!(is_report_object_module_event_handler("ПриКомпоновкеРезультата", external_report));
-        assert!(is_report_object_module_event_handler("OnComposeResult", external_report));
-        assert!(is_report_object_module_event_handler("прикомпоновкерезультата", external_report));
-        assert!(!is_report_object_module_event_handler("МойМетод", external_report));
+        assert!(is_event_handler_of_owner("ПриКомпоновкеРезультата", external_report));
+        assert!(is_event_handler_of_owner("OnComposeResult", external_report));
+        assert!(is_event_handler_of_owner("прикомпоновкерезультата", external_report));
+        assert!(!is_event_handler_of_owner("МойМетод", external_report));
     }
 
     #[test]
@@ -249,8 +407,8 @@ mod tests {
         );
 
         for other in [catalog, unknown_owner, common, external_processor] {
-            assert!(!is_report_object_module_event_handler("ПриКомпоновкеРезультата", other));
-            assert!(!is_report_object_module_event_handler("OnComposeResult", other));
+            assert!(!is_event_handler_of_owner("ПриКомпоновкеРезультата", other));
+            assert!(!is_event_handler_of_owner("OnComposeResult", other));
         }
     }
 
@@ -267,9 +425,9 @@ mod tests {
             "ОБРАБОТКАПОЛУЧЕНИЯОПИСАНИЯ",
             "ОбработкаУстановкиОписания",
         ] {
-            assert!(is_settings_storage_manager_module_event_handler(name, storage_manager));
+            assert!(is_event_handler_of_owner(name, storage_manager));
         }
-        assert!(!is_settings_storage_manager_module_event_handler("МойМетод", storage_manager));
+        assert!(!is_event_handler_of_owner("МойМетод", storage_manager));
 
         let catalog_manager =
             owner(bsl_metadata::ModuleType::ManagerModule, Some(bsl_metadata::MdoType::Catalog));
@@ -280,7 +438,7 @@ mod tests {
             is_settings_storage: true,
         };
         for other in [catalog_manager, unknown_manager, wrong_module_kind] {
-            assert!(!is_settings_storage_manager_module_event_handler("ОбработкаЗагрузки", other));
+            assert!(!is_event_handler_of_owner("ОбработкаЗагрузки", other));
         }
     }
 

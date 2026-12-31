@@ -11,7 +11,7 @@ fn targets(state: &SharedState) -> Value {
 
 #[test]
 fn indexing_owner_lifecycles_reference() {
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     for (lifecycle, expected) in [
         (ReferenceSearchLifecycle::Uninitialized, "waiting"),
         (ReferenceSearchLifecycle::Loading, "running"),
@@ -49,7 +49,7 @@ fn indexing_owner_lifecycles_reference() {
 #[test]
 fn indexing_local_qualification_projection() {
     let dir = stdx::test_temp::tempdir().unwrap();
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.search_engine.lock().unwrap() =
         Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
     assert_eq!(targets(&state)[0]["state"], "ready");
@@ -101,7 +101,7 @@ fn indexing_local_qualification_projection() {
 
 #[tokio::test]
 async fn indexing_workspace_responses() {
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Indexing;
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     for action in ["status", "search_code"] {
@@ -174,7 +174,7 @@ async fn indexing_workspace_responses() {
 async fn indexing_reference_responses() {
     let dir = stdx::test_temp::tempdir().unwrap();
     for profile in [McpProfile::Workspace, McpProfile::Reference] {
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         *state.reference_search.lifecycle.lock().unwrap() = ReferenceSearchLifecycle::Loading;
         state.search_engine = state.reference_search.engine.clone();
         let server = McpServer::new(profile, state.clone());
@@ -277,7 +277,7 @@ fn assert_scope(body: &Value, expected: &[&str]) {
 
 #[tokio::test]
 async fn indexing_workspace_dispatch_warming_and_degraded_hits_and_empty() {
-    let mut warming = SharedState::shared();
+    let mut warming = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     warming.workspace_search_mode = WorkspaceSearchMode::PostgresRemoteOverlay;
     warming.baseline = crate::baseline::DeferredBaselineRuntime::pending_for_test();
     let server = McpServer::new(McpProfile::Workspace, warming);
@@ -288,7 +288,7 @@ async fn indexing_workspace_dispatch_warming_and_degraded_hits_and_empty() {
 
     let dir = stdx::test_temp::tempdir().unwrap();
     std::fs::write(dir.path().join("Module.bsl"), "Процедура Needle()\nКонецПроцедуры").unwrap();
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
     engine.index_directory_fts(dir.path()).unwrap();
     engine.set_workspace_root(dir.path());
@@ -336,7 +336,7 @@ async fn search_code_keeps_a_hit_whose_line_outweighs_the_budget() {
         ),
     )
     .unwrap();
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let mut engine = SearchEngine::fts_only(&dir.path().join("search.db")).unwrap();
     engine.index_directory_fts(dir.path()).unwrap();
     engine.set_workspace_root(dir.path());
@@ -481,7 +481,7 @@ async fn indexing_reference_dispatch_profiles_local_remote_fallback_hits_and_emp
     for profile in [McpProfile::Workspace, McpProfile::Reference] {
         for mode in ["local", "remote", "fallback"] {
             for hit in [false, true] {
-                let state = SharedState::shared();
+                let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
                 let path = dir.path().join(format!("{}-{mode}-{hit}.db", profile.as_str()));
                 let mut engine =
                     SearchEngine::new(&path, super::test_support::mock_semantic_config(&url))
@@ -578,7 +578,7 @@ async fn indexing_workspace_dispatch_qualified_semantic_hits_and_empty() {
             engine.chunk_count().ok(),
             engine.embedding_count_by_collection("code").ok(),
         );
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         *state.search_engine.lock().unwrap() = Some(engine);
         *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Ready;
         let server = McpServer::new(McpProfile::Workspace, state);
@@ -618,7 +618,7 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
         .unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let baseline = reference_actor(false, false, Arc::clone(&calls));
-    let mut state = SharedState::shared();
+    let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     state.workspace_search_mode = WorkspaceSearchMode::PostgresRemoteOverlay;
     *state.search_engine.lock().unwrap() = Some(engine);
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Ready;
@@ -831,7 +831,7 @@ async fn indexing_query_provider_failure_preserves_qualified_index() {
         engine.chunk_count().ok(),
         engine.embedding_count_by_collection("code").ok(),
     );
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.search_engine.lock().unwrap() = Some(engine);
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Ready;
     let server = McpServer::new(McpProfile::Workspace, state);
@@ -844,7 +844,7 @@ async fn indexing_query_provider_failure_preserves_qualified_index() {
 
 #[test]
 fn indexing_workspace_responses_defensive_retry() {
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Indexing;
     let pass = state.index_progress.begin_pass();
     pass.token().set_totals(1, 8, 2);
@@ -886,7 +886,12 @@ async fn search_code(
 /// A workspace booted for real over the cache `layout`, once its search initialization is over.
 fn booted(workspace: &std::path::Path, layout: &WorkspaceCacheLayout) -> SharedState {
     let root = workspace.canonicalize().unwrap();
-    let state = SharedState::workspace_with_cache(root, layout.clone()).unwrap();
+    let state = SharedState::workspace_with_cache(
+        root,
+        layout.clone(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     assert!(
         crate::change_hub::test_support::eventually(|| !state.search_initializing()),
         "the search initialization ends"
@@ -961,7 +966,12 @@ async fn search_code_waits_for_a_held_cache_and_serves_once_it_is_free() {
     std::fs::write(layout.lease_path(), foreign_lease(1)).unwrap();
 
     let root = dir.path().canonicalize().unwrap();
-    let state = SharedState::workspace_with_cache(root, layout.clone()).unwrap();
+    let state = SharedState::workspace_with_cache(
+        root,
+        layout.clone(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     let body = search_code(&server, "Needle").await.unwrap().structured_content.unwrap();
     assert_eq!(body["status"], "not_ready");
@@ -1090,7 +1100,7 @@ async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
 /// lease refusal, and an abandoned init thread never traps callers in `not_ready`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_init() {
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Failed(
         missing_index::WORKSPACE_LEASE_RETRY_EXHAUSTED_ERROR.to_owned(),
     );
@@ -1099,7 +1109,7 @@ async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_i
     assert_eq!(refused.data.unwrap()["reasonCode"], "cache_unavailable", "{}", refused.message);
     server.shutdown();
 
-    let abandoned = SharedState::shared();
+    let abandoned = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *abandoned.search_consumer.lock().unwrap() = ConsumerPhase::Abandoned;
     let server = McpServer::new(McpProfile::Workspace, abandoned);
     let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");

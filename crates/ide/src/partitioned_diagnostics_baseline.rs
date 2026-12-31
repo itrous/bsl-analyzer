@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
-use project_model::{
-    DiagnosticsBaselinePartitionIdentity, DiagnosticsBaselinePartitionPlan,
-    DiagnosticsBaselineSelection, ManagedBaselineDirectory,
+use bsl_config::{
+    BaselineFileReader, DiagnosticsBaselinePartitionIdentity, DiagnosticsBaselinePartitionPlan,
+    DiagnosticsBaselineSelection,
 };
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -243,7 +243,7 @@ impl IntoIterator for ResolvedPartitionedDiagnostics {
 }
 
 pub fn partitioned_coverage(
-    plan: &project_model::DiagnosticsBaselinePartitionPlan,
+    plan: &bsl_config::DiagnosticsBaselinePartitionPlan,
     coverage: &DiagnosticsBaselineCoverage,
     all_project_files: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, DiagnosticsBaselineCoverage>, String> {
@@ -374,7 +374,7 @@ pub fn classify_partitioned_diagnostics_with<T>(
         let classified = ClassifiedDiagnostic { diagnostic: candidate.diagnostic, entry };
         if !protected(&classified.entry.code)
             && plan.policy_for_partition(&item.partition_id)
-                == Some(project_model::DiagnosticsBaselinePartitionPolicy::Unsuppressed)
+                == Some(bsl_config::DiagnosticsBaselinePartitionPolicy::Unsuppressed)
         {
             counts.entry(item.partition_id).or_default().2 += 1;
             unsuppressed.push(classified);
@@ -409,7 +409,7 @@ pub fn classify_partitioned_diagnostics_with<T>(
             counts.get(&expected_partition.id).copied().unwrap_or_default();
         let mut partition_resolved = 0;
         let (identity, path, schema_version) = match policy {
-            project_model::DiagnosticsBaselinePartitionPolicy::Baseline => {
+            bsl_config::DiagnosticsBaselinePartitionPolicy::Baseline => {
                 let manifest_entry = snapshot
                     .manifest
                     .partitions
@@ -458,7 +458,7 @@ pub fn classify_partitioned_diagnostics_with<T>(
                     Some(DIAGNOSTICS_BASELINE_PARTITION_SCHEMA_VERSION),
                 )
             }
-            project_model::DiagnosticsBaselinePartitionPolicy::Unsuppressed => {
+            bsl_config::DiagnosticsBaselinePartitionPolicy::Unsuppressed => {
                 (expected_partition.identity.clone(), None, None)
             }
         };
@@ -768,7 +768,7 @@ impl StringPool {
 }
 
 pub fn load_diagnostics_baseline_set(
-    directory: &ManagedBaselineDirectory,
+    directory: &impl BaselineFileReader,
     plan: &DiagnosticsBaselinePartitionPlan,
 ) -> Result<DiagnosticsBaselineSetSnapshot, PartitionedDiagnosticsBaselineError> {
     load_diagnostics_baseline_set_reusing(directory, plan, None, &BTreeSet::new())
@@ -776,7 +776,7 @@ pub fn load_diagnostics_baseline_set(
 }
 
 pub fn load_diagnostics_baseline_set_reusing(
-    directory: &ManagedBaselineDirectory,
+    directory: &impl BaselineFileReader,
     plan: &DiagnosticsBaselinePartitionPlan,
     previous: Option<&DiagnosticsBaselineSetSnapshot>,
     changed_objects: &BTreeSet<String>,
@@ -794,7 +794,7 @@ pub fn load_diagnostics_baseline_set_reusing(
 }
 
 fn load_diagnostics_baseline_set_once(
-    directory: &ManagedBaselineDirectory,
+    directory: &impl BaselineFileReader,
     plan: &DiagnosticsBaselinePartitionPlan,
     previous: Option<&DiagnosticsBaselineSetSnapshot>,
     changed_objects: &BTreeSet<String>,
@@ -970,7 +970,7 @@ fn load_diagnostics_baseline_set_once(
 }
 
 fn read_file(
-    directory: &ManagedBaselineDirectory,
+    directory: &impl BaselineFileReader,
     path: &str,
 ) -> Result<Vec<u8>, PartitionedDiagnosticsBaselineError> {
     let mut bytes = Vec::new();
@@ -1451,7 +1451,7 @@ mod tests {
     use super::*;
     use project_model::{
         DiagnosticsBaselinePartition, DiagnosticsBaselinePartitionIdentity,
-        DiagnosticsBaselineRootOwner, DiagnosticsBaselineSelection,
+        DiagnosticsBaselineRootOwner, DiagnosticsBaselineSelection, ManagedBaselineDirectory,
     };
     use std::io::Write;
 

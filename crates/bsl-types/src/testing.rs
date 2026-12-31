@@ -3,8 +3,9 @@ use std::cell::RefCell;
 use elsa::FrozenVec;
 use rustc_hash::FxHashMap;
 
+use crate::builders::ConfigCtx;
 use crate::intern::{canonicalise, TypeKernelDb};
-use crate::kind::{TypeId, TypeKind};
+use crate::kind::{ConfigId, MetadataKind, TypeId, TypeKind};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sentinels {
@@ -111,6 +112,12 @@ impl TypeKernelDb for InMemoryDb {
 }
 
 pub struct RootConfigCtx;
+
+impl ConfigCtx for RootConfigCtx {
+    fn resolve_config_id(&self, _kind: MetadataKind, _name: &bsl_metadata::Name) -> ConfigId {
+        ConfigId::Root
+    }
+}
 
 #[cfg(test)]
 mod tests {

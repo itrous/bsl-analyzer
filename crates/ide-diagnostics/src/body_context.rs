@@ -137,9 +137,10 @@ impl<'a> BodyContext<'a> {
     pub fn line_index(&self) -> &line_index::LineIndex {
         self.line_index.get_or_init(|| match self.owner {
             DefWithBodyId::ModuleCode => self.analysis.provider().line_index(self.file_id),
-            DefWithBodyId::Method(_) => {
-                Arc::new(line_index::LineIndex::new(&self.root.text().to_string()))
-            }
+            DefWithBodyId::Method(local_id) => self
+                .analysis
+                .provider()
+                .method_line_index(MethodId { module: self.module_id(), local_id }),
         })
     }
 
@@ -261,6 +262,38 @@ impl<'a> BodyContext<'a> {
         )
     }
 
+    /// Variables of `known_vars` handed to a project procedure proven to delete the temporary file
+    /// named by that argument, keyed by call expression.
+    pub fn temp_file_wrapper_deletions(
+        &self,
+        known_vars: &rustc_hash::FxHashSet<String>,
+        is_deletion_call: &dyn Fn(&str) -> bool,
+    ) -> rustc_hash::FxHashMap<hir::ExprIdx, rustc_hash::FxHashSet<String>> {
+        self.analysis.provider().temp_file_wrapper_deletions(
+            self.file_id,
+            self.owner(),
+            self.body(),
+            known_vars,
+            is_deletion_call,
+        )
+    }
+
+    /// Whether each `Исключение` handler in `try_stmts` writes to the event log through a called
+    /// project procedure (directly or transitively) or calls an unresolved procedure.
+    pub fn catch_handlers_project_log(
+        &self,
+        try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
+        let cfg = self.cfg();
+        self.analysis.provider().catch_handlers_project_log(
+            self.file_id,
+            self.owner(),
+            self.body(),
+            &cfg,
+            try_stmts,
+        )
+    }
+
     pub fn arg_diagnostics(&self) -> Arc<Vec<hir::InferenceDiagnostic>> {
         self.analysis.arg_diagnostics_of(self.owner)
     }
@@ -316,6 +349,14 @@ impl<'a> BodyContext<'a> {
 
     pub fn effect_summary(&self) -> Option<Arc<hir::dataflow::effect_summary::EffectSummary>> {
         self.method_id().map(|method_id| self.analysis.method_effect_summary(method_id))
+    }
+
+    pub fn executed_query_texts(&self) -> Option<Arc<[hir::ExecutedQueryText]>> {
+        self.method_id().map(|method_id| self.analysis.executed_query_texts(method_id))
+    }
+
+    pub fn method_sdbl_hir(&self) -> Option<hir::MethodSdblHir> {
+        self.method_id().map(|method_id| self.analysis.provider().method_sdbl_hir(method_id))
     }
 }
 

@@ -1,11 +1,11 @@
-//! How a configuration and its objects lock data.
+//! How a configuration locks data.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Configuration;
 
-/// `РежимУправленияБлокировкойДанных` of a configuration or of one object. Only a configuration
-/// has the mixed mode, in which every object states its own.
+/// `РежимУправленияБлокировкойДанных` of a configuration. In the mixed mode the mode of
+/// `ДЛЯ ИЗМЕНЕНИЯ` comes from the active transaction, so only `Managed` decides anything here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DataLockControlMode {
     Automatic,

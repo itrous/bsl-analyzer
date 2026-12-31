@@ -232,6 +232,7 @@ dependencies = [
  "stdx",
  "syntax",
  "tempfile",
+ "test-utils",
  "tracing",
  "vfs",
 ]
@@ -371,7 +372,6 @@ dependencies = [
  "ide-host-core",
  "indicatif",
  "intern",
- "lexer",
  "libc",
  "line-index",
  "lsp-server",
@@ -446,6 +446,8 @@ name = "bsl-config"
 version = "0.4.11"
 dependencies = [
  "bsl-metadata",
+ "serde",
+ "stdx",
 ]
 
 [[package]]
@@ -453,8 +455,11 @@ name = "bsl-conventions"
 version = "0.4.11"
 dependencies = [
  "expect-test",
+ "serde_json",
  "stdx",
+ "syn 2.0.117",
  "tempfile",
+ "test-utils",
  "walkdir",
 ]
 
@@ -463,6 +468,7 @@ name = "bsl-debug"
 version = "0.4.11"
 dependencies = [
  "bsl-conventions",
+ "bsl-metadata",
  "dap",
  "quick-xml",
  "reqwest",
@@ -470,6 +476,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -513,6 +520,7 @@ dependencies = [
  "sha2 0.10.9",
  "stdx",
  "tempfile",
+ "test-utils",
  "thiserror 2.0.18",
  "tracing",
  "uuid",
@@ -526,7 +534,6 @@ dependencies = [
  "html-parser",
  "once_cell",
  "rustc-hash 2.1.2",
- "salsa",
  "serde_json",
  "sha2 0.11.0",
  "smol_str",
@@ -540,6 +547,7 @@ version = "0.4.11"
 dependencies = [
  "blake3",
  "bsl-conventions",
+ "bsl-metadata",
  "build-info",
  "code-chunk",
  "crossbeam-channel",
@@ -2102,8 +2110,6 @@ dependencies = [
  "ordered-float",
  "parser",
  "parser-error",
- "project-model",
- "rayon",
  "rustc-hash 2.1.2",
  "salsa",
  "sdbl-hir",
@@ -2409,6 +2415,7 @@ name = "ide"
 version = "0.4.11"
 dependencies = [
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "bsl-platform",
@@ -2478,7 +2485,6 @@ dependencies = [
  "line-index",
  "parking_lot 0.12.5",
  "parser",
- "project-model",
  "rayon",
  "rustc-hash 2.1.2",
  "salsa",
@@ -3208,11 +3214,9 @@ dependencies = [
  "intern",
  "interprocess",
  "jsonschema",
- "lexer",
  "libc",
  "line-index",
  "naparnik",
- "notify",
  "onec-client",
  "parser",
  "postgres",
@@ -3226,7 +3230,6 @@ dependencies = [
  "rustc-hash 2.1.2",
  "salsa",
  "schemars",
- "sdbl-hir",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3242,6 +3245,7 @@ dependencies = [
  "tracing-subscriber",
  "vcs",
  "vfs",
+ "vfs-notify",
  "walkdir",
  "widestring",
  "win-security-identifier",
@@ -3897,6 +3901,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 name = "platform-help"
 version = "0.4.11"
 dependencies = [
+ "blake3",
  "bsl-platform",
  "dirs",
  "html-parser",
@@ -4063,6 +4068,7 @@ version = "0.4.11"
 dependencies = [
  "base-db",
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "cap-fs-ext",
@@ -4075,6 +4081,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "toml",
  "tracing",
  "url",
@@ -4791,7 +4798,6 @@ checksum = "d68f2ec51b097e4c1a75b681a8bec621909b5e91f15bb7b840c4f2f7b01148b2"
 name = "sdbl-hir"
 version = "0.4.11"
 dependencies = [
- "base-db",
  "bsl-metadata",
  "expect-test",
  "lexer",
@@ -5239,7 +5245,6 @@ dependencies = [
  "bsl-platform",
  "expect-test",
  "hir",
- "hir-def",
  "ide-db",
  "smol_str",
  "syntax",
@@ -5373,8 +5378,13 @@ name = "test-utils"
 version = "0.4.11"
 dependencies = [
  "expect-test",
+ "libc",
+ "proc-macro2",
+ "stdx",
+ "syn 2.0.117",
  "tracing",
  "tracing-subscriber",
+ "walkdir",
 ]
 
 [[package]]
@@ -6043,6 +6053,7 @@ dependencies = [
  "serde_json",
  "stdx",
  "tempfile",
+ "test-utils",
  "tracing",
 ]
 
@@ -6075,6 +6086,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "stdx",
  "tempfile",
+ "test-utils",
  "tracing",
  "vfs",
  "walkdir",

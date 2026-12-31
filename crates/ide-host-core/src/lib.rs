@@ -32,7 +32,7 @@ pub use metadata::{
 pub use project_config::{
     apply_compatibility_mode_to_db, apply_configuration_xml_settings_to_db, apply_features_to_db,
     apply_ordinary_app_support_to_db, apply_project_config_to_db, apply_project_settings_to_db,
-    apply_project_to_db, apply_vendor_support_to_db,
+    apply_project_to_db, apply_vendor_support_to_db, workspace_configs_from_project,
 };
 pub use workspace::{
     CatalogFile, CatchUp, DiskFileState, EditorStorageCharge, EditorView, PublishedChange,

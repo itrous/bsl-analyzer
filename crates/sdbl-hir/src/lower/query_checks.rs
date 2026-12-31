@@ -78,14 +78,14 @@ impl LoweringContext<'_> {
         }
     }
 
-    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` where data is locked under managed control. In the mixed mode the
-    /// tables decide: the one the clause names, or every table of the query when it names none.
-    pub(super) fn check_for_update_under_managed_locks(
-        &mut self,
-        query: &syntax::ast::SdblQuery,
-        hir: &SdblHir,
-    ) {
+    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed. The
+    /// mixed mode is left alone: there the clause follows the mode of the active transaction,
+    /// which the text of the query does not show.
+    pub(super) fn check_for_update_under_managed_locks(&mut self, query: &syntax::ast::SdblQuery) {
         let Some(resolver) = self.resolver else { return };
+        if resolver.data_lock_control_mode() != Some(DataLockControlMode::Managed) {
+            return;
+        }
         let Some(clause) = query
             .syntax()
             .children()
@@ -93,32 +93,8 @@ impl LoweringContext<'_> {
         else {
             return;
         };
-        let table_name = match resolver.data_lock_control_mode() {
-            Some(DataLockControlMode::Managed) => None,
-            Some(DataLockControlMode::AutomaticAndManaged) => {
-                let target: Vec<String> = syntax::ast_utils::significant_tokens(&clause)
-                    .skip(2)
-                    .filter(|token| token.kind() != syntax::SyntaxKind::DOT)
-                    .map(|token| token.text().to_owned())
-                    .collect();
-                let tables: Vec<Vec<String>> = if target.is_empty() {
-                    hir.all_tables()
-                        .map(|table| table.parts.iter().map(|it| it.as_str().to_owned()).collect())
-                        .collect()
-                } else {
-                    vec![target]
-                };
-                let managed =
-                    tables.iter().all(|parts| locks_under_managed_control(resolver, parts));
-                let Some(first) = tables.first().filter(|_| managed) else { return };
-                Some(first.join("."))
-            }
-            Some(DataLockControlMode::Automatic) | None => return,
-        };
-        self.diagnostics.push(SdblDiagnostic::ForUpdateUnderManagedLocks {
-            table_name,
-            range: super::clause_keyword_range(&clause, 2),
-        });
+        let Some(range) = for_update_keyword_range(&clause) else { return };
+        self.diagnostics.push(SdblDiagnostic::ForUpdateUnderManagedLocks { range });
     }
 
     /// Reports subqueries inside virtual-table parameters that contain explicit joins,
@@ -138,16 +114,16 @@ impl LoweringContext<'_> {
     }
 }
 
-/// Whether the metadata object behind a table states the managed mode for itself.
-fn locks_under_managed_control(resolver: &dyn QueryMetadataResolver, parts: &[String]) -> bool {
-    let [kind, name, ..] = parts else { return false };
-    let Ok(kind) = kind.parse::<MdoType>() else { return false };
-    let mode = if kind.is_register() {
-        resolver.resolve_register(kind, name).and_then(|it| it.data_lock_control_mode())
-    } else {
-        resolver.resolve_metadata_object(kind, name).and_then(|it| it.data_lock_control_mode)
-    };
-    mode == Some(DataLockControlMode::Managed)
+/// The range of `ДЛЯ ИЗМЕНЕНИЯ` / `FOR UPDATE` in an `SDBL_FOR_UPDATE` clause, or `None` for a lone
+/// `ДЛЯ` that the parser kept as the clause: that is a syntax error, not a lock. Lowering and
+/// `ide-db` span tracking share it, so a rewrite of the clause is found under the same range.
+pub fn for_update_keyword_range(clause: &syntax::SyntaxNode) -> Option<text_size::TextRange> {
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let first = tokens.next()?;
+    let second = tokens.next().filter(|token| {
+        eq_ignore_case(token.text(), "ИЗМЕНЕНИЯ") || eq_ignore_case(token.text(), "UPDATE")
+    })?;
+    Some(text_size::TextRange::new(first.text_range().start(), second.text_range().end()))
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

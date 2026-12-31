@@ -6,14 +6,17 @@ The `FOR UPDATE` (`ДЛЯ ИЗМЕНЕНИЯ`) clause works only when data locks
 Under managed control it locks nothing, so two sessions read the same balance. Set a lock with the
 `DataLock` object before the query runs instead.
 
-The mode comes from the metadata:
-
-- the configuration is "Managed": every `FOR UPDATE` is reported;
-- the configuration is "Automatic and managed": the mode of the table named after `FOR UPDATE`
-  decides. When no table is named, every table of the query has to be in the managed mode;
-- the configuration is "Automatic", or its mode is unknown: nothing is reported.
+The rule reports only when the data lock control mode of the configuration is "Managed". In the
+"Automatic and managed" mode it stays silent: there `FOR UPDATE` follows the mode of the active
+transaction (`BeginTransaction(<Mode>)` or the implicit transaction of an object being written),
+which the text of the query does not show. In the "Automatic" mode, and when the mode is unknown,
+nothing is reported either.
 
 A module of an extension is judged by the mode of the main configuration.
+
+Only 1C query text is checked. A string not proven to be a query text (such as SQL for an
+external data source), and a clause that the module replaces with `StrReplace` or `StrTemplate`,
+are not checked.
 
 ## Examples
 

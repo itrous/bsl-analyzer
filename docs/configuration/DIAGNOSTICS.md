@@ -221,6 +221,9 @@ LineLength = { maxLineLength = 120 }
 | `DocCommentCollectionItemType` | `collectionTypes` | `["Массив", "ФиксированныйМассив", "Соответствие", "ФиксированноеСоответствие", "СписокЗначений", "ФиксированнаяКоллекция", "Array", "FixedArray", "Map", "FixedMap", "ValueList", "FixedCollection"]` |
 | `DocCommentComplexTypeWithLink` | `complexTypes` | `["Структура", "ФиксированнаяСтруктура", "Соответствие", "ФиксированноеСоответствие", "ТаблицаЗначений", "ДеревоЗначений", "СписокЗначений", "Массив", "ФиксированныйМассив", "Structure", "FixedStructure", "Map", "FixedMap", "ValueTable", "ValueTree", "ValueList", "Array", "FixedArray"]` |
 | `DocCommentDescriptionEndsOnDot` | `requireTrailingEmptyLine` | `false` |
+| `DocCommentFieldType` | `checkAnnotationInModuleDescription` | `false` |
+| `DocCommentFieldType` | `checkReturnSection` | `true` |
+| `DocCommentRefLink` | `allowSeeInDescription` | `true` |
 | `DuplicateStringLiteral` | `allowedNumberCopies` | `2`, меньше `1` сбрасывается к `2` |
 | `DuplicateStringLiteral` | `analyzeFile` | `false` |
 | `DuplicateStringLiteral` | `caseSensitive` | `false` |
@@ -361,6 +364,20 @@ TooManyReturns = { maxReturnsCount = 5 }
 
 Директивы работают одинаково в LSP, MCP и CLI (`analyze`, все репортёры, включая
 SARIF — подавлённые не попадают в отчёт).
+
+`analyze` печатает, сколько находок скрыли директивы, с разбивкой по кодам:
+
+```text
+Suppressed by in-code directives: 12 (LineLength: 9, SelfAssign: 3)
+```
+
+Строки нет, если скрывать нечего, а также с `-q` и `--format jsonl`. Находки вне области
+анализа и находки авторов из `ignored_authors` не считаются.
+
+С флагом `--sarif-suppressed` отчёт SARIF содержит и скрытые находки, с полем
+`suppressions` (`kind: "inSource"`). У остальных находок это поле тогда — пустой массив:
+стандарт требует его у всех находок запуска или ни у одной. Другие отчёты, `jsonl` и
+базовая линия от флага не меняются.
 
 Подавление выполнения запроса в помощнике (`CreateQueryInCycle`) снимает находки
 `LocalCallWithQueryInCycle` со всех цепочек, основанных только на нём: см.

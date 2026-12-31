@@ -289,16 +289,15 @@ pub trait ConfigsDatabase: DefDatabase {
     /// per-MDO granularity and base + own-extension scoping as [`resolve_register`].
     fn resolve_register_by_name(&self, file_id: FileId, name: &str) -> Option<Arc<Register>>;
 
-    /// Whether the effective object/manager/record-set module surface visible to `file_id`
-    /// exports `variable_name` for the metadata object.
-    fn has_effective_module_variable(
+    /// The variables the metadata object's effective object, manager or record-set module
+    /// exports to `file_id`.
+    fn effective_module_variables(
         &self,
         file_id: FileId,
         module_type: ModuleType,
         mdo_type: MdoType,
         object_name: &str,
-        variable_name: &str,
-    ) -> bool;
+    ) -> Vec<Name>;
 
     /// Fast per-method prefiltered notify screen for the graph build's index phase.
     /// Returns `Some(result)` when the database provides a direct screen (avoiding

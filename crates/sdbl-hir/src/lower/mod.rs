@@ -1,3 +1,4 @@
+mod chained_in;
 mod clauses;
 mod context;
 mod diagnostics;
@@ -25,7 +26,9 @@ use syntax::Parse;
 use crate::hir::SdblHir;
 use crate::source_map::SdblSourceMap;
 
+pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
+pub use query_checks::for_update_keyword_range;
 
 use bsl_metadata::{Configuration, QueryMetadataResolver};
 
@@ -87,7 +90,16 @@ fn lower_sdbl_to_hir_impl(
     } else {
         LoweringContext::new(resolver)
     };
-    ctx.syntax_clean = syntax::sdbl_query::collect_query_parse_errors(sdbl_ast).is_empty();
+    let parse_errors = if graph_only {
+        chained_in::ParseErrorIndex::from_ranges(std::iter::empty())
+    } else {
+        chained_in::ParseErrorIndex::from_ranges(
+            syntax::sdbl_query::collect_query_parse_errors(sdbl_ast)
+                .into_iter()
+                .map(|(range, _)| range),
+        )
+    };
+    ctx.syntax_clean = parse_errors.is_empty();
 
     let mut sdbl_queries = Vec::new();
     let mut parameter_sources = Vec::new();
@@ -251,6 +263,17 @@ fn lower_sdbl_to_hir_impl(
 
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
+            if let Some(first) = sdbl_queries.get_mut(first_member) {
+                for range in chained_in::chained_in_predicate_ranges_in_node(
+                    select_query.syntax(),
+                    &parse_errors,
+                ) {
+                    first
+                        .hir
+                        .diagnostics
+                        .push(crate::diagnostics::SdblDiagnostic::ChainedInPredicate { range });
+                }
+            }
         }
 
         collect_parameter_sources(
@@ -640,7 +663,7 @@ impl LoweringContext<'_> {
 
             self.check_complex_subqueries_in_vt_params(&hir);
 
-            self.check_for_update_under_managed_locks(query, &hir);
+            self.check_for_update_under_managed_locks(query);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }

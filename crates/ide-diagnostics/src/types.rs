@@ -67,11 +67,6 @@ pub struct DiagnosticOutput {
 }
 
 impl Diagnostic {
-    pub fn to_output(&self, file_text: &str) -> DiagnosticOutput {
-        let line_index = line_index::LineIndex::new(file_text);
-        self.to_output_with_index(file_text, &line_index)
-    }
-
     pub fn to_output_with_index(
         &self,
         file_text: &str,

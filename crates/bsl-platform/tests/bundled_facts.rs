@@ -159,6 +159,12 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
                     problems.push(format!("{where_}.english_name is not a bare method name: {en}"));
                 }
             }
+            // `$String$Promise` and bare `Promise` are EDT model names, not platform names.
+            for field in ["return_type", "property_types", "parameters", "variants"] {
+                if let Some(value) = record.get(field) {
+                    check_no_edt_promise_names(&format!("{where_}.{field}"), value, &mut problems);
+                }
+            }
             if let Some(documentation) = record.get("documentation") {
                 only_keys(
                     &format!("{where_}.documentation"),
@@ -191,6 +197,139 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
     );
 }
 
+#[test]
+fn every_corrected_name_is_a_misspelt_name_of_the_built_in_facts() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).expect("overlay JSON");
+    let facts: Value = serde_json::from_str(FACTS).expect("the built-in corpus is JSON");
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+    let mut served = std::collections::HashSet::new();
+    served.extend(data.all_types().iter().map(|ty| (&*ty.name, &*ty.english_name)));
+    served.extend(data.all_methods().iter().map(|m| (&*m.name, &*m.english_name)));
+    served.extend(data.all_properties().iter().map(|p| (&*p.name, &*p.english_name)));
+    served.extend(data.all_global_functions().iter().map(|f| (&*f.name, &*f.english_name)));
+    let mut checked = 0;
+    for element in overlays["element_name_corrections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["elements"].as_array().unwrap())
+    {
+        let (russian, english) =
+            (element["russian_name"].as_str().unwrap(), element["english_name"].as_str().unwrap());
+        let extracted = ["types", "methods", "global_functions", "properties"].iter().any(|name| {
+            facts[*name]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["name"] == russian && record["english_name"] == english)
+        });
+        assert!(extracted, "{russian} / {english} is not in the facts: delete the correction");
+        let right = (
+            element["platform_russian_name"].as_str().unwrap_or(russian),
+            element["platform_english_name"].as_str().unwrap_or(english),
+        );
+        assert!(!served.contains(&(russian, english)), "{russian} / {english} is still served");
+        assert!(served.contains(&right), "{right:?} is not served");
+        checked += 1;
+    }
+    assert!(checked > 40, "only {checked} corrections were checked");
+}
+
+#[test]
+fn the_corrected_names_resolve_in_the_built_in_facts() {
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+    assert!(data.get_method("SpreadsheetDocument", "ConvertToCompactDocument").is_some());
+    assert!(data.get_method("SpreadsheetDocument", "ConvertToCompactMode").is_none());
+    assert_eq!(data.get_type("NDEFMessage").unwrap().name, "СообщениеNDEF");
+    assert!(data.get_type("MessageNDEF").is_none());
+    assert!(!data.get_type_properties("AddInAttachmentType").is_empty());
+    for name in ["Multiselect", "MultipleChoice", "CheckFileExist", "CheckFileExistence"] {
+        assert!(data.get_property("FileDialog", name).is_some(), "{name}");
+    }
+    assert_eq!(
+        data.get_property("FileDialog", "Multiselect").unwrap().id,
+        data.get_property("FileDialog", "MultipleChoice").unwrap().id,
+        "alias must resolve to the same canonical property record"
+    );
+    let catalog = bsl_platform::PlatformGlobalCatalog::instance();
+    assert!(
+        catalog.lookup("ReduceEventLog").is_none(),
+        "ReduceEventLog must not remain in PlatformGlobalCatalog after element_name_corrections"
+    );
+    assert!(catalog.lookup("TruncateEventLog").is_some());
+}
+
+/// What the EDT model says otherwise than the platform help, and what it does not know yet.
+#[test]
+fn the_built_in_facts_keep_what_the_edt_model_loses() {
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+
+    let managers = data.get_constructors("МенеджерКриптографии");
+    assert!(
+        managers.iter().any(|c| c.parameters.iter().all(|parameter| parameter.is_optional)),
+        "`Новый МенеджерКриптографии` takes no arguments: {managers:?}"
+    );
+    let caption = data.get_global_function("УстановитьКраткийЗаголовокПриложения").unwrap();
+    assert!(caption.parameters[0].is_optional);
+
+    let input = data.get_global_function("ВвестиСтрокуАсинх").unwrap();
+    assert_eq!(input.return_type.as_deref(), Some("Обещание"));
+    let sign = data.get_method("ТокенДоступа", "ПодписатьАсинх").unwrap();
+    assert_eq!(sign.return_type.as_deref(), Some("Обещание"));
+    let secure_get =
+        data.get_method("МенеджерБезопасногоХранилища", "ПолучитьДанныеАсинх").unwrap();
+    assert_eq!(secure_get.return_type.as_deref(), Some("Обещание, Неопределено"));
+
+    let checksum = data.get_global_function("ПолучитьКонтрольнуюСуммуКонфигурации").unwrap();
+    assert_eq!(checksum.min_version.as_deref(), Some("8.5.4"));
+    assert!(data.get_type("МенеджерАктуализацииРазмещенияДвоичныхДанных").is_some());
+
+    let mut seen_props = std::collections::HashSet::new();
+    for prop in data.all_properties() {
+        assert!(
+            seen_props.insert((
+                prop.type_name.to_lowercase(),
+                prop.name.to_lowercase(),
+                prop.english_name.to_lowercase(),
+            )),
+            "duplicate property in built-in facts: {}.{} ({})",
+            prop.type_name,
+            prop.name,
+            prop.english_name
+        );
+    }
+}
+
+fn check_no_edt_promise_names(where_: &str, value: &Value, problems: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if text.contains('$')
+                || text.split([',', ';']).any(|token| token.trim().eq_ignore_ascii_case("Promise"))
+            {
+                problems.push(format!("{where_} carries an EDT name: {text}"));
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_no_edt_promise_names(&format!("{where_}[{idx}]"), item, problems);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(param_type) = map.get("param_type") {
+                check_no_edt_promise_names(&format!("{where_}.param_type"), param_type, problems);
+            }
+            if let Some(params) = map.get("parameters") {
+                check_no_edt_promise_names(&format!("{where_}.parameters"), params, problems);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The allow-list is what rejects a text: a record with a description must fail it.
 #[test]
 fn the_structural_check_rejects_a_description() {
@@ -214,25 +353,7 @@ fn the_structural_check_rejects_a_description() {
 fn runtime_hbk_8_5_4_corpus_loads_cleanly_with_shipped_overlays() {
     use bsl_platform::{PlatformHelpOrigin, PlatformSnapshot};
 
-    let mut corpus: Value = serde_json::from_str(FACTS).expect("bundled facts JSON");
-    corpus["global_functions"].as_array_mut().unwrap().push(serde_json::json!({
-        "id": 99999,
-        "name": "ПолучитьКонтрольнуюСуммуКонфигурации",
-        "english_name": "GetConfigurationChecksum",
-        "return_type": "Строка",
-        "min_version": "8.5.4",
-        "context": {
-            "thick_client": true,
-            "thin_client": false,
-            "web_client": false,
-            "server": true,
-            "mobile_client": false,
-            "external_connection": true
-        },
-        "documentation": { "syntax": "ПолучитьКонтрольнуюСуммуКонфигурации()" }
-    }));
-    let bytes = serde_json::to_vec(&corpus).unwrap();
-    let snapshot = PlatformSnapshot::from_corpus_json(&bytes)
+    let snapshot = PlatformSnapshot::from_corpus_json(FACTS.as_bytes())
         .expect("runtime 8.5.4 HBK-shaped corpus must decode with shipped overlays");
     let data = PlatformData::from_help(PlatformHelp::loaded(
         PlatformHelpRequest::ExternalPath("hbk-8.5.4.json".into()),
@@ -423,6 +544,70 @@ fn system_enum_values_carry_no_availability_of_their_own() {
         let member = data.get_property(collection, member).expect("member must exist");
         assert!(member.context.is_some(), "{collection}.{}", member.name);
     }
+}
+
+/// Every curated correction of where a system enumeration is available names an
+/// enumeration of the catalog, still disagrees with the EDT model in each of its releases,
+/// and is what both the catalog and the type record serve. A correction the regenerated
+/// catalog already agrees with has nothing left to correct.
+#[test]
+fn every_system_enum_environment_correction_is_needed_and_served() {
+    let overlays: Value =
+        serde_json::from_str(include_str!("../data/platform_overlays.json")).unwrap();
+    let model: Value = serde_json::from_str(include_str!("../data/global_catalog.json")).unwrap();
+    let data = PlatformData::from_help(
+        PlatformHelp::without_io(&PlatformHelpRequest::Bundled).expect("built-in facts"),
+    );
+    let catalog = PlatformGlobalCatalog::instance();
+
+    let mut checked = 0;
+    for entry in overlays["system_enum_environment_corrections"].as_array().unwrap() {
+        let environment = entry["environment"].as_str().unwrap();
+        let available = entry["available"].as_bool().unwrap();
+        let served = |context: Option<bsl_platform::ContextAvailability>| {
+            let context = context.expect("an enumeration carries its availability");
+            match environment {
+                "thin_client" => context.thin_client,
+                "server" => context.server,
+                other => panic!("no such environment: {other}"),
+            }
+        };
+        for name in entry["enumerations"].as_array().unwrap() {
+            let name = name.as_str().unwrap();
+            for release in model["releases"].as_array().unwrap() {
+                let source = &release["source"];
+                let version = source["platform_version"].as_str().unwrap();
+                let bit = source["environment_mask_bits"][environment].as_u64().unwrap();
+                let symbol = release["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|symbol| {
+                        symbol["kind"] == "system_enum"
+                            && ["en", "ru"].iter().any(|field| {
+                                symbol[*field].as_str().is_some_and(|candidate| {
+                                    stdx::case::eq_ignore_case(candidate, name)
+                                })
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("{name} is no system enumeration of {version}"));
+                assert_ne!(
+                    symbol["environment_mask"].as_u64().unwrap() & bit != 0,
+                    available,
+                    "{name}, {environment}: the model of {version} needs no correction"
+                );
+                let symbol = catalog.lookup_for_target(Some(version), name).unwrap();
+                assert_eq!(served(symbol.context), available, "{name}, {environment}, {version}");
+            }
+            let symbol = catalog.lookup(name).unwrap();
+            assert_eq!(symbol.kind, PlatformGlobalKind::SystemEnum, "{name}");
+            assert_eq!(served(symbol.context), available, "{name}, {environment}");
+            let ty = data.get_type(name).unwrap_or_else(|| panic!("{name} is a built-in type"));
+            assert_eq!(served(ty.context), available, "{name}, {environment}: the type record");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 105);
 }
 
 /// The curated corrections and attestations of `platform_overlays.json` are
@@ -1279,10 +1464,10 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
 
     let form_extensions: Vec<_> =
         data.all_types().iter().filter(|ty| spaced(ty).contains("form extension")).collect();
-    assert_eq!(form_extensions.len(), 46, "`form extension` types of the corpus");
+    assert_eq!(form_extensions.len(), 47, "`form extension` types of the corpus");
     assert_eq!(
         form_extensions.iter().filter(|ty| has_properties(ty)).count(),
-        36,
+        37,
         "`form extension` types that carry properties"
     );
     let field_family: Vec<_> = form_extensions
@@ -1294,7 +1479,11 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
         .collect();
     assert_eq!(
         field_family,
-        ["Form extension for a HTML document field", "Form extension for a PDF document field"],
+        [
+            "Form extension for a HTML document field",
+            "Form extension for a PDF document field",
+            "Form extension for a Representable document field",
+        ],
         "the `Form extension for a … field` family"
     );
 

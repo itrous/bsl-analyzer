@@ -1,7 +1,4 @@
-use bsl_platform::{
-    manager_methods_query, type_methods_query, type_properties_query, PlatformDataInner,
-    PlatformMethod, PlatformProperty, TypeNameInput,
-};
+use bsl_platform::{PlatformDataInner, PlatformMethod, PlatformProperty};
 use hir::{
     coerce_to_metadata_ref_id, platform_type_key_id, Field, HirFieldOrigin, MethodSymbol, Name,
     Semantics, TyLoweringContext, Type as HirType, TypeId, TypeKind,
@@ -195,7 +192,12 @@ pub(super) fn platform_completions<DB: RootDatabase>(
             let mut items: Vec<CompletionItem> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for type_name in chain.iter().rev() {
-                for item in complete_platform_methods(db, type_name, position.locale, &env_filter) {
+                for item in complete_platform_methods(
+                    db.platform_data(),
+                    type_name,
+                    position.locale,
+                    &env_filter,
+                ) {
                     if seen.insert(item.label.fold_lower()) {
                         items.push(item);
                     }
@@ -208,7 +210,12 @@ pub(super) fn platform_completions<DB: RootDatabase>(
     if let Some(type_name) = platform_type_key_id(db, receiver_id) {
         tracing::debug!(type_name = ?type_name, "Platform type for completion");
         let mut items = projection_column_items(db, receiver_id, position.locale);
-        items.extend(complete_platform_methods(db, &type_name, position.locale, &env_filter));
+        items.extend(complete_platform_methods(
+            db.platform_data(),
+            &type_name,
+            position.locale,
+            &env_filter,
+        ));
         return Some(apply_prefix_filter(items, &prefix, db));
     }
 
@@ -230,7 +237,12 @@ pub(super) fn platform_completions<DB: RootDatabase>(
                 }
             }
             let Some(type_name) = platform_type_key_id(db, m) else { continue };
-            for item in complete_platform_methods(db, &type_name, position.locale, &union_filter) {
+            for item in complete_platform_methods(
+                db.platform_data(),
+                &type_name,
+                position.locale,
+                &union_filter,
+            ) {
                 if seen_labels.insert(item.label.clone()) {
                     items.push(item);
                 }
@@ -374,36 +386,36 @@ fn collect_platform_items<DB: RootDatabase>(
         Shape::MetaKind(kind) => {
             if let Some(scalar_key) = tabular_section_scalar_key(kind) {
                 tracing::debug!(scalar_key, "Tabular section scalar completion");
-                return complete_platform_methods(db, scalar_key, locale, env);
+                return complete_platform_methods(db.platform_data(), scalar_key, locale, env);
             }
             if let Some(scalar_key) = kind.scalar_platform_key() {
                 tracing::debug!(scalar_key, "Synthetic-kind scalar completion");
-                return complete_platform_methods(db, scalar_key, locale, env);
+                return complete_platform_methods(db.platform_data(), scalar_key, locale, env);
             }
             // An external object's members live under its bare platform type;
             // the prefix index of dotted names holds nothing for it.
             if let Some(bare_type) = kind.bare_platform_type() {
                 tracing::debug!(bare_type, "Bare-type completion for an external object");
-                return complete_platform_methods(db, bare_type, locale, env);
+                return complete_platform_methods(db.platform_data(), bare_type, locale, env);
             }
             kind.platform_prefix()
         }
         Shape::FormData => {
             let Some(type_key) = platform_type_key_id(db, receiver) else { return Vec::new() };
-            return complete_platform_methods(db, &type_key, locale, env);
+            return complete_platform_methods(db.platform_data(), &type_key, locale, env);
         }
         Shape::Manager(mdo) => mdo.manager_type_prefix(),
         Shape::Other => None,
     };
     let Some(prefix) = prefix else { return Vec::new() };
     tracing::debug!(prefix, "Prefix-based completion for manager / metadata-ref receiver");
-    let input = TypeNameInput::new(db, prefix.to_string());
-    let methods = manager_methods_query(db, input);
-    let judge_env = !PlatformDataInner::instance().is_ambiguous_type_name(prefix);
+    let platform = db.platform_data();
+    let methods = platform.get_manager_methods(prefix);
+    let judge_env = !platform.is_ambiguous_type_name(prefix);
     methods
-        .iter()
+        .into_iter()
         .filter(|m| !judge_env || env.admits_context(m.context.as_ref()))
-        .map(render_manager_method)
+        .map(|m| render_manager_method(platform, m))
         .collect()
 }
 
@@ -639,15 +651,13 @@ fn fallback_item(method: &MethodSymbol) -> CompletionItem {
 }
 
 fn complete_platform_methods(
-    db: &dyn RootDatabase,
+    platform: &PlatformDataInner,
     receiver_type: &str,
     locale: ide_db::base_db::Locale,
     env: &EnvFilter,
 ) -> Vec<CompletionItem> {
-    let methods_input = TypeNameInput::new(db, receiver_type.to_string());
-    let methods = type_methods_query(db, methods_input);
-    let props_input = TypeNameInput::new(db, receiver_type.to_string());
-    let properties = type_properties_query(db, props_input);
+    let methods = platform.get_type_methods(receiver_type);
+    let properties = platform.get_type_properties(receiver_type);
 
     tracing::debug!(
         method_count = methods.len(),
@@ -658,28 +668,30 @@ fn complete_platform_methods(
     // Homonym type names resolve to an arbitrary entry, so their per-member
     // availability is unreliable — offer everything (mirrors the diagnostics'
     // `is_ambiguous_type_name` gate).
-    let platform = PlatformDataInner::instance();
     let judge_env = !platform.is_ambiguous_type_name(receiver_type);
 
     let mut items: Vec<CompletionItem> = methods
-        .iter()
+        .into_iter()
         .filter(|m| !judge_env || env.admits_context(m.context.as_ref()))
-        .map(render_platform_method)
+        .map(|m| render_platform_method(platform, m))
         .collect();
     items.extend(
         properties
-            .iter()
+            .into_iter()
             .filter(|p| {
                 !judge_env || env.admits_context(platform.property_availability(p).as_ref())
             })
-            .map(|p| render_platform_property(p, locale)),
+            .map(|p| render_platform_property(platform, p, locale)),
     );
     items
 }
 
-pub(super) fn render_manager_method(method: &PlatformMethod) -> CompletionItem {
-    let docs = PlatformDataInner::instance().get_method_docs(method.id);
-    let mut sigs = from_platform_method(method, docs.as_ref());
+pub(super) fn render_manager_method(
+    platform: &PlatformDataInner,
+    method: &PlatformMethod,
+) -> CompletionItem {
+    let docs = platform.get_method_docs(method.id);
+    let mut sigs = from_platform_method(platform, method, docs.as_ref());
     if let Some(sig) = sigs.first_mut() {
         sig.source = SignatureSource::PlatformManager;
     }
@@ -687,14 +699,18 @@ pub(super) fn render_manager_method(method: &PlatformMethod) -> CompletionItem {
     item_from_signature(sig)
 }
 
-pub(super) fn render_platform_method(method: &PlatformMethod) -> CompletionItem {
-    let docs = PlatformDataInner::instance().get_method_docs(method.id);
-    let sigs = from_platform_method(method, docs.as_ref());
+pub(super) fn render_platform_method(
+    platform: &PlatformDataInner,
+    method: &PlatformMethod,
+) -> CompletionItem {
+    let docs = platform.get_method_docs(method.id);
+    let sigs = from_platform_method(platform, method, docs.as_ref());
     let sig = sigs.first().expect("from_platform_method returns at least one signature");
     item_from_signature(sig)
 }
 
 pub(super) fn render_platform_property(
+    platform: &PlatformDataInner,
     prop: &PlatformProperty,
     locale: ide_db::base_db::Locale,
 ) -> CompletionItem {
@@ -709,7 +725,7 @@ pub(super) fn render_platform_property(
         type_summary
     };
 
-    let documentation = PlatformDataInner::instance()
+    let documentation = platform
         .get_property_docs(prop.id)
         .map(|d| {
             let mut out = d.description;
@@ -723,6 +739,12 @@ pub(super) fn render_platform_property(
         })
         .filter(|s| !s.is_empty());
 
+    let mut filter_text = format!("{} {}", prop.name, prop.english_name);
+    for alias in &prop.english_aliases {
+        filter_text.push(' ');
+        filter_text.push_str(alias);
+    }
+
     CompletionItem {
         label: prop.name.to_string(),
         detail: Some(detail),
@@ -730,7 +752,7 @@ pub(super) fn render_platform_property(
         insert_text: prop.name.to_string(),
         documentation,
         sort_text: None,
-        filter_text: Some(format!("{} {}", prop.name, prop.english_name)),
+        filter_text: Some(filter_text),
         source: None,
     }
 }
@@ -789,7 +811,7 @@ fn complete_form_elements_collection<DB: RootDatabase>(
 
     let mut seen: std::collections::HashSet<String> =
         items.iter().map(|i| i.label.fold_lower()).collect();
-    for p in complete_platform_methods(db, hir::FORM_ITEMS_TYPE_RU, locale, env) {
+    for p in complete_platform_methods(db.platform_data(), hir::FORM_ITEMS_TYPE_RU, locale, env) {
         if seen.insert(p.label.fold_lower()) {
             items.push(p);
         }
@@ -878,7 +900,9 @@ fn read_only_marker(locale: ide_db::base_db::Locale) -> &'static str {
 
 fn sort_key_for_origin(origin: HirFieldOrigin) -> &'static str {
     match origin {
-        HirFieldOrigin::UserAttribute => "10_",
+        HirFieldOrigin::UserAttribute
+        | HirFieldOrigin::PredefinedValue
+        | HirFieldOrigin::ModuleVariable => "10_",
         HirFieldOrigin::FormAttribute | HirFieldOrigin::MainFormAttribute => "10_",
         HirFieldOrigin::TabularSection => "20_",
         HirFieldOrigin::StandardAttribute => "30_",
@@ -930,7 +954,7 @@ mod tests {
     #[test]
     fn test_render_platform_method() {
         let method = create_test_method();
-        let item = render_platform_method(&method);
+        let item = render_platform_method(PlatformDataInner::instance(), &method);
 
         assert_eq!(item.label, "ВРег");
         assert_eq!(item.kind, CompletionItemKind::Method);
@@ -974,7 +998,7 @@ mod tests {
     #[test]
     fn external_object_completes_its_bare_platform_type_surface() {
         use bsl_platform::PlatformDataInner;
-        use bsl_types::testing::RootConfigCtx;
+        use bsl_types::builders::FixedConfigCtx;
         use ide_db::base_db::Locale;
         use ide_db::RootDatabaseImpl;
 
@@ -983,7 +1007,7 @@ mod tests {
         }
         let db = RootDatabaseImpl::new();
         let offers = |kind: hir::MetadataKind| {
-            let receiver = db.metadata_ref(kind, "АРМ".to_string(), &RootConfigCtx);
+            let receiver = db.metadata_ref(kind, "АРМ".to_string(), &FixedConfigCtx::ROOT);
             collect_platform_items(&db, receiver, Locale::Ru, &EnvFilter::permissive())
                 .iter()
                 .any(|item| item.label == "ПолучитьФорму")
@@ -1210,9 +1234,8 @@ mod tests {
             return;
         }
 
-        let (db, _) = make_db_with_file();
         let items = complete_platform_methods(
-            &db,
+            data,
             "ТаблицаФормы",
             ide_db::base_db::Locale::Ru,
             &EnvFilter::permissive(),
@@ -1243,9 +1266,8 @@ mod tests {
             return;
         }
 
-        let (db, _) = make_db_with_file();
         let items = complete_platform_methods(
-            &db,
+            data,
             "Массив",
             ide_db::base_db::Locale::Ru,
             &EnvFilter::permissive(),
@@ -1295,6 +1317,35 @@ mod tests {
                 "sort_text mismatch for {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn complete_platform_methods_for_file_dialog_keeps_single_multiselect_with_alias_filter() {
+        use bsl_platform::PlatformDataInner;
+        let data = PlatformDataInner::instance();
+        if data.all_properties().is_empty() {
+            println!("Skipping: no platform property data available");
+            return;
+        }
+
+        let items = complete_platform_methods(
+            data,
+            "ДиалогВыбораФайла",
+            ide_db::base_db::Locale::Ru,
+            &EnvFilter::permissive(),
+        );
+        let multiselect: Vec<&CompletionItem> =
+            items.iter().filter(|i| i.label == "МножественныйВыбор").collect();
+        assert_eq!(
+            multiselect.len(),
+            1,
+            "property alias must not duplicate completion items for МножественныйВыбор"
+        );
+        let filter = multiselect[0].filter_text.as_deref().unwrap_or("");
+        assert!(
+            filter.contains("Multiselect") && filter.contains("MultipleChoice"),
+            "expected filter_text to include primary and aliased English names, got: {filter:?}"
+        );
     }
 
     #[test]

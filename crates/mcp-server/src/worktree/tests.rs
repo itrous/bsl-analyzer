@@ -12,6 +12,36 @@ fn wait(mut predicate: impl FnMut() -> bool) {
     }
 }
 
+/// The index the session serves. A background reconcile may republish it at any moment, and until
+/// it does the read is refused with [`LOADING`]: only that refusal is waited out.
+fn published_index(session: &SharedState) -> Arc<SessionIndex> {
+    let mut index = None;
+    wait(|| {
+        index = match session.worktree_index() {
+            Ok(index) => Some(index.expect("a worktree session")),
+            Err(error) if error == LOADING => None,
+            Err(error) => panic!("the worktree index is gone: {error}"),
+        };
+        index.is_some()
+    });
+    index.unwrap()
+}
+
+/// The workspace snapshot the session serves. A background reconcile temporarily sets
+/// `DiagnosticsStatus::Loading` while rebuilding the resident, so only `Loading` is waited out.
+fn published_snapshot(session: &SharedState) -> ide_host_core::WorkspaceSnapshot {
+    let mut snapshot = None;
+    wait(|| {
+        snapshot = match session.diagnostics().workspace_snapshot() {
+            Ok(ready) => Some(ready),
+            Err(crate::diagnostics_state::DiagnosticsStatus::Loading) => None,
+            Err(status) => panic!("the worktree snapshot is gone: {status:?}"),
+        };
+        snapshot.is_some()
+    });
+    snapshot.unwrap()
+}
+
 fn ready(handle: &WorkspaceHandle) -> bool {
     match handle.readiness() {
         WorkspaceReadiness::Ready { .. } => handle.validate_worktree_read().is_ok(),
@@ -40,9 +70,13 @@ fn worktree_close_cancels_waiters_and_growth_failure_keeps_the_neighbor_live() {
     let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let limit = 5 * pool::INITIAL;
@@ -181,9 +215,13 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     let project = project_model::Project::new(&root).unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let pool = Pool::new(8 * pool::INITIAL, 1, Duration::MAX);
@@ -320,9 +358,13 @@ fn with_saved_module_budget(
     let project = project_model::Project::new(&root).unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let owner =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let owner = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = owner.workspace_handle();
     wait(|| ready(&base));
     let ttl = if provider.is_some() { Duration::from_secs(60) } else { Duration::from_secs(3) };
@@ -347,7 +389,7 @@ fn with_saved_module_budget(
 #[test]
 fn diagnostics_findings_use_the_session_graph_method_id() {
     with_saved_module(None, |_, session, _, path| {
-        let index = session.worktree_index().unwrap().unwrap();
+        let index = published_index(&session);
         let key = index.files.roots.key_of_path(path).unwrap();
         let expected = index.graph.method_id(&key, "replacement").unwrap().to_owned();
         let mut findings = vec![serde_json::json!({
@@ -377,11 +419,11 @@ fn stable_unreadable_refresh_keeps_the_snapshot_ready() {
 fn content_free_rescan_keeps_the_published_index() {
     with_saved_module(None, |_, session, _, _| {
         let view = session.diagnostics().worktree.as_ref().unwrap();
-        let index = session.worktree_index().unwrap().unwrap();
+        let index = published_index(&session);
         let sequence = lock_recover(&view.control.published).sequence;
         view.rescan();
         wait(|| lock_recover(&view.control.published).sequence > sequence);
-        let current = session.worktree_index().unwrap().unwrap();
+        let current = published_index(&session);
         assert!(Arc::ptr_eq(&index, &current), "a content-free rescan rebuilt the session index");
     });
 }
@@ -437,8 +479,8 @@ fn worktree_reconciles_a_saved_module_changed_between_snapshot_and_index() {
         let base = owner.diagnostics().workspace_snapshot().unwrap();
         let view = session.diagnostics().worktree.as_ref().unwrap();
         for delete in [true, false] {
-            let current = session.diagnostics().workspace_snapshot().unwrap();
-            let index = session.worktree_index().unwrap().unwrap();
+            let index = published_index(&session);
+            let current = published_snapshot(&session);
             let root = &index.files;
             assert_eq!(root.modules.len(), 1);
             // The real worker saw a readable BSL file. Change the disk before
@@ -542,7 +584,7 @@ fn empty_rescan_during_embedding_keeps_the_paid_result() {
     with_saved_module_budget(Some(&url), Some((2, 65536)), |_, session, _, _| {
         latch.wait_for_request();
         let view = session.diagnostics().worktree.as_ref().unwrap();
-        let index = session.worktree_index().unwrap().unwrap();
+        let index = published_index(&session);
         view.rescan();
         latch.release();
         wait(|| {
@@ -711,9 +753,13 @@ fn worktree_close_cancels_read_gate_wait_and_releases_pool() {
     let cache_dir = stdx::test_temp::tempdir().unwrap();
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_dir.path()), &root, None).unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.clone(), cache.clone(), None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.clone(),
+        cache.clone(),
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let base = state.workspace_handle();
     wait(|| ready(&base));
     let pool = Pool::new(5 * pool::INITIAL, 1, Duration::from_secs(1));

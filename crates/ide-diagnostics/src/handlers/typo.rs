@@ -7,6 +7,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use stdx::case::CaseExt;
+use syntax::ast::{AstNode, VarDef};
 use syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use text_size::TextSize;
 
@@ -322,7 +323,13 @@ fn check_ident_token(
     }
 }
 
-pub fn check_token(token: &SyntaxToken, acc: &mut Vec<Diagnostic<LocalRange>>, ctx: &BodyContext) {
+/// Checks a bare string token that stands outside any `LITERAL` wrapper
+/// (e.g. a positional annotation value or an error-recovered string).
+pub fn check_bare_string_token(
+    token: &SyntaxToken,
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+    ctx: &BodyContext,
+) {
     if !matches!(token.kind(), SyntaxKind::STRING | SyntaxKind::STRING_START) {
         return;
     }
@@ -334,37 +341,27 @@ pub fn check_token(token: &SyntaxToken, acc: &mut Vec<Diagnostic<LocalRange>>, c
 
     let config = Config::from_context(ctx);
     let dictionaries = get_dictionaries();
-    let literal = token
-        .parent()
-        .and_then(|parent| parent.ancestors().find(|node| node.kind() == SyntaxKind::LITERAL));
-    // A positional annotation value, or a string the parser recovered into an
-    // error node, is a bare token without a LITERAL wrapper.
-    let Some(literal) = literal else {
-        check_text(token.text(), token.text_range().start(), acc, ctx, &config, &dictionaries);
-        return;
-    };
-    if literal.first_token().map(|first| first.text_range()) != Some(token.text_range()) {
+    check_text(token.text(), token.text_range().start(), acc, ctx, &config, &dictionaries);
+}
+
+/// Checks all string-part tokens collected from one `LITERAL` during the single pass
+/// (including parts nested inside `#Если`/`#Удаление` inline directive nodes).
+pub fn check_string_literal_parts(
+    parts: &[SyntaxToken],
+    acc: &mut Vec<Diagnostic<LocalRange>>,
+    ctx: &BodyContext,
+) {
+    let code = DiagnosticCode::Typo;
+    if ctx.is_disabled_with_metadata(code) {
         return;
     }
 
-    // Comments and directives between the parts of a literal are trivia, not string text.
-    let parts: Vec<_> = literal
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|part| {
-            matches!(
-                part.kind(),
-                SyntaxKind::STRING
-                    | SyntaxKind::STRING_START
-                    | SyntaxKind::STRING_PART
-                    | SyntaxKind::STRING_TAIL
-            )
-        })
-        .collect();
+    let config = Config::from_context(ctx);
+    let dictionaries = get_dictionaries();
     if is_format_string(&parts.iter().map(SyntaxToken::text).collect::<String>()) {
         return;
     }
-    for part in &parts {
+    for part in parts {
         check_text(part.text(), part.text_range().start(), acc, ctx, &config, &dictionaries);
     }
 }
@@ -405,8 +402,10 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
             }
         }
         SyntaxKind::VAR_DEF => {
-            if let Some(token) = find_first_ident_token(node) {
-                check_ident_token(&token, acc, ctx, &config, &dictionaries);
+            if let Some(var_def) = VarDef::cast(node.clone()) {
+                for token in var_def.names() {
+                    check_ident_token(&token, acc, ctx, &config, &dictionaries);
+                }
             }
         }
         SyntaxKind::PARAM => {
@@ -839,5 +838,21 @@ mod tests {
             );
         }
         assert!(!is_valid_word("Цеены", &dictionaries), "мерка обязана отвергать опечатку");
+    }
+
+    #[test]
+    fn every_name_of_a_declaration_is_checked() {
+        let code = "\
+&НаКлиенте
+Перем Модууль Экспорт, Количество, Экспоорт Экспорт;
+
+Процедура Тест()
+\tПерем Цеена, Количество, Скиидка;
+КонецПроцедуры
+";
+        let mut diagnostics = raw_typo_diagnostics(code, config_with_typo_enabled());
+        diagnostics.sort_by_key(|d| d.range.start());
+        let reported: Vec<_> = diagnostics.iter().map(|d| code[d.range].to_string()).collect();
+        assert_eq!(reported, ["Модууль", "Экспоорт", "Цеена", "Скиидка"]);
     }
 }

@@ -660,7 +660,7 @@ mod tests {
         t.write("src/Own.bsl", &five_lines("Перем Наша;"));
         let root = t.root().to_path_buf();
         let paused = t.root().join("src");
-        let result = stdx::read_gate::assert_waits_for_pause(&paused, move || {
+        let result = test_utils::read_gate::assert_waits_for_pause(&paused, move || {
             generate_workdir_diff_report(&root, "vendor", true).unwrap()
         });
         assert!(result.report.files.contains_key("src/Own.bsl"));

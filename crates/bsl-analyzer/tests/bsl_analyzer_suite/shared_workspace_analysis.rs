@@ -48,7 +48,8 @@ fn fixture() -> tempfile::TempDir {
 async fn mcp_client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid fixture workspace"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid fixture workspace"),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));
@@ -235,7 +236,8 @@ async fn lsp_and_mcp_return_the_same_nonempty_diagnostic_and_semantic_target() {
     } else {
         &definition["result"]
     };
-    assert_eq!(location["uri"], lsp_types::Url::from_file_path(&target_path).unwrap().as_str());
+    let target_uri = lsp_types::Url::from_file_path(&target_path).expect("target file URI");
+    assert!(common::definition_targets_file(location, &target_uri), "definition: {location}");
     assert_eq!(location["range"]["start"]["line"], 0);
 
     let hover = lsp.request(
@@ -511,9 +513,10 @@ async fn watched_bsl_remove_and_recreate_updates_both_protocols() {
     };
     assert!(recreated["error"].is_null(), "recreated target request: {recreated}");
     assert!(!recreated["result"].is_null(), "recreated target is resolvable: {recreated}");
-    let location =
-        if recreated["result"].is_array() { &recreated["result"][0] } else { &recreated["result"] };
-    assert_eq!(location["uri"], target_uri.as_str());
+    assert!(
+        common::definition_targets_file(&recreated["result"], &target_uri),
+        "recreated target request: {recreated}"
+    );
     let recreated_card = wait_symbol_status(&client, "ok").await;
     assert_eq!(recreated_card["status"], "ok");
     client.cancel().await.ok();

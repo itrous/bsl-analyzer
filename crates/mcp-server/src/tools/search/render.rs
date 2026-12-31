@@ -1,7 +1,7 @@
-use super::types::search_schema_version;
+use super::types::{search_schema_version, HitRoots};
 use crate::tools::location as loc;
 use crate::tools::response::structured_with_text;
-use bsl_search::{EmbeddingFailure, FusedHit, LexicalHit, SearchHit, SemanticHit};
+use bsl_search::{EmbeddingFailure, FusedHit, LexicalHit, Modality, SearchHit, SemanticHit};
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
 use std::fmt::Write;
@@ -591,8 +591,14 @@ fn hit_location(hit: &SearchHit) -> Result<loc::Location, loc::LocationUnavailab
     })))
 }
 
-fn enrich_platform_reference(json: &mut Value, kind: &str, title: &str) {
-    let Some(reference) = crate::tools::platform::platform_reference_for_document(kind, title)
+fn enrich_platform_reference(
+    platform: &'static bsl_platform::PlatformDataInner,
+    json: &mut Value,
+    kind: &str,
+    title: &str,
+) {
+    let Some(reference) =
+        crate::tools::platform::platform_reference_for_document(platform, kind, title)
     else {
         return;
     };
@@ -608,33 +614,45 @@ pub(super) fn format_code_hits(
     roots: Option<&bsl_search::WorkspaceRoots>,
     max_output_tokens: usize,
 ) -> RenderedHits {
+    format_rooted_code_hits(hits, HitRoots { lexical: roots, semantic: roots }, max_output_tokens)
+}
+
+pub(super) fn format_rooted_code_hits(
+    hits: &[FusedHit],
+    roots: HitRoots<'_>,
+    max_output_tokens: usize,
+) -> RenderedHits {
     budgeted_hits(code_hit_blocks(hits, roots), max_output_tokens, Envelope::Yes)
 }
 
-pub(super) fn code_hit_blocks(
-    hits: &[FusedHit],
-    roots: Option<&bsl_search::WorkspaceRoots>,
-) -> Vec<HitBlock> {
+pub(super) fn code_hit_blocks(hits: &[FusedHit], roots: HitRoots<'_>) -> Vec<HitBlock> {
     // The strip base is the root table's, not the daemon's live workspace path: the table came
     // with the index answer being rendered and read the disk once, when that index was
     // registered. Re-reading the workspace spelling here would strip an indexed generation's
     // paths against the tree as it stands now — and a workspace reached through a retargeted
     // link then mints nothing at all.
     //
-    // Base and anchor therefore come from ONE table, which is what can be guaranteed from here:
-    // which generation that table belongs to is settled by whoever assembled the hits.
+    // Base and anchor therefore come from ONE table, and that is the table of the modality the
+    // hit came from: a hit both modalities found is the lexical one, whose record it carries.
     //
     // It follows that hits arriving with no table get no base either, which is what the
     // rootless branch of `graph_id_for_hit` already assumes: those come from a foreign
     // baseline, and this workspace's root is not theirs to be stripped against.
-    let graph_root = roots.map(|roots| ide::StripRoot::pinned(roots.workspace_canonical()));
-    let graph_root = graph_root.as_ref();
+    let strip_base = |roots: Option<&bsl_search::WorkspaceRoots>| {
+        roots.map(|roots| ide::StripRoot::pinned(roots.workspace_canonical()))
+    };
+    let lexical_base = strip_base(roots.lexical);
+    let semantic_base = strip_base(roots.semantic);
     let blocks = hits
         .iter()
         .enumerate()
         .map(|(i, fused)| {
             let rank = i + 1;
             let hit = &fused.hit;
+            let (roots, graph_root) = match fused.modality {
+                Modality::Semantic => (roots.semantic, semantic_base.as_ref()),
+                Modality::Lexical | Modality::Both => (roots.lexical, lexical_base.as_ref()),
+            };
             let symbol = original_symbol(hit);
             let mut text = String::new();
             // An extension repeats the configuration's directory layout wholesale, so the same
@@ -678,7 +696,6 @@ pub(super) fn code_hit_blocks(
                     "part_count": span.part_count,
                 });
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
             if let Some(id) = graph_id_for_hit(hit, roots, graph_root) {
                 let _ = writeln!(text, "  graph_id: {id}");
                 json["graph_id"] = json!(id);
@@ -699,11 +716,18 @@ pub(super) fn code_hit_blocks(
     blocks
 }
 
-pub(super) fn format_doc_hits(hits: &[SearchHit], max_output_tokens: usize) -> RenderedHits {
-    budgeted_hits(doc_hit_blocks(hits), max_output_tokens, Envelope::No)
+pub(super) fn format_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[SearchHit],
+    max_output_tokens: usize,
+) -> RenderedHits {
+    budgeted_hits(doc_hit_blocks(platform, hits), max_output_tokens, Envelope::No)
 }
 
-pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
+pub(super) fn doc_hit_blocks(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[SearchHit],
+) -> Vec<HitBlock> {
     let blocks = hits
         .iter()
         .enumerate()
@@ -723,7 +747,7 @@ pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             push_snippet(&mut text, &mut json, &hit.text);
             text.push('\n');
             HitBlock { text, json }
@@ -733,13 +757,17 @@ pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
 }
 
 pub(super) fn format_lexical_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
     hits: &[LexicalHit],
     max_output_tokens: usize,
 ) -> RenderedHits {
-    budgeted_hits(lexical_doc_hit_blocks(hits), max_output_tokens, Envelope::No)
+    budgeted_hits(lexical_doc_hit_blocks(platform, hits), max_output_tokens, Envelope::No)
 }
 
-pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
+pub(super) fn lexical_doc_hit_blocks(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[LexicalHit],
+) -> Vec<HitBlock> {
     let blocks = hits
         .iter()
         .enumerate()
@@ -768,7 +796,7 @@ pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             push_snippet(&mut text, &mut json, &hit.text);
             text.push('\n');
             HitBlock { text, json }
@@ -778,6 +806,7 @@ pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
 }
 
 pub(super) fn format_semantic_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
     hits: &[SemanticHit],
     max_output_tokens: usize,
 ) -> RenderedHits {
@@ -810,6 +839,7 @@ pub(super) fn format_semantic_doc_hits(
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             HitBlock { text, json }
         })
         .collect();
@@ -836,16 +866,95 @@ pub(super) fn format_baseline_ref(baseline: &bsl_search::BaselineRef) -> String 
 mod tests {
     use super::super::test_support::code_hit;
     use super::{
-        format_code_hits, format_doc_hits, graph_id_for_hit, no_hits_response, Envelope,
-        WorkspaceFacts,
+        format_code_hits, format_rooted_code_hits, graph_id_for_hit, no_hits_response, Envelope,
+        HitRoots, WorkspaceFacts,
     };
-    use bsl_search::{FusedHit, Modality, SearchHit};
+    use bsl_search::{FusedHit, Modality, SearchHit, SemanticHit};
     use rmcp::model::CallToolResult;
     use serde_json::json;
     use std::path::Path;
 
+    fn format_doc_hits(hits: &[SearchHit], max_output_tokens: usize) -> super::RenderedHits {
+        super::format_doc_hits(bsl_platform::PlatformDataInner::instance(), hits, max_output_tokens)
+    }
+
+    fn format_semantic_doc_hits(
+        hits: &[SemanticHit],
+        max_output_tokens: usize,
+    ) -> super::RenderedHits {
+        super::format_semantic_doc_hits(
+            bsl_platform::PlatformDataInner::instance(),
+            hits,
+            max_output_tokens,
+        )
+    }
+
     fn fused(symbol: &str, modality: Modality) -> FusedHit {
         FusedHit { hit: code_hit("CommonModules/М/Ext/Module.bsl", symbol, "procedure"), modality }
+    }
+
+    /// Hits a shared baseline ranked by meaning open the same card as the other two listings.
+    #[test]
+    fn a_semantic_doc_hit_carries_its_catalog_reference() {
+        let title = "Массив / Array";
+        let expected = crate::tools::platform::platform_reference_for_document(
+            bsl_platform::PlatformDataInner::instance(),
+            "type",
+            title,
+        )
+        .unwrap();
+        let hit = SemanticHit {
+            source_span: None,
+            collection: "platform".to_owned(),
+            root_id: String::new(),
+            path: "platform/type".to_owned(),
+            symbol_name: title.to_owned(),
+            kind: "type".to_owned(),
+            line_start: 0,
+            line_end: 1,
+            score: 0.5,
+        };
+        let out = format_semantic_doc_hits(&[hit], usize::MAX);
+        assert_eq!(out.hits[0]["symbol"], title);
+        assert_eq!(out.hits[0]["reference_id"], expected.reference_id);
+        assert_eq!(out.hits[0]["name"], "Массив");
+        assert_eq!(out.hits[0]["english_name"], "Array");
+    }
+
+    /// When two constructor overloads share one document title, a hit carrying only `(kind, title)`
+    /// cannot tell them apart and must omit `reference_id` rather than link to the wrong overload.
+    #[test]
+    fn an_ambiguous_constructor_title_does_not_attach_a_wrong_reference() {
+        let make_hit = |title: &str| SemanticHit {
+            source_span: None,
+            collection: "platform".to_owned(),
+            root_id: String::new(),
+            path: "platform/constructor".to_owned(),
+            symbol_name: title.to_owned(),
+            kind: "constructor".to_owned(),
+            line_start: 0,
+            line_end: 1,
+            score: 0.5,
+        };
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let file_ctors = crate::build_reference_documents_from(platform)
+            .into_iter()
+            .filter(|doc| doc.kind == "constructor" && doc.title == "Новый File (По умолчанию)")
+            .count();
+        assert!(file_ctors >= 2, "the premise: File has colliding constructor titles");
+        let ambiguous =
+            format_semantic_doc_hits(&[make_hit("Новый File (По умолчанию)")], usize::MAX);
+        assert!(ambiguous.hits[0].get("reference_id").is_none(), "{:?}", ambiguous.hits[0]);
+
+        let unique_title = "Новый Array (По количеству элементов)";
+        let expected = crate::tools::platform::platform_reference_for_document(
+            platform,
+            "constructor",
+            unique_title,
+        )
+        .unwrap();
+        let unique = format_semantic_doc_hits(&[make_hit(unique_title)], usize::MAX);
+        assert_eq!(unique.hits[0]["reference_id"], expected.reference_id);
     }
 
     #[test]
@@ -920,9 +1029,9 @@ mod tests {
                 let docs: Vec<_> = hits.iter().map(|hit| hit.hit.clone()).collect();
                 let blocks = || {
                     if envelope == Envelope::Yes {
-                        code_hit_blocks(&hits, None)
+                        code_hit_blocks(&hits, HitRoots::default())
                     } else {
-                        doc_hit_blocks(&docs)
+                        doc_hit_blocks(bsl_platform::PlatformDataInner::instance(), &docs)
                     }
                 };
                 let action = if envelope == Envelope::Yes { "search_code" } else { "find_docs" };
@@ -997,7 +1106,7 @@ mod tests {
         use bsl_search::{EmbeddingFailure, EmbeddingFailureCode};
         let hits: Vec<_> = (0..3).map(|i| fused(&format!("Метод{i}"), Modality::Lexical)).collect();
         let result = failure_hits_response(
-            code_hit_blocks(&hits, None),
+            code_hit_blocks(&hits, HitRoots::default()),
             "Modality: [L] lexical\n",
             Some("semantic skipped: embedding failed"),
             Envelope::Yes,
@@ -1517,6 +1626,43 @@ mod tests {
         );
         assert!(rejected.is_empty(), "the extension is beside the configuration, not inside it");
         roots
+    }
+
+    /// A root transition between the two modalities leaves each with a table of its own, and a
+    /// hit is anchored with the one it was found under. Under the lexical table alone the second
+    /// row has no id at all, for that generation does not declare its root.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "the fixture spells POSIX absolute paths, which are not absolute on Windows"
+    )]
+    fn a_hit_is_anchored_with_the_table_of_its_own_modality() {
+        let module = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let after = roots_with_an_extension();
+        let (before, _) =
+            bsl_search::WorkspaceRoots::build(Path::new("/repo"), Path::new("/repo/src/cf"), &[]);
+        let row = |root_id: &str, modality| {
+            let mut hit = code_hit(module, "Сделать", "procedure");
+            hit.root_id = root_id.to_owned();
+            FusedHit { hit, modality }
+        };
+        let hits = vec![
+            row(bsl_search::CONFIGURATION_ROOT_ID, Modality::Both),
+            row("ext-a", Modality::Semantic),
+        ];
+
+        let rendered = |semantic| {
+            let roots = HitRoots { lexical: Some(&before), semantic: Some(semantic) };
+            format_rooted_code_hits(&hits, roots, usize::MAX)
+                .hits
+                .iter()
+                .map(|hit| hit["graph_id"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let configuration = Some(format!("method/file/src/cf/{module}::Сделать"));
+        let extension = Some(format!("method/file/ext-a/{module}::Сделать"));
+        assert_eq!(rendered(&after), [configuration.clone(), extension]);
+        assert_eq!(rendered(&before), [configuration, None], "control: one table for both");
     }
 
     /// A file-keyed id carries the path, so it is the only place where anchoring is visible at

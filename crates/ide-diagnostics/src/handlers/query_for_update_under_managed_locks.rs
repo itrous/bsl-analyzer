@@ -3,8 +3,8 @@ use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
-    diagnostic_type: DiagnosticType::Error,
-    severity: DiagnosticSeverityLevel::Major,
+    diagnostic_type: DiagnosticType::CodeSmell,
+    severity: DiagnosticSeverityLevel::Minor,
     scope: DiagnosticScope::All,
     modules: &[],
     minutes_to_fix: 15,
@@ -23,11 +23,11 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { table_name, range } = diag {
+    if let sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { range } = diag {
         crate::sdbl_utils::dispatch_simple(
             config,
             DiagnosticCode::QueryForUpdateUnderManagedLocks,
-            &sdbl_hir::for_update_under_managed_locks_message(table_name.as_deref()),
+            sdbl_hir::FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE,
             *range,
             mapper,
             query_text,
@@ -53,21 +53,14 @@ mod tests {
     use bsl_metadata::{Configuration, MdoType, MetadataObject, Register};
     use expect_test::expect;
 
-    /// A register `Партии` and a catalog `Товары`, each with its own mode.
-    fn configuration(
-        mode: Option<DataLockControlMode>,
-        register_mode: Option<DataLockControlMode>,
-        catalog_mode: Option<DataLockControlMode>,
-    ) -> Configuration {
+    /// A register `Партии` and a catalog `Товары` in a configuration of `mode`.
+    fn configuration(mode: Option<DataLockControlMode>) -> Configuration {
         let mut configuration = Configuration::new("Тест");
         configuration.set_data_lock_control_mode(mode);
-        let mut register =
-            Register::builder().name("Партии").mdo_type(MdoType::AccumulationRegister).build();
-        register.set_data_lock_control_mode(register_mode);
-        configuration.add_register(register);
-        let mut catalog = MetadataObject::new(MdoType::Catalog, "Товары");
-        catalog.data_lock_control_mode = catalog_mode;
-        configuration.add_metadata_object(catalog);
+        configuration.add_register(
+            Register::builder().name("Партии").mdo_type(MdoType::AccumulationRegister).build(),
+        );
+        configuration.add_metadata_object(MetadataObject::new(MdoType::Catalog, "Товары"));
         configuration
     }
 
@@ -78,17 +71,46 @@ mod tests {
             .collect()
     }
 
+    /// How many findings `module` gets in a dumped configuration whose mode is `mode`.
+    fn module_findings(mode: &str, module: &str) -> usize {
+        let header = format!(
+            "<MetaDataObject><Configuration><Properties><Name>Тест</Name>\
+             <DataLockControlMode>{mode}</DataLockControlMode></Properties>\
+             <ChildObjects><CommonModule>Запросы</CommonModule></ChildObjects>\
+             </Configuration></MetaDataObject>"
+        );
+        check_config_files(
+            &[
+                ("Configuration.xml", header.as_str()),
+                (
+                    "CommonModules/Запросы.xml",
+                    "<MetaDataObject><CommonModule><Properties><Name>Запросы</Name>\
+                     <Server>true</Server></Properties></CommonModule></MetaDataObject>",
+                ),
+                ("CommonModules/Запросы/Ext/Module.bsl", module),
+            ],
+            "CommonModules/Запросы/Ext/Module.bsl",
+        )
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::QueryForUpdateUnderManagedLocks)
+        .count()
+    }
+
     const NAMED: &str = "ВЫБРАТЬ П.Партия КАК Партия ИЗ РегистрНакопления.Партии КАК П \
          ДЛЯ ИЗМЕНЕНИЯ РегистрНакопления.Партии";
 
+    const IN_A_MODULE: &str = "Процедура Остатки() Экспорт\n\
+         Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\");\n\
+         Запрос.Выполнить();\n\
+         КонецПроцедуры\n";
+
     #[test]
     fn reports_the_clause_in_a_managed_configuration() {
-        // The mode of an object does not count here.
-        let managed = configuration(Some(Managed), Some(Automatic), None);
+        let managed = configuration(Some(Managed));
         expect![[r#"
             QueryForUpdateUnderManagedLocks @ 1:63..1:76
               message: «ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а у конфигурации режим управляемый: установите блокировку объектом `БлокировкаДанных` до выполнения запроса
-              severity: Major"#]]
+              severity: Information"#]]
         .assert_eq(&format_diags(NAMED, &findings(&managed, NAMED)));
 
         for query in [
@@ -97,15 +119,20 @@ mod tests {
         ] {
             assert_eq!(findings(&managed, query).len(), 1, "{query}");
         }
-        assert!(
-            findings(&managed, "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т").is_empty()
-        );
+        for query in [
+            "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т",
+            // A lone `ДЛЯ` is a syntax error that the parser keeps as the clause.
+            "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ",
+        ] {
+            assert!(findings(&managed, query).is_empty(), "{query}");
+        }
     }
 
     #[test]
-    fn stays_silent_where_the_clause_locks_or_the_mode_is_unknown() {
-        for mode in [Some(Automatic), None] {
-            assert!(findings(&configuration(mode, Some(Managed), Some(Managed)), NAMED).is_empty());
+    fn stays_silent_unless_the_configuration_is_managed() {
+        // In the mixed mode the clause follows the mode of the active transaction.
+        for mode in [Some(Automatic), Some(AutomaticAndManaged), None] {
+            assert!(findings(&configuration(mode), NAMED).is_empty(), "{mode:?}");
         }
         assert!(validate_query_text(&DiagnosticsConfig::all_enabled(), None, NAMED)
             .iter()
@@ -113,53 +140,30 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_decide_in_the_mixed_mode() {
-        let both = "ВЫБРАТЬ П.Партия КАК Партия ИЗ РегистрНакопления.Партии КАК П \
-             ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Товары КАК Т ПО П.Партия = Т.Ссылка ДЛЯ ИЗМЕНЕНИЯ";
-        for (register, catalog, named, all) in [
-            (Some(Managed), Some(Managed), 1, 1),
-            (Some(Managed), Some(Automatic), 1, 0),
-            (Some(Managed), None, 1, 0),
-            (Some(Automatic), Some(Managed), 0, 0),
-        ] {
-            let mixed = configuration(Some(AutomaticAndManaged), register, catalog);
-            assert_eq!(findings(&mixed, NAMED).len(), named, "{register:?} {catalog:?}");
-            assert_eq!(findings(&mixed, both).len(), all, "{register:?} {catalog:?}");
+    fn the_mode_is_read_from_the_dump_of_the_configuration() {
+        for (mode, expected) in [("Managed", 1), ("AutomaticAndManaged", 0), ("Automatic", 0)] {
+            assert_eq!(module_findings(mode, IN_A_MODULE), expected, "{mode}");
         }
-        let mixed = configuration(Some(AutomaticAndManaged), Some(Managed), None);
-        let message = &findings(&mixed, NAMED)[0].message;
-        assert!(message.contains("у таблицы «РегистрНакопления.Партии»"), "{message}");
     }
 
     #[test]
-    fn the_mode_is_read_from_the_dump_of_the_configuration() {
-        let module = "Процедура Остатки() Экспорт\n\
-             Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\");\n\
-             КонецПроцедуры\n";
-        for (mode, expected) in [("Managed", 1), ("Automatic", 0)] {
-            let header = format!(
-                "<MetaDataObject><Configuration><Properties><Name>Тест</Name>\
-                 <DataLockControlMode>{mode}</DataLockControlMode></Properties>\
-                 <ChildObjects><CommonModule>Запросы</CommonModule></ChildObjects>\
-                 </Configuration></MetaDataObject>"
-            );
-            let found = check_config_files(
-                &[
-                    ("Configuration.xml", header.as_str()),
-                    (
-                        "CommonModules/Запросы.xml",
-                        "<MetaDataObject><CommonModule><Properties><Name>Запросы</Name>\
-                         <Server>true</Server></Properties></CommonModule></MetaDataObject>",
-                    ),
-                    ("CommonModules/Запросы/Ext/Module.bsl", module),
-                ],
-                "CommonModules/Запросы/Ext/Module.bsl",
-            );
-            let count = found
-                .iter()
-                .filter(|d| d.code == DiagnosticCode::QueryForUpdateUnderManagedLocks)
-                .count();
-            assert_eq!(count, expected, "{mode}");
+    fn templates_foreign_sql_and_fragments_are_left_alone() {
+        for module in [
+            "Процедура Остатки() Экспорт\n\
+             Запрос = Новый Запрос;\n\
+             Запрос.Текст = \"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\";\n\
+             Запрос.Текст = СтрЗаменить(Запрос.Текст, \"ДЛЯ ИЗМЕНЕНИЯ\", \"\");\n\
+             Запрос.Выполнить();\n\
+             КонецПроцедуры\n",
+            "Процедура Остатки(Соединение) Экспорт\n\
+             Соединение.Execute(\"SELECT id FROM orders FOR UPDATE\");\n\
+             КонецПроцедуры\n",
+            "Процедура Остатки(Доп) Экспорт\n\
+             Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\" + Доп);\n\
+             Запрос.Выполнить();\n\
+             КонецПроцедуры\n",
+        ] {
+            assert_eq!(module_findings("Managed", module), 0, "{module}");
         }
     }
 }

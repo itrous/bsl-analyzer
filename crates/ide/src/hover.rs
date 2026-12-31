@@ -1,19 +1,14 @@
-use bsl_platform::{
-    global_function_query, platform_property_query, platform_type_query, type_methods_query,
-    ContextAvailability, MethodLookupInput, PlatformDataInner, PlatformMethod, PlatformProperty,
-    TypeNameInput,
-};
+use bsl_platform::{ContextAvailability, PlatformDataInner, PlatformMethod, PlatformProperty};
 use hir::{
-    classify_token, kernel_type_label, platform_type_key_id, Builders, CallResolution,
-    CallSelection, CandidateId, Field, NameClass, PlatformSignatureSlot, Semantics,
-    Type as HirType, TypeId, TypeKind,
+    classify_token, kernel_type_label, platform_type_key_id, Builders, CallResolution, Field,
+    NameClass, Semantics, Type as HirType, TypeId, TypeKind,
 };
 use ide_db::base_db::Locale;
 use ide_db::RootDatabase;
 use stdx::case::CaseExt;
 use symbol_info::{
     build_signature_from_resolution, from_global_function, from_platform_method,
-    render_hover_markdown, Lang, SymbolSignature,
+    render_hover_markdown, selected_signature_index_for_resolution, Lang, SymbolSignature,
 };
 use syntax::{SyntaxNode, SyntaxToken, TextRange, TextSize};
 use vfs::FileId;
@@ -36,17 +31,19 @@ pub(crate) fn hover<DB: RootDatabase>(
 
     tracing::debug!(token_kind = ?token.kind(), token_text = ?token.text(), "Hover token");
 
+    let platform = db.platform_data();
+
     match classify_token(&token) {
         NameClass::FieldName { receiver, token, is_call } => {
-            hover_field(db, file_id, &receiver, &token, is_call, locale)
+            hover_field(db, platform, file_id, &receiver, &token, is_call, locale)
         }
         NameClass::FreeName { token, is_call } => {
-            hover_free_name(db, file_id, &token, is_call, locale)
+            hover_free_name(db, platform, file_id, &token, is_call, locale)
         }
         NameClass::TypeRef { token } => {
-            hover_for_platform_type(db, token.text(), token.text_range())
+            hover_for_platform_type(platform, token.text(), token.text_range())
         }
-        NameClass::Keyword { token } => hover_keyword(&token),
+        NameClass::Keyword { token } => hover_keyword(platform, &token),
         NameClass::Literal { .. } => None,
         NameClass::Other => None,
     }
@@ -54,6 +51,7 @@ pub(crate) fn hover<DB: RootDatabase>(
 
 fn hover_field<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     file_id: FileId,
     receiver: &SyntaxNode,
     token: &SyntaxToken,
@@ -65,8 +63,8 @@ fn hover_field<DB: RootDatabase>(
     let name = token.text();
     let range = token.text_range();
 
-    let property = || hover_platform_property_on_ty(db, receiver_id, name, range);
-    let method = || hover_platform_method_on_token(db, &sema, file_id, token);
+    let property = || hover_platform_property_on_ty(db, platform, receiver_id, name, range);
+    let method = || hover_platform_method_on_token(db, platform, &sema, file_id, token);
 
     if is_call {
         if let Some(r) = method() {
@@ -93,14 +91,14 @@ fn hover_field<DB: RootDatabase>(
     let inferred_ty = type_of_token(db, &sema, file_id, token);
     if let Some(definition) = sema.resolve_name_to_definition(file_id, token) {
         // A field name after a dot is not a bare name, so nothing can hold it.
-        return definition_to_hover(db, &definition, range, inferred_ty, false, locale);
+        return definition_to_hover(db, platform, &definition, range, inferred_ty, false, locale);
     }
 
     if let Some(parent) = token.parent() {
         let id = sema.type_of_expr(file_id, &parent);
         if !matches!(db.lookup_type(id), TypeKind::Unknown) {
             let mut markup = format!("**{}**\n\n", name);
-            if let Some(type_block) = ty_info_markup(db, id, locale) {
+            if let Some(type_block) = ty_info_markup(db, platform, id, locale) {
                 markup.push_str(&type_block);
                 return Some(HoverResult { markup, range: Some(range) });
             }
@@ -150,6 +148,7 @@ fn render_hover_ty_detail<DB: RootDatabase>(db: &DB, id: TypeId, locale: Locale)
 
 fn hover_free_name<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     file_id: FileId,
     token: &SyntaxToken,
     is_call: bool,
@@ -190,6 +189,7 @@ fn hover_free_name<DB: RootDatabase>(
         // still renders the holder's own shape, only the platform half drops.
         if let Some(r) = definition_to_hover(
             db,
+            platform,
             &definition,
             token.text_range(),
             inferred_ty,
@@ -200,15 +200,19 @@ fn hover_free_name<DB: RootDatabase>(
         }
     } else {
         if !name_is_held() {
-            if let Some(r) =
-                hover_for_global_property(db, token.text(), token.text_range(), inferred_ty)
-            {
+            if let Some(r) = hover_for_global_property(
+                db,
+                platform,
+                token.text(),
+                token.text_range(),
+                inferred_ty,
+            ) {
                 return Some(r);
             }
         }
         if let Some(ty) = inferred_ty {
             let mut markup = format!("**{}**\n\n", token.text());
-            if let Some(type_block) = ty_info_markup(db, ty, locale) {
+            if let Some(type_block) = ty_info_markup(db, platform, ty, locale) {
                 markup.push_str(&type_block);
                 return Some(HoverResult { markup, range: Some(token.text_range()) });
             }
@@ -221,6 +225,7 @@ fn hover_free_name<DB: RootDatabase>(
 
     if let Some(r) = hover_for_global_function(
         db,
+        platform,
         &sema,
         file_id,
         token.text_range().end() + TextSize::from(1),
@@ -230,13 +235,14 @@ fn hover_free_name<DB: RootDatabase>(
         return Some(r);
     }
 
-    hover_for_platform_type(db, token.text(), token.text_range())
+    hover_for_platform_type(platform, token.text(), token.text_range())
 }
 
 /// Ownership of the name is decided by the caller, for all text-keyed readings
 /// at once — do not add a second guard here.
 fn hover_for_global_property<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     name: &str,
     range: TextRange,
     inferred_ty: Option<TypeId>,
@@ -244,7 +250,7 @@ fn hover_for_global_property<DB: RootDatabase>(
     if bsl_metadata::MdoType::from_plural(name).is_some() {
         return None;
     }
-    let prop = PlatformDataInner::instance().get_global_property(name)?;
+    let prop = platform.get_global_property(name)?;
     if let Some(id) = inferred_ty {
         if let Some(declared) = prop.property_types.first() {
             let expected = hir::TyLoweringContext::new()
@@ -254,17 +260,21 @@ fn hover_for_global_property<DB: RootDatabase>(
             }
         }
     }
-    Some(render_property_hover(prop, range))
+    Some(render_property_hover(platform, prop, range))
 }
 
-fn append_hbk_mdo_plural_metadata(markup: &mut String, mdo_type: bsl_metadata::MdoType) {
+fn append_hbk_mdo_plural_metadata(
+    platform: &PlatformDataInner,
+    markup: &mut String,
+    mdo_type: bsl_metadata::MdoType,
+) {
     let Some(prop) = mdo_type.hbk_global_property() else {
         return;
     };
     if prop.is_readonly {
         markup.push_str("*Только чтение*\n\n");
     }
-    if let Some(docs) = PlatformDataInner::instance().get_property_docs(prop.id) {
+    if let Some(docs) = platform.get_property_docs(prop.id) {
         if !docs.description.is_empty() {
             markup.push_str(&docs.description);
             markup.push_str("\n\n");
@@ -283,6 +293,7 @@ fn append_hbk_mdo_plural_metadata(markup: &mut String, mdo_type: bsl_metadata::M
 
 fn hover_platform_property_on_ty<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     receiver: TypeId,
     prop_name: &str,
     range: TextRange,
@@ -290,21 +301,20 @@ fn hover_platform_property_on_ty<DB: RootDatabase>(
     if let TypeKind::FormControl { kind, .. } = db.lookup_type(receiver) {
         let kind = *kind;
         for type_name in hir::form_control_platform_type_chain(kind).iter().rev() {
-            let input = MethodLookupInput::new(db, type_name.to_string(), prop_name.to_string());
-            if let Some(prop) = platform_property_query(db, input) {
-                return Some(render_property_hover(prop, range));
+            if let Some(prop) = platform.get_property(type_name, prop_name) {
+                return Some(render_property_hover(platform, prop, range));
             }
         }
         return None;
     }
     let type_key = platform_type_key_id(db, receiver)?;
-    let input = MethodLookupInput::new(db, type_key, prop_name.to_string());
-    let prop = platform_property_query(db, input)?;
-    Some(render_property_hover(prop, range))
+    let prop = platform.get_property(&type_key, prop_name)?;
+    Some(render_property_hover(platform, prop, range))
 }
 
 fn hover_platform_method_on_token<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     sema: &Semantics<'_, DB>,
     file_id: FileId,
     token: &SyntaxToken,
@@ -315,6 +325,7 @@ fn hover_platform_method_on_token<DB: RootDatabase>(
     };
     hover_for_platform_method(
         db,
+        platform,
         sema,
         file_id,
         token.text_range().end() + TextSize::from(1),
@@ -343,6 +354,7 @@ fn type_of_token<DB: RootDatabase>(
 
 fn definition_to_hover<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     definition: &hir::Definition,
     range: TextRange,
     inferred_ty: Option<TypeId>,
@@ -376,7 +388,7 @@ fn definition_to_hover<DB: RootDatabase>(
             }
 
             if let Some(ty) = inferred_ty {
-                if let Some(block) = ty_info_markup(db, ty, locale) {
+                if let Some(block) = ty_info_markup(db, platform, ty, locale) {
                     markup.push_str(&block);
                 }
             }
@@ -385,7 +397,7 @@ fn definition_to_hover<DB: RootDatabase>(
         hir::Definition::Parameter { param_name, .. } => {
             markup.push_str(&format!("**Параметр {}**\n\n", param_name.as_str()));
             if let Some(ty) = inferred_ty {
-                if let Some(block) = ty_info_markup(db, ty, locale) {
+                if let Some(block) = ty_info_markup(db, platform, ty, locale) {
                     markup.push_str(&block);
                 }
             }
@@ -394,7 +406,7 @@ fn definition_to_hover<DB: RootDatabase>(
         hir::Definition::Local { var_name, .. } => {
             markup.push_str(&format!("**Локальная переменная {}**\n\n", var_name.as_str()));
             if let Some(ty) = inferred_ty {
-                if let Some(block) = ty_info_markup(db, ty, locale) {
+                if let Some(block) = ty_info_markup(db, platform, ty, locale) {
                     markup.push_str(&block);
                 }
             }
@@ -419,17 +431,18 @@ fn definition_to_hover<DB: RootDatabase>(
                 };
             if inferred_disagrees {
                 if let Some(id) = inferred_ty {
-                    if let Some(block) = ty_info_markup(db, id, locale) {
+                    if let Some(block) = ty_info_markup(db, platform, id, locale) {
                         markup.push_str(&block);
                     }
                 }
             } else if let Some(prop) = mdo_type.hbk_global_property() {
                 markup.push_str(&format!("**{} ({})**\n\n", prop.name, prop.english_name));
-                if let Some(ty_block) = ty_info_markup(db, db.manager_collection(*mdo_type), locale)
+                if let Some(ty_block) =
+                    ty_info_markup(db, platform, db.manager_collection(*mdo_type), locale)
                 {
                     markup.push_str(&ty_block);
                 }
-                append_hbk_mdo_plural_metadata(&mut markup, *mdo_type);
+                append_hbk_mdo_plural_metadata(platform, &mut markup, *mdo_type);
             } else {
                 markup.push_str(&format!("**Тип метаданных:** {}\n\n", mdo_type.russian_name()));
                 markup.push_str("*Коллекция объектов метаданных*");
@@ -482,7 +495,11 @@ fn method_hover_label(label: &str, is_export: bool) -> String {
     }
 }
 
-fn render_property_hover(prop: &PlatformProperty, range: TextRange) -> HoverResult {
+fn render_property_hover(
+    platform: &PlatformDataInner,
+    prop: &PlatformProperty,
+    range: TextRange,
+) -> HoverResult {
     let mut markup = format!("**{} ({})**\n\n", prop.name, prop.english_name);
     if prop.is_readonly {
         markup.push_str("*Только чтение*\n\n");
@@ -491,7 +508,7 @@ fn render_property_hover(prop: &PlatformProperty, range: TextRange) -> HoverResu
         let types: Vec<&str> = prop.property_types.iter().map(|s| s.as_str()).collect();
         markup.push_str(&format!("**Тип:** {}\n\n", types.join(", ")));
     }
-    if let Some(docs) = PlatformDataInner::instance().get_property_docs(prop.id) {
+    if let Some(docs) = platform.get_property_docs(prop.id) {
         if !docs.description.is_empty() {
             markup.push_str(&docs.description);
             markup.push_str("\n\n");
@@ -513,23 +530,22 @@ fn render_property_hover(prop: &PlatformProperty, range: TextRange) -> HoverResu
         }
         markup.push_str(&format!("**Доступен с версии:** {ver}"));
     }
-    let availability = PlatformDataInner::instance().property_availability(prop);
+    let availability = platform.property_availability(prop);
     append_availability(&mut markup, availability.as_ref());
     HoverResult { markup, range: Some(range) }
 }
 
-fn hover_for_platform_type<DB: RootDatabase>(
-    db: &DB,
+fn hover_for_platform_type(
+    platform: &PlatformDataInner,
     type_name: &str,
     range: TextRange,
 ) -> Option<HoverResult> {
-    let markup = platform_type_markup(db, type_name)?;
+    let markup = platform_type_markup(platform, type_name)?;
     Some(HoverResult { markup, range: Some(range) })
 }
 
-fn platform_type_markup<DB: RootDatabase>(db: &DB, type_name: &str) -> Option<String> {
-    let input = TypeNameInput::new(db, type_name.to_string());
-    let platform_type = platform_type_query(db, input)?;
+fn platform_type_markup(platform: &PlatformDataInner, type_name: &str) -> Option<String> {
+    let platform_type = platform.get_type(type_name)?;
 
     let mut markup = String::new();
     markup
@@ -543,8 +559,7 @@ fn platform_type_markup<DB: RootDatabase>(db: &DB, type_name: &str) -> Option<St
         markup.push_str(&format!("**Версия:** {}+\n\n", version));
     }
 
-    let methods_input = TypeNameInput::new(db, type_name.to_string());
-    let methods = type_methods_query(db, methods_input);
+    let methods = platform.get_type_methods(type_name);
 
     if !methods.is_empty() {
         markup.push_str("**Методы:**\n");
@@ -560,21 +575,26 @@ fn platform_type_markup<DB: RootDatabase>(db: &DB, type_name: &str) -> Option<St
     Some(markup)
 }
 
-fn ty_info_markup<DB: RootDatabase>(db: &DB, id: TypeId, locale: Locale) -> Option<String> {
+fn ty_info_markup<DB: RootDatabase>(
+    db: &DB,
+    platform: &PlatformDataInner,
+    id: TypeId,
+    locale: Locale,
+) -> Option<String> {
     let kind = db.lookup_type(id);
     if matches!(kind, TypeKind::Unknown) {
         return None;
     }
 
     if let TypeKind::PlatformObject(facet) = kind {
-        if let Some(block) = platform_type_markup(db, facet.name.as_str()) {
+        if let Some(block) = platform_type_markup(platform, facet.name.as_str()) {
             return Some(block);
         }
         return Some(format!("**Тип:** {}\n\n", facet.name.as_str()));
     }
 
     if let Some(platform_key) = query_variant_platform_key(kind) {
-        let mut block = platform_type_markup(db, platform_key).unwrap_or_else(|| {
+        let mut block = platform_type_markup(platform, platform_key).unwrap_or_else(|| {
             format!("**Тип:** {}\n\n", kernel_type_label(db, id, locale, false))
         });
         if let Some(fields_block) = projection_fields_markup(db, id, locale) {
@@ -645,6 +665,7 @@ fn query_variant_platform_key(kind: &TypeKind) -> Option<&'static str> {
 
 fn hover_for_platform_method<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     sema: &Semantics<'_, DB>,
     file_id: FileId,
     offset: TextSize,
@@ -652,9 +673,9 @@ fn hover_for_platform_method<DB: RootDatabase>(
     range: TextRange,
 ) -> Option<HoverResult> {
     let method = handle.lookup(db)?;
-    let docs = PlatformDataInner::instance().get_method_docs(method.id);
+    let docs = platform.get_method_docs(method.id);
 
-    let fallback_sigs = from_platform_method(&method, docs.as_ref());
+    let fallback_sigs = from_platform_method(platform, &method, docs.as_ref());
     let resolution = sema.call_resolution_at(file_id, offset);
     let stored_sigs = sema
         .call_binding_at(file_id, offset)
@@ -668,15 +689,15 @@ fn hover_for_platform_method<DB: RootDatabase>(
 
 fn hover_for_global_function<DB: RootDatabase>(
     db: &DB,
+    platform: &PlatformDataInner,
     sema: &Semantics<'_, DB>,
     file_id: FileId,
     offset: TextSize,
     function_name: &str,
     range: TextRange,
 ) -> Option<HoverResult> {
-    let input = TypeNameInput::new(db, function_name.to_string());
-    let function = global_function_query(db, input)?;
-    let docs = PlatformDataInner::instance().get_global_function_docs(function.id);
+    let function = platform.get_global_function(function_name)?;
+    let docs = platform.get_global_function_docs(function.id);
 
     let fallback_sigs = from_global_function(function, docs.as_ref());
     let resolution = sema.call_resolution_at(file_id, offset);
@@ -697,10 +718,7 @@ fn render_call_hover_markdown(
     let Some(resolution) = resolution else {
         return signatures.first().map(|signature| render_hover_markdown(signature, Lang::Russian));
     };
-    let selected = match resolution.selection {
-        CallSelection::Unique { candidate } => signature_index(signatures, candidate),
-        CallSelection::Ambiguous { .. } | CallSelection::Rejected(_) => None,
-    };
+    let selected = selected_signature_index_for_resolution(resolution, signatures);
     match selected {
         Some(index) => {
             signatures.get(index).map(|signature| render_hover_markdown(signature, Lang::Russian))
@@ -712,28 +730,6 @@ fn render_call_hover_markdown(
                 .collect::<Vec<_>>()
                 .join("\n\n---\n\n")
         }),
-    }
-}
-
-fn signature_index(signatures: &[SymbolSignature], candidate: CandidateId) -> Option<usize> {
-    match candidate {
-        CandidateId::Platform { method_id, signature: PlatformSignatureSlot::Base } => {
-            signatures.iter().position(|signature| {
-                signature.platform_id == Some(method_id) && signature.candidate_ordinal.is_none()
-            })
-        }
-        CandidateId::Platform {
-            method_id,
-            signature: PlatformSignatureSlot::Variant(candidate_ordinal),
-        } => signatures.iter().position(|signature| {
-            signature.platform_id == Some(method_id)
-                && signature.candidate_ordinal == Some(candidate_ordinal)
-        }),
-        CandidateId::User { signature_ordinal: candidate_ordinal, .. }
-        | CandidateId::Builtin { signature_ordinal: candidate_ordinal, .. } => signatures
-            .iter()
-            .position(|signature| signature.candidate_ordinal == Some(candidate_ordinal)),
-        CandidateId::FunctionValue => None,
     }
 }
 
@@ -797,15 +793,14 @@ fn format_context_availability(ctx: &ContextAvailability) -> String {
     }
 }
 
-fn hover_keyword(token: &SyntaxToken) -> Option<HoverResult> {
+fn hover_keyword(platform: &PlatformDataInner, token: &SyntaxToken) -> Option<HoverResult> {
     if !token.kind().is_keyword() {
         return None;
     }
 
     let keyword_text = token.text();
 
-    // allow: keyword docs (M3 exception)
-    let keyword_docs = bsl_platform::PlatformData::instance().get_keyword_docs(keyword_text)?;
+    let keyword_docs = platform.get_keyword_docs(keyword_text)?;
 
     let mut markup = String::new();
 

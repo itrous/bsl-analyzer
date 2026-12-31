@@ -1,6 +1,21 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The three conditional standard tabular sections of a dependent chart of calculation types:
+/// `ВытесняющиеВидыРасчета`, `ВедущиеВидыРасчета`, `БазовыеВидыРасчета`.
+pub const CALCULATION_TYPE_DEPENDENCY_SECTIONS: &[(&str, &str)] = &[
+    ("ВытесняющиеВидыРасчета", "DisplacingCalculationTypes"),
+    ("ВедущиеВидыРасчета", "LeadingCalculationTypes"),
+    ("БазовыеВидыРасчета", "BaseCalculationTypes"),
+];
+
+/// Whether `(ru, en)` names one of the three conditional calculation-type dependency sections.
+pub fn is_calculation_type_dependency_section(ru: &str, en: Option<&str>) -> bool {
+    CALCULATION_TYPE_DEPENDENCY_SECTIONS.iter().any(|&(s_ru, s_en)| {
+        stdx::case::eq_ignore_case(ru, s_ru) || en.is_some_and(|e| e.eq_ignore_ascii_case(s_en))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabularSection {
     uuid: Uuid,

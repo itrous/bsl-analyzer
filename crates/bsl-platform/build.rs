@@ -203,7 +203,8 @@ fn emit_release(
             .filter_map(|field| symbol.get(field).and_then(|value| value.as_str()))
             .filter(|alias| !alias.is_empty())
         {
-            let folded = alias.to_lowercase();
+            use stdx::case::CaseExt as _;
+            let folded = alias.fold_lower();
             if let Some(previous) = alias_capabilities.insert(folded.clone(), capabilities) {
                 assert_eq!(
                     previous, capabilities,

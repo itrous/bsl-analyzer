@@ -10,7 +10,10 @@ use tempfile::TempDir;
 
 /// The reference profile needs no workspace build, and the resource is profile-independent.
 fn reference_server() -> McpServer {
-    McpServer::new(McpProfile::Reference, SharedState::reference(None))
+    McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -97,7 +100,7 @@ async fn contract_is_discoverable_and_readable_over_a_session() {
         .await
         .expect("syntax_help call");
     let body = result.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
     assert!(
@@ -348,7 +351,11 @@ async fn assert_no_undeclared_requirements(server: McpServer, profile_key: &str)
 fn workspace_server(root: &TempDir) -> McpServer {
     McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.path().to_path_buf()).expect("valid workspace project"),
+        SharedState::workspace(
+            root.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("valid workspace project"),
     )
 }
 
@@ -386,7 +393,7 @@ async fn shared_platform_listing_is_identical_in_workspace_and_reference_profile
 /// A server on the state that has neither a workspace nor a reference worker. The catalog calls
 /// read neither, and nothing is left running once the session closes.
 fn catalog_server(profile: McpProfile) -> McpServer {
-    McpServer::new(profile, SharedState::shared())
+    McpServer::new(profile, SharedState::shared(bsl_platform::ProcessPlatform::instance()))
 }
 
 /// Same as `contract_is_discoverable_and_readable_over_a_session` in what it asks of
@@ -417,7 +424,7 @@ async fn syntax_help_answers_by_name_and_by_reference_id_over_a_session_on_the_b
         .await
         .expect("syntax_help call by name");
     let body = by_name.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
     assert!(
@@ -454,7 +461,7 @@ async fn syntax_help_answers_by_name_and_by_reference_id_over_a_session_on_the_b
         .await
         .expect("syntax_help call by reference_id");
     let body = by_id.structured_content.expect("syntax_help structuredContent");
-    assert_eq!(body["schema_version"], "2");
+    assert_eq!(body["schema_version"], "3");
     assert_eq!(body["kind"], "type");
     assert_eq!(body["name"], "Массив");
 
@@ -666,7 +673,9 @@ async fn assert_unknown_fields_are_rejected(server: McpServer, profile_key: &str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_tools_reject_unknown_fields() {
     let ws = stdx::test_temp::tempdir().unwrap();
-    let state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let server = McpServer::with_gate(
         McpProfile::Workspace,
         state,

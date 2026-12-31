@@ -337,6 +337,324 @@ class DatesOfRenamedElements(unittest.TestCase):
         )
         self.assertEqual(self.date(facts, "constructors", type_name="CallbackDescription"), "8.3.8")
 
+    def test_of_two_constructors_of_one_signature_the_less_demanding_stays(self):
+        lenient, strict = constructor("Режим"), constructor("Режим", mandatory=1)
+        for ctors in (lenient + strict, strict + lenient):
+            facts = self.facts(("8.3.27", [platform_type("Manager", "Менеджер", constructors=ctors)]))
+            optional = [[p["is_optional"] for p in c["parameters"]] for c in facts["constructors"]]
+            self.assertEqual(optional, [[True]])
+
+        typed = lambda t, n: (
+            f'<ctors code="{n}" minParams="{n}">'
+            f'<params name="Value" nameRu="Значение" type="/resources/v8.3.27/types/{t}.type#/"/>'
+            f"</ctors>"
+        )
+        for ctors in (
+            typed("String", 0) + typed("Number", 1),
+            typed("Number", 1) + typed("String", 0),
+        ):
+            facts = self.facts(
+                (
+                    "8.3.27",
+                    [
+                        platform_type("String", "Строка"),
+                        platform_type("Number", "Число"),
+                        platform_type("Manager", "Менеджер", constructors=ctors),
+                    ],
+                )
+            )
+            self.assertEqual(
+                sorted(
+                    (c["parameters"][0]["param_type"], c["parameters"][0]["is_optional"])
+                    for c in facts["constructors"]
+                ),
+                [("Строка", True), ("Число", False)],
+            )
+            dated = self.facts(
+                ("8.3.8", [platform_type("Manager", "Менеджер", constructors=constructor())]),
+                (
+                    "8.3.27",
+                    [
+                        platform_type("String", "Строка"),
+                        platform_type("Number", "Число"),
+                        platform_type("Manager", "Менеджер", constructors=ctors),
+                    ],
+                ),
+            )
+            self.assertEqual(
+                {c["parameters"][0]["param_type"]: c["min_version"] for c in dated["constructors"]},
+                {"Строка": "8.3.8", "Число": "8.3.27"},
+            )
+
+    def test_the_gate_notices_a_parameter_that_became_mandatory(self):
+        def manager(mandatory):
+            ctors = constructor("Режим", mandatory=mandatory)
+            return self.facts(("8.3.27", [platform_type("Manager", "Менеджер", constructors=ctors)]))
+
+        self.assertIsNone(self.refusal(manager(0), manager(1)))
+        self.assertIn(
+            "constructors: Manager(Режим) takes at least 1 arguments instead of 0",
+            self.refusal(manager(1), manager(0)),
+        )
+
+    def test_the_result_of_an_asynchronous_call_is_a_promise(self):
+        def call(en, ru, result):
+            return (
+                f'<methods name="{en}" nameRu="{ru}" {ENVIRONMENTS} '
+                f'retValType="/resources/v8.3.27/types/{result}.type#/"/>'
+            )
+
+        calls = call("Read", "Прочитать", "$String$Promise") + call("Close", "Закрыть", "Promise")
+        facts = self.facts(
+            (
+                "8.3.27",
+                [
+                    platform_type("Reader", "Читатель", calls),
+                    ("$String$Promise", '<Type name="$String$Promise"/>'),
+                    ("Promise", '<Type name="Promise"/>'),
+                ],
+            )
+        )
+        self.assertEqual(
+            {m["name"]: m["return_type"] for m in facts["methods"]},
+            {"Прочитать": "Обещание", "Закрыть": "Обещание"},
+        )
+
+    def test_records_newer_than_the_archives_are_carried_over(self):
+        facts = self.facts(
+            ("8.5.1", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))])
+        )
+        previous = json.loads(json.dumps(facts))
+        get = previous["methods"][0]
+        previous["methods"] += [
+            {**get, "min_version": "8.5.4"},
+            {**get, "name": "Удалить", "english_name": "Delete", "min_version": "8.5.4"},
+            {
+                **get,
+                "name": "&lt;Имя",
+                "english_name": "&lt;Queue name&gt;.Clear",
+                "min_version": "8.5.4",
+                "documentation": {"syntax": "Очистить()"},
+            },
+            {**get, "name": "Старый", "english_name": "Old", "min_version": "8.5.1"},
+            {**get, "name": "Режим", "english_name": "Mode", "min_version": "8.3 (в режиме)"},
+        ]
+        self.assertEqual(extractor.carry_newer_records(facts, previous, "8.5.1"), 2)
+        self.assertEqual(
+            [(m["id"], m["name"], m["english_name"]) for m in facts["methods"]],
+            [(0, "Получить", "Get"), (1, "Удалить", "Delete"), (2, "Очистить", "Clear")],
+        )
+
+    def test_carry_newer_records_deduplicates_within_carried_and_keeps_shared_ru_owners(self):
+        controls = platform_type("Controls", "ЭлементыФормы")
+        form_items = platform_type(
+            "FormItems",
+            "ЭлементыФормы",
+            member("methods", "Find", "Найти") + member("properties", "Count", "Количество"),
+        )
+        now = self.facts(("8.5.1", [controls]))
+        prev = self.facts(("8.5.1", [controls]), ("8.5.4", [controls, form_items]))
+        prev["properties"].append(dict(prev["properties"][-1]))
+        carried = extractor.carry_newer_records(now, prev, "8.5.1")
+        self.assertEqual(carried, 3)
+        self.assertEqual([t["english_name"] for t in now["types"]], ["Controls", "FormItems"])
+        self.assertEqual([m["type_name"] for m in now["methods"]], ["FormItems"])
+        self.assertEqual(len(now["properties"]), 1)
+
+    def test_the_gate_handles_missing_parameters_and_case_or_owner_renames(self):
+        old = self.facts(
+            ("8.3.27", [platform_type("OldManager", "Менеджер", constructors=constructor("Режим"))])
+        )
+        new_strict = self.facts(
+            (
+                "8.3.27",
+                [
+                    platform_type(
+                        "NewManager", "Менеджер", constructors=constructor("режим", mandatory=1)
+                    )
+                ],
+            )
+        )
+        self.assertIn(
+            "takes at least 1 arguments instead of 0",
+            self.refusal(new_strict, old),
+        )
+
+        # HBK-shaped zero-argument constructors omit the `parameters` key entirely.
+        no_params = self.facts(("8.5.1", [platform_type("Doc", "Документ")]))
+        no_params["constructors"].append(
+            {"id": 0, "type_name": "Doc", "variant_name": "Default", "min_version": "8.5.4"}
+        )
+        self.assertIsNone(self.refusal(no_params, no_params))
+
+        # Gaining or changing a Russian owner name must keep matching the English owner.
+        unnamed_old = self.facts(
+            ("8.3.27", [platform_type("Manager", "", constructors=constructor("Режим"))])
+        )
+        named_strict = self.facts(
+            (
+                "8.3.27",
+                [platform_type("Manager", "Менеджер", constructors=constructor("Режим", mandatory=1))],
+            )
+        )
+        self.assertIn("takes at least 1 arguments instead of 0", self.refusal(named_strict, unnamed_old) or "")
+
+    def test_carry_newer_records_keeps_same_ru_members_and_picks_lenient_constructor(self):
+        base = platform_type("Key", "Ключ")
+        both = member("methods", "Get", "Получить") + member("methods", "Fetch", "Получить")
+        now = self.facts(("8.5.1", [base]))
+        prev = self.facts(("8.5.1", [base]), ("8.5.4", [platform_type("Key", "Ключ", both)]))
+        count = extractor.carry_newer_records(now, prev, "8.5.1")
+        self.assertEqual(count, 2)
+        self.assertEqual(sorted(m["english_name"] for m in now["methods"]), ["Fetch", "Get"])
+        self.assertIsNone(self.refusal(now, prev))
+
+        # A carried sibling sharing the Russian name of an existing archive method is not a rename.
+        now_with_get = self.facts(
+            ("8.5.1", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))])
+        )
+        prev_with_sibling = json.loads(json.dumps(now_with_get))
+        prev_with_sibling["methods"].append(
+            {**prev_with_sibling["methods"][0], "id": 1, "english_name": "Fetch", "min_version": "8.5.4"}
+        )
+        self.assertEqual(extractor.carry_newer_records(now_with_get, prev_with_sibling, "8.5.1"), 1)
+        self.assertEqual(sorted(m["english_name"] for m in now_with_get["methods"]), ["Fetch", "Get"])
+        self.assertIsNone(self.refusal(now_with_get, prev_with_sibling))
+
+        # Template methods without a `documentation.syntax` entry must not crash carry-over.
+        no_doc_now = self.facts(("8.5.1", [platform_type("Key", "Ключ")]))
+        no_doc_prev = json.loads(json.dumps(no_doc_now))
+        no_doc_prev["methods"] = [
+            {
+                "id": 0,
+                "type_name": "Key",
+                "name": "&lt;Имя",
+                "english_name": "&lt;Key name&gt;.Clear",
+                "min_version": "8.5.4",
+            }
+        ]
+        self.assertEqual(extractor.carry_newer_records(no_doc_now, no_doc_prev, "8.5.1"), 1)
+        self.assertEqual(no_doc_now["methods"][0]["english_name"], "Clear")
+
+        # Correlated multi-parameter overloads stay separate (no cross-product of param types),
+        # and an earlier duplicate of one overload dates only that overload.
+        same_rel_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        same_rel_prev = json.loads(json.dumps(same_rel_now))
+        same_rel_prev["constructors"] = [
+            {
+                "id": 0,
+                "type_name": "Manager",
+                "variant_name": "strict",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "param_type": "Число", "is_optional": False}],
+            },
+            {
+                "id": 1,
+                "type_name": "Manager",
+                "variant_name": "lenient",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "param_type": "Строка", "is_optional": True}],
+            },
+            {
+                "id": 2,
+                "type_name": "Manager",
+                "variant_name": "strict_old",
+                "min_version": "8.5.2",
+                "parameters": [{"name": "Режим", "param_type": "Число", "is_optional": False}],
+            },
+        ]
+        extractor.carry_newer_records(same_rel_now, same_rel_prev, "8.5.1")
+        self.assertEqual(
+            sorted(
+                (c["min_version"], extractor.mandatory_count(c["parameters"]), c["parameters"][0]["param_type"])
+                for c in same_rel_now["constructors"]
+            ),
+            [("8.5.2", 1, "Число"), ("8.5.4", 0, "Строка")],
+        )
+
+        # Two-parameter correlated overloads never merge into independent unions.
+        pair_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        pair_prev = json.loads(json.dumps(pair_now))
+        pair_prev["constructors"] = [
+            {
+                "id": i,
+                "type_name": "Manager",
+                "variant_name": str(i),
+                "min_version": "8.5.4",
+                "parameters": [
+                    {"name": n, "param_type": t, "is_optional": False}
+                    for n, t in zip("AB", pair)
+                ],
+            }
+            for i, pair in enumerate([("Строка", "Число"), ("Число", "Строка")])
+        ]
+        extractor.carry_newer_records(pair_now, pair_prev, "8.5.1")
+        self.assertEqual(len(pair_now["constructors"]), 2)
+        self.assertFalse(
+            any(
+                all("Число" in p["param_type"].split(", ") for p in c["parameters"])
+                for c in pair_now["constructors"]
+            )
+        )
+
+        # Archive boundary: a newer lenient overload is carried alongside an archive strict one,
+        # whether or not `prev` also carries the older strict copy.
+        for drop_old_copy in (False, True):
+            arch_now = self.facts(
+                (
+                    "8.5.1",
+                    [
+                        platform_type(
+                            "Manager", "Менеджер", constructors=constructor("Режим", mandatory=1)
+                        )
+                    ],
+                )
+            )
+            arch_prev = json.loads(json.dumps(arch_now))
+            c0 = arch_prev["constructors"][0]
+            arch_prev["constructors"].append(
+                {
+                    **c0,
+                    "id": 1,
+                    "variant_name": "later",
+                    "min_version": "8.5.4",
+                    "parameters": [{**c0["parameters"][0], "is_optional": True}],
+                }
+            )
+            if drop_old_copy:
+                del arch_prev["constructors"][0]
+            self.assertEqual(extractor.carry_newer_records(arch_now, arch_prev, "8.5.1"), 1)
+            self.assertIsNone(self.refusal(arch_now, arch_prev))
+
+        # Distinct-release overloads keep their true min_version instead of backdating the lenient one.
+        ctor_now = self.facts(("8.5.1", [platform_type("Manager", "Менеджер")]))
+        ctor_prev = json.loads(json.dumps(ctor_now))
+        ctor_prev["constructors"] = [
+            {
+                "id": 0,
+                "type_name": "Manager",
+                "variant_name": "strict",
+                "min_version": "8.5.2",
+                "parameters": [{"name": "Режим", "is_optional": False}],
+            },
+            {
+                "id": 1,
+                "type_name": "Manager",
+                "variant_name": "lenient",
+                "min_version": "8.5.4",
+                "parameters": [{"name": "Режим", "is_optional": True}],
+            },
+        ]
+        extractor.carry_newer_records(ctor_now, ctor_prev, "8.5.1")
+        self.assertEqual(
+            [
+                (extractor.mandatory_count(c["parameters"]), c["min_version"])
+                for c in ctor_now["constructors"]
+            ],
+            [(1, "8.5.2"), (0, "8.5.4")],
+        )
+        self.assertIsNone(self.refusal(ctor_now, ctor_prev))
+
     def test_the_gate_keeps_shared_russian_type_owners_apart(self):
         find = member("methods", "Find", "Найти")
 

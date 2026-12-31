@@ -3,7 +3,10 @@ mod diagnostics;
 mod expr;
 mod labels;
 
-pub use expr::parse_placeholder as parse_str_template_placeholder;
+pub use expr::{
+    is_auto_style_element_type, is_style_element_type,
+    parse_placeholder as parse_str_template_placeholder,
+};
 
 mod platform_helpers;
 pub(crate) mod preproc;
@@ -20,8 +23,9 @@ use line_index::LineIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use stdx::case::CaseExt;
+use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
@@ -29,7 +33,7 @@ use crate::Name;
 
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
-    has_torn_conditionals: bool,
+    pub(crate) has_torn_conditionals: bool,
     header_ranges: FxHashMap<ExprIdx, TextRange>,
     pub(crate) source_map: BodySourceMap,
     pub(crate) diagnostics: Vec<BodyDiagnostic<LocalRange>>,
@@ -51,7 +55,7 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) foreach_collections: Vec<(ExprIdx, String)>,
 
-    pub(crate) is_client_only: bool,
+    pub(crate) client_only_until: Option<TextSize>,
 
     pub(crate) has_no_context_annotation: bool,
 
@@ -74,11 +78,16 @@ pub(crate) struct LoweringCtx {
     pub(crate) except_has_raise: bool,
 
     pub(crate) await_exprs: Vec<ExprIdx>,
+    pub(crate) await_counts: FxHashMap<ExprIdx, u32>,
 
     pub(crate) opaque_raises: Vec<StmtIdx>,
 
     /// The labels of the body: the name and the statement.
     pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
+
+    /// Canonical decimal text for numeric literals that `f64` may round or overflow.
+    pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
+    pub(crate) pending_exact_number: Option<String>,
 }
 
 impl LoweringCtx {
@@ -98,7 +107,7 @@ impl LoweringCtx {
             pending_sdbl: Vec::new(),
             loop_depth: 0,
             foreach_collections: Vec::new(),
-            is_client_only: false,
+            client_only_until: None,
             has_no_context_annotation: false,
             external_refs: Vec::new(),
             line_index: None,
@@ -110,8 +119,11 @@ impl LoweringCtx {
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
+            await_counts: FxHashMap::default(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
+            exact_number_literals: FxHashMap::default(),
+            pending_exact_number: None,
         }
     }
 
@@ -237,14 +249,18 @@ impl LoweringCtx {
     }
 
     pub(crate) fn matches_foreach_collection(&self, expr: ExprIdx) -> Option<&str> {
-        use crate::body::lower::expr::exprs_are_equal;
+        use crate::body::lower::utils::exprs_are_equal;
 
         for (collection_expr, collection_text) in self.foreach_collections.iter().rev() {
-            if exprs_are_equal(&self.body, *collection_expr, expr) {
+            if exprs_are_equal(self, *collection_expr, expr) {
                 return Some(collection_text.as_str());
             }
         }
         None
+    }
+
+    pub(crate) fn is_client_only_at(&self, range: TextRange) -> bool {
+        self.client_only_until.is_some_and(|end| range.start() < end)
     }
 
     pub(crate) fn emit(&mut self, diagnostic: BodyDiagnostic) {
@@ -286,22 +302,41 @@ fn collect_child_exprs(expr: &Expr) -> Vec<ExprIdx> {
     }
 }
 
-fn is_client_only_method(method_node: &SyntaxNode) -> bool {
-    let annotations: Vec<_> = method_node
+/// Аннотация расширения (`&После("…")`, `&Вместо("…")`) место выполнения не
+/// меняет: его задаёт директива, поэтому считается только она. Если заголовок
+/// разорван `#Если`, строго клиентской остаётся лишь выбранная ветка до конца
+/// разорванной группы, а общее тело после неё проверяется как серверное.
+fn client_only_until(method_node: &SyntaxNode, has_torn_conditionals: bool) -> Option<TextSize> {
+    let mut directives = method_node
         .children()
-        .filter(|child| {
-            matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
-        })
-        .collect();
+        .filter_map(ast::Annotation::cast)
+        .filter_map(|ann| ann.kind_token())
+        .filter(|token| token.kind().is_compilation_directive());
 
-    if annotations.len() != 1 {
-        return false;
+    let directive = directives.next()?;
+    if directive.kind() != SyntaxKind::ANN_AT_CLIENT || directives.next().is_some() {
+        return None;
     }
 
-    annotations[0]
-        .descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .any(|token| token.kind() == SyntaxKind::ANN_AT_CLIENT)
+    if has_torn_conditionals {
+        let header_end = method_node
+            .children_with_tokens()
+            .filter_map(|el| el.into_token())
+            .find(|tok| matches!(tok.kind(), SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION))
+            .map_or_else(|| method_node.text_range().end(), |tok| tok.text_range().end());
+        let header_range = TextRange::new(method_node.text_range().start(), header_end);
+        // shortcut: `TornGroups::overlap_end` merges enclosing torn groups clipped
+        // at the detached method start; two nested torn `#Если` groups both
+        // splitting the same method header extend the client-only prefix to the
+        // outer `#КонецЕсли` rather than the inner one.
+        if let Some(torn_end) =
+            crate::conditional_tree::TornGroups::new(method_node).overlap_end(header_range)
+        {
+            return Some(torn_end);
+        }
+    }
+
+    Some(method_node.text_range().end())
 }
 
 fn is_global_context_collision_8312(name: &str) -> bool {
@@ -424,7 +459,7 @@ fn literals_equal(a: &crate::hir::Literal, b: &crate::hir::Literal) -> bool {
 
     match (a, b) {
         (Literal::Number(a), Literal::Number(b)) => (a - b).abs() < f64::EPSILON,
-        (Literal::String(a), Literal::String(b)) => a.to_uppercase() == b.to_uppercase(),
+        (Literal::String(a), Literal::String(b)) => stdx::case::eq_case_folded(a, b),
         (Literal::Date(a), Literal::Date(b)) => a == b,
         (Literal::Bool(a), Literal::Bool(b)) => a == b,
         (Literal::Undefined, Literal::Undefined) => true,
@@ -448,7 +483,7 @@ pub fn lower_method_with_externals(
 
     record_omissions(&mut ctx, method_node);
 
-    ctx.is_client_only = is_client_only_method(method_node);
+    ctx.client_only_until = client_only_until(method_node, ctx.has_torn_conditionals);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
     ctx.is_instead_method = is_around_annotation_method(method_node);
 

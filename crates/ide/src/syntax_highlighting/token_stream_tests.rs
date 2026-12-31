@@ -249,6 +249,7 @@ fn sdbl_query_token_stream() {
             217..223 Keyword "КАК"
             224..232 EnumMember "Итог"
             238..242 Keyword "ИЗ"
+            252..286 Class "РегистрНакопления"
             287..301 Type "Продажи"
             302..308 Keyword "КАК"
             309..323 Namespace "Продажи"

@@ -291,7 +291,9 @@ impl Configuration {
             ));
         }
 
-        use crate::xml_parser::helpers::{child_text, find_child, trimmed_child_text};
+        use crate::xml_parser::helpers::{
+            child_text, find_child, same_ns_child_text, trimmed_child_text,
+        };
         let parse_bool = |v: Option<&str>| match v.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
             Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
@@ -314,7 +316,9 @@ impl Configuration {
                 config.ordinary_forms_in_managed_app_declared == Some(true);
             config.compatibility_mode = child_text(props, "CompatibilityMode").map(str::to_owned);
             config.default_run_mode = child_text(props, "DefaultRunMode").map(str::to_owned);
-            config.data_lock_control_mode = child_text(props, "DataLockControlMode")
+            // `same_ns_child_text`: a `DataLockControlMode` from another namespace, such as one
+            // nested in an `xr:` property, is not the configuration's own.
+            config.data_lock_control_mode = same_ns_child_text(props, "DataLockControlMode")
                 .and_then(crate::DataLockControlMode::from_source);
             config.extension_purpose =
                 child_text(props, "ConfigurationExtensionPurpose").map(str::to_owned);

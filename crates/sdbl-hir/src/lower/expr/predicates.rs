@@ -494,6 +494,8 @@ impl LoweringContext<'_> {
                     object_token.text(),
                     object_token.text_range(),
                 );
+                self.record_token(&kind_token, crate::source_map::TokenCategory::MdoType);
+                self.record_token(&object_token, crate::source_map::TokenCategory::TableName);
                 target = Some(crate::types::MdoRef::new(mdo_type, object_token.text()));
             }
         }
@@ -546,7 +548,10 @@ impl LoweringContext<'_> {
 
 /// A predicate owns only the tokens directly under its node; a `НЕ` deeper down belongs
 /// to a nested predicate or subquery.
-fn has_direct_token(node: &syntax::SyntaxNode, kind: syntax::SyntaxKind) -> bool {
+pub(in crate::lower) fn has_direct_token(
+    node: &syntax::SyntaxNode,
+    kind: syntax::SyntaxKind,
+) -> bool {
     node.children_with_tokens()
         .filter_map(|element| element.into_token())
         .any(|token| token.kind() == kind)

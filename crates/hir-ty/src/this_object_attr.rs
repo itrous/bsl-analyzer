@@ -1,7 +1,6 @@
 use bsl_metadata::{MdoType, MetadataObject, ObjectBelonging};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::kind::TypeId;
-use bsl_types::testing::RootConfigCtx;
 use hir_def::resolver::Resolver;
 use hir_def::Name;
 
@@ -23,6 +22,9 @@ pub(crate) fn lexical_object_field(owner: &MetadataObject, field: &FieldInfo) ->
                 })
         }
         FieldOrigin::TabularSection => owner.find_tabular_section(field.name.as_str()).is_some(),
+        // The extension's own variables are names of its module, found before its object's
+        // fields; what is left here is exported by another root.
+        FieldOrigin::ModuleVariable => false,
         _ => true,
     }
 }
@@ -49,7 +51,7 @@ pub(crate) fn resolve_this_object_member(
         };
     let module_id = resolver.module_id()?;
     let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx);
+    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT);
     let metadata = db.module_metadata(module_id);
     if let Some(field) = crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name) {
         if metadata.mdo.as_ref().is_some_and(|owner| !lexical_object_field(owner, &field)) {
@@ -86,7 +88,7 @@ pub(crate) fn resolve_this_record_set_member(
     let kind = hir_def::ty::MetadataKind::record_set_kind_for(mdo_type)?;
     let module_id = resolver.module_id()?;
     let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx);
+    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT);
     crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name).map(|info| info.ty)
 }
 
@@ -109,7 +111,7 @@ pub(crate) fn this_object_member_known_unborrowed(
     let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) else { return false };
     let Some(module_id) = resolver.module_id() else { return false };
     let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx);
+    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT);
     let Some(field) = crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name)
     else {
         return false;

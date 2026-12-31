@@ -19,8 +19,7 @@ pub enum FoldingRangeKind {
 pub fn folding_ranges<DB: RootDatabase>(db: &DB, file_id: FileId) -> Vec<FoldingRange> {
     let _span = tracing::info_span!("folding_ranges", ?file_id).entered();
 
-    let text = db.file_text(file_id);
-    let line_index = LineIndex::new(&text);
+    let line_index = db.line_index(ide_db::base_db::FileIdInput::new(db, file_id));
     let parse = db.parse(file_id);
     let root = parse.syntax_node();
 

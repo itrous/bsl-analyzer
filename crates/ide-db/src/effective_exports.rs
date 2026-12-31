@@ -267,6 +267,22 @@ pub fn effective_module_exports_query(
         db.config_root_rank_and_label(file).map(|(rank, _)| rank).unwrap_or(usize::MAX)
     });
 
+    // When a later root declares its own independent metadata object of the same name
+    // (replacing rather than adopting an earlier one), exports from the replaced owner must
+    // not leak into the winning object's surface.
+    let winning_mdo = match (visibility_file, owner) {
+        (Some(vis_file), Some((mdo_type, object_name))) => {
+            db.resolve_metadata_object(vis_file, mdo_type, object_name.as_str())
+        }
+        _ => None,
+    };
+    let winning_register = match (visibility_file, owner) {
+        (Some(vis_file), Some((mdo_type, object_name))) if winning_mdo.is_none() => {
+            db.resolve_register(vis_file, mdo_type, object_name.as_str())
+        }
+        _ => None,
+    };
+
     let mut result = EffectiveModuleExports::default();
     let mut added: FxHashMap<NormName, Vec<(usize, MethodSymbol, CompilationModes)>> =
         FxHashMap::default();
@@ -279,6 +295,18 @@ pub fn effective_module_exports_query(
         let (rank, source_extension) =
             db.config_root_rank_and_label(file).unwrap_or((usize::MAX, None));
         let module_id = ModuleId::new(file);
+        if let Some((mdo_type, object_name)) = owner {
+            if !candidate_matches_winning_owner(
+                db,
+                file,
+                mdo_type,
+                object_name.as_str(),
+                winning_mdo.as_deref(),
+                winning_register.as_deref(),
+            ) {
+                continue;
+            }
+        }
         let tree = db.symbol_tree(module_id);
         let meta = db.module_metadata(module_id);
 
@@ -467,4 +495,33 @@ pub fn effective_module_exports_query(
 
     result.variables = variables.finish();
     Arc::new(result)
+}
+
+fn candidate_matches_winning_owner(
+    db: &dyn RootDatabase,
+    file: FileId,
+    mdo_type: MdoType,
+    object_name: &str,
+    winning_mdo: Option<&bsl_metadata::MetadataObject>,
+    winning_register: Option<&bsl_metadata::Register>,
+) -> bool {
+    if let Some(winning) = winning_mdo {
+        if let Some(winning_uuid) = winning.uuid() {
+            if let Some(candidate) = db.resolve_metadata_object(file, mdo_type, object_name) {
+                if let Some(cand_uuid) = candidate.uuid() {
+                    return cand_uuid == winning_uuid;
+                }
+            }
+        }
+    }
+    if let Some(winning) = winning_register {
+        if !winning.uuid().is_nil() {
+            if let Some(candidate) = db.resolve_register(file, mdo_type, object_name) {
+                if !candidate.uuid().is_nil() {
+                    return candidate.uuid() == winning.uuid();
+                }
+            }
+        }
+    }
+    true
 }

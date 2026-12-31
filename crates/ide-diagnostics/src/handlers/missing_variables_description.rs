@@ -1,7 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::{ModItem, VariableId};
+use hir::ModItem;
 use syntax::{SyntaxKind, TextRange};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
@@ -27,9 +27,9 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let mut diagnostics = Vec::new();
     let tree = ctx.item_tree();
+    let interface = ctx.module_interface();
     let parse = ctx.parse();
     let root = parse.syntax_node();
-    let module_id = hir::ModuleId::new(ctx.file_id);
 
     for (idx, item) in tree.top_level_items().iter().enumerate() {
         let ModItem::Variable(var_idx) = item else {
@@ -37,24 +37,25 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         };
 
         let var = tree.variable(*var_idx);
-        let variable_id = VariableId { module: module_id, local_id: idx as u32 };
 
-        let docs = ctx.variable_docs(variable_id);
+        let docs =
+            interface.find_variable_by_local_id(idx as u32).and_then(|decl| decl.docs.as_deref());
 
-        if docs.as_ref().is_some_and(|d| d.is_hyperlink()) {
+        if docs.is_some_and(|d| d.is_hyperlink()) {
             continue;
         }
 
         let has_meaningful_purpose =
-            docs.as_ref().and_then(|d| d.purpose.as_deref()).is_some_and(|p| !p.trim().is_empty());
+            docs.and_then(|d| d.purpose.as_deref()).is_some_and(|p| !p.trim().is_empty());
 
         if has_meaningful_purpose {
             continue;
         }
 
         let Some(var_node) = root
-            .descendants()
-            .find(|n| n.kind() == SyntaxKind::VAR_DEF && n.text_range() == var.source_range)
+            .covering_element(var.source_range)
+            .into_node()
+            .filter(|n| n.kind() == SyntaxKind::VAR_DEF && n.text_range() == var.source_range)
         else {
             continue;
         };

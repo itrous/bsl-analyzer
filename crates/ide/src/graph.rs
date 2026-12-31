@@ -973,9 +973,9 @@ fn emit_fused_chunks(
         })
         .collect();
 
-    let per_module_rows: Vec<Vec<ChunkRow>> = hir::graph_index::map_in_order_largest_first(
+    let per_module_rows: Vec<Vec<ChunkRow>> = ide_db::map_in_order_largest_first(
         pool,
-        db.clone(),
+        db,
         &per_module,
         |(module, _, _)| db.file_text(module.file_id).len(),
         |db, (module, path, methods)| {
@@ -1231,11 +1231,11 @@ pub fn build_workspace_graph_rows(
     // one thread and panic. Keeping the pool per build also confines any salsa query
     // that parallelises internally (e.g. metadata loading) to this build's threads.
     let pool = rayon::ThreadPoolBuilder::new().build()?;
+    let exec = ide_db::RayonBatchExecutor(&pool);
     // Each batch database is dropped off the build thread (see `BackgroundDrop`):
     // the drop overlaps the next batch's load and projection instead of serialising
     // between them, while at most one database waits to be dropped.
     let dropper = BackgroundDrop::<RootDatabaseImpl>::spawn("bsl-graph-drop")?;
-
     // Build the index batch-by-batch: it must cover every resolution target, but
     // only one batch's item trees are resident while it is assembled.
     let mut index = GraphIndex::new();
@@ -1251,7 +1251,7 @@ pub fn build_workspace_graph_rows(
         // this safety check does not require another workspace-wide load, and run the
         // per-module reads on the build pool — sequentially they dominated the cold
         // index phase. The batch's first affected module is still the one reported.
-        let screen = screen_batch_notify_projection(&pool, &db, batch);
+        let screen = screen_batch_notify_projection(&exec, &db, batch);
         if let Some(module) = screen.incomplete {
             dropper.finish()?;
             return Err(Box::new(std::io::Error::new(
@@ -1260,7 +1260,7 @@ pub fn build_workspace_graph_rows(
             )));
         }
         notify_reuse.extend(screen.projections);
-        index.add_batch(&pool, &db, batch);
+        index.add_batch(&exec, &db, batch);
         dropper.send(db)?;
         clear_node_caches(&pool);
     }
@@ -1356,7 +1356,7 @@ pub fn build_workspace_graph_rows(
         note("call_edges", i, batch);
         let db = open_batch(batch);
         let (proj, query_refs) = project_batch_call_edges_with_query_refs(
-            &pool,
+            &exec,
             &db,
             batch,
             &index,
@@ -1422,7 +1422,7 @@ pub fn build_workspace_graph_rows(
     for (i, &batch) in batches.iter().enumerate() {
         note("form_edges", i, batch);
         let db = open_batch(batch);
-        let edges = project_batch_form_edges(&pool, &db, batch, paths, &mut state);
+        let edges = project_batch_form_edges(&exec, &db, batch, paths, &mut state);
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
         dropper.send(db)?;
         clear_node_caches(&pool);
@@ -1620,7 +1620,7 @@ pub fn reproject_changed_modules(
     for (i, &batch) in batches.iter().enumerate() {
         note("reproject_index", i, batch);
         let db = open_batch(batch);
-        index.add_batch(&pool, &db, batch);
+        index.add_batch(&ide_db::RayonBatchExecutor(&pool), &db, batch);
         clear_node_caches(&pool);
     }
 
@@ -1654,7 +1654,7 @@ pub fn reproject_changed_modules(
     let db = open_batch(changed);
     let mut state = GraphBuildState::new();
     let (call_proj, query_refs) = project_batch_call_edges_with_query_refs(
-        &pool,
+        &ide_db::RayonBatchExecutor(&pool),
         &db,
         changed,
         &index,
@@ -1741,9 +1741,9 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
     let mut state = GraphBuildState::default();
     let mut projected = project_workspace_catalog_edges(db, representative, &mut state);
     if !form_modules.is_empty() {
-        let pool =
-            rayon::ThreadPoolBuilder::new().build().expect("metadata form projection thread pool");
-        projected.extend(project_batch_form_edges(&pool, db, form_modules, paths, &mut state));
+        let pool = rayon::ThreadPoolBuilder::new().build().expect("metadata form projection pool");
+        let exec = ide_db::RayonBatchExecutor(&pool);
+        projected.extend(project_batch_form_edges(&exec, db, form_modules, paths, &mut state));
         projected.extend(project_form_binding_edges(&state));
     }
     projected.extend(project_workspace_subsystem_edges(db, representative, &mut state));
@@ -3425,7 +3425,11 @@ mod tests {
         let modules = [silent, candidate];
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
 
-        let screen = screen_batch_notify_projection(&pool, analysis.database(), &modules);
+        let screen = screen_batch_notify_projection(
+            &ide_db::RayonBatchExecutor(&pool),
+            analysis.database(),
+            &modules,
+        );
 
         assert!(screen.incomplete.is_none());
         assert_eq!(screen.projections.len(), 1, "only a constructor-naming module is projected");
@@ -3458,14 +3462,15 @@ mod tests {
         // The index phase screens in its own database and keeps what it projected.
         let index_analysis = workspace_with_salsa_events(&files);
         let index = GraphIndex::build(index_analysis.database(), &modules);
-        let screen = screen_batch_notify_projection(&pool, index_analysis.database(), &modules);
+        let executor = ide_db::RayonBatchExecutor(&pool);
+        let screen = screen_batch_notify_projection(&executor, index_analysis.database(), &modules);
         let reuse = hir::graph_index::NotifyProjectionReuse::from_iter(screen.projections);
 
         // The call-edge phase opens a fresh database, as the real build does.
         let edges_analysis = workspace_with_salsa_events(&files);
         let mut state = GraphBuildState::new();
         let reused = project_batch_call_edges(
-            &pool,
+            &executor,
             edges_analysis.database(),
             &modules,
             &index,
@@ -3480,7 +3485,7 @@ mod tests {
 
         let mut state = GraphBuildState::new();
         let recomputed = project_batch_call_edges(
-            &pool,
+            &executor,
             edges_analysis.database(),
             &modules,
             &index,
@@ -3504,10 +3509,11 @@ mod tests {
         let modules = [module];
         let index = GraphIndex::build(analysis.database(), &modules);
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        let executor = ide_db::RayonBatchExecutor(&pool);
 
         let mut fused_state = GraphBuildState::new();
         let (fused_call, query_refs) = project_batch_call_edges_with_query_refs(
-            &pool,
+            &executor,
             analysis.database(),
             &modules,
             &index,
@@ -3518,7 +3524,7 @@ mod tests {
 
         let mut sep_state = GraphBuildState::new();
         let sep_call = project_batch_call_edges(
-            &pool,
+            &executor,
             analysis.database(),
             &modules,
             &index,
@@ -3526,7 +3532,7 @@ mod tests {
             &Default::default(),
         );
         let sep_query =
-            project_batch_query_edges(&pool, analysis.database(), &modules, &mut sep_state);
+            project_batch_query_edges(&executor, analysis.database(), &modules, &mut sep_state);
 
         assert_eq!(fused_call.edges, sep_call.edges);
         assert_eq!(fused_query, sep_query);
@@ -3542,7 +3548,7 @@ mod tests {
         let mut state = GraphBuildState::new();
 
         let projection = project_batch_call_edges(
-            &pool,
+            &ide_db::RayonBatchExecutor(&pool),
             analysis.database(),
             &modules,
             &index,
@@ -3918,7 +3924,7 @@ mod tests {
         ));
         // Duplicate legacy extension basenames are disambiguated deterministically and avoid
         // colliding with an explicit extension named `Fix~1` (case-insensitively).
-        let quals = project_model::extension_graph_qualifiers(&[
+        let quals = bsl_config::extension_graph_qualifiers(&[
             ("Fix".into(), std::path::PathBuf::from("/ws/vendor/B/Fix")),
             ("Fix".into(), std::path::PathBuf::from("/ws/vendor/A/Fix")),
             ("fix~1".into(), std::path::PathBuf::from("/ws/vendor/C/Fix~1")),
@@ -5191,5 +5197,19 @@ mod mdo_row_tests {
         let row = row_for_the_catalog(&MdoFiles::default());
         assert_eq!(row.file, None);
         assert!(row.addressable, "an object without a file is still a node one can open");
+    }
+
+    #[test]
+    fn serial_batch_executor_runs_inside_analysis_attached_without_handle_switch() {
+        let analysis = workspace(&[(
+            "/src/CommonModules/М/Ext/Module.bsl",
+            "Процедура П()\nКонецПроцедуры\n",
+        )]);
+        analysis.attached(|analysis| {
+            let module = hir::ModuleId::new(FileId(0));
+            let mut index = GraphIndex::new();
+            index.add_batch(&hir::graph_index::SerialBatchExecutor, analysis.database(), &[module]);
+            assert!(index.module_layout_hash(module).is_some());
+        });
     }
 }

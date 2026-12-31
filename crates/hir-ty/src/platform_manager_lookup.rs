@@ -109,6 +109,22 @@ pub fn platform_methods_for_manager(mdo_type: MdoType) -> Vec<PlatformMethod> {
         .unwrap_or_default()
 }
 
+/// Lowers a documented metadata or manager method return type bound to `(mdo_type, mdo_name)`
+/// using the same rule as [`resolve_platform_manager_method`] and
+/// [`resolve_platform_metadata_ref_method`].
+pub fn lower_platform_metadata_return_type(
+    db: &dyn TypeKernelDb,
+    raw: &str,
+    mdo_type: MdoType,
+    mdo_name: &Name,
+) -> TypeId {
+    use bsl_types::builders::{Builders, FixedConfigCtx};
+
+    lower_metadata_return_type(db, raw, mdo_type, |kind| {
+        db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT)
+    })
+}
+
 pub(crate) fn build_resolution(
     db: &dyn TypeKernelDb,
     method: &PlatformMethod,

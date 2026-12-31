@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 bsl-conventions.workspace = true
+bsl-metadata.workspace = true
 stdx.workspace = true
 
 quick-xml = "0.39"
@@ -24,6 +25,7 @@ thiserror.workspace = true
 dap = "0.4.1-alpha1"
 
 [dev-dependencies]
+test-utils.workspace = true
 tempfile.workspace = true
 
 [lints]

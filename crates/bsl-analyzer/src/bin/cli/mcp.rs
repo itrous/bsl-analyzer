@@ -232,6 +232,9 @@ pub struct McpServeArgs {
     /// localhost, 127.0.0.1 and ::1 entirely, so name them again if the server must keep
     /// answering its own machine. A wildcard bind address such as 0.0.0.0 is not a Host
     /// value and allows nothing that a client normally sends.
+    ///
+    /// A browser also sends an Origin header; the address of its page must be in the same
+    /// list. Clients that send no Origin are not affected.
     #[arg(long = "allowed_hosts", num_args = 1.., value_name = "HOST")]
     allowed_hosts: Vec<String>,
 
@@ -1833,7 +1836,10 @@ fn build_server(
     match source_dir.as_deref() {
         Some(root) => bsl_analyzer::help_bootstrap::bootstrap_for_root(root, None),
         None => {
-            platform_help::bootstrap(None, &env::current_dir().unwrap_or_default());
+            bsl_analyzer::help_bootstrap::bootstrap_optional(
+                None,
+                &env::current_dir().unwrap_or_default(),
+            );
         }
     }
     let state = match profile {
@@ -1860,10 +1866,12 @@ fn build_server(
                 }
             };
             let embedding_prefixes = resolve_embedding_prefixes(Some(&source_dir))?;
+            let platform = bsl_analyzer::help_bootstrap::active_platform_data();
             let mut state = mcp_server::SharedState::workspace_with_cache_and_prefixes(
                 source_dir,
                 workspace_cache,
                 Some(embedding_prefixes),
+                platform,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             if let Some(ref url) = onec_url {
@@ -1874,14 +1882,20 @@ fn build_server(
             state.warm_start();
             state
         }
-        mcp_server::McpProfile::Reference => mcp_server::SharedState::reference(source_dir),
+        mcp_server::McpProfile::Reference => mcp_server::SharedState::reference(
+            source_dir,
+            bsl_analyzer::help_bootstrap::active_platform_data(),
+        ),
         mcp_server::McpProfile::Lite => {
             let source_dir = source_dir.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "lite profile requires --source-dir")
             })?;
             let source_dir = source_dir.canonicalize().unwrap_or(source_dir);
-            mcp_server::SharedState::lite(source_dir)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+            mcp_server::SharedState::lite(
+                source_dir,
+                bsl_analyzer::help_bootstrap::active_platform_data(),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         }
     };
 

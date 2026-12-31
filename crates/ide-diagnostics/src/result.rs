@@ -8,7 +8,7 @@ use std::ops::Deref;
 pub enum DiagnosticsIncompleteReason {
     /// The semantic projection of notification registrations hit its work limit.
     NotifyProjection,
-    /// Query-text flow analysis for `IncorrectUseLikeInQuery` hit its work/iteration limit.
+    /// Query-text flow analysis for flow-gated SDBL diagnostics hit its work/iteration limit.
     QueryTextFlow,
 }
 
@@ -35,6 +35,13 @@ const NOTIFY_PROJECTION_CONSUMERS: [DiagnosticCode; 4] = [
     DiagnosticCode::UnusedParameters,
     DiagnosticCode::UnusedLocalMethod,
     DiagnosticCode::CommandModuleExportMethods,
+];
+
+/// SDBL diagnostics gated on `query_literal_flow_facts` attestation/rewriting.
+pub(crate) const QUERY_TEXT_FLOW_CONSUMERS: [DiagnosticCode; 3] = [
+    DiagnosticCode::IncorrectUseLikeInQuery,
+    DiagnosticCode::ChainedInPredicateInQuery,
+    DiagnosticCode::QueryForUpdateUnderManagedLocks,
 ];
 
 /// Determine completeness lazily so disabled projection consumers do not trigger

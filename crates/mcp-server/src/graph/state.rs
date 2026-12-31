@@ -288,6 +288,7 @@ pub(crate) struct GraphState {
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) cache: Option<crate::cache::WorkspaceCacheLayout>,
+    pub(super) platform: Option<bsl_platform::ProcessPlatform>,
     pub(super) drift_interval: Duration,
     /// The daemon's change hub, when this profile has one. The graph does NOT apply
     /// drift in place (its fast path deliberately full-rebuilds on a metadata touch); the
@@ -563,9 +564,21 @@ pub(super) struct PendingCandidate {
 }
 
 impl GraphState {
+    pub(crate) fn platform_help_fingerprint(&self) -> u64 {
+        self.platform.map_or(0, |platform| platform.snapshot_fingerprint())
+    }
+
+    pub(super) fn fingerprint_of(
+        &self,
+        stats: &[super::scan::FileStat],
+        project: &super::input::ProjectSnapshot,
+    ) -> Option<crate::graph_db::GraphFp> {
+        super::scan::fingerprint_of_project(stats, project, self.platform_help_fingerprint())
+    }
+
     /// A disabled graph (reference / shared profiles).
     pub(crate) fn disabled() -> Self {
-        Self::with_status(GraphStatus::Disabled, None)
+        Self::with_status(GraphStatus::Disabled, None, None)
     }
 
     /// A workspace graph that loads lazily on first use.
@@ -576,16 +589,35 @@ impl GraphState {
     }
 
     /// A workspace graph whose derived database lives in `cache`.
+    #[cfg(test)]
     pub(crate) fn for_workspace_with_cache(
         workspace_root: PathBuf,
         cache: crate::cache::WorkspaceCacheLayout,
     ) -> Self {
-        let mut state = Self::with_status(GraphStatus::Idle, Some(workspace_root));
+        Self::for_workspace_with_cache_and_platform(
+            workspace_root,
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+    }
+
+    /// A workspace graph whose derived database lives in `cache`, bound to an explicit
+    /// platform-help snapshot.
+    pub(crate) fn for_workspace_with_cache_and_platform(
+        workspace_root: PathBuf,
+        cache: crate::cache::WorkspaceCacheLayout,
+        platform: bsl_platform::ProcessPlatform,
+    ) -> Self {
+        let mut state = Self::with_status(GraphStatus::Idle, Some(workspace_root), Some(platform));
         state.cache = Some(cache);
         state
     }
 
-    fn with_status(status: GraphStatus, workspace_root: Option<PathBuf>) -> Self {
+    fn with_status(
+        status: GraphStatus,
+        workspace_root: Option<PathBuf>,
+        platform: Option<bsl_platform::ProcessPlatform>,
+    ) -> Self {
         Self {
             disk_gate: Default::default(),
             inner: Arc::new(Mutex::new(Inner {
@@ -601,6 +633,7 @@ impl GraphState {
             scan: Arc::new(Mutex::new(None)),
             workspace_root,
             cache: None,
+            platform,
             drift_interval: DRIFT_CHECK_INTERVAL,
             change_hub: None,
             hub_cursor: Arc::new(Mutex::new(ScanCursorSlot::default())),
@@ -5099,7 +5132,11 @@ mod tests {
     #[test]
     fn indexing_owner_lifecycles_graph() {
         use crate::indexing::{Reason, State};
-        let mut graph = GraphState::with_status(GraphStatus::Idle, None);
+        let mut graph = GraphState::with_status(
+            GraphStatus::Idle,
+            None,
+            Some(bsl_platform::ProcessPlatform::instance()),
+        );
         assert_eq!(graph.indexing_snapshot().state, State::Waiting);
         {
             let _held = graph.watch.lock().unwrap();
@@ -5764,40 +5801,36 @@ mod tests {
 
     /// The mirror image: once the fused build owns the claim, the boot's catch-all start is
     /// inert — it must not spawn a second builder over the one already writing the database.
-    /// A spawned loader would publish and fire the hook, so a hook that never fires (while the
-    /// claim still reads `Loading`) is what rules a second build out; the status alone would
-    /// not, since a second loader leaves it `Loading` too until it publishes.
+    /// A loader is spawned and counted on the calling thread, so the count is final when the
+    /// call returns and how fast the machine builds decides nothing. The free graph beside it
+    /// shows that a loader this call does spawn is counted by then.
     #[test]
     fn starting_a_claimed_graph_spawns_no_second_build() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        sample_workspace(root);
+        sample_workspace(dir.path());
+        let builders = |graph: &GraphState| graph.builders_started.load(Ordering::SeqCst);
 
-        let published = Arc::new(AtomicUsize::new(0));
-        let hook = {
-            let published = Arc::clone(&published);
-            Arc::new(move |_signal: GraphPublishSignal| {
-                published.fetch_add(1, Ordering::SeqCst);
-                GraphPublishOutcome::HANDLED
-            }) as Arc<dyn Fn(GraphPublishSignal) -> GraphPublishOutcome + Send + Sync>
-        };
-        let graph = GraphState::for_workspace(root.to_path_buf()).with_publish_hook(hook);
+        let graph = GraphState::for_workspace(dir.path().to_path_buf());
         assert!(graph.try_begin_external_build(), "an idle graph yields the claim");
-
         graph.ensure_loading();
-
-        // Long enough for a loader spawned by that call to build this two-module workspace and
-        // publish: `publish_hook_fires_after_a_build_publishes` waits for the same build. Nothing
-        // marks a builder that was never spawned, so only the timing profile waits the window out.
-        if cfg!(timing_contract) {
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        assert_eq!(published.load(Ordering::SeqCst), 0, "no second builder may publish");
+        assert_eq!(builders(&graph), 0, "no second builder may start");
+        // The call above stops at its own look at the slot. The admission behind it is what a
+        // decision goes through, and it holds the claim by itself.
+        assert!(!graph.ensure_loading_claimed(false), "the claim is taken");
+        assert_eq!(builders(&graph), 0, "no second builder may start");
         assert_eq!(
             graph.status(),
             GraphStatus::Loading,
             "the external build keeps the claim; nothing else may drive it",
         );
+
+        let free_dir = stdx::test_temp::tempdir().unwrap();
+        sample_workspace(free_dir.path());
+        let free = GraphState::for_workspace(free_dir.path().to_path_buf());
+        free.ensure_loading();
+        assert_eq!(builders(&free), 1, "an unclaimed graph starts its builder in this very call");
+        // Let the spawned build settle and release its SQLite handles before the temp workspace drops.
+        wait_settled(&free);
     }
 
     /// A topology refresh the hook cannot run (deferred, engine absent) must be

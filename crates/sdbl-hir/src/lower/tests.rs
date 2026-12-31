@@ -1561,6 +1561,19 @@ fn test_ref_overuse_with_metadata_ref_at_end() {
 }
 
 #[test]
+fn ref_overuse_knows_the_english_name_of_the_field() {
+    let count = |code: &str| {
+        let config = std::sync::Arc::new(create_config_with_ref_attribute());
+        lower_sdbl_to_hir(&parser::parse_sdbl(code), Some(config))
+            .all_diagnostics()
+            .filter(|d| matches!(d, crate::diagnostics::SdblDiagnostic::RefOveruse { .. }))
+            .count()
+    };
+    assert_eq!(count("SELECT T.Файл.Ref AS Ref FROM Catalog.СлужебныеФайлы AS T"), 1);
+    assert_eq!(count("SELECT T.Ref AS Ref FROM Catalog.СлужебныеФайлы AS T"), 0);
+}
+
+#[test]
 fn test_ref_overuse_with_metadata_non_ref_field() {
     use bsl_metadata::{Attribute, AttributeType, MdoType, MetadataObject};
 
@@ -1853,6 +1866,32 @@ fn test_value_function_mdo_type_and_table_name_tokens() {
         "Expected 'ПолФизическогоЛица' in table_names, got: {:?}",
         table_names
     );
+}
+
+#[test]
+fn cast_and_refs_preserve_object_token_kind_and_sort_mdo_types() {
+    let keyword_name_ast =
+        parser::parse_sdbl("ВЫБРАТЬ ВЫРАЗИТЬ(&Х КАК Справочник.В) ГДЕ &Х ССЫЛКА Справочник.В");
+    let keyword_name_pkg = lower_sdbl_to_hir(&keyword_name_ast, None);
+    let kinds: Vec<_> = keyword_name_pkg
+        .source_map
+        .tokens_by_category(crate::source_map::TokenCategory::TableName)
+        .iter()
+        .map(|t| t.kind)
+        .collect();
+    assert_eq!(kinds, [syntax::SyntaxKind::KW_IN, syntax::SyntaxKind::KW_IN]);
+
+    let order_ast = parser::parse_sdbl(
+        "ВЫБРАТЬ ВЫРАЗИТЬ(Т.Предмет КАК Документ.Заказ) ИЗ Справочник.Товары КАК Т",
+    );
+    let order_pkg = lower_sdbl_to_hir(&order_ast, None);
+    let mdo_types: Vec<_> = order_pkg
+        .source_map
+        .tokens_by_category(crate::source_map::TokenCategory::MdoType)
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(mdo_types, ["Документ", "Справочник"]);
 }
 
 fn create_config_with_catalog_predefined() -> bsl_metadata::Configuration {

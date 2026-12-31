@@ -87,6 +87,12 @@ pub enum MetadataKind {
     TabularSectionRow {
         parent: MdoType,
     },
+    /// `СправочникВыборка.<Имя>` (`CatalogSelection.<Name>`): the cursor `Выбрать()` of an
+    /// object manager returns. It reads the members of the reference it stands on, and none
+    /// of them can be written.
+    Selection {
+        parent: MdoType,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -110,7 +116,7 @@ impl MetadataReferenceKind {
     ];
 
     pub fn from_plural(s: &str) -> Option<Self> {
-        let lower = s.to_lowercase().replace('ё', "е");
+        let lower = stdx::case::fold_lower_per_char(s).replace('ё', "е");
         match lower.as_str() {
             "роли" | "roles" => Some(Self::Role),
             "подпискинасобытия" | "eventsubscriptions" => {
@@ -211,6 +217,54 @@ impl MetadataKind {
         }
     }
 
+    /// The selection of the objects of `mdo_type`, for the kinds whose selection answers the
+    /// members of a reference.
+    pub fn selection_kind_for(mdo_type: MdoType) -> Option<Self> {
+        Self::selection_type_names(mdo_type).map(|_| MetadataKind::Selection { parent: mdo_type })
+    }
+
+    const SELECTION_TYPE_NAMES: &'static [(MdoType, &'static str, &'static str)] = &[
+        (MdoType::Catalog, "СправочникВыборка", "CatalogSelection"),
+        (MdoType::Document, "ДокументВыборка", "DocumentSelection"),
+        (MdoType::Task, "ЗадачаВыборка", "TaskSelection"),
+        (MdoType::BusinessProcess, "БизнесПроцессВыборка", "BusinessProcessSelection"),
+        (MdoType::ExchangePlan, "ПланОбменаВыборка", "ExchangePlanSelection"),
+        (MdoType::ChartOfAccounts, "ПланСчетовВыборка", "ChartOfAccountsSelection"),
+        (
+            MdoType::ChartOfCharacteristicTypes,
+            "ПланВидовХарактеристикВыборка",
+            "ChartOfCharacteristicTypesSelection",
+        ),
+        (
+            MdoType::ChartOfCalculationTypes,
+            "ПланВидовРасчетаВыборка",
+            "ChartOfCalculationTypesSelection",
+        ),
+    ];
+
+    /// Both spellings of the platform type behind [`Self::Selection`].
+    pub fn selection_type_names(mdo_type: MdoType) -> Option<(&'static str, &'static str)> {
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|(kind, _, _)| *kind == mdo_type)
+            .map(|&(_, ru, en)| (ru, en))
+    }
+
+    /// Canonical Russian spelling for a generic platform selection type name (RU or EN, case-folded).
+    pub fn canonical_selection_type_name(name: &str) -> Option<&'static str> {
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|&&(_, ru, en)| {
+                stdx::case::eq_ignore_case(name, ru) || name.eq_ignore_ascii_case(en)
+            })
+            .map(|&(_, ru, _)| ru)
+    }
+
+    /// Whether `name` is one of the generic platform selection type names (RU or EN, case-folded).
+    pub fn is_selection_type_name(name: &str) -> bool {
+        Self::canonical_selection_type_name(name).is_some()
+    }
+
     pub fn record_set_kind_for(mdo_type: MdoType) -> Option<Self> {
         match mdo_type {
             MdoType::InformationRegister => Some(MetadataKind::InformationRegisterRecordSet),
@@ -237,6 +291,82 @@ impl MetadataKind {
             Self::AccountingRegisterRef => Some(MdoType::AccountingRegister),
             Self::CalculationRegisterRef => Some(MdoType::CalculationRegister),
             _ => None,
+        }
+    }
+
+    pub fn object_mdo_type(self) -> Option<MdoType> {
+        match self {
+            Self::CatalogObject => Some(MdoType::Catalog),
+            Self::DocumentObject => Some(MdoType::Document),
+            Self::TaskObject => Some(MdoType::Task),
+            Self::BusinessProcessObject => Some(MdoType::BusinessProcess),
+            Self::DataProcessorObject => Some(MdoType::DataProcessor),
+            Self::ReportObject => Some(MdoType::Report),
+            Self::ExternalDataProcessorObject => Some(MdoType::ExternalDataProcessor),
+            Self::ExternalReportObject => Some(MdoType::ExternalReport),
+            Self::ExchangePlanObject => Some(MdoType::ExchangePlan),
+            Self::ChartOfAccountsObject => Some(MdoType::ChartOfAccounts),
+            Self::ChartOfCharacteristicTypesObject => Some(MdoType::ChartOfCharacteristicTypes),
+            Self::ChartOfCalculationTypesObject => Some(MdoType::ChartOfCalculationTypes),
+            _ => None,
+        }
+    }
+
+    /// Owning metadata family for any `MetadataKind` (refs, objects, register record
+    /// sets/records/managers, constants, queues, and child tabular-section/register parts).
+    pub fn owner_mdo_type(self) -> MdoType {
+        if let Some(mdo) = self.ref_mdo_type().or_else(|| self.object_mdo_type()) {
+            return mdo;
+        }
+        match self {
+            Self::InformationRegisterRecordManager
+            | Self::InformationRegisterRecordSet
+            | Self::InformationRegisterRecord => MdoType::InformationRegister,
+            Self::AccumulationRegisterRecordSet | Self::AccumulationRegisterRecord => {
+                MdoType::AccumulationRegister
+            }
+            Self::AccountingRegisterRecordSet | Self::AccountingRegisterRecord => {
+                MdoType::AccountingRegister
+            }
+            Self::CalculationRegisterRecordSet | Self::CalculationRegisterRecord => {
+                MdoType::CalculationRegister
+            }
+            Self::ConstantValueManager => MdoType::Constant,
+            Self::QueueMessage => MdoType::Queue,
+            Self::TabularSection { parent }
+            | Self::TabularSectionRow { parent }
+            | Self::RegisterDimension { parent }
+            | Self::RegisterResource { parent }
+            | Self::RegisterAttribute { parent }
+            | Self::RegisterFilter { parent }
+            | Self::Selection { parent } => parent,
+            Self::CatalogRef
+            | Self::CatalogObject
+            | Self::DocumentRef
+            | Self::DocumentObject
+            | Self::EnumRef
+            | Self::TaskRef
+            | Self::TaskObject
+            | Self::BusinessProcessRef
+            | Self::BusinessProcessObject
+            | Self::DataProcessorObject
+            | Self::ReportObject
+            | Self::ExternalDataProcessorObject
+            | Self::ExternalReportObject
+            | Self::ExchangePlanRef
+            | Self::ExchangePlanObject
+            | Self::ChartOfAccountsRef
+            | Self::ChartOfAccountsObject
+            | Self::ChartOfCharacteristicTypesRef
+            | Self::ChartOfCharacteristicTypesObject
+            | Self::ChartOfCalculationTypesRef
+            | Self::ChartOfCalculationTypesObject
+            | Self::InformationRegisterRef
+            | Self::AccumulationRegisterRef
+            | Self::AccountingRegisterRef
+            | Self::CalculationRegisterRef => {
+                unreachable!("handled by ref_mdo_type / object_mdo_type")
+            }
         }
     }
 
@@ -272,6 +402,7 @@ impl MetadataKind {
             Self::CalculationRegisterRecord => Some("CalculationRegisterRecord"),
             Self::ConstantValueManager => Some("ConstantValueManager"),
             Self::QueueMessage => Some("QueueMessage"),
+            Self::Selection { parent } => Self::selection_type_names(parent).map(|(_, en)| en),
             // The platform corpus keys an external object's members under the bare
             // type, not under a dotted `<Kind>.<Name>` prefix: see `bare_platform_type`.
             Self::ExternalDataProcessorObject
@@ -315,93 +446,103 @@ impl MetadataKind {
         }
     }
 
-    pub fn display_label(self, locale: impl std::fmt::Debug) -> &'static str {
-        let is_en = format!("{locale:?}") == "En";
-        match (self, is_en) {
-            (Self::CatalogRef, false) => "СправочникСсылка",
-            (Self::CatalogRef, true) => "CatalogRef",
-            (Self::CatalogObject, false) => "СправочникОбъект",
-            (Self::CatalogObject, true) => "CatalogObject",
-            (Self::DocumentRef, false) => "ДокументСсылка",
-            (Self::DocumentRef, true) => "DocumentRef",
-            (Self::DocumentObject, false) => "ДокументОбъект",
-            (Self::DocumentObject, true) => "DocumentObject",
-            (Self::EnumRef, false) => "ПеречислениеСсылка",
-            (Self::EnumRef, true) => "EnumRef",
-            (Self::TaskRef, false) => "ЗадачаСсылка",
-            (Self::TaskRef, true) => "TaskRef",
-            (Self::TaskObject, false) => "ЗадачаОбъект",
-            (Self::TaskObject, true) => "TaskObject",
-            (Self::BusinessProcessRef, false) => "БизнесПроцессСсылка",
-            (Self::BusinessProcessRef, true) => "BusinessProcessRef",
-            (Self::BusinessProcessObject, false) => "БизнесПроцессОбъект",
-            (Self::BusinessProcessObject, true) => "BusinessProcessObject",
-            (Self::DataProcessorObject, false) => "ОбработкаОбъект",
-            (Self::DataProcessorObject, true) => "DataProcessorObject",
-            (Self::ReportObject, false) => "ОтчетОбъект",
-            (Self::ReportObject, true) => "ReportObject",
-            (Self::ExternalDataProcessorObject, false) => "ВнешняяОбработкаОбъект",
-            (Self::ExternalDataProcessorObject, true) => "ExternalDataProcessorObject",
-            (Self::ExternalReportObject, false) => "ВнешнийОтчетОбъект",
-            (Self::ExternalReportObject, true) => "ExternalReportObject",
-            (Self::ConstantValueManager, false) => "КонстантаМенеджерЗначения",
-            (Self::ConstantValueManager, true) => "ConstantValueManager",
-            (Self::ExchangePlanRef, false) => "ПланОбменаСсылка",
-            (Self::ExchangePlanRef, true) => "ExchangePlanRef",
-            (Self::ExchangePlanObject, false) => "ПланОбменаОбъект",
-            (Self::ExchangePlanObject, true) => "ExchangePlanObject",
-            (Self::ChartOfAccountsRef, false) => "ПланСчетовСсылка",
-            (Self::ChartOfAccountsRef, true) => "ChartOfAccountsRef",
-            (Self::ChartOfAccountsObject, false) => "ПланСчетовОбъект",
-            (Self::ChartOfAccountsObject, true) => "ChartOfAccountsObject",
-            (Self::ChartOfCharacteristicTypesRef, false) => "ПланВидовХарактеристикСсылка",
-            (Self::ChartOfCharacteristicTypesRef, true) => "ChartOfCharacteristicTypesRef",
-            (Self::ChartOfCharacteristicTypesObject, false) => "ПланВидовХарактеристикОбъект",
-            (Self::ChartOfCharacteristicTypesObject, true) => "ChartOfCharacteristicTypesObject",
-            (Self::ChartOfCalculationTypesRef, false) => "ПланВидовРасчетаСсылка",
-            (Self::ChartOfCalculationTypesRef, true) => "ChartOfCalculationTypesRef",
-            (Self::ChartOfCalculationTypesObject, false) => "ПланВидовРасчетаОбъект",
-            (Self::ChartOfCalculationTypesObject, true) => "ChartOfCalculationTypesObject",
-            (Self::InformationRegisterRef, false) => "РегистрСведенийКлючЗаписи",
-            (Self::InformationRegisterRef, true) => "InformationRegisterRef",
-            (Self::InformationRegisterRecordManager, false) => "РегистрСведенийМенеджерЗаписи",
-            (Self::InformationRegisterRecordManager, true) => "InformationRegisterRecordManager",
-            (Self::InformationRegisterRecordSet, false) => "РегистрСведенийНаборЗаписей",
-            (Self::InformationRegisterRecordSet, true) => "InformationRegisterRecordSet",
-            (Self::InformationRegisterRecord, false) => "РегистрСведенийЗапись",
-            (Self::InformationRegisterRecord, true) => "InformationRegisterRecord",
-            (Self::AccumulationRegisterRef, false) => "РегистрНакопленияКлючЗаписи",
-            (Self::AccumulationRegisterRef, true) => "AccumulationRegisterRef",
-            (Self::AccumulationRegisterRecordSet, false) => "РегистрНакопленияНаборЗаписей",
-            (Self::AccumulationRegisterRecordSet, true) => "AccumulationRegisterRecordSet",
-            (Self::AccumulationRegisterRecord, false) => "РегистрНакопленияЗапись",
-            (Self::AccumulationRegisterRecord, true) => "AccumulationRegisterRecord",
-            (Self::AccountingRegisterRef, false) => "РегистрБухгалтерииКлючЗаписи",
-            (Self::AccountingRegisterRef, true) => "AccountingRegisterRef",
-            (Self::AccountingRegisterRecordSet, false) => "РегистрБухгалтерииНаборЗаписей",
-            (Self::AccountingRegisterRecordSet, true) => "AccountingRegisterRecordSet",
-            (Self::AccountingRegisterRecord, false) => "РегистрБухгалтерииЗапись",
-            (Self::AccountingRegisterRecord, true) => "AccountingRegisterRecord",
-            (Self::CalculationRegisterRef, false) => "РегистрРасчётаКлючЗаписи",
-            (Self::CalculationRegisterRef, true) => "CalculationRegisterRef",
-            (Self::CalculationRegisterRecordSet, false) => "РегистрРасчетаНаборЗаписей",
-            (Self::CalculationRegisterRecordSet, true) => "CalculationRegisterRecordSet",
-            (Self::CalculationRegisterRecord, false) => "РегистрРасчетаЗапись",
-            (Self::CalculationRegisterRecord, true) => "CalculationRegisterRecord",
-            (Self::QueueMessage, false) => "ОчередьСообщение",
-            (Self::QueueMessage, true) => "QueueMessage",
-            (Self::RegisterDimension { .. }, false) => "Измерение",
-            (Self::RegisterDimension { .. }, true) => "Dimension",
-            (Self::RegisterResource { .. }, false) => "Ресурс",
-            (Self::RegisterResource { .. }, true) => "Resource",
-            (Self::RegisterAttribute { .. }, false) => "Реквизит",
-            (Self::RegisterAttribute { .. }, true) => "Attribute",
-            (Self::RegisterFilter { .. }, false) => "Отбор",
-            (Self::RegisterFilter { .. }, true) => "Filter",
-            (Self::TabularSection { .. }, false) => "ТабличнаяЧасть",
-            (Self::TabularSection { .. }, true) => "TabularSection",
-            (Self::TabularSectionRow { .. }, false) => "СтрокаТабличнойЧасти",
-            (Self::TabularSectionRow { .. }, true) => "TabularSectionRow",
+    pub fn display_label(self, locale: stdx::Locale) -> &'static str {
+        use stdx::Locale;
+        match (self, locale) {
+            (Self::CatalogRef, Locale::Ru) => "СправочникСсылка",
+            (Self::CatalogRef, Locale::En) => "CatalogRef",
+            (Self::CatalogObject, Locale::Ru) => "СправочникОбъект",
+            (Self::CatalogObject, Locale::En) => "CatalogObject",
+            (Self::DocumentRef, Locale::Ru) => "ДокументСсылка",
+            (Self::DocumentRef, Locale::En) => "DocumentRef",
+            (Self::DocumentObject, Locale::Ru) => "ДокументОбъект",
+            (Self::DocumentObject, Locale::En) => "DocumentObject",
+            (Self::EnumRef, Locale::Ru) => "ПеречислениеСсылка",
+            (Self::EnumRef, Locale::En) => "EnumRef",
+            (Self::TaskRef, Locale::Ru) => "ЗадачаСсылка",
+            (Self::TaskRef, Locale::En) => "TaskRef",
+            (Self::TaskObject, Locale::Ru) => "ЗадачаОбъект",
+            (Self::TaskObject, Locale::En) => "TaskObject",
+            (Self::BusinessProcessRef, Locale::Ru) => "БизнесПроцессСсылка",
+            (Self::BusinessProcessRef, Locale::En) => "BusinessProcessRef",
+            (Self::BusinessProcessObject, Locale::Ru) => "БизнесПроцессОбъект",
+            (Self::BusinessProcessObject, Locale::En) => "BusinessProcessObject",
+            (Self::DataProcessorObject, Locale::Ru) => "ОбработкаОбъект",
+            (Self::DataProcessorObject, Locale::En) => "DataProcessorObject",
+            (Self::ReportObject, Locale::Ru) => "ОтчетОбъект",
+            (Self::ReportObject, Locale::En) => "ReportObject",
+            (Self::ExternalDataProcessorObject, Locale::Ru) => "ВнешняяОбработкаОбъект",
+            (Self::ExternalDataProcessorObject, Locale::En) => "ExternalDataProcessorObject",
+            (Self::ExternalReportObject, Locale::Ru) => "ВнешнийОтчетОбъект",
+            (Self::ExternalReportObject, Locale::En) => "ExternalReportObject",
+            (Self::ConstantValueManager, Locale::Ru) => "КонстантаМенеджерЗначения",
+            (Self::ConstantValueManager, Locale::En) => "ConstantValueManager",
+            (Self::ExchangePlanRef, Locale::Ru) => "ПланОбменаСсылка",
+            (Self::ExchangePlanRef, Locale::En) => "ExchangePlanRef",
+            (Self::ExchangePlanObject, Locale::Ru) => "ПланОбменаОбъект",
+            (Self::ExchangePlanObject, Locale::En) => "ExchangePlanObject",
+            (Self::ChartOfAccountsRef, Locale::Ru) => "ПланСчетовСсылка",
+            (Self::ChartOfAccountsRef, Locale::En) => "ChartOfAccountsRef",
+            (Self::ChartOfAccountsObject, Locale::Ru) => "ПланСчетовОбъект",
+            (Self::ChartOfAccountsObject, Locale::En) => "ChartOfAccountsObject",
+            (Self::ChartOfCharacteristicTypesRef, Locale::Ru) => "ПланВидовХарактеристикСсылка",
+            (Self::ChartOfCharacteristicTypesRef, Locale::En) => "ChartOfCharacteristicTypesRef",
+            (Self::ChartOfCharacteristicTypesObject, Locale::Ru) => "ПланВидовХарактеристикОбъект",
+            (Self::ChartOfCharacteristicTypesObject, Locale::En) => {
+                "ChartOfCharacteristicTypesObject"
+            }
+            (Self::ChartOfCalculationTypesRef, Locale::Ru) => "ПланВидовРасчетаСсылка",
+            (Self::ChartOfCalculationTypesRef, Locale::En) => "ChartOfCalculationTypesRef",
+            (Self::ChartOfCalculationTypesObject, Locale::Ru) => "ПланВидовРасчетаОбъект",
+            (Self::ChartOfCalculationTypesObject, Locale::En) => "ChartOfCalculationTypesObject",
+            (Self::InformationRegisterRef, Locale::Ru) => "РегистрСведенийКлючЗаписи",
+            (Self::InformationRegisterRef, Locale::En) => "InformationRegisterRef",
+            (Self::InformationRegisterRecordManager, Locale::Ru) => "РегистрСведенийМенеджерЗаписи",
+            (Self::InformationRegisterRecordManager, Locale::En) => {
+                "InformationRegisterRecordManager"
+            }
+            (Self::InformationRegisterRecordSet, Locale::Ru) => "РегистрСведенийНаборЗаписей",
+            (Self::InformationRegisterRecordSet, Locale::En) => "InformationRegisterRecordSet",
+            (Self::InformationRegisterRecord, Locale::Ru) => "РегистрСведенийЗапись",
+            (Self::InformationRegisterRecord, Locale::En) => "InformationRegisterRecord",
+            (Self::AccumulationRegisterRef, Locale::Ru) => "РегистрНакопленияКлючЗаписи",
+            (Self::AccumulationRegisterRef, Locale::En) => "AccumulationRegisterRef",
+            (Self::AccumulationRegisterRecordSet, Locale::Ru) => "РегистрНакопленияНаборЗаписей",
+            (Self::AccumulationRegisterRecordSet, Locale::En) => "AccumulationRegisterRecordSet",
+            (Self::AccumulationRegisterRecord, Locale::Ru) => "РегистрНакопленияЗапись",
+            (Self::AccumulationRegisterRecord, Locale::En) => "AccumulationRegisterRecord",
+            (Self::AccountingRegisterRef, Locale::Ru) => "РегистрБухгалтерииКлючЗаписи",
+            (Self::AccountingRegisterRef, Locale::En) => "AccountingRegisterRef",
+            (Self::AccountingRegisterRecordSet, Locale::Ru) => "РегистрБухгалтерииНаборЗаписей",
+            (Self::AccountingRegisterRecordSet, Locale::En) => "AccountingRegisterRecordSet",
+            (Self::AccountingRegisterRecord, Locale::Ru) => "РегистрБухгалтерииЗапись",
+            (Self::AccountingRegisterRecord, Locale::En) => "AccountingRegisterRecord",
+            (Self::CalculationRegisterRef, Locale::Ru) => "РегистрРасчётаКлючЗаписи",
+            (Self::CalculationRegisterRef, Locale::En) => "CalculationRegisterRef",
+            (Self::CalculationRegisterRecordSet, Locale::Ru) => "РегистрРасчетаНаборЗаписей",
+            (Self::CalculationRegisterRecordSet, Locale::En) => "CalculationRegisterRecordSet",
+            (Self::CalculationRegisterRecord, Locale::Ru) => "РегистрРасчетаЗапись",
+            (Self::CalculationRegisterRecord, Locale::En) => "CalculationRegisterRecord",
+            (Self::QueueMessage, Locale::Ru) => "ОчередьСообщение",
+            (Self::QueueMessage, Locale::En) => "QueueMessage",
+            (Self::RegisterDimension { .. }, Locale::Ru) => "Измерение",
+            (Self::RegisterDimension { .. }, Locale::En) => "Dimension",
+            (Self::RegisterResource { .. }, Locale::Ru) => "Ресурс",
+            (Self::RegisterResource { .. }, Locale::En) => "Resource",
+            (Self::RegisterAttribute { .. }, Locale::Ru) => "Реквизит",
+            (Self::RegisterAttribute { .. }, Locale::En) => "Attribute",
+            (Self::RegisterFilter { .. }, Locale::Ru) => "Отбор",
+            (Self::RegisterFilter { .. }, Locale::En) => "Filter",
+            (Self::TabularSection { .. }, Locale::Ru) => "ТабличнаяЧасть",
+            (Self::TabularSection { .. }, Locale::En) => "TabularSection",
+            (Self::TabularSectionRow { .. }, Locale::Ru) => "СтрокаТабличнойЧасти",
+            (Self::TabularSectionRow { .. }, Locale::En) => "TabularSectionRow",
+            (Self::Selection { parent }, Locale::Ru) => {
+                Self::selection_type_names(parent).map_or("Выборка", |(ru, _)| ru)
+            }
+            (Self::Selection { parent }, Locale::En) => {
+                Self::selection_type_names(parent).map_or("Selection", |(_, en)| en)
+            }
         }
     }
 }

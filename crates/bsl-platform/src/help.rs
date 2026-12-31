@@ -429,7 +429,17 @@ impl std::error::Error for RestartRequired {}
 
 /// Publishes `help` as the process snapshot unless one is already fixed.
 pub fn install_platform_help(help: PlatformHelp) -> Result<InstallOutcome, RestartRequired> {
-    crate::db::install(help)
+    install_platform_help_with(help.request.clone(), || help)
+}
+
+/// [`install_platform_help`] of the help `load` returns for `request`. From the moment
+/// `load` is entered, a lookup on another thread waits for the loaded help instead of
+/// fixing the default one. `load` must not look anything up itself.
+pub fn install_platform_help_with(
+    request: PlatformHelpRequest,
+    load: impl FnOnce() -> PlatformHelp,
+) -> Result<InstallOutcome, RestartRequired> {
+    crate::db::install_with(request, load)
 }
 
 /// The source the process serves, once fixed (by installation or first access).

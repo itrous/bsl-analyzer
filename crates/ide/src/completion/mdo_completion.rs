@@ -1,7 +1,5 @@
 use bsl_metadata::MdoType;
-use bsl_platform::{
-    manager_methods_query, type_methods_query, type_properties_query, TypeNameInput,
-};
+use bsl_platform::PlatformDataInner;
 use hir::{ManagerType, MetadataReferenceKind, Name, Semantics, TypeKind};
 use ide_db::RootDatabase;
 use stdx::case::CaseExt;
@@ -30,13 +28,14 @@ pub(super) fn mdo_completions<DB: RootDatabase>(
     // and lists the manager's members — none of them restricted on their own,
     // all of them behind the flagged root.
     let env_filter = EnvFilter::at(db, position.file_id, position.offset);
+    let platform = db.platform_data();
 
     match context {
         MdoContext::MetadataRoot { metadata_expr } => {
             match metadata_root_claim(db, &position, &metadata_expr) {
                 MetadataRootClaim::NotMetadata | MetadataRootClaim::ShadowedOther => return None,
                 MetadataRootClaim::Global => {
-                    if !metadata_global_admitted(&env_filter) {
+                    if !metadata_global_admitted(platform, &env_filter) {
                         return Some(Vec::new());
                     }
                 }
@@ -46,13 +45,17 @@ pub(super) fn mdo_completions<DB: RootDatabase>(
             // through would reach the platform source's union handling, which
             // deliberately skips env judgement and would resurrect the very
             // members dropped here.
-            return Some(complete_metadata_root_collections(db, position.locale, &env_filter));
+            return Some(complete_metadata_root_collections(
+                platform,
+                position.locale,
+                &env_filter,
+            ));
         }
         MdoContext::MetadataCollection { metadata_expr, collection } => {
             match metadata_root_claim(db, &position, &metadata_expr) {
                 MetadataRootClaim::NotMetadata | MetadataRootClaim::ShadowedOther => return None,
                 MetadataRootClaim::Global => {
-                    if !metadata_global_admitted(&env_filter) {
+                    if !metadata_global_admitted(platform, &env_filter) {
                         return Some(Vec::new());
                     }
                 }
@@ -62,7 +65,7 @@ pub(super) fn mdo_completions<DB: RootDatabase>(
             // the member-level diagnostic judges it even when the receiver is
             // a variable — the second level is gated independently of the
             // root's verdict.
-            if !metadata_collection_admitted(db, &env_filter, collection) {
+            if !metadata_collection_admitted(platform, &env_filter, collection) {
                 return Some(Vec::new());
             }
             let items = match collection {
@@ -105,7 +108,7 @@ pub(super) fn mdo_completions<DB: RootDatabase>(
             let mut items = Vec::new();
 
             if let Some(prefix) = mdo_type.manager_type_prefix() {
-                items.extend(complete_manager_methods(db, prefix, &env_filter));
+                items.extend(complete_manager_methods(platform, prefix, &env_filter));
             }
 
             items.extend(complete_manager_module_methods(
@@ -420,22 +423,21 @@ fn root_claim_at<DB: RootDatabase>(
 /// Whether `Метаданные` is reachable from the cursor's environments. Its
 /// availability, like the manager collections', lives on the platform's
 /// Global-context property record.
-fn metadata_global_admitted(env: &EnvFilter) -> bool {
-    let prop = bsl_platform::PlatformDataInner::instance().get_global_property("Метаданные");
+fn metadata_global_admitted(platform: &PlatformDataInner, env: &EnvFilter) -> bool {
+    let prop = platform.get_global_property("Метаданные");
     env.admits_context(prop.and_then(|p| p.context.as_ref()))
 }
 
 /// Whether the chosen collection property of `ОбъектМетаданныхКонфигурация`
 /// (`Справочники`, `Роли`, …) is itself reachable — matched the same way the
 /// root listing renders these properties, so the two levels cannot disagree.
-fn metadata_collection_admitted<DB: RootDatabase>(
-    db: &DB,
+fn metadata_collection_admitted(
+    platform: &PlatformDataInner,
     env: &EnvFilter,
     collection: MetadataCollectionKind,
 ) -> bool {
-    let props_input = TypeNameInput::new(db, "ОбъектМетаданныхКонфигурация".to_string());
-    let props = type_properties_query(db, props_input);
-    let prop = props.iter().find(|p| match collection {
+    let props = platform.get_type_properties("ОбъектМетаданныхКонфигурация");
+    let prop = props.into_iter().find(|p| match collection {
         MetadataCollectionKind::Manager(mdo_type) => {
             MdoType::from_plural(p.name.as_str())
                 .or_else(|| MdoType::from_plural(p.english_name.as_str()))
@@ -496,34 +498,35 @@ fn complete_mdo_objects<DB: RootDatabase>(
     items
 }
 
-fn complete_metadata_root_collections<DB: RootDatabase>(
-    db: &DB,
+fn complete_metadata_root_collections(
+    platform: &PlatformDataInner,
     locale: ide_db::base_db::Locale,
     env: &EnvFilter,
 ) -> Vec<CompletionItem> {
     let type_name = "ОбъектМетаданныхКонфигурация";
-    let methods_input = TypeNameInput::new(db, type_name.to_string());
-    let mut items: Vec<CompletionItem> = type_methods_query(db, methods_input)
-        .iter()
+    let mut items: Vec<CompletionItem> = platform
+        .get_type_methods(type_name)
+        .into_iter()
         .filter(|m| env.admits_context(m.context.as_ref()))
-        .map(super::platform_completion::render_platform_method)
+        .map(|m| super::platform_completion::render_platform_method(platform, m))
         .collect();
-    let props_input = TypeNameInput::new(db, type_name.to_string());
-    let props = type_properties_query(db, props_input);
-    items.extend(props.iter().filter(|p| env.admits_context(p.context.as_ref())).map(|prop| {
-        if let Some(kind) = MetadataReferenceKind::from_plural(prop.name.as_str())
-            .or_else(|| MetadataReferenceKind::from_plural(prop.english_name.as_str()))
-        {
-            render_metadata_reference_collection(kind, Some(prop))
-        } else if let Some(mdo_type) = MdoType::from_plural(prop.name.as_str())
-            .or_else(|| MdoType::from_plural(prop.english_name.as_str()))
-            .filter(|mdo_type| mdo_type.manager_type_prefix().is_some())
-        {
-            render_manager_collection(mdo_type, Some(prop))
-        } else {
-            super::platform_completion::render_platform_property(prop, locale)
-        }
-    }));
+    let props = platform.get_type_properties(type_name);
+    items.extend(props.into_iter().filter(|p| env.admits_context(p.context.as_ref())).map(
+        |prop| {
+            if let Some(kind) = MetadataReferenceKind::from_plural(prop.name.as_str())
+                .or_else(|| MetadataReferenceKind::from_plural(prop.english_name.as_str()))
+            {
+                render_metadata_reference_collection(kind, Some(prop))
+            } else if let Some(mdo_type) = MdoType::from_plural(prop.name.as_str())
+                .or_else(|| MdoType::from_plural(prop.english_name.as_str()))
+                .filter(|mdo_type| mdo_type.manager_type_prefix().is_some())
+            {
+                render_manager_collection(mdo_type, Some(prop))
+            } else {
+                super::platform_completion::render_platform_property(platform, prop, locale)
+            }
+        },
+    ));
     items
 }
 
@@ -595,20 +598,19 @@ fn complete_metadata_reference_objects<DB: RootDatabase>(
         .collect()
 }
 
-fn complete_manager_methods<DB: RootDatabase>(
-    db: &DB,
+fn complete_manager_methods(
+    platform: &PlatformDataInner,
     manager_prefix: &str,
     env: &EnvFilter,
 ) -> Vec<CompletionItem> {
-    let input = TypeNameInput::new(db, manager_prefix.to_string());
-    let methods = manager_methods_query(db, input);
+    let methods = platform.get_manager_methods(manager_prefix);
 
     tracing::debug!(manager_prefix, method_count = methods.len(), "Manager methods found");
 
     methods
-        .iter()
+        .into_iter()
         .filter(|m| env.admits_context(m.context.as_ref()))
-        .map(super::platform_completion::render_manager_method)
+        .map(|m| super::platform_completion::render_manager_method(platform, m))
         .collect()
 }
 

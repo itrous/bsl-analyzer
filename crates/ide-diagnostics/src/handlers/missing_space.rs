@@ -46,10 +46,21 @@ const UNARY_CONTEXT_TOKENS: &[SyntaxKind] = &[
     SyntaxKind::L_PAREN,
     SyntaxKind::L_BRACKET,
     SyntaxKind::COMMA,
-    SyntaxKind::KW_RETURN,
     SyntaxKind::NEQ,
     SyntaxKind::LE,
     SyntaxKind::GE,
+    SyntaxKind::KW_RETURN,
+    SyntaxKind::KW_RAISE,
+    SyntaxKind::KW_EXECUTE,
+    SyntaxKind::KW_AWAIT,
+    SyntaxKind::KW_AND,
+    SyntaxKind::KW_OR,
+    SyntaxKind::KW_NOT,
+    SyntaxKind::KW_IF,
+    SyntaxKind::KW_ELSIF,
+    SyntaxKind::KW_WHILE,
+    SyntaxKind::KW_IN,
+    SyntaxKind::KW_TO,
 ];
 
 #[derive(Debug, Clone)]
@@ -145,24 +156,38 @@ fn is_keyword_with_right_space(token: &LineToken) -> bool {
     )
 }
 
+fn prev_significant_index(tokens: &[LineToken], before: usize) -> Option<usize> {
+    (0..before).rev().find(|&index| !is_trivia(&tokens[index]))
+}
+
 /// Знак унарный, если ближайший значимый токен слева открывает выражение.
+/// Ключевое слово сразу после `.` — имя свойства, а не конструкция языка,
+/// поэтому знак после него бинарный (`А.Если -Б`).
+///
+/// shortcut: `MissingSpace` работает по плоской плите `LineToken` без CST,
+/// поэтому перед ключевым словом проверяется только ближайший не-тривиальный
+/// токен (без разбора встроенных директив расширения `#Вставка`/`#Удаление`
+/// между точкой и именем свойства).
 /// Слева от первого значимого токена блока стоит его сосед из контекста —
 /// или ничего, если блок начинает файл.
 fn is_unary_operator(block: &Block, current_index: usize) -> bool {
-    let tokens = block.tokens;
-    let mut prev_index = current_index;
-    loop {
-        if prev_index == 0 {
-            return block
-                .prev_significant()
-                .is_none_or(|kind| UNARY_CONTEXT_TOKENS.contains(&kind));
-        }
-        prev_index -= 1;
-
-        if !is_trivia(&tokens[prev_index]) {
-            return UNARY_CONTEXT_TOKENS.contains(&tokens[prev_index].kind);
+    let Some(prev_index) = prev_significant_index(block.tokens, current_index) else {
+        return block.prev_significant().is_none_or(|kind| UNARY_CONTEXT_TOKENS.contains(&kind));
+    };
+    let prev_kind = block.tokens[prev_index].kind;
+    if !UNARY_CONTEXT_TOKENS.contains(&prev_kind) {
+        return false;
+    }
+    if prev_kind.is_keyword() {
+        let preceded_by_dot = match prev_significant_index(block.tokens, prev_index) {
+            Some(before_keyword) => block.tokens[before_keyword].kind == SyntaxKind::DOT,
+            None => block.leading.is_some_and(|leading| leading.prev_is_dot),
+        };
+        if preceded_by_dot {
+            return false;
         }
     }
+    true
 }
 
 fn should_check_left(token: &LineToken, text: &str, config: &Config) -> bool {
@@ -539,5 +564,44 @@ mod tests {
         let diagnostics = check_ast_diagnostic_with_config(code, config, check);
 
         assert!(!diagnostics.is_empty(), "Should detect custom symbol spacing");
+    }
+
+    #[test]
+    fn a_sign_after_a_keyword_is_unary() {
+        let reported_all = |body: &str| {
+            let code = format!("Процедура Тест(А, Б)\n{body}\nКонецПроцедуры\n");
+            check_ast_diagnostic_with_config(&code, DiagnosticsConfig::default(), check)
+        };
+        let reported_signs = |body: &str| {
+            reported_all(body)
+                .into_iter()
+                .filter(|d| d.message.contains("'-'") || d.message.contains("'+'"))
+                .count()
+        };
+        for body in [
+            "В = А > 0 И -Б > 0;",
+            "В = А > 0 Или -Б > 0;",
+            "В = Не -А = Б;",
+            "Если -А > Б Тогда\nИначеЕсли +А > Б Тогда\nКонецЕсли;",
+            "Пока -А > Б Цикл\nКонецЦикла;",
+            "Для Н = -А По -Б Цикл\nКонецЦикла;",
+            "ВызватьИсключение -А;",
+            "Для Каждого Э Из -А Цикл\nКонецЦикла;",
+            "Выполнить -А;",
+            "Ждать -А;",
+        ] {
+            assert_eq!(reported_all(body).len(), 0, "{body}");
+        }
+        assert_eq!(reported_signs("В = Объект.По И -Б;"), 0);
+        for body in [
+            "В = А > 0 И А -Б > 0;",
+            "Рез = А.Если -Б;",
+            "В = Условие.И -Б;",
+            "Рез = Перечисления.X.ИЛИ +Б;",
+            "Рез = Т.По -1;",
+            "Рез = Объект.Возврат -1;",
+        ] {
+            assert_eq!(reported_signs(body), 1, "{body}");
+        }
     }
 }

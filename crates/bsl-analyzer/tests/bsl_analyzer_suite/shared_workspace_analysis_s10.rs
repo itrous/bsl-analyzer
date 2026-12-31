@@ -77,8 +77,12 @@ async fn mcp_session(
     root: &Path,
     cache: WorkspaceCacheLayout,
 ) -> (Client, ServerTask, SharedState) {
-    let state = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-        .expect("workspace scope boots from valid project config");
+    let state = SharedState::workspace_with_cache(
+        root.to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("workspace scope boots from valid project config");
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     let task = tokio::spawn(serve_stream(server, server_io));
@@ -481,8 +485,11 @@ async fn invalid_project_config_preserves_lsp_and_rejects_mcp_until_repair() {
     )
     .expect("candidate cache path from last valid project");
     assert!(!rejected_cache.root().exists(), "rejected-start cache starts absent");
-    let invalid_start =
-        SharedState::workspace_with_cache(root.path().to_path_buf(), rejected_cache.clone());
+    let invalid_start = SharedState::workspace_with_cache(
+        root.path().to_path_buf(),
+        rejected_cache.clone(),
+        bsl_platform::ProcessPlatform::instance(),
+    );
     assert!(
         matches!(invalid_start, Err(WorkspaceInitError::Project(_))),
         "new MCP workspace construction rejects invalid project config before storage"

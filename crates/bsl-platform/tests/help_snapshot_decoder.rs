@@ -5,7 +5,7 @@ use bsl_platform::{
     PlatformData, PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest, PlatformHelpSourceKind,
     PlatformHelpStatus, PlatformSnapshot,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const FIXTURE: &str = include_str!("fixtures/help/corpus.json");
 
@@ -219,6 +219,141 @@ fn synthesized_docs_gap_method_needs_a_free_id() {
     assert_eq!(synthesized.map(|m| m.id), Some(8));
 }
 
+/// The help page of the manager method shows its call as `()`, and the function of the same name
+/// carries the parameters: the method keeps its record and takes them. A page that documents a
+/// parameter of its own is believed.
+#[test]
+fn an_empty_signature_of_a_docs_gap_method_is_taken_from_the_function_of_its_name() {
+    let corpus = |own_parameters: Value| {
+        let mut value = fixture_value();
+        let mut add = |section: &str, record: Value| {
+            value[section].as_array_mut().unwrap().push(record);
+        };
+        add(
+            "types",
+            json!({
+                "name": "МенеджерОбработкиСтрокиXML",
+                "english_name": "XMLStringProcessingManager"
+            }),
+        );
+        add(
+            "methods",
+            json!({
+                "id": 1_000_000,
+                "type_name": "XMLStringProcessingManager",
+                "name": "НайтиНедопустимыеСимволыXML",
+                "english_name": "FindDisallowedXMLCharacters",
+                "return_type": "Число",
+                "min_version": "8.3.20",
+                "parameters": own_parameters
+            }),
+        );
+        add(
+            "global_functions",
+            json!({
+                "id": 1_000_000,
+                "name": "НайтиНедопустимыеСимволыXML",
+                "english_name": "FindDisallowedXMLCharacters",
+                "min_version": "8.0",
+                "parameters": [
+                    {"name": "СтрокаСимволов", "param_type": "Строка", "is_optional": false},
+                    {"name": "ПозицияНачала", "param_type": "Число", "is_optional": true}
+                ]
+            }),
+        );
+        served(decode(&value).expect("the corpus decodes"), None)
+    };
+    let shape = |data: &PlatformData| -> Vec<(String, bool)> {
+        data.get_method("XMLStringProcessingManager", "НайтиНедопустимыеСимволыXML")
+            .expect("the documented method resolves")
+            .parameters
+            .iter()
+            .map(|parameter| (parameter.name.to_string(), parameter.is_optional))
+            .collect()
+    };
+
+    let filled = corpus(Value::Null);
+    assert_eq!(
+        shape(&filled),
+        [("СтрокаСимволов".to_owned(), false), ("ПозицияНачала".to_owned(), true)]
+    );
+    let method = filled
+        .get_method("XMLStringProcessingManager", "НайтиНедопустимыеСимволыXML")
+        .expect("the documented method resolves");
+    assert_eq!(method.id, 1_000_000, "the record of the help stays");
+    assert_eq!(method.min_version.as_deref(), Some("8.3.20"), "only the parameters are taken");
+
+    let documented = corpus(json!([{"name": "Строка", "is_optional": false}]));
+    assert_eq!(shape(&documented), [("Строка".to_owned(), false)]);
+}
+
+#[test]
+fn docs_gap_method_overlay_requires_owner_type_preserves_variants_and_case_keys() {
+    // An older corpus (e.g. 8.3.17) carries the global function without the manager type:
+    // no orphan method may be synthesized for a missing type.
+    let mut no_owner = fixture_value();
+    no_owner["global_functions"].as_array_mut().unwrap().push(json!({
+        "id": 1_000_000,
+        "name": "НайтиНедопустимыеСимволыXML",
+        "english_name": "FindDisallowedXMLCharacters",
+        "min_version": "8.3.8",
+        "parameters": [{"name": "СтрокаСимволов", "is_optional": false}]
+    }));
+    let data = served(decode(&no_owner).unwrap(), Some("8.3.17"));
+    assert!(data.get_type("XMLStringProcessingManager").is_none());
+    assert!(data.get_method("XMLStringProcessingManager", "FindDisallowedXMLCharacters").is_none());
+
+    // Case-folded owner matching preserves an existing documented record, and multi-variant
+    // global functions copy their variants alongside flat parameters.
+    let mut variant_corpus = fixture_value();
+    let s = json!({"name": "СтрокаСимволов", "is_optional": false});
+    let p = json!({"name": "ПозицияНачала", "is_optional": false});
+    variant_corpus["types"].as_array_mut().unwrap().push(json!({
+        "name": "МенеджерОбработкиСтрокиXML",
+        "english_name": "XmlStringProcessingManager"
+    }));
+    variant_corpus["methods"].as_array_mut().unwrap().push(json!({
+        "id": 1_000_000,
+        "type_name": "XmlStringProcessingManager",
+        "name": "НайтиНедопустимыеСимволыXML",
+        "english_name": "FindDisallowedXMLCharacters",
+        "return_type": "Число",
+        "min_version": "8.3.20",
+        "parameters": Value::Null
+    }));
+    variant_corpus["methods"].as_array_mut().unwrap().push(json!({
+        "id": 1_000_001,
+        "type_name": "XmlStringProcessingManager",
+        "name": "НайтиНедопустимыеСимволыXML",
+        "english_name": "FindDisallowedXMLCharacters",
+        "return_type": "Число",
+        "min_version": "8.3.20",
+        "parameters": Value::Null
+    }));
+    variant_corpus["global_functions"].as_array_mut().unwrap().push(json!({
+        "id": 1_000_000,
+        "name": "НайтиНедопустимыеСимволыXML",
+        "english_name": "FindDisallowedXMLCharacters",
+        "min_version": "8.0",
+        "parameters": [s, s, p],
+        "variants": [{"parameters": [s]}, {"parameters": [s, p]}]
+    }));
+    let filled = served(decode(&variant_corpus).unwrap(), None);
+    let method = filled
+        .get_method("XMLStringProcessingManager", "FindDisallowedXMLCharacters")
+        .expect("case-folded owner resolves");
+    assert_eq!(method.id, 1_000_001, "the indexed documented record is updated in place");
+    assert_eq!(method.variants.iter().map(|v| v.parameters.len()).collect::<Vec<_>>(), vec![1, 2]);
+
+    assert_eq!(
+        bsl_platform::docs_gap_synthesized_member_types()
+            .iter()
+            .filter(|t| **t == "XMLStringProcessingManager")
+            .count(),
+        1
+    );
+}
+
 /// Every curated overlay target must exist in this fixture, with enough parameters for the
 /// index the overlay corrects. A target the fixture lacks is not a local failure: the loader
 /// refuses the corpus whole, and the tests that then fail are in other crates and name
@@ -329,4 +464,28 @@ fn undated_show_message_box_and_show_value_still_decode() {
             Some("ОписаниеОповещения, Неопределено")
         );
     }
+}
+
+#[test]
+fn system_enum_environment_restriction_applies_to_unmarked_type() {
+    let mut corpus = fixture_value();
+    corpus["types"].as_array_mut().unwrap().push(json!({
+        "name": "ТипИнтернетСоединения",
+        "english_name": "InternetConnectionType"
+    }));
+
+    let snapshot = decode(&corpus).expect("corpus with unmarked enum type must decode");
+    let ty = snapshot
+        .types
+        .iter()
+        .find(|ty| ty.english_name == "InternetConnectionType")
+        .expect("InternetConnectionType decoded");
+    let availability = bsl_platform::ContextAvailability::effective(ty.context.as_ref());
+    assert!(!availability.thin_client && !availability.server);
+    assert!(
+        availability.thick_client
+            && availability.web_client
+            && availability.mobile_client
+            && availability.external_connection
+    );
 }

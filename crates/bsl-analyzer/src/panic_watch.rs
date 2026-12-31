@@ -20,11 +20,9 @@
 //! A panic with no database attached to its thread cannot be replayed: nobody
 //! can block on a thread that is not executing a query. Those are not stamped.
 
-use std::any::Any;
 use std::sync::Mutex;
 
 use ide::RootDatabaseImpl;
-use salsa::plumbing::{current_revision, with_attached_database};
 use salsa::Revision;
 
 static INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -40,15 +38,7 @@ pub fn install() {
             // Salsa attaches the database to a thread for the duration of a
             // tracked-fn body, which is exactly the window where a panic can
             // poison a memo or strand a waiter.
-            with_attached_database(|attached| {
-                // `Database` inherits `ZalsaDatabase: Any`, so this checked
-                // downcast identifies our concrete storage without pointer ids
-                // or unsafe Salsa view conversion.
-                let Some(db) = (attached as &dyn Any).downcast_ref::<RootDatabaseImpl>() else {
-                    return;
-                };
-                db.record_query_panic(current_revision(attached));
-            });
+            RootDatabaseImpl::record_attached_query_panic();
             previous(info);
         }));
     });
@@ -83,6 +73,7 @@ pub fn panic_test_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use salsa::plumbing::current_revision;
     use salsa::Database as _;
 
     #[test]
