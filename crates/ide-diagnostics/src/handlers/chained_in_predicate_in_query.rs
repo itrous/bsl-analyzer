@@ -87,7 +87,10 @@ mod tests {
             "Т.А В (ВЫБРАТЬ 1) В (ИСТИНА)",
             "Т.А = 1 В (ИСТИНА) В (ИСТИНА)",
             "Т.А В (1, 2) = ИСТИНА В (ИСТИНА)",
+            "(ИСТИНА = (Т.А В (1, 2))) В (ИСТИНА)",
+            "Т.А В (1, 2) = ИСТИНА = ИСТИНА В (ИСТИНА)",
             "Т.А В (1, 2) В ИЕРАРХИИ (ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка))",
+            "Т.А В (1, 2) НЕ В ИЕРАРХИИ (ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка))",
             "Т.А В (1, 2) МЕЖДУ ЛОЖЬ И ИСТИНА",
             "(Т.А В (1, 2)) МЕЖДУ ЛОЖЬ И ИСТИНА",
             "Т.А В (1, 2) НЕ МЕЖДУ ЛОЖЬ И ИСТИНА",
@@ -126,9 +129,20 @@ mod tests {
             "Т.А НЕ В (1, 2) НЕ В (ИСТИНА)",
             "Т.А НЕ В (1, 2) МЕЖДУ ЛОЖЬ И ИСТИНА",
             "Т.А НЕ В (1, 2) НЕ МЕЖДУ ЛОЖЬ И ИСТИНА",
+            "(НЕ (Т.А В (1, 2))) В (ИСТИНА)",
+            "(НЕ Т.А В (1, 2)) В (ЛОЖЬ)",
+            "(НЕ (НЕ (Т.А В (1, 2)))) В (ИСТИНА)",
+            "Т.А В (1, 2) = ЛОЖЬ В (ИСТИНА)",
+            "Т.А В (1, 2) = 1 В (ИСТИНА)",
+            "Т.А В (1, 2) = NULL В (ИСТИНА)",
         ] {
             assert!(reported(&numbers(condition)).is_empty(), "{condition}");
         }
+        assert!(reported(
+            "ВЫБРАТЬ Т.А КАК А ИЗ (ВЫБРАТЬ 1 КАК А, ИСТИНА КАК Б) КАК Т \
+             ГДЕ Т.А В (1, 2) = Т.Б В (ИСТИНА)"
+        )
+        .is_empty());
         let empty = "ЗНАЧЕНИЕ(Справочник.Номенклатура.ПустаяСсылка)";
         let any = "ВЫБРАТЬ ПЕРВЫЕ 1 Н.Ссылка ИЗ Справочник.Номенклатура КАК Н";
         for condition in [
@@ -174,6 +188,82 @@ mod tests {
         assert_eq!(
             reported("ВЫБРАТЬ 1 КАК П ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ 2 ГДЕ 1 В (1, 2) В (ИСТИНА)"),
             ["1 В (1, 2) В (ИСТИНА)"]
+        );
+        assert_eq!(
+            reported(
+                "SELECT 1 AS K FROM T AS X, U AS Y \
+                 INNER JOIN (SELECT 1 AS V WHERE 1 IN (1, 2) IN (TRUE)) AS Z ON TRUE"
+            ),
+            ["1 IN (1, 2) IN (TRUE)"]
+        );
+        assert_eq!(
+            reported(
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Товары КАК Т1, Справочник.Цены КАК Т2 \
+                 ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Склады КАК Т3 \
+                 ПО Т3.Ссылка В (ВЫБРАТЬ 1 КАК Х ГДЕ 1 В (1) В (2))"
+            ),
+            ["1 В (1) В (2)"]
+        );
+    }
+
+    #[test]
+    fn incomplete_parser_recovery_predicate_is_not_reported() {
+        for query in [
+            "SELECT 1 WHERE 1 IN (1) IN",
+            "SELECT 1 WHERE 1 IN (1) IN ()",
+            "SELECT 1 WHERE 1 IN (1) BETWEEN TRUE",
+        ] {
+            let ds = validate_query_text(&DiagnosticsConfig::all_enabled(), None, query);
+            assert!(
+                ds.iter().any(|d| d.code == DiagnosticCode::QueryParseError),
+                "{query}: expected parse error"
+            );
+            assert!(
+                ds.iter().all(|d| d.code != DiagnosticCode::ChainedInPredicateInQuery),
+                "{query}: recovery node must not produce ChainedInPredicateInQuery"
+            );
+        }
+    }
+
+    #[test]
+    fn bsl_templates_and_foreign_sql_are_suppressed() {
+        for src in [
+            r#"Процедура Тест()
+    Запрос = Новый Запрос;
+    Запрос.Текст = "ВЫБРАТЬ 1 КАК Число ГДЕ 1 В (1, 2) В (ИСТИНА)";
+    Запрос.Текст = СтрЗаменить(Запрос.Текст, "В (ИСТИНА)", "= ИСТИНА");
+    Запрос.Выполнить();
+КонецПроцедуры"#,
+            r#"Процедура Тест(Соединение)
+    Соединение.Execute("SELECT id FROM orders WHERE (status IN (1, 2)) IN (FALSE)");
+КонецПроцедуры"#,
+            r#"Процедура Тест(Доп)
+    Запрос = Новый Запрос("ВЫБРАТЬ 1 КАК Число ГДЕ 1 В (1, 2) В (ИСТИНА)" + Доп);
+    Запрос.Выполнить();
+КонецПроцедуры"#,
+        ] {
+            assert!(
+                crate::test_utils::check_diagnostics_for(
+                    src,
+                    DiagnosticCode::ChainedInPredicateInQuery
+                )
+                .is_empty(),
+                "{src}"
+            );
+        }
+
+        let attested_en = r#"Procedure Test()
+    Query = New Query;
+    Query.Text = "SELECT 1 AS A WHERE 1 IN (1, 2) IN (TRUE)";
+    Query.Execute();
+EndProcedure"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                attested_en,
+                DiagnosticCode::ChainedInPredicateInQuery
+            )
+            .len(),
+            1
         );
     }
 

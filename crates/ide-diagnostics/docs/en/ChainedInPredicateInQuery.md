@@ -6,10 +6,10 @@ This diagnostic reports a query predicate that has an `IN (...)` condition on it
 
 Two cases are checked:
 
-* `IN (...)`, `NOT IN (...)` or `IN HIERARCHY (...)` with an `IN (...)` on its left: directly, in parentheses, under `NOT` or inside the comparison `IN (...) = ...`;
+* `IN (...)`, `NOT IN (...)` or `IN HIERARCHY (...)` with an `IN (...)` on its left: directly, in parentheses or inside `IN (...) = TRUE` (`TRUE = IN (...)`);
 * `BETWEEN` or `NOT BETWEEN` with an `IN (...)` on its left: directly or in parentheses.
 
-The platform executes `NOT IN (...)` and `IN HIERARCHY (...)` on the left, so they are not reported.
+The platform executes `NOT IN (...)`, `(NOT (... IN (...)))`, `IN (...) = FALSE` and `IN HIERARCHY (...)` on the left, so they are not reported.
 
 ## Examples
 

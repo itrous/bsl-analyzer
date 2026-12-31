@@ -26,6 +26,7 @@ use syntax::Parse;
 use crate::hir::SdblHir;
 use crate::source_map::SdblSourceMap;
 
+pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
 
 use bsl_metadata::{Configuration, QueryMetadataResolver};
@@ -252,6 +253,14 @@ fn lower_sdbl_to_hir_impl(
 
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
+            if let Some(first) = sdbl_queries.get_mut(first_member) {
+                for range in chained_in::chained_in_predicate_ranges(select_query.syntax()) {
+                    first
+                        .hir
+                        .diagnostics
+                        .push(crate::diagnostics::SdblDiagnostic::ChainedInPredicate { range });
+                }
+            }
         }
 
         collect_parameter_sources(
@@ -640,8 +649,6 @@ impl LoweringContext<'_> {
             self.check_register_totals_from_main_table(&hir);
 
             self.check_complex_subqueries_in_vt_params(&hir);
-
-            self.check_chained_in_predicates(query);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }
