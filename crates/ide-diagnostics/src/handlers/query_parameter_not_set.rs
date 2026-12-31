@@ -127,9 +127,15 @@ mod tests {
     use crate::test_utils::check_hir_diagnostic;
     use crate::DiagnosticCode;
 
+    type Findings = Vec<(usize, String)>;
+
     /// Line and text of every finding.
-    fn check(source: &str) -> Vec<(usize, String)> {
-        check_hir_diagnostic(source)
+    fn check(source: &str) -> Findings {
+        query_param_findings(source, check_hir_diagnostic(source))
+    }
+
+    fn query_param_findings(source: &str, diags: Vec<crate::Diagnostic>) -> Findings {
+        diags
             .into_iter()
             .filter(|diag| diag.code == DiagnosticCode::QueryParameterNotSet)
             .map(|diag| {
@@ -458,22 +464,7 @@ mod tests {
         assert_eq!(count, 0, "dead method must stay silent: {diags:?}");
     }
 
-    fn query_param_findings(source: &str, diags: Vec<crate::Diagnostic>) -> Vec<(usize, String)> {
-        diags
-            .into_iter()
-            .filter(|diag| diag.code == DiagnosticCode::QueryParameterNotSet)
-            .map(|diag| {
-                let start = usize::from(diag.range.start());
-                let text = source[start..usize::from(diag.range.end())].to_string();
-                (source[..start].matches('\n').count() + 1, text)
-            })
-            .collect()
-    }
-
-    fn check_paired_object_extension(
-        base_text: &str,
-        ext_text: &str,
-    ) -> (Vec<(usize, String)>, Vec<(usize, String)>) {
+    fn check_paired_object_extension(base_text: &str, ext_text: &str) -> (Findings, Findings) {
         const CALLER: &str = "Documents/Заказ/Ext/ObjectModule.bsl";
         const BASE_DOCUMENT_XML: &str = include_str!(
             "../../../bsl-metadata/fixtures/extension_metadata/base/Documents/Заказ.xml"
