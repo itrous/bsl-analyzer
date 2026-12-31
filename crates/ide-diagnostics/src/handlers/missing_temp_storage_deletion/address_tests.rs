@@ -227,6 +227,54 @@ fn different_state_owners_on_each_branch_keep_the_address() {
 
     let one_overwritten = format!("{both_kept}\nАдресСхемы = Другой;");
     assert_eq!(reported("Адрес, Флаг, Другой", &one_overwritten), 1);
+
+    // Writing through a branch-dependent container alias invalidates that branch's kept owner.
+    let branch_alias_overwritten = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                    Если Флаг Тогда\nКопия = Кэш;\nКэш[0] = Адрес;\n\
+                                    Иначе\nКопия = Резерв;\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                    Копия[0] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Резерв, Другой", branch_alias_overwritten), 1);
+
+    // Rebinding the local alias before writing leaves the kept container intact.
+    let branch_alias_rebound = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                Если Флаг Тогда\nКопия = Кэш;\nКэш[0] = Адрес;\n\
+                                Иначе\nКопия = Резерв;\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                Копия = Резерв;\nКопия[0] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Резерв, Другой", branch_alias_rebound), 0);
+
+    // Copying the branch alias to another local variable before writing also invalidates the slot.
+    let branch_alias_chained = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                Если Флаг Тогда\nКопия = Кэш;\nКэш[0] = Адрес;\n\
+                                Иначе\nКопия = Резерв;\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                Копия2 = Копия;\nКопия2[0] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Резерв, Другой", branch_alias_chained), 1);
+
+    // Mutating a nested container field through a branch alias invalidates the kept slot.
+    let nested_branch_alias = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                               Если Флаг Тогда\nКопия = Кэш;\nКэш.Влож.Адрес = Адрес;\n\
+                               Иначе\nКопия = Резерв;\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                               Копия.Влож = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Резерв, Другой", nested_branch_alias), 1);
+
+    // Copying a value from a local field into module state is independent of later local writes.
+    let copied_from_local_field = "Д = ПолучитьИзВременногоХранилища(Лок.Адрес);\n\
+                                   АдресСхемы = Лок.Адрес;\n\
+                                   Лок.Адрес = Другой;";
+    assert_eq!(reported("Лок, Другой", copied_from_local_field), 0);
+
+    // Two independent module state variables keep the address even if one is overwritten.
+    let two_state_vars = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                          АдресСхемы = Адрес;\n\
+                          Кэш = Адрес;\n\
+                          АдресСхемы = Другой;";
+    assert_eq!(reported("Адрес, Другой", two_state_vars), 0);
+
+    // Rebinding a local field that pointed to a kept container leaves the kept container intact.
+    let local_field_rebound = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                               Лок.Поле = Кэш;\n\
+                               Кэш[0] = Адрес;\n\
+                               Лок.Поле = Другой;";
+    assert_eq!(reported("Адрес, Лок, Другой", local_field_rebound), 0);
 }
 
 #[test]
@@ -279,6 +327,13 @@ fn transitive_object_copies_and_indexed_collection_updates_are_tracked() {
 
     let loop_keys = "Для Каждого Ключ Из Ключи Цикл\nД = ПолучитьИзВременногоХранилища(Кэш[Ключ]);\nКонецЦикла;";
     assert_eq!(reported("Ключи", loop_keys), 0);
+
+    // Overwriting via a saved copy of the key after advancing the index variable loses the address.
+    let overwrite_via_key_copy = "Старый = Номер;\n\
+                                  Д = ПолучитьИзВременногоХранилища(Кэш[Номер]);\n\
+                                  Номер = Номер + 1;\n\
+                                  Кэш[Старый] = Другой;";
+    assert_eq!(reported("Номер, Другой", overwrite_via_key_copy), 1);
 }
 
 #[test]
@@ -291,6 +346,26 @@ fn put_to_existing_address_returns_that_address() {
                               Адрес2 = ПоместитьВоВременноеХранилище(Д, Адрес);\n\
                               УдалитьИзВременногоХранилища(Адрес2);";
     assert_eq!(reported("Адрес", deleted_via_result), 0);
+
+    // Two puts with the same owner UUID allocate two distinct addresses.
+    let same_uuid = "ИдФормы = Новый УникальныйИдентификатор;\n\
+                     Адрес1 = ПоместитьВоВременноеХранилище(1, ИдФормы);\n\
+                     Адрес2 = ПоместитьВоВременноеХранилище(2, ИдФормы);\n\
+                     Д = ПолучитьИзВременногоХранилища(Адрес1);\n\
+                     УдалитьИзВременногоХранилища(Адрес2);";
+    assert_eq!(reported("", same_uuid), 1);
+
+    // Untyped UUID parameter aliased to a local before Put must not alias the returned address.
+    let copied_uuid_param = "Копия = ИдФормы;\n\
+                             Копия = ПоместитьВоВременноеХранилище(1, ИдФормы);\n\
+                             Д = ПолучитьИзВременногоХранилища(Копия);\n\
+                             УдалитьИзВременногоХранилища(ИдФормы);";
+    assert_eq!(reported("ИдФормы", copied_uuid_param), 1);
+
+    // Identical inline Put expressions in Read and Release refer to the same address.
+    let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\
+                      УдалитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));";
+    assert_eq!(reported("Адрес, Значение", inline_put), 0);
 }
 
 #[test]

@@ -31,7 +31,12 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
 
-    let names = Names { ctx, inference: ctx.infer(), owned_objects: OnceCell::new() };
+    let names = Names {
+        ctx,
+        inference: ctx.infer(),
+        owned_objects: OnceCell::new(),
+        uuid_args: OnceCell::new(),
+    };
     let Some(reads) = unreleased_reads(ctx.body(), &ctx.cfg(), &names) else { return };
     let mut ranges: Vec<LocalRange> = reads
         .into_iter()
@@ -58,6 +63,7 @@ const CHECKS: [&str; 4] =
 /// The data of a report's details stay in use by the details description, not by its reader.
 const DETAILS_DESCRIPTION: [&str; 2] =
     ["ОписаниеОбработкиРасшифровкиКомпоновкиДанных", "DataCompositionDetailsProcessDescription"];
+const UUID_TYPE: [&str; 2] = ["УникальныйИдентификатор", "UUID"];
 
 /// What the opener passed to the form. Like an argument of a method, it is not the form's state.
 fn is_form_parameters(name: &str) -> bool {
@@ -69,9 +75,31 @@ struct Names<'a, 'c> {
     ctx: &'a BodyContext<'c>,
     inference: InferOwnerResult,
     owned_objects: OnceCell<FxHashSet<ExprId>>,
+    uuid_args: OnceCell<FxHashSet<ExprId>>,
 }
 
 impl Names<'_, '_> {
+    fn is_uuid(&self, expr: ExprIdx) -> bool {
+        if matches!(self.ctx.body().expr_idx(expr), Expr::New { .. }) {
+            return true;
+        }
+        let uuids = self.uuid_args.get_or_init(|| {
+            let body = self.ctx.body();
+            let args: Vec<ExprId> = body
+                .exprs_iter()
+                .filter_map(|(_, expr)| {
+                    let Expr::Call { callee, args } = expr else { return None };
+                    let Expr::Path(name) = body.expr_idx(*callee) else { return None };
+                    PUT.iter()
+                        .any(|put| eq_ignore_case(name.as_str(), put))
+                        .then(|| args.get(1).copied().map(ExprId::from_idx))
+                        .flatten()
+                })
+                .collect();
+            self.ctx.platform_object_exprs(&args, UUID_TYPE)
+        });
+        uuids.contains(&ExprId::from_idx(expr))
+    }
     fn origin(&self, name: ExprIdx) -> Option<BareNameOrigin> {
         let name = ExprId::from_idx(name);
         // The target of an assignment is not a read, so inference keeps its origin apart.
@@ -97,7 +125,8 @@ impl AddressProvider for Names<'_, '_> {
         }
         let is = |names: &[&str]| names.iter().any(|name| eq_ignore_case(function.as_str(), name));
         if is(&PUT) {
-            return args.get(1).copied().map(AddressCall::Put);
+            let arg = *args.get(1)?;
+            return (!self.is_uuid(arg)).then_some(AddressCall::Put(arg));
         }
         let address = *args.first()?;
         if is(&READ) {

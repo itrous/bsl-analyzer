@@ -1,8 +1,10 @@
 //! Types of expressions once the documentation of the enclosing method is taken into account.
 
+use std::sync::Arc;
+
 use bsl_types::builders::Builders;
 use bsl_types::kind::{TypeId, TypeKind};
-use dataflow::reaching_defs::DefSite;
+use dataflow::reaching_defs::{DefSite, StatementReadIndex};
 use hir_def::body::events::EvalPoint;
 use hir_def::hir::Expr;
 use hir_def::{DefWithBodyId, ExprId, MethodId, MethodIdInput, ModuleId};
@@ -86,10 +88,11 @@ pub fn platform_object_exprs(
 
     let flow = BodyFlow::for_method(db, input, body);
     let Some(reaching) = flow.executable_reaching_defs(db) else { return matched };
+    let read_index = StatementReadIndex::new(Arc::clone(&reaching));
     let events = flow.events(db);
     for (expr, name) in param_candidates {
         let defs = match events.point_of(expr) {
-            Some(EvalPoint::Stmt(stmt)) => reaching.defs_for_var_at_stmt(name, stmt),
+            Some(EvalPoint::Stmt(stmt)) => read_index.before(name, stmt),
             Some(EvalPoint::Header(header)) => reaching.defs_for_var_at_header(name, header),
             None => None,
         };

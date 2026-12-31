@@ -1,6 +1,8 @@
 //! Addresses a body reads data by and has to release: which places hold each address on every
 //! path, and which addresses reach the end of the body with nobody left to release them.
 
+mod places;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -9,11 +11,14 @@ use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Stmt, UnaryOp};
 use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use la_arena::RawIdx;
-use rustc_hash::{FxHashMap, FxHashSet};
-use stdx::case::CaseExt;
+use rustc_hash::FxHashMap;
 
+use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
 use crate::{DataflowSolver, Lattice, Transfer};
+
+/// Maximum distinct kept-owner alternatives tracked per open read across joined branches.
+const MAX_KEPT_PATHS: usize = 16;
 
 /// What a call does with the address in one of its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,436 +85,122 @@ pub fn unreleased_reads(
     )
 }
 
-type Place = u32;
+/// The state at a point, `None` where no path leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Addresses(Option<Held>);
 
-/// Sentinel kept place representing ownership by a platform object (such as a details description)
-/// evaluated flow-sensitively at the read or copy site. Never overwritten by assignments.
-const EXTERNALLY_OWNED: Place = 0;
-
-/// Copies made in turn of each other name ever longer fields, so the search for them is bounded.
-/// Past the bound an address under one more name counts as another address.
-const COPIED_FIELDS_LIMIT: usize = 256;
-
-/// Caps DAG traversal work during copy-field synthesis so shared subexpressions cannot explode.
-const MAX_RENAME_STEPS: usize = 4096;
-
-/// Maximum distinct kept-owner alternatives tracked per open read across joined branches.
-const MAX_KEPT_PATHS: usize = 16;
-
-/// The places of a body by their structure, so two spellings of one place are one number.
-struct Places {
-    numbers: FxHashMap<Shape, Place>,
-    shapes: Vec<Shape>,
-    by_expr: FxHashMap<ExprIdx, Option<Place>>,
-    /// The places whose value outlives the body (module/form/object state and their sub-places,
-    /// plus `EXTERNALLY_OWNED`).
+/// One kept storage slot on a path, paired with every alias (kept or local) that named that
+/// exact slot on its originating branch. Overwriting any kept container or mutating through any
+/// field/index alias invalidates the slot, while rebinding a bare local only drops its alias.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct KeptSlot {
+    /// Kept places currently naming this slot (non-empty, subset of `places.kept`).
     kept: BTreeSet<Place>,
+    /// All places (kept and local) naming this exact slot on its originating branch.
+    aliases: BTreeSet<Place>,
 }
 
-/// What stands at the top of a place and the places below it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Shape {
-    head: String,
-    parts: Vec<Place>,
-}
-
-impl Places {
-    fn new() -> Self {
-        let mut places = Self {
-            numbers: FxHashMap::default(),
-            shapes: Vec::new(),
-            by_expr: FxHashMap::default(),
-            kept: BTreeSet::new(),
-        };
-        let owned = places.number("<owned>".to_owned(), Vec::new());
-        debug_assert_eq!(owned, EXTERNALLY_OWNED);
-        places.kept.insert(owned);
-        places
+impl KeptSlot {
+    fn for_place(place: Place, held: &Held, places: &Places) -> Self {
+        let aliases = held.slot_aliases(place, places);
+        let kept: BTreeSet<Place> =
+            aliases.iter().copied().filter(|p| places.kept.contains(p)).collect();
+        debug_assert!(!kept.is_empty());
+        Self { kept, aliases }
     }
 
-    fn of_expr(
-        &mut self,
-        body: &Body,
-        provider: &dyn AddressProvider,
-        expr: ExprIdx,
-    ) -> Option<Place> {
-        if let Some(&known) = self.by_expr.get(&expr) {
-            return known;
+    fn externally_owned() -> Self {
+        let set = BTreeSet::from([EXTERNALLY_OWNED]);
+        Self { kept: set.clone(), aliases: set }
+    }
+
+    fn is_mutated_by(&self, targets: &[Place], places: &Places) -> bool {
+        if self.kept.contains(&EXTERNALLY_OWNED) {
+            return false;
         }
-        let place = self.build(body, provider, expr);
-        self.by_expr.insert(expr, place);
-        place
-    }
-
-    fn build(
-        &mut self,
-        body: &Body,
-        provider: &dyn AddressProvider,
-        expr: ExprIdx,
-    ) -> Option<Place> {
-        match body.expr_idx(expr) {
-            Expr::Path(name) if provider.is_state(expr) => Some(self.state(name.as_str())),
-            Expr::Path(name) => Some(self.number(local_name(name.as_str()), Vec::new())),
-            Expr::Field { base, field } if provider.is_state_member(*base, field.as_str()) => {
-                Some(self.state(field.as_str()))
-            }
-            Expr::Field { base, field } => {
-                let object = self.of_expr(body, provider, *base)?;
-                let place = self.number(format!(".{}", field.as_str().fold_lower()), vec![object]);
-                if self.kept.contains(&object) {
-                    self.kept.insert(place);
-                }
-                Some(place)
-            }
-            Expr::Index { base, index } => {
-                let object = self.of_expr(body, provider, *base)?;
-                let index = self.of_expr(body, provider, *index)?;
-                let place = self.number("[]".to_owned(), vec![object, index]);
-                if self.kept.contains(&object) {
-                    self.kept.insert(place);
-                }
-                Some(place)
-            }
-            // A repeated call with the same arguments is taken for the same address.
-            Expr::Call { callee, args } => {
-                let mut parts = vec![self.of_expr(body, provider, *callee)?];
-                for &arg in args.iter() {
-                    parts.push(self.of_expr(body, provider, arg)?);
-                }
-                Some(self.number("()".to_owned(), parts))
-            }
-            Expr::MethodCall { receiver, method, args } => {
-                let mut parts = vec![self.of_expr(body, provider, *receiver)?];
-                for &arg in args.iter() {
-                    parts.push(self.of_expr(body, provider, arg)?);
-                }
-                Some(self.number(format!(".{}()", method.as_str().fold_lower()), parts))
-            }
-            Expr::Literal(literal) => Some(self.number(format!("={literal:?}"), Vec::new())),
-            _ => None,
+        // Writing directly to any alias of this slot overwrites the backing storage cell itself.
+        if self.aliases.iter().any(|a| targets.contains(a)) {
+            return true;
         }
-    }
-
-    fn state(&mut self, name: &str) -> Place {
-        let place = self.number(state_name(name), Vec::new());
-        self.kept.insert(place);
-        place
-    }
-
-    fn number(&mut self, head: String, parts: Vec<Place>) -> Place {
-        let shape = Shape { head, parts };
-        if let Some(&known) = self.numbers.get(&shape) {
-            return known;
-        }
-        let place = self.shapes.len() as Place;
-        self.shapes.push(shape.clone());
-        self.numbers.insert(shape, place);
-        place
-    }
-
-    /// After `Копия = Настройки` a field named through one of them belongs to both, so an address
-    /// needs a place under the other name as well. Iterates to a bounded fixpoint so transitive
-    /// copy chains (`Первая = Настройки; Вторая = Первая; Вторая.Адрес`) are also linked.
-    fn add_fields_of_copies(&mut self, body: &Body, calls: &FxHashMap<ExprIdx, AddressCall>) {
-        let addresses = calls.values().map(|call| match *call {
-            AddressCall::Read(address)
-            | AddressCall::Release(address)
-            | AddressCall::Put(address)
-            | AddressCall::Check(address) => address,
-        });
-        let assigned = body
-            .stmts_iter()
-            .filter_map(|(_, stmt)| match stmt {
-                Stmt::Assign { target, value } => Some([*target, *value]),
-                _ => None,
-            })
-            .flatten();
-        let mut named: Vec<Place> = addresses
-            .chain(assigned)
-            .filter_map(|expr| self.by_expr.get(&expr).copied().flatten())
-            .filter(|&place| self.is_field(place))
-            .collect();
-        named.sort_unstable();
-        named.dedup();
-        let mut named_set: FxHashSet<Place> = named.iter().copied().collect();
-
-        let mut copy_edges: Vec<(Place, Place)> = Vec::new();
-        for (_, stmt) in body.stmts_iter() {
-            let Stmt::Assign { target, value } = stmt else { continue };
-            let rhs_expr = match calls.get(value) {
-                Some(AddressCall::Put(address)) => *address,
-                _ if matches!(
-                    body.expr_idx(*value),
-                    Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. }
-                ) =>
-                {
-                    *value
-                }
-                _ => continue,
-            };
-            let place = |expr: &ExprIdx| self.by_expr.get(expr).copied().flatten();
-            let (Some(target), Some(source)) = (place(target), place(&rhs_expr)) else { continue };
-            if self.mentions(source, target) || self.mentions(target, source) {
-                continue;
-            }
-            copy_edges.push((target, source));
-        }
-        copy_edges.sort_unstable();
-        copy_edges.dedup();
-
-        let mut added = 0;
-        let mut steps = 0;
-        loop {
-            let before = named.len();
-            for &(target, source) in &copy_edges {
-                let mut index = 0;
-                while index < named.len() {
-                    let place = named[index];
-                    index += 1;
-                    for (from, to) in [(target, source), (source, target)] {
-                        if place == from || !self.mentions(place, from) {
-                            continue;
-                        }
-                        let mut memo = FxHashMap::default();
-                        let Some(renamed) =
-                            self.add_renamed(place, from, to, &mut memo, &mut steps)
-                        else {
-                            return;
-                        };
-                        if named_set.insert(renamed) {
-                            named.push(renamed);
-                            added += 1;
-                            if added >= COPIED_FIELDS_LIMIT {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            if named.len() == before {
-                break;
+        // Writing to an intermediate container (`0 < steps < depth`) mutates a nested field inside
+        // every kept root object reaching this slot, detaching it from module state.
+        let min_kept_depth =
+            self.kept.iter().map(|&k| places.container_depth(k)).min().unwrap_or(0);
+        for &target in targets {
+            if self.aliases.iter().any(|&a| {
+                places
+                    .container_steps_up(a, target)
+                    .is_some_and(|steps| steps > 0 && steps < min_kept_depth)
+            }) {
+                return true;
             }
         }
+        false
     }
 
-    /// Pre-allocates a wildcard element place `container[*]` for every container of a kept
-    /// indexed place, so changing an index variable preserves container ownership without
-    /// growing the place table during solving.
-    fn add_kept_wildcards(&mut self) {
-        let containers: Vec<Place> = self
-            .kept
-            .iter()
-            .copied()
-            .filter_map(|place| {
-                let shape = self.shape(place);
-                (shape.head == "[]" && !shape.parts.is_empty()).then(|| shape.parts[0])
-            })
-            .collect();
-        for container in containers {
-            let wildcard = self.number("[*]".to_owned(), vec![container]);
-            self.kept.insert(wildcard);
+    /// Updates this slot after `targets` were written. Returns `false` if the slot lost ownership.
+    fn apply_overwrite(&mut self, targets: &[Place], places: &Places) -> bool {
+        if self.kept.contains(&EXTERNALLY_OWNED) {
+            return true;
         }
-    }
-
-    fn wildcard_of(&self, container: Place) -> Option<Place> {
-        self.numbers.get(&Shape { head: "[*]".to_owned(), parts: vec![container] }).copied()
-    }
-
-    /// A field or an element reached without a call.
-    fn is_field(&self, place: Place) -> bool {
-        !self.shape(place).parts.is_empty() && self.has_no_call(place)
-    }
-
-    fn has_no_call(&self, place: Place) -> bool {
-        let mut seen = FxHashSet::default();
-        let mut stack = vec![place];
-        while let Some(cur) = stack.pop() {
-            if !seen.insert(cur) {
-                continue;
+        if self.is_mutated_by(targets, places) {
+            return false;
+        }
+        let prev_kept = std::mem::take(&mut self.kept);
+        let mut degraded = BTreeSet::new();
+        for place in prev_kept {
+            if places.mentions_any(place, targets) {
+                if let Some(wildcard) = places.degrade_for_index_change(place, targets) {
+                    degraded.insert(wildcard);
+                }
+            } else {
+                self.kept.insert(place);
             }
-            let shape = self.shape(cur);
-            if shape.head.ends_with("()") {
+        }
+        self.aliases.retain(|&place| !places.mentions_any(place, targets));
+        // Only degrade to a container wildcard when no exact kept alias for this slot survived.
+        if self.kept.is_empty() {
+            if degraded.is_empty() {
                 return false;
             }
-            stack.extend(&shape.parts);
+            self.kept = degraded.clone();
+            self.aliases.extend(degraded);
         }
         true
     }
 
-    fn add_renamed(
-        &mut self,
-        place: Place,
-        from: Place,
-        to: Place,
-        memo: &mut FxHashMap<Place, Place>,
-        steps: &mut usize,
-    ) -> Option<Place> {
-        if place == from {
-            return Some(to);
+    fn renamed_aliases(&self, source: Place, targets: &[Place], places: &Places) -> Vec<Place> {
+        if self.kept.contains(&EXTERNALLY_OWNED) {
+            return Vec::new();
         }
-        if let Some(&cached) = memo.get(&place) {
-            return Some(cached);
-        }
-        *steps += 1;
-        if *steps > MAX_RENAME_STEPS {
-            return None;
-        }
-        let Shape { head, parts } = self.shape(place).clone();
-        if parts.is_empty() {
-            return Some(place);
-        }
-        let mut new_parts = Vec::with_capacity(parts.len());
-        for part in parts {
-            new_parts.push(self.add_renamed(part, from, to, memo, steps)?);
-        }
-        let object_kept = self.kept.contains(&new_parts[0]);
-        let renamed = self.number(head, new_parts);
-        if object_kept {
-            self.kept.insert(renamed);
-        }
-        memo.insert(place, renamed);
-        Some(renamed)
-    }
-
-    fn shape(&self, place: Place) -> &Shape {
-        &self.shapes[place as usize]
-    }
-
-    /// Iterative DAG reachability so shared subexpressions are visited at most once.
-    fn mentions(&self, place: Place, part: Place) -> bool {
-        if place == part {
-            return true;
-        }
-        let mut seen = FxHashSet::default();
-        let mut stack = vec![place];
-        while let Some(cur) = stack.pop() {
-            if cur == part {
-                return true;
+        let mut extra = Vec::new();
+        for &alias in &self.aliases {
+            if alias == source || !places.mentions(alias, source) {
+                continue;
             }
-            if seen.insert(cur) {
-                stack.extend(&self.shape(cur).parts);
+            let through_target =
+                |&t: &Place| places.mentions(alias, t) && !places.mentions(source, t);
+            if targets.iter().any(through_target) {
+                continue;
             }
-        }
-        false
-    }
-
-    fn mentions_any(&self, place: Place, targets: &[Place]) -> bool {
-        if targets.is_empty() {
-            return false;
-        }
-        let mut seen = FxHashSet::default();
-        let mut stack = vec![place];
-        while let Some(cur) = stack.pop() {
-            if targets.contains(&cur) {
-                return true;
-            }
-            if seen.insert(cur) {
-                stack.extend(&self.shape(cur).parts);
-            }
-        }
-        false
-    }
-
-    /// True when `place` itself or any container along its owner chain (`parts[0]`) is in
-    /// `targets` — unlike `mentions_any`, ignores changes to index expressions (`parts[1]`).
-    fn container_overwritten(&self, mut place: Place, targets: &[Place]) -> bool {
-        loop {
-            if targets.contains(&place) {
-                return true;
-            }
-            let shape = self.shape(place);
-            if matches!(shape.head.as_str(), "[]" | "[*]") || shape.head.starts_with('.') {
-                if let Some(&container) = shape.parts.first() {
-                    place = container;
-                    continue;
+            for &target in targets {
+                if let Some(renamed) = places.renamed(alias, source, target) {
+                    extra.push(renamed);
                 }
             }
-            return false;
         }
+        extra
     }
 
-    /// When a kept place mentions `targets` only inside an index expression (not its own
-    /// container chain), degrades it to the enclosing container's wildcard element `container[*]`.
-    fn degrade_for_index_change(&self, place: Place, targets: &[Place]) -> Option<Place> {
-        let shape = self.shape(place);
-        if shape.head == "[]" {
-            let container = shape.parts[0];
-            if !self.mentions_any(container, targets) {
-                return self.wildcard_of(container);
+    fn extend_aliases(&mut self, extra: Vec<Place>, places: &Places) {
+        for place in extra {
+            if places.kept.contains(&place) {
+                self.kept.insert(place);
             }
-            return self.degrade_for_index_change(container, targets);
+            self.aliases.insert(place);
         }
-        if let Some(&object) = shape.parts.first() {
-            return self.degrade_for_index_change(object, targets);
-        }
-        None
-    }
-
-    fn named_through(&self) -> Vec<Vec<Place>> {
-        let mut through = vec![Vec::new(); self.shapes.len()];
-        for place in 0..self.shapes.len() as Place {
-            let mut below = BTreeSet::new();
-            let mut left = vec![place];
-            while let Some(part) = left.pop() {
-                if below.insert(part) {
-                    left.extend(&self.shape(part).parts);
-                }
-            }
-            for part in below {
-                through[part as usize].push(place);
-            }
-        }
-        through
-    }
-
-    /// `place` with `from` replaced by `to`, when the body names such a place.
-    fn renamed(&self, place: Place, from: Place, to: Place) -> Option<Place> {
-        let mut memo = FxHashMap::default();
-        self.renamed_memo(place, from, to, &mut memo)
-    }
-
-    fn renamed_memo(
-        &self,
-        place: Place,
-        from: Place,
-        to: Place,
-        memo: &mut FxHashMap<Place, Option<Place>>,
-    ) -> Option<Place> {
-        if place == from {
-            return Some(to);
-        }
-        if let Some(&cached) = memo.get(&place) {
-            return cached;
-        }
-        let shape = self.shape(place);
-        if shape.parts.is_empty() {
-            return Some(place);
-        }
-        let mut parts = Vec::with_capacity(shape.parts.len());
-        for &part in &shape.parts {
-            let Some(renamed) = self.renamed_memo(part, from, to, memo) else {
-                memo.insert(place, None);
-                return None;
-            };
-            parts.push(renamed);
-        }
-        let res = self.numbers.get(&Shape { head: shape.head.clone(), parts }).copied();
-        memo.insert(place, res);
-        res
     }
 }
-
-fn local_name(name: &str) -> String {
-    format!("local {}", name.fold_lower())
-}
-
-fn state_name(name: &str) -> String {
-    format!("state {}", name.fold_lower())
-}
-
-/// The state at a point, `None` where no path leads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Addresses(Option<Held>);
 
 /// Tracking state of one open read across all paths reaching the current point.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -517,55 +208,60 @@ struct OpenRead {
     /// Places that hold this read's exact address on EVERY path (must-aliases).
     holders: BTreeSet<Place>,
     /// Kept owners across reaching paths: `None` means some path has no kept owner (leaking);
-    /// `Some(paths)` means every path is kept by at least one place in some `s ∈ paths`.
-    kept_paths: Option<Vec<BTreeSet<Place>>>,
+    /// `Some(paths)` means every path is kept by at least one slot in some `s ∈ paths`.
+    kept_paths: Option<Vec<BTreeSet<KeptSlot>>>,
 }
 
 impl OpenRead {
-    fn from_holders(holders: BTreeSet<Place>, kept: &BTreeSet<Place>, owned: bool) -> Self {
-        let mut kept_set: BTreeSet<Place> =
-            holders.iter().copied().filter(|p| kept.contains(p)).collect();
+    fn from_holders(holders: BTreeSet<Place>, held: &Held, places: &Places, owned: bool) -> Self {
+        let mut slots = BTreeSet::new();
         if owned {
-            kept_set.insert(EXTERNALLY_OWNED);
+            slots.insert(KeptSlot::externally_owned());
+        } else {
+            for &place in &holders {
+                if places.kept.contains(&place) {
+                    slots.insert(KeptSlot::for_place(place, held, places));
+                }
+            }
         }
-        let kept_paths = (!kept_set.is_empty()).then(|| vec![kept_set]);
+        let kept_paths = (!slots.is_empty()).then(|| vec![slots]);
         Self { holders, kept_paths }
     }
 
-    fn add_kept(&mut self, extra_kept: &BTreeSet<Place>) {
-        if extra_kept.is_empty() {
+    fn add_kept_slots(&mut self, extra_slots: &BTreeSet<KeptSlot>) {
+        if extra_slots.is_empty() {
             return;
         }
         match &mut self.kept_paths {
             Some(paths) => {
                 for set in paths.iter_mut() {
-                    set.extend(extra_kept.iter().copied());
+                    set.extend(extra_slots.iter().cloned());
                 }
                 normalize_kept_paths(paths);
             }
             None => {
-                self.kept_paths = Some(vec![extra_kept.clone()]);
+                self.kept_paths = Some(vec![extra_slots.clone()]);
             }
         }
     }
 
-    fn overwrite(&mut self, targets: &[Place], places: &Places) {
+    fn overwrite_and_propagate_copy(
+        &mut self,
+        source: Option<Place>,
+        targets: &[Place],
+        places: &Places,
+    ) {
         self.holders.retain(|place| !places.mentions_any(*place, targets));
         let Some(paths) = &mut self.kept_paths else { return };
         for set in paths.iter_mut() {
             let mut next = BTreeSet::new();
-            for &place in set.iter() {
-                if place == EXTERNALLY_OWNED {
-                    next.insert(place);
-                } else if places.container_overwritten(place, targets) {
-                    // Storage itself was overwritten; ownership through this place is lost.
-                } else if places.mentions_any(place, targets) {
-                    // Only an index variable changed; keep ownership on the enclosing container.
-                    if let Some(wildcard) = places.degrade_for_index_change(place, targets) {
-                        next.insert(wildcard);
-                    }
-                } else {
-                    next.insert(place);
+            for mut slot in std::mem::take(set) {
+                let extra = source
+                    .map(|src| slot.renamed_aliases(src, targets, places))
+                    .unwrap_or_default();
+                if slot.apply_overwrite(targets, places) {
+                    slot.extend_aliases(extra, places);
+                    next.insert(slot);
                 }
             }
             *set = next;
@@ -584,10 +280,10 @@ impl OpenRead {
 }
 
 /// Drops redundant supersets (keeping stricter subsets) and sorts for canonical lattice equality.
-fn normalize_kept_paths(paths: &mut Vec<BTreeSet<Place>>) {
+fn normalize_kept_paths(paths: &mut Vec<BTreeSet<KeptSlot>>) {
     paths.sort();
     paths.dedup();
-    let mut minimal: Vec<BTreeSet<Place>> = Vec::with_capacity(paths.len());
+    let mut minimal: Vec<BTreeSet<KeptSlot>> = Vec::with_capacity(paths.len());
     for candidate in paths.drain(..) {
         if minimal.iter().any(|existing| existing.is_subset(&candidate)) {
             continue;
@@ -600,9 +296,9 @@ fn normalize_kept_paths(paths: &mut Vec<BTreeSet<Place>>) {
 }
 
 fn join_kept_paths(
-    left: Option<&Vec<BTreeSet<Place>>>,
-    right: Option<&Vec<BTreeSet<Place>>>,
-) -> Option<Vec<BTreeSet<Place>>> {
+    left: Option<&Vec<BTreeSet<KeptSlot>>>,
+    right: Option<&Vec<BTreeSet<KeptSlot>>>,
+) -> Option<Vec<BTreeSet<KeptSlot>>> {
     let (Some(l), Some(r)) = (left, right) else { return None };
     let mut combined = l.clone();
     combined.extend(r.iter().cloned());
@@ -613,7 +309,7 @@ fn join_kept_paths(
     // Past the cap, fall back to the intersection across all alternatives (monotone toward None).
     let mut common = combined[0].clone();
     for set in &combined[1..] {
-        common.retain(|p| set.contains(p));
+        common.retain(|slot| set.contains(slot));
     }
     (!common.is_empty()).then(|| vec![common])
 }
@@ -646,15 +342,46 @@ impl Held {
             .unwrap_or_else(|| BTreeSet::from([place]))
     }
 
+    /// All places naming the exact same storage cell as `place` via current container/index aliases.
+    fn slot_aliases(&self, place: Place, places: &Places) -> BTreeSet<Place> {
+        let mut aliases = BTreeSet::from([place]);
+        let shape = places.shape(place);
+        if shape.head.starts_with('.') {
+            if let [object] = shape.parts[..] {
+                for alias in self.group(object) {
+                    aliases.extend(places.renamed(place, object, alias));
+                }
+            }
+        } else if shape.head == "[]" {
+            if let [object, index] = shape.parts[..] {
+                for obj_alias in self.group(object) {
+                    for idx_alias in self.group(index) {
+                        if let Some(&aliased) = places.numbers.get(&Shape {
+                            head: "[]".to_owned(),
+                            parts: vec![obj_alias, idx_alias],
+                        }) {
+                            aliases.insert(aliased);
+                        }
+                    }
+                }
+            }
+        }
+        aliases
+    }
+
     fn read(&mut self, call: ExprIdx, place: Option<Place>, owned_field: bool, places: &Places) {
         let holders = place.map(|place| self.group(place)).unwrap_or_default();
         let owned = owned_field || holders.iter().any(|p| self.owned_places.contains(p));
-        let mut entry = OpenRead::from_holders(holders, &places.kept, owned);
+        let mut entry = OpenRead::from_holders(holders, self, places, owned);
         // A read repeated by a loop before its release answers for the earlier address too.
         if let Some(earlier) = self.open.get(&call) {
             entry.join(earlier);
         }
         self.open.insert(call, entry);
+    }
+
+    fn is_open_holder(&self, place: Place) -> bool {
+        self.open.values().any(|state| state.holders.contains(&place))
     }
 
     fn release(&mut self, place: Place) {
@@ -663,6 +390,10 @@ impl Held {
 
     /// The places get new values, so whatever is named through them is another place now.
     fn overwrite(&mut self, targets: &[Place], places: &Places) {
+        self.overwrite_with_copy(None, targets, places);
+    }
+
+    fn overwrite_with_copy(&mut self, source: Option<Place>, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
         for group in &mut self.same {
             group.retain(stays);
@@ -670,7 +401,7 @@ impl Held {
         self.same.retain(|group| group.len() > 1);
         self.owned_places.retain(stays);
         for state in self.open.values_mut() {
-            state.overwrite(targets, places);
+            state.overwrite_and_propagate_copy(source, targets, places);
         }
     }
 
@@ -737,57 +468,61 @@ impl AddressTransfer<'_> {
                 held.read(call, self.place(*address), owned, &self.places);
             }
             Some(AddressCall::Release(address)) => {
-                let target_expr = match self.calls.get(address) {
-                    Some(AddressCall::Put(inner)) => *inner,
-                    _ => *address,
-                };
-                if let Some(place) = self.place(target_expr) {
+                if let Some(place) = self.place(*address) {
                     held.release(place);
+                }
+                if let Some(AddressCall::Put(inner)) = self.calls.get(address) {
+                    if let Some(place) = self.place(*inner).filter(|&p| held.is_open_holder(p)) {
+                        held.release(place);
+                    }
                 }
             }
             Some(AddressCall::Put(_) | AddressCall::Check(_)) | None => {}
         }
     }
 
-    fn expand_targets(&self, target: Place, held: &Held) -> Vec<Place> {
-        let mut targets = vec![target];
-        let shape = self.places.shape(target);
-        if shape.head.starts_with('.') {
-            if let [object] = shape.parts[..] {
-                for alias in held.group(object) {
-                    targets.extend(self.places.renamed(target, object, alias));
-                }
-            }
-        } else if shape.head == "[]" {
-            if let [object, index] = shape.parts[..] {
-                for obj_alias in held.group(object) {
-                    for idx_alias in held.group(index) {
-                        if let Some(&aliased) = self.places.numbers.get(&Shape {
-                            head: "[]".to_owned(),
-                            parts: vec![obj_alias, idx_alias],
-                        }) {
-                            targets.push(aliased);
-                        }
-                    }
-                }
-            }
-        }
-        targets.sort_unstable();
-        targets.dedup();
-        targets
-    }
-
     fn assign(&self, body: &Body, target: ExprIdx, value: ExprIdx, held: &mut Held) {
         let Some(target) = self.place(target) else { return };
-        let targets = self.expand_targets(target, held);
+        let targets: Vec<Place> = held.slot_aliases(target, &self.places).into_iter().collect();
 
-        let value_expr = match self.calls.get(&value) {
-            Some(AddressCall::Put(address)) => *address,
-            _ => value,
-        };
-        let value_owned_field = self.is_owned_field(body, value_expr);
-        let source = match body.expr_idx(value_expr) {
-            Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } => self.place(value_expr),
+        if let Some(AddressCall::Put(address)) = self.calls.get(&value) {
+            let Some(addr_place) = self.place(*address) else {
+                held.overwrite(&targets, &self.places);
+                return;
+            };
+            // Only propagate when the 2nd argument is already a proven open temp-storage address;
+            // an untyped owner UUID allocates a distinct address on each Put call.
+            if !held.is_open_holder(addr_place) {
+                held.overwrite(&targets, &self.places);
+                return;
+            }
+            if held.group(target).contains(&addr_place) {
+                return;
+            }
+            let matching_reads: Vec<ExprIdx> = held
+                .open
+                .iter()
+                .filter(|(_, state)| state.holders.contains(&addr_place))
+                .map(|(&read, _)| read)
+                .collect();
+            held.overwrite(&targets, &self.places);
+            let extra_slots: BTreeSet<KeptSlot> = targets
+                .iter()
+                .copied()
+                .filter(|p| self.places.kept.contains(p))
+                .map(|p| KeptSlot::for_place(p, held, &self.places))
+                .collect();
+            for read in matching_reads {
+                if let Some(state) = held.open.get_mut(&read) {
+                    state.holders.extend(targets.iter().copied());
+                    state.add_kept_slots(&extra_slots);
+                }
+            }
+            return;
+        }
+        let value_owned_field = self.is_owned_field(body, value);
+        let source = match body.expr_idx(value) {
+            Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } => self.place(value),
             _ => None,
         };
         let Some(source) = source else {
@@ -836,7 +571,7 @@ impl AddressTransfer<'_> {
             .filter(|(from, _)| from.iter().any(|p| held.owned_places.contains(p)))
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
-        held.overwrite(&targets, &self.places);
+        held.overwrite_with_copy(Some(source), &targets, &self.places);
         if source_is_owned {
             held.owned_places.extend(targets.iter().copied());
         }
@@ -858,11 +593,15 @@ impl AddressTransfer<'_> {
         }
         held.same.sort();
         for (read, to) in holding {
+            let extra_slots: BTreeSet<KeptSlot> = to
+                .iter()
+                .copied()
+                .filter(|p| self.places.kept.contains(p))
+                .map(|p| KeptSlot::for_place(p, held, &self.places))
+                .collect();
             if let Some(state) = held.open.get_mut(&read) {
-                let extra_kept: BTreeSet<Place> =
-                    to.iter().copied().filter(|p| self.places.kept.contains(p)).collect();
                 state.holders.extend(to);
-                state.add_kept(&extra_kept);
+                state.add_kept_slots(&extra_slots);
             }
         }
     }
@@ -902,12 +641,13 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
             Stmt::Assign { target, value } => self.assign(body, *target, *value, held),
             // The caller answers for an address it receives.
             Stmt::Return { value: Some(value) } => {
-                let ret_expr = match self.calls.get(value) {
-                    Some(AddressCall::Put(address)) => *address,
-                    _ => *value,
-                };
-                if let Some(place) = self.place(ret_expr) {
+                if let Some(place) = self.place(*value) {
                     held.release(place);
+                }
+                if let Some(AddressCall::Put(address)) = self.calls.get(value) {
+                    if let Some(place) = self.place(*address).filter(|&p| held.is_open_holder(p)) {
+                        held.release(place);
+                    }
                 }
             }
             _ => {}

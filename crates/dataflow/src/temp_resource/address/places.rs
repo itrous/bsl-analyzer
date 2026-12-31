@@ -1,0 +1,454 @@
+use std::collections::BTreeSet;
+
+use hir_def::body::Body;
+use hir_def::hir::{Expr, ExprIdx, Stmt};
+use rustc_hash::{FxHashMap, FxHashSet};
+use stdx::case::CaseExt;
+
+use super::{AddressCall, AddressProvider};
+
+pub(super) type Place = u32;
+
+/// Sentinel kept place representing ownership by a platform object (such as a details description)
+/// evaluated flow-sensitively at the read or copy site. Never overwritten by assignments.
+pub(super) const EXTERNALLY_OWNED: Place = 0;
+
+/// Copies made in turn of each other name ever longer fields, so the search for them is bounded.
+/// Past the bound an address under one more name counts as another address.
+const COPIED_FIELDS_LIMIT: usize = 256;
+
+/// Caps DAG traversal work during copy-field synthesis so shared subexpressions cannot explode.
+const MAX_RENAME_STEPS: usize = 4096;
+
+/// The places of a body by their structure, so two spellings of one place are one number.
+pub(super) struct Places {
+    pub(super) numbers: FxHashMap<Shape, Place>,
+    pub(super) shapes: Vec<Shape>,
+    pub(super) by_expr: FxHashMap<ExprIdx, Option<Place>>,
+    /// The places whose value outlives the body (module/form/object state and their sub-places,
+    /// plus `EXTERNALLY_OWNED`).
+    pub(super) kept: BTreeSet<Place>,
+}
+
+/// What stands at the top of a place and the places below it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Shape {
+    pub(super) head: String,
+    pub(super) parts: Vec<Place>,
+}
+
+impl Places {
+    pub(super) fn new() -> Self {
+        let mut places = Self {
+            numbers: FxHashMap::default(),
+            shapes: Vec::new(),
+            by_expr: FxHashMap::default(),
+            kept: BTreeSet::new(),
+        };
+        let owned = places.number("<owned>".to_owned(), Vec::new());
+        debug_assert_eq!(owned, EXTERNALLY_OWNED);
+        places.kept.insert(owned);
+        places
+    }
+
+    pub(super) fn of_expr(
+        &mut self,
+        body: &Body,
+        provider: &dyn AddressProvider,
+        expr: ExprIdx,
+    ) -> Option<Place> {
+        if let Some(&known) = self.by_expr.get(&expr) {
+            return known;
+        }
+        let place = self.build(body, provider, expr);
+        self.by_expr.insert(expr, place);
+        place
+    }
+
+    fn build(
+        &mut self,
+        body: &Body,
+        provider: &dyn AddressProvider,
+        expr: ExprIdx,
+    ) -> Option<Place> {
+        match body.expr_idx(expr) {
+            Expr::Path(name) if provider.is_state(expr) => Some(self.state(name.as_str())),
+            Expr::Path(name) => Some(self.number(local_name(name.as_str()), Vec::new())),
+            Expr::Field { base, field } if provider.is_state_member(*base, field.as_str()) => {
+                Some(self.state(field.as_str()))
+            }
+            Expr::Field { base, field } => {
+                let object = self.of_expr(body, provider, *base)?;
+                let place = self.number(format!(".{}", field.as_str().fold_lower()), vec![object]);
+                if self.kept.contains(&object) {
+                    self.kept.insert(place);
+                }
+                Some(place)
+            }
+            Expr::Index { base, index } => {
+                let object = self.of_expr(body, provider, *base)?;
+                let index = self.of_expr(body, provider, *index)?;
+                let place = self.number("[]".to_owned(), vec![object, index]);
+                if self.kept.contains(&object) {
+                    self.kept.insert(place);
+                }
+                Some(place)
+            }
+            // A repeated call with the same arguments is taken for the same address.
+            Expr::Call { callee, args } => {
+                let mut parts = vec![self.of_expr(body, provider, *callee)?];
+                for &arg in args.iter() {
+                    parts.push(self.of_expr(body, provider, arg)?);
+                }
+                Some(self.number("()".to_owned(), parts))
+            }
+            Expr::MethodCall { receiver, method, args } => {
+                let mut parts = vec![self.of_expr(body, provider, *receiver)?];
+                for &arg in args.iter() {
+                    parts.push(self.of_expr(body, provider, arg)?);
+                }
+                Some(self.number(format!(".{}()", method.as_str().fold_lower()), parts))
+            }
+            Expr::Literal(literal) => Some(self.number(format!("={literal:?}"), Vec::new())),
+            _ => None,
+        }
+    }
+
+    fn state(&mut self, name: &str) -> Place {
+        let place = self.number(state_name(name), Vec::new());
+        self.kept.insert(place);
+        place
+    }
+
+    fn number(&mut self, head: String, parts: Vec<Place>) -> Place {
+        let shape = Shape { head, parts };
+        if let Some(&known) = self.numbers.get(&shape) {
+            return known;
+        }
+        let place = self.shapes.len() as Place;
+        self.shapes.push(shape.clone());
+        self.numbers.insert(shape, place);
+        place
+    }
+
+    /// After `Копия = Настройки` a field named through one of them belongs to both, so an address
+    /// needs a place under the other name as well. Iterates to a bounded fixpoint so transitive
+    /// copy chains (`Первая = Настройки; Вторая = Первая; Вторая.Адрес`) are also linked.
+    pub(super) fn add_fields_of_copies(
+        &mut self,
+        body: &Body,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
+    ) {
+        let addresses = calls.values().map(|call| match *call {
+            AddressCall::Read(address)
+            | AddressCall::Release(address)
+            | AddressCall::Put(address)
+            | AddressCall::Check(address) => address,
+        });
+        let assigned = body
+            .stmts_iter()
+            .filter_map(|(_, stmt)| match stmt {
+                Stmt::Assign { target, value } => Some([*target, *value]),
+                _ => None,
+            })
+            .flatten();
+        let mut named: Vec<Place> = addresses
+            .chain(assigned)
+            .filter_map(|expr| self.by_expr.get(&expr).copied().flatten())
+            .filter(|&place| self.is_field(place))
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        let mut named_set: FxHashSet<Place> = named.iter().copied().collect();
+
+        let mut copy_edges: Vec<(Place, Place)> = Vec::new();
+        for (_, stmt) in body.stmts_iter() {
+            let Stmt::Assign { target, value } = stmt else { continue };
+            if !matches!(
+                body.expr_idx(*value),
+                Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. }
+            ) {
+                continue;
+            }
+            let place = |expr: &ExprIdx| self.by_expr.get(expr).copied().flatten();
+            let (Some(target), Some(source)) = (place(target), place(value)) else { continue };
+            if self.mentions(source, target) || self.mentions(target, source) {
+                continue;
+            }
+            copy_edges.push((target, source));
+        }
+        copy_edges.sort_unstable();
+        copy_edges.dedup();
+
+        let mut added = 0;
+        let mut steps = 0;
+        loop {
+            let before = named.len();
+            for &(target, source) in &copy_edges {
+                let mut index = 0;
+                while index < named.len() {
+                    let place = named[index];
+                    index += 1;
+                    for (from, to) in [(target, source), (source, target)] {
+                        if place == from || !self.mentions(place, from) {
+                            continue;
+                        }
+                        let mut memo = FxHashMap::default();
+                        let Some(renamed) =
+                            self.add_renamed(place, from, to, &mut memo, &mut steps)
+                        else {
+                            return;
+                        };
+                        if named_set.insert(renamed) {
+                            named.push(renamed);
+                            added += 1;
+                            if added >= COPIED_FIELDS_LIMIT {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if named.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Pre-allocates a wildcard element place `container[*]` for every container of a kept
+    /// indexed place, so changing an index variable preserves container ownership without
+    /// growing the place table during solving.
+    pub(super) fn add_kept_wildcards(&mut self) {
+        let containers: Vec<Place> = self
+            .kept
+            .iter()
+            .copied()
+            .filter_map(|place| {
+                let shape = self.shape(place);
+                (shape.head == "[]" && !shape.parts.is_empty()).then(|| shape.parts[0])
+            })
+            .collect();
+        for container in containers {
+            let wildcard = self.number("[*]".to_owned(), vec![container]);
+            self.kept.insert(wildcard);
+        }
+    }
+
+    fn wildcard_of(&self, container: Place) -> Option<Place> {
+        self.numbers.get(&Shape { head: "[*]".to_owned(), parts: vec![container] }).copied()
+    }
+
+    /// A field or an element reached without a call.
+    pub(super) fn is_field(&self, place: Place) -> bool {
+        !self.shape(place).parts.is_empty() && self.has_no_call(place)
+    }
+
+    fn has_no_call(&self, place: Place) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let shape = self.shape(cur);
+            if shape.head.ends_with("()") {
+                return false;
+            }
+            stack.extend(&shape.parts);
+        }
+        true
+    }
+
+    fn add_renamed(
+        &mut self,
+        place: Place,
+        from: Place,
+        to: Place,
+        memo: &mut FxHashMap<Place, Place>,
+        steps: &mut usize,
+    ) -> Option<Place> {
+        if place == from {
+            return Some(to);
+        }
+        if let Some(&cached) = memo.get(&place) {
+            return Some(cached);
+        }
+        *steps += 1;
+        if *steps > MAX_RENAME_STEPS {
+            return None;
+        }
+        let Shape { head, parts } = self.shape(place).clone();
+        if parts.is_empty() {
+            return Some(place);
+        }
+        let mut new_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            new_parts.push(self.add_renamed(part, from, to, memo, steps)?);
+        }
+        let object_kept = self.kept.contains(&new_parts[0]);
+        let renamed = self.number(head, new_parts);
+        if object_kept {
+            self.kept.insert(renamed);
+        }
+        memo.insert(place, renamed);
+        Some(renamed)
+    }
+
+    pub(super) fn shape(&self, place: Place) -> &Shape {
+        &self.shapes[place as usize]
+    }
+
+    /// Iterative DAG reachability so shared subexpressions are visited at most once.
+    pub(super) fn mentions(&self, place: Place, part: Place) -> bool {
+        if place == part {
+            return true;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if cur == part {
+                return true;
+            }
+            if seen.insert(cur) {
+                stack.extend(&self.shape(cur).parts);
+            }
+        }
+        false
+    }
+
+    pub(super) fn mentions_any(&self, place: Place, targets: &[Place]) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if targets.contains(&cur) {
+                return true;
+            }
+            if seen.insert(cur) {
+                stack.extend(&self.shape(cur).parts);
+            }
+        }
+        false
+    }
+
+    /// Number of field/index steps from the root variable to `place` (`Кэш` -> 0, `Кэш[0]` -> 1,
+    /// `Кэш.Влож.Адрес` -> 2).
+    pub(super) fn container_depth(&self, mut place: Place) -> usize {
+        let mut depth = 0;
+        loop {
+            let shape = self.shape(place);
+            if matches!(shape.head.as_str(), "[]" | "[*]") || shape.head.starts_with('.') {
+                if let Some(&container) = shape.parts.first() {
+                    depth += 1;
+                    place = container;
+                    continue;
+                }
+            }
+            return depth;
+        }
+    }
+
+    /// Number of container steps (`parts[0]`) from `place` up to `target`, or `None` if `target`
+    /// is not on `place`'s owner chain (ignoring index expressions `parts[1]`).
+    pub(super) fn container_steps_up(&self, mut place: Place, target: Place) -> Option<usize> {
+        let mut steps = 0;
+        loop {
+            if place == target {
+                return Some(steps);
+            }
+            let shape = self.shape(place);
+            if matches!(shape.head.as_str(), "[]" | "[*]") || shape.head.starts_with('.') {
+                if let Some(&container) = shape.parts.first() {
+                    steps += 1;
+                    place = container;
+                    continue;
+                }
+            }
+            return None;
+        }
+    }
+
+    /// When a kept place mentions `targets` only inside an index expression (not its own
+    /// container chain), degrades it to the enclosing container's wildcard element `container[*]`.
+    pub(super) fn degrade_for_index_change(
+        &self,
+        place: Place,
+        targets: &[Place],
+    ) -> Option<Place> {
+        let shape = self.shape(place);
+        if shape.head == "[]" {
+            let container = shape.parts[0];
+            if !self.mentions_any(container, targets) {
+                return self.wildcard_of(container);
+            }
+            return self.degrade_for_index_change(container, targets);
+        }
+        if let Some(&object) = shape.parts.first() {
+            return self.degrade_for_index_change(object, targets);
+        }
+        None
+    }
+
+    pub(super) fn named_through(&self) -> Vec<Vec<Place>> {
+        let mut through = vec![Vec::new(); self.shapes.len()];
+        for place in 0..self.shapes.len() as Place {
+            let mut below = BTreeSet::new();
+            let mut left = vec![place];
+            while let Some(part) = left.pop() {
+                if below.insert(part) {
+                    left.extend(&self.shape(part).parts);
+                }
+            }
+            for part in below {
+                through[part as usize].push(place);
+            }
+        }
+        through
+    }
+
+    /// `place` with `from` replaced by `to`, when the body names such a place.
+    pub(super) fn renamed(&self, place: Place, from: Place, to: Place) -> Option<Place> {
+        let mut memo = FxHashMap::default();
+        self.renamed_memo(place, from, to, &mut memo)
+    }
+
+    fn renamed_memo(
+        &self,
+        place: Place,
+        from: Place,
+        to: Place,
+        memo: &mut FxHashMap<Place, Option<Place>>,
+    ) -> Option<Place> {
+        if place == from {
+            return Some(to);
+        }
+        if let Some(&cached) = memo.get(&place) {
+            return cached;
+        }
+        let shape = self.shape(place);
+        if shape.parts.is_empty() {
+            return Some(place);
+        }
+        let mut parts = Vec::with_capacity(shape.parts.len());
+        for &part in &shape.parts {
+            let Some(renamed) = self.renamed_memo(part, from, to, memo) else {
+                memo.insert(place, None);
+                return None;
+            };
+            parts.push(renamed);
+        }
+        let res = self.numbers.get(&Shape { head: shape.head.clone(), parts }).copied();
+        memo.insert(place, res);
+        res
+    }
+}
+
+pub(super) fn local_name(name: &str) -> String {
+    format!("local {}", name.fold_lower())
+}
+
+pub(super) fn state_name(name: &str) -> String {
+    format!("state {}", name.fold_lower())
+}
