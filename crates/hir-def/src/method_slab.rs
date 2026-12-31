@@ -465,6 +465,7 @@ fn open_literal(last_significant: Option<SyntaxKind>) -> Fact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodSlab {
     pub text: Arc<str>,
+    pub line_index: LineIndex,
     pub leading: Option<LeadingContext>,
 }
 
@@ -487,7 +488,7 @@ pub fn module_slab_layout_query<'db>(
 }
 
 fn method_slab_heap(v: &Option<Arc<MethodSlab>>) -> usize {
-    v.as_ref().map_or(0, |slab| slab.text.len())
+    v.as_ref().map_or(0, |slab| slab.text.len() + slab.line_index.estimated_heap())
 }
 
 // Удерживается на метод, как `method_syntax`: мемо строчных диагностик,
@@ -512,7 +513,11 @@ pub fn method_slab_query<'db>(
 pub fn slab_of(text: &str, line_index: &LineIndex, span: SlabSpan) -> MethodSlab {
     let start = line_index.line_start(span.first_line);
     let end = line_index.try_line_start(span.last_line + 1).unwrap_or(line_index.text_len());
-    MethodSlab { text: Arc::from(&text[TextRange::new(start, end)]), leading: span.leading }
+    MethodSlab {
+        text: Arc::from(&text[TextRange::new(start, end)]),
+        line_index: line_index.slice_lines(span.first_line, span.last_line),
+        leading: span.leading,
+    }
 }
 
 /// Retention cap of `method_slab_query`; see `set_lowering_lru_sweep_mode`.

@@ -39,6 +39,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "infer_method_query",
     "interface_method_query",
     "method_syntax_query",
+    "method_line_index_query",
     "method_slab_query",
     "method_lower_query",
     "method_body_query",

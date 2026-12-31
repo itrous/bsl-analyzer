@@ -10,6 +10,7 @@ use text_size::TextSize;
 fn output_over(source: &str, token: &str) -> DiagnosticOutput {
     let start = TextSize::try_from(source.find(token).unwrap()).unwrap();
     let end = start + TextSize::try_from(token.len()).unwrap();
+    let line_index = line_index::LineIndex::new(source);
     Diagnostic {
         code: DiagnosticCode::QueryParseError,
         message: String::new(),
@@ -18,7 +19,7 @@ fn output_over(source: &str, token: &str) -> DiagnosticOutput {
         tags: Vec::new(),
         fixes: Vec::new(),
     }
-    .to_output(source)
+    .to_output_with_index(source, &line_index)
 }
 
 /// The token every fixture below puts its finding on.
