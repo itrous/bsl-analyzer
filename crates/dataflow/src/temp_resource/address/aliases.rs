@@ -94,6 +94,37 @@ pub(super) fn may_group_in(aliases: &AliasSet, place: Place) -> BTreeSet<Place> 
     group
 }
 
+fn expand_slot_parts(
+    place: Place,
+    places: &Places,
+    aliases: &mut BTreeSet<Place>,
+    expand: &mut impl FnMut(Place, bool) -> BTreeSet<Place>,
+) {
+    let shape = places.shape(place);
+    if shape.head.starts_with('.') {
+        if let [object] = shape.parts[..] {
+            for alias in expand(object, false) {
+                aliases.extend(places.renamed(place, object, alias));
+            }
+        }
+    } else if shape.head == "[]" {
+        if let [object, index] = shape.parts[..] {
+            let objects = expand(object, false);
+            let indices = expand(index, true);
+            for &obj_alias in &objects {
+                for &idx_alias in &indices {
+                    if let Some(&aliased) = places
+                        .numbers
+                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
+                    {
+                        aliases.insert(aliased);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn container_aliases_memo(
     place: Place,
     places: &Places,
@@ -105,30 +136,9 @@ fn container_aliases_memo(
     }
     let mut aliases = lookup(place);
     aliases.insert(place);
-    let shape = places.shape(place);
-    if shape.head.starts_with('.') {
-        if let [object] = shape.parts[..] {
-            let obj_aliases = container_aliases_memo(object, places, lookup, memo);
-            for alias in obj_aliases {
-                aliases.extend(places.renamed(place, object, alias));
-            }
-        }
-    } else if shape.head == "[]" {
-        if let [object, index] = shape.parts[..] {
-            let obj_aliases = container_aliases_memo(object, places, lookup, memo);
-            let idx_aliases = container_aliases_memo(index, places, lookup, memo);
-            for &obj_alias in &obj_aliases {
-                for &idx_alias in &idx_aliases {
-                    if let Some(&aliased) = places
-                        .numbers
-                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
-                    {
-                        aliases.insert(aliased);
-                    }
-                }
-            }
-        }
-    }
+    expand_slot_parts(place, places, &mut aliases, &mut |part, _| {
+        container_aliases_memo(part, places, lookup, memo)
+    });
     memo.insert(place, aliases.clone());
     aliases
 }
@@ -139,30 +149,59 @@ pub(super) fn slot_aliases_with(
     lookup: &impl Fn(Place) -> BTreeSet<Place>,
 ) -> BTreeSet<Place> {
     let mut aliases = BTreeSet::from([place]);
-    let shape = places.shape(place);
     let mut memo = FxHashMap::default();
-    if shape.head.starts_with('.') {
-        if let [object] = shape.parts[..] {
-            for alias in container_aliases_memo(object, places, lookup, &mut memo) {
-                aliases.extend(places.renamed(place, object, alias));
-            }
+    expand_slot_parts(place, places, &mut aliases, &mut |part, _| {
+        container_aliases_memo(part, places, lookup, &mut memo)
+    });
+    aliases
+}
+
+pub(super) fn must_container_may_index_targets(
+    place: Place,
+    same: &[BTreeSet<Place>],
+    may_alias: &AliasSet,
+    places: &Places,
+) -> BTreeSet<Place> {
+    let mut aliases = BTreeSet::from([place]);
+    let mut must_memo = FxHashMap::default();
+    let mut may_memo = FxHashMap::default();
+    expand_slot_parts(place, places, &mut aliases, &mut |part, is_index| {
+        if is_index {
+            container_aliases_memo(part, places, &|p| may_group_in(may_alias, p), &mut may_memo)
+        } else {
+            must_container_may_index_memo(
+                part,
+                same,
+                may_alias,
+                places,
+                &mut must_memo,
+                &mut may_memo,
+            )
         }
-    } else if shape.head == "[]" {
-        if let [object, index] = shape.parts[..] {
-            let obj_aliases = container_aliases_memo(object, places, lookup, &mut memo);
-            let idx_aliases = container_aliases_memo(index, places, lookup, &mut memo);
-            for &obj_alias in &obj_aliases {
-                for &idx_alias in &idx_aliases {
-                    if let Some(&aliased) = places
-                        .numbers
-                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
-                    {
-                        aliases.insert(aliased);
-                    }
-                }
-            }
-        }
+    });
+    aliases
+}
+
+fn must_container_may_index_memo(
+    place: Place,
+    same: &[BTreeSet<Place>],
+    may_alias: &AliasSet,
+    places: &Places,
+    must_memo: &mut FxHashMap<Place, BTreeSet<Place>>,
+    may_memo: &mut FxHashMap<Place, BTreeSet<Place>>,
+) -> BTreeSet<Place> {
+    if let Some(cached) = must_memo.get(&place) {
+        return cached.clone();
     }
+    let mut aliases = group_in(same, place);
+    expand_slot_parts(place, places, &mut aliases, &mut |part, is_index| {
+        if is_index {
+            container_aliases_memo(part, places, &|p| may_group_in(may_alias, p), may_memo)
+        } else {
+            must_container_may_index_memo(part, same, may_alias, places, must_memo, may_memo)
+        }
+    });
+    must_memo.insert(place, aliases.clone());
     aliases
 }
 
@@ -225,6 +264,18 @@ pub(super) fn update_may_alias(
 ) -> Vec<Place> {
     let may_targets: Vec<Place> =
         slot_aliases_with(target, places, &|p| may_group_in(may_alias, p)).into_iter().collect();
+    apply_may_alias_updates(may_alias, source, must_targets, &may_targets, named_through, places);
+    may_targets
+}
+
+pub(super) fn apply_may_alias_updates(
+    may_alias: &mut AliasSet,
+    source: Option<Place>,
+    must_targets: &[Place],
+    may_targets: &[Place],
+    named_through: &[Vec<Place>],
+    places: &Places,
+) {
     let gen_may_targets: Vec<Place> = may_targets
         .iter()
         .copied()
@@ -260,5 +311,4 @@ pub(super) fn update_may_alias(
             }
         }
     }
-    may_targets
 }

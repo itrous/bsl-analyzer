@@ -507,6 +507,38 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                           Кэш[Кэш[Ключ]] = Адрес;\n\
                                           Настройки = Неопределено;";
     assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", self_indexed_aliased_container), 0);
+
+    // After loop widening, a may-only alias of the written container is not treated as a
+    // standalone owner without the written container itself, while clearing the concrete slot
+    // still exposes a leak.
+    let widened_may_alias_flow = loop_after_many_aliases.replace(
+        "Х = П1;",
+        "Х = П1;\nНастройки = Кэш;\nКэш[Ключ] = Ключ;\nСообщить(Настройки[Ключ]);",
+    );
+    let self_indexed_may_alias_rebound = format!(
+        "Кэш = Новый Соответствие;\nКэш[Ключ] = Запасной;\n{widened_may_alias_flow}\n\
+         Кэш[Кэш[Ключ]] = Адрес;\nНастройки = Неопределено;\nАдрес = Другой;\n\
+         Д2 = ПолучитьИзВременногоХранилища(Адрес);\nУдалитьИзВременногоХранилища(Адрес);"
+    );
+    assert_eq!(
+        reported(
+            "Адрес, Вид1, Вид2, П1, П2, П3, Старт, Ключ, Запасной, Другой",
+            &self_indexed_may_alias_rebound
+        ),
+        0
+    );
+    let self_indexed_may_alias_slot_cleared = format!(
+        "Кэш = Новый Соответствие;\nКэш[Ключ] = Запасной;\n{widened_may_alias_flow}\n\
+         Кэш[Кэш[Ключ]] = Адрес;\nКэш[Ключ] = Неопределено;\nАдрес = Другой;\n\
+         Д2 = ПолучитьИзВременногоХранилища(Адрес);\nУдалитьИзВременногоХранилища(Адрес);"
+    );
+    assert_eq!(
+        reported(
+            "Адрес, Вид1, Вид2, П1, П2, П3, Старт, Ключ, Запасной, Другой",
+            &self_indexed_may_alias_slot_cleared
+        ),
+        1
+    );
 }
 
 #[test]

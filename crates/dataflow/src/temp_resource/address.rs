@@ -15,8 +15,9 @@ use la_arena::RawIdx;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
-    apply_same_updates, compute_must_copies, group_in, intersect_same, slot_aliases_with,
-    stable_targets, sync_same_into_may, update_may_alias, AliasSet,
+    apply_may_alias_updates, apply_same_updates, compute_must_copies, group_in, intersect_same,
+    may_group_in, must_container_may_index_targets, slot_aliases_with, stable_targets,
+    sync_same_into_may, update_may_alias, AliasSet,
 };
 use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
@@ -261,14 +262,10 @@ impl OpenRead {
                 slot_aliases_with(target, places, &|p| group_in(&branch.aliases.same, p))
                     .into_iter()
                     .collect();
-            let branch_may_targets = update_may_alias(
-                &mut branch.aliases.may_alias,
-                target,
-                source,
-                &branch_must_targets,
-                named_through,
-                places,
-            );
+            let branch_may_targets: Vec<Place> =
+                slot_aliases_with(target, places, &|p| may_group_in(&branch.aliases.may_alias, p))
+                    .into_iter()
+                    .collect();
             let branch_gen_targets =
                 stable_targets(&branch_must_targets, &branch_may_targets, places);
             let branch_must_copies = source
@@ -304,31 +301,39 @@ impl OpenRead {
                         })
                         .collect();
                     if writes_address && !self_indexed_kept.is_empty() {
-                        // Group must-aliased names of each possible concrete slot (e.g.
-                        // `{Кэш[Ключ], Настройки[Ключ]}`) into one branch so rebinding one
-                        // container reference preserves the other while clearing the slot itself
-                        // exposes a leak.
+                        // Expand containers strictly through must-aliases and indices through
+                        // pre-assignment may-aliases so a may-only container alias is never
+                        // treated as a standalone owner without the written container, and group
+                        // must-aliased names of each concrete slot into one branch.
                         let mut slot_groups: Vec<BTreeSet<Place>> = Vec::new();
                         let mut seen = BTreeSet::new();
-                        for &slot in &branch_may_targets {
-                            if !places.kept.contains(&slot)
-                                || places.parts_mention_any(slot, &branch_may_targets)
-                                || !seen.insert(slot)
-                            {
-                                continue;
-                            }
-                            let group: BTreeSet<Place> = slot_aliases_with(slot, places, &|p| {
-                                group_in(&branch.aliases.same, p)
-                            })
-                            .into_iter()
-                            .filter(|&p| {
-                                places.kept.contains(&p)
-                                    && !places.parts_mention_any(p, &branch_may_targets)
-                            })
-                            .collect();
-                            seen.extend(group.iter().copied());
-                            if !group.is_empty() {
-                                slot_groups.push(group);
+                        for &t in &self_indexed_kept {
+                            for slot in must_container_may_index_targets(
+                                t,
+                                &branch.aliases.same,
+                                &branch.aliases.may_alias,
+                                places,
+                            ) {
+                                if !places.kept.contains(&slot)
+                                    || places.parts_mention_any(slot, &branch_may_targets)
+                                    || !seen.insert(slot)
+                                {
+                                    continue;
+                                }
+                                let group: BTreeSet<Place> =
+                                    slot_aliases_with(slot, places, &|p| {
+                                        group_in(&branch.aliases.same, p)
+                                    })
+                                    .into_iter()
+                                    .filter(|&p| {
+                                        places.kept.contains(&p)
+                                            && !places.parts_mention_any(p, &branch_may_targets)
+                                    })
+                                    .collect();
+                                seen.extend(group.iter().copied());
+                                if !group.is_empty() {
+                                    slot_groups.push(group);
+                                }
                             }
                         }
                         if !slot_groups.is_empty() {
@@ -345,6 +350,14 @@ impl OpenRead {
                     }
                 }
             }
+            apply_may_alias_updates(
+                &mut branch.aliases.may_alias,
+                source,
+                &branch_must_targets,
+                &branch_may_targets,
+                named_through,
+                places,
+            );
             let mut updated =
                 overwrite_kept_set(&branch.kept, &branch_may_targets, &branch.aliases.same, places);
             updated.extend(extra_kept);
@@ -447,12 +460,7 @@ fn compact_branches(branches: &mut Vec<KeptBranch>) {
     if branches.len() <= MAX_KEPT_PATHS {
         return;
     }
-    let mut iter = std::mem::take(branches).into_iter();
-    let Some(mut merged) = iter.next() else { return };
-    for branch in iter {
-        merged.fold_in_place(&branch);
-    }
-    branches.push(merged);
+    collapse_to_single_branch(branches);
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
