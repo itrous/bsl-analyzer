@@ -356,7 +356,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
             }
 
             if iterations > self.max_iterations {
-                if self.inflationary_join && !widening_nodes.is_empty() {
+                if self.inflationary_join {
                     widening_active = true;
                     widening_iterations += 1;
                     if widening_iterations > self.max_iterations {

@@ -457,6 +457,16 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                    Пока Счетчик < 10 Цикл\nСчетчик = Счетчик + 1;\nКонецЦикла;";
     assert_eq!(reported("Адрес, Вид1, Вид2, П1, П2, П3, Старт", loop_after_many_aliases), 1);
 
+    // Loop-header widening does not prevent downstream acyclic branches from tracking distinct
+    // kept owners separately.
+    let distinct_owners_after_widened_loop = format!(
+        "{loop_after_many_aliases}\nЕсли Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;"
+    );
+    assert_eq!(
+        reported("Адрес, Вид1, Вид2, П1, П2, П3, Старт, Флаг", &distinct_owners_after_widened_loop),
+        0
+    );
+
     // Loop moving ownership across containers after an earlier overflow converges via widening.
     let mut moving_owner_loop = String::from(
         "Кэш = Новый Массив(1);\nНастройки = Новый Массив(1);\n\

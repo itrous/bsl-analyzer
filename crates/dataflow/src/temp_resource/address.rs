@@ -29,14 +29,11 @@ const MAX_KEPT_PATHS: usize = 16;
 /// monotone fixpoint convergence on oscillating loops while leaving normal loops untouched.
 const HEADER_WIDENING_THRESHOLD: usize = 32;
 
-/// Per-path kept-owner tracking: `Branches` keeps up to `MAX_KEPT_PATHS` distinct
-/// `(kept, same, may_alias)` path families (compacting on overflow without locking future acyclic
-/// splits), while `Summary` is entered on loop-header widening to guarantee monotone convergence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KeptPaths {
-    Branches(Vec<KeptBranch>),
-    Summary(KeptBranch),
-}
+/// Per-path kept-owner tracking: keeps up to `MAX_KEPT_PATHS` distinct `(kept, same, may_alias)`
+/// path families (compacting on overflow without locking future acyclic splits). At loop headers,
+/// `Addresses::widen_in_place` collapses this vector to a single monotonically ascending summary
+/// branch so every cycle converges without polluting downstream acyclic branches.
+type KeptPaths = Vec<KeptBranch>;
 
 /// Must- and may-alias relations observed on a family of paths sharing one kept-owner set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,82 +63,21 @@ impl KeptBranch {
     }
 }
 
-impl KeptPaths {
-    fn single(kept: BTreeSet<Place>, same: Vec<BTreeSet<Place>>, may_alias: AliasSet) -> Self {
-        Self::Branches(vec![KeptBranch { kept, aliases: BranchAliases { same, may_alias } }])
+fn collapse_to_single_branch(branches: &mut KeptPaths) {
+    let mut iter = std::mem::take(branches).into_iter();
+    let Some(mut merged) = iter.next() else { return };
+    for branch in iter {
+        merged.fold_in_place(&branch);
     }
+    branches.push(merged);
+}
 
-    fn has_empty_owner(&self) -> bool {
-        match self {
-            Self::Branches(branches) => branches.iter().any(|b| b.kept.is_empty()),
-            Self::Summary(branch) => branch.kept.is_empty(),
-        }
-    }
-
-    fn from_branches(mut branches: Vec<KeptBranch>) -> Self {
-        compact_branches(&mut branches);
-        Self::Branches(branches)
-    }
-
-    fn collapse_to_summary(&mut self) {
-        let Self::Branches(branches) = self else { return };
-        let mut iter = std::mem::take(branches).into_iter();
-        let Some(mut merged) = iter.next() else {
-            *self = Self::Summary(KeptBranch::default());
-            return;
-        };
-        for branch in iter {
-            merged.fold_in_place(&branch);
-        }
-        *self = Self::Summary(merged);
-    }
-
-    fn fold_into_summary(mut summary: KeptBranch, other: &Self) -> Self {
-        match other {
-            Self::Branches(branches) => {
-                for branch in branches {
-                    summary.fold_in_place(branch);
-                }
-            }
-            Self::Summary(branch) => summary.fold_in_place(branch),
-        }
-        Self::Summary(summary)
-    }
-
-    fn join(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Branches(l), Self::Branches(r)) => {
-                let mut combined = Vec::with_capacity(l.len() + r.len());
-                combined.extend(l.iter().cloned());
-                combined.extend(r.iter().cloned());
-                Self::from_branches(combined)
-            }
-            (Self::Summary(s), other) => Self::fold_into_summary(s.clone(), other),
-            (other, Self::Summary(s)) => Self::fold_into_summary(s.clone(), other),
-        }
-    }
-
-    fn map_branches(self, mut f: impl FnMut(KeptBranch, bool) -> Vec<KeptBranch>) -> Self {
-        match self {
-            Self::Branches(branches) => {
-                let mut next = Vec::with_capacity(branches.len());
-                for branch in branches {
-                    next.extend(f(branch, false));
-                }
-                Self::from_branches(next)
-            }
-            Self::Summary(branch) => {
-                let mut iter = f(branch, true).into_iter();
-                let Some(mut merged) = iter.next() else {
-                    return Self::Summary(KeptBranch::default());
-                };
-                for extra in iter {
-                    merged.fold_in_place(&extra);
-                }
-                Self::Summary(merged)
-            }
-        }
-    }
+fn join_kept_paths(left: &KeptPaths, right: &KeptPaths) -> KeptPaths {
+    let mut combined = Vec::with_capacity(left.len() + right.len());
+    combined.extend(left.iter().cloned());
+    combined.extend(right.iter().cloned());
+    compact_branches(&mut combined);
+    combined
 }
 
 /// What a call does with the address in one of its arguments.
@@ -209,7 +145,7 @@ pub fn unreleased_reads(
     Some(
         end.open
             .iter()
-            .filter(|(_, state)| state.kept_paths.has_empty_owner())
+            .filter(|(_, state)| state.kept_paths.iter().any(|branch| branch.kept.is_empty()))
             .map(|(&read, _)| read)
             .collect(),
     )
@@ -248,19 +184,24 @@ impl OpenRead {
         if owned {
             kept.insert(EXTERNALLY_OWNED);
         }
-        let kept_paths = KeptPaths::single(kept, same.clone(), may_alias.clone());
+        let kept_paths = vec![KeptBranch {
+            kept,
+            aliases: BranchAliases { same: same.clone(), may_alias: may_alias.clone() },
+        }];
         Self { holders, same, may_alias, kept_paths }
     }
 
     fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
-        let kept_paths = std::mem::replace(&mut self.kept_paths, KeptPaths::Branches(Vec::new()));
-        self.kept_paths = kept_paths.map_branches(|mut branch, _| {
+        let mut next = KeptPaths::with_capacity(self.kept_paths.len());
+        for mut branch in std::mem::take(&mut self.kept_paths) {
             branch.kept = overwrite_kept_set(&branch.kept, targets, &branch.aliases.same, places);
             apply_same_updates(&mut branch.aliases.same, targets, &[], places);
             branch.aliases.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
-            vec![branch]
-        });
+            next.push(branch);
+        }
+        compact_branches(&mut next);
+        self.kept_paths = next;
         self.holders.retain(stays);
         apply_same_updates(&mut self.same, targets, &[], places);
         self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
@@ -308,11 +249,12 @@ impl OpenRead {
             .collect();
 
         let holders = &self.holders;
-        let kept_paths = std::mem::replace(&mut self.kept_paths, KeptPaths::Branches(Vec::new()));
-        self.kept_paths = kept_paths.map_branches(|mut branch, is_summary| {
+        let mut next = KeptPaths::with_capacity(self.kept_paths.len());
+        for mut branch in std::mem::take(&mut self.kept_paths) {
             if let Some(src) = source {
                 if group_in(&branch.aliases.same, target).contains(&src) {
-                    return vec![branch];
+                    next.push(branch);
+                    continue;
                 }
             }
             let branch_must_targets: Vec<Place> =
@@ -389,10 +331,8 @@ impl OpenRead {
                                 slot_groups.push(group);
                             }
                         }
-                        if !is_summary && !slot_groups.is_empty() {
+                        if !slot_groups.is_empty() {
                             split_kept = slot_groups;
-                        } else if slot_groups.len() == 1 {
-                            extra_kept.extend(slot_groups.into_iter().next().unwrap_or_default());
                         } else {
                             for t in self_indexed_kept {
                                 if let Some(wildcard) =
@@ -417,18 +357,17 @@ impl OpenRead {
             sync_same_into_may(&branch.aliases.same, &mut branch.aliases.may_alias);
             if split_kept.is_empty() {
                 branch.kept = updated;
-                vec![branch]
+                next.push(branch);
             } else {
-                split_kept
-                    .into_iter()
-                    .map(|group| {
-                        let mut kept = updated.clone();
-                        kept.extend(group);
-                        KeptBranch { kept, aliases: branch.aliases.clone() }
-                    })
-                    .collect()
+                for group in split_kept {
+                    let mut kept = updated.clone();
+                    kept.extend(group);
+                    next.push(KeptBranch { kept, aliases: branch.aliases.clone() });
+                }
             }
-        });
+        }
+        compact_branches(&mut next);
+        self.kept_paths = next;
 
         self.holders.retain(|place| !places.mentions_any(*place, &holder_may_targets));
         self.holders.extend(new_holders);
@@ -440,7 +379,7 @@ impl OpenRead {
         self.holders.retain(|place| other.holders.contains(place));
         intersect_same(&mut self.same, &other.same);
         self.may_alias.extend(other.may_alias.iter().copied());
-        self.kept_paths = self.kept_paths.join(&other.kept_paths);
+        self.kept_paths = join_kept_paths(&self.kept_paths, &other.kept_paths);
     }
 }
 
@@ -697,7 +636,7 @@ impl Lattice for Addresses {
         self.join_in_place(old);
         if let Some(held) = &mut self.0 {
             for state in held.open.values_mut() {
-                state.kept_paths.collapse_to_summary();
+                collapse_to_single_branch(&mut state.kept_paths);
             }
         }
     }
@@ -943,7 +882,7 @@ mod tests {
 
     #[test]
     fn non_convergent_solver_returns_none() {
-        let branches = "Если Флаг Тогда\nСообщить(1);\nКонецЕсли;\n".repeat(3500);
+        let branches = "Если Флаг Тогда\nСообщить(1);\nКонецЕсли;\n".repeat(7000);
         let source = format!(
             "Процедура Т(Адрес, Флаг)\nД = ПолучитьИзВременногоХранилища(Адрес);\n{branches}КонецПроцедуры"
         );
