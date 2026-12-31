@@ -40,7 +40,12 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
     if let (TypeKind::PlatformObject(from_facet), TypeKind::PlatformObject(to_facet)) =
         (from_kind, to_kind)
     {
-        if stdx::case::eq_ignore_case(&from_facet.name, &to_facet.name) {
+        if stdx::case::eq_ignore_case(&from_facet.name, &to_facet.name)
+            || crate::platform_type_name::is_same_non_corpus_singleton(
+                &from_facet.name,
+                &to_facet.name,
+            )
+        {
             return true;
         }
     }
