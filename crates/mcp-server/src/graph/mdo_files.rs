@@ -22,10 +22,9 @@ use ide::graph_index::{mdo_files_key, MdoFiles};
 /// defined type is discovered but has no [`MdoType`], so no `Mdo` node ever names it.
 ///
 /// The reverse gap is real and is not covered: `MdoType::ExternalDataSource`
-/// exists and the graph does emit nodes for it, but nothing discovers that
-/// family, so those nodes keep no file. They are not published by the resident's
-/// listing either, so nothing is split in two — the object is simply reached by
-/// its durable id alone, exactly as it was before this map existed.
+/// exists and the graph does emit nodes for it, but nothing here discovers that
+/// family, so those nodes keep no file. The name dictionary finds the file by the
+/// durable id, in the resident's listing, so nothing is split in two.
 /// The roots are taken CANONICALIZED, because the tree this reads is the scanned
 /// universe and the universe stores canonical paths. A root spelled through a
 /// symlink would share no prefix with them and discover nothing at all.

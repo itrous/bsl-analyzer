@@ -1514,9 +1514,6 @@ fn collect_designer_object_commands(
     }
 }
 
-/// Designer collections no listing reads, enrolled because a rename needs the whole dump.
-const RENAME_ONLY_COLLECTIONS: &[&str] = &["Languages", "SessionParameters"];
-
 /// Main discovery (`discover_metadata_structure` / `discover_register_structure`) only walks
 /// English collection directories; Russian-named directories (e.g. `Справочники`) and non-`MdoType`
 /// or external collections must be enrolled by `discover_read_metadata_files`.
@@ -1538,6 +1535,12 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut files: Vec<_> =
         discover_read_object_structure(root, tree).into_iter().map(|value| value.main).collect();
+    for dir_os in tree.child_names(root) {
+        if dir_os.to_str().and_then(crate::mdo_collections::listed_by_file_names).is_some() {
+            let items = collection_items(format, tree, &root.join(&dir_os));
+            files.extend(items.into_iter().map(|(_, file)| file));
+        }
+    }
     if format == crate::source_layout::SourceFormat::Designer {
         let directory = collection_dir(tree, root, "ExchangePlans");
         let ep_dirs = ChildDirIndex::from_dir(tree, &directory);
@@ -1553,10 +1556,6 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
             ) {
                 files.push(file);
             }
-        }
-        for collection in RENAME_ONLY_COLLECTIONS {
-            let directory = collection_dir(tree, root, collection);
-            files.extend(loose_xml_children(tree, &directory).into_iter().map(|(_, file)| file));
         }
         files.extend(
             bsl_conventions::find_stored_child_ci_in(
@@ -1719,13 +1718,14 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
         [collection, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
-                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection))
+                || crate::mdo_collections::listed_by_file_names(collection).is_some()
                 || (crate::inspection_sources::is_owner_collection_dir(collection)
                     && !is_enrolled_by_main_discovery(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
+                || crate::mdo_collections::listed_by_file_names(collection).is_some()
                 || crate::inspection_sources::is_owner_collection_dir(collection))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
                 && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
@@ -2706,6 +2706,38 @@ mod tests {
             ));
         }
         assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).is_empty());
+    }
+
+    #[test]
+    fn collections_listed_by_file_names_are_inputs_in_both_formats() {
+        let directory = stdx::test_temp::tempdir().unwrap();
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "<MetaDataObject/>").unwrap();
+        };
+        let designer = directory.path().join("designer");
+        write(&designer.join("Configuration.xml"));
+        let edt = directory.path().join("edt");
+        write(&edt.join("Configuration/Configuration.mdo"));
+
+        let mut checked = 0;
+        for info in crate::mdo_collections::ALL {
+            if crate::mdo_collections::listed_by_file_names(info.xml_dir).is_none() {
+                continue;
+            }
+            for dir in [info.xml_dir, info.ru_plural] {
+                let xml = designer.join(dir).join(format!("{}.xml", info.en_singular));
+                let mdo = edt.join(dir).join("Проба/Проба.mdo");
+                for (root, file) in [(&designer, xml), (&edt, mdo)] {
+                    write(&file);
+                    let discovered = discover_read_metadata_files(root, &bsl_conventions::RealFs);
+                    assert!(discovered.contains(&file), "{file:?}");
+                    assert!(is_read_metadata_file(root, &file), "{file:?}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 18, "{checked}");
     }
 
     #[test]
