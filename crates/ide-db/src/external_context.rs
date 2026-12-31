@@ -107,6 +107,41 @@ impl RootDatabaseImpl {
         Some(Arc::new(context))
     }
 
+    /// How the base configuration of `file_id` locks data. An extension does not choose the mode,
+    /// so a file of an extension is answered by the base, and a project without one by `None`.
+    pub(crate) fn data_lock_control_mode_for_file(
+        &self,
+        file_id: FileId,
+    ) -> Option<bsl_metadata::DataLockControlMode> {
+        let context = self.file_compilation_context(file_id);
+        if context.as_ref().is_some_and(|it| it.origin == CompilationContextOrigin::Unknown) {
+            return None;
+        }
+        let main = context
+            .and_then(|it| it.configuration_root.clone())
+            .or_else(|| self.visible_roots_for_file(file_id)?.main);
+        if let Some(header) = main.and_then(|root| self.compilation_configuration_header(&root)) {
+            return header.data_lock_control_mode();
+        }
+        // No header is published for a single file or a batch without prepared roots.
+        hir::ConfigsDatabase::configurations(self, file_id)
+            .into_iter()
+            .find(|visible| visible.name.is_none())?
+            .configuration
+            .data_lock_control_mode()
+    }
+
+    /// [`Self::data_lock_control_mode_for_file`] for a query that belongs to no file.
+    pub(crate) fn data_lock_control_mode_across_designer_roots(
+        &self,
+    ) -> Option<bsl_metadata::DataLockControlMode> {
+        // The main configuration is the root without a label: an extension is labelled even
+        // when its header does not say that it is one.
+        let (_, root) =
+            self.designer_config_paths().into_iter().find(|(label, _)| label.is_none())?;
+        self.compilation_configuration_header(&root)?.data_lock_control_mode()
+    }
+
     /// Parsed `Configuration.xml` / `Configuration.mdo` header for `root` (including
     /// `declared_child_objects` and configuration properties), cached in Salsa without loading
     /// any child metadata object XMLs.

@@ -62,6 +62,10 @@ impl QueryMetadataResolver for DbSdblResolver<'_> {
             None => self.db.workspace_compatibility_mode().map(|mode| mode.to_string()),
         }
     }
+
+    fn data_lock_control_mode(&self) -> Option<bsl_metadata::DataLockControlMode> {
+        self.db.data_lock_control_mode(self.file_id)
+    }
 }
 
 pub type SdblInFile = Vec<(SdblExprId, syntax::SdblQueryInfo)>;

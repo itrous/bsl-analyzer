@@ -283,6 +283,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MultilineStringInQuery => &[],
         DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters => &[],
         DiagnosticCode::QueryConditionWithoutIndex => &[652],
+        DiagnosticCode::QueryForUpdateUnderManagedLocks => &[460],
         DiagnosticCode::QueryNestedFieldsByDot => &[654],
         DiagnosticCode::QueryOrderByDocumentDate => &[412],
         DiagnosticCode::QueryParameterSourceForbiddenClause => &[],

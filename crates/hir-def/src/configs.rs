@@ -214,6 +214,14 @@ pub trait ConfigsDatabase: DefDatabase {
         None
     }
 
+    /// How the base configuration of `file_id` locks data; `None` when it is not known.
+    fn data_lock_control_mode(
+        &self,
+        _file_id: FileId,
+    ) -> Option<bsl_metadata::DataLockControlMode> {
+        None
+    }
+
     /// The configurations VISIBLE to `file_id` as separate entries (no merge):
     /// base first, then the file's dependency chain in order (own extension
     /// last). Never includes an unrelated sibling extension.

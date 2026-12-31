@@ -259,6 +259,12 @@ pub enum SdblDiagnostic {
     ChainedInPredicate {
         range: TextRange,
     },
+
+    /// `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed: the clause
+    /// locks nothing there.
+    ForUpdateUnderManagedLocks {
+        range: TextRange,
+    },
 }
 
 /// Clause forbidden by the platform in a query that creates a temporary table from an external
@@ -598,6 +604,7 @@ impl SdblDiagnostic {
             Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
                 complex_subquery_in_vt_params_message(table_name, reasons)
             }
+            Self::ForUpdateUnderManagedLocks { .. } => FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE.to_owned(),
             Self::ChainedInPredicate { .. } => CHAINED_IN_PREDICATE_MESSAGE.to_owned(),
         }
     }
@@ -641,6 +648,7 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
             Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
+            Self::ForUpdateUnderManagedLocks { range } => *range,
             Self::ChainedInPredicate { range } => *range,
         }
     }
@@ -686,10 +694,16 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { .. } => false,
             Self::TempTableWithoutIndex { .. } => false,
             Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
+            Self::ForUpdateUnderManagedLocks { .. } => false,
             Self::ChainedInPredicate { .. } => true,
         }
     }
 }
+
+pub const FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE: &str =
+    "«ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а у \
+     конфигурации режим управляемый: установите блокировку объектом `БлокировкаДанных` до \
+     выполнения запроса";
 
 pub const CHAINED_IN_PREDICATE_MESSAGE: &str =
     "Запрос завершится ошибкой выполнения «Ошибка SDBL»: слева от предиката стоит условие \

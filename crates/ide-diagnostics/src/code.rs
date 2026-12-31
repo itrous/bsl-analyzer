@@ -244,6 +244,7 @@ pub enum DiagnosticCode {
     MultilineStringInQuery,
     QueryConditionWithoutIndex,
     QueryComplexSubqueryInVirtualTableParameters,
+    QueryForUpdateUnderManagedLocks,
     QueryNestedFieldsByDot,
     QueryOrderByDocumentDate,
     QueryParameterSourceForbiddenClause,

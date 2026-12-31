@@ -57,6 +57,9 @@ pub struct Configuration {
     ordinary_forms_in_managed_app_declared: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_lock_control_mode: Option<crate::DataLockControlMode>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     extension_purpose: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +191,7 @@ impl PartialEq for Configuration {
             && self.default_run_mode == other.default_run_mode
             && self.ordinary_forms_in_managed_app_declared
                 == other.ordinary_forms_in_managed_app_declared
+            && self.data_lock_control_mode == other.data_lock_control_mode
             && self.extension_purpose == other.extension_purpose
             && self.name_prefix == other.name_prefix
             && self.extension_compatibility_mode == other.extension_compatibility_mode
@@ -228,6 +232,7 @@ impl Configuration {
             declared_child_objects: BTreeMap::new(),
             default_run_mode: None,
             ordinary_forms_in_managed_app_declared: None,
+            data_lock_control_mode: None,
             extension_purpose: None,
             name_prefix: None,
             extension_compatibility_mode: None,
@@ -286,7 +291,9 @@ impl Configuration {
             ));
         }
 
-        use crate::xml_parser::helpers::{child_text, find_child, trimmed_child_text};
+        use crate::xml_parser::helpers::{
+            child_text, find_child, same_ns_child_text, trimmed_child_text,
+        };
         let parse_bool = |v: Option<&str>| match v.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
             Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
@@ -309,6 +316,10 @@ impl Configuration {
                 config.ordinary_forms_in_managed_app_declared == Some(true);
             config.compatibility_mode = child_text(props, "CompatibilityMode").map(str::to_owned);
             config.default_run_mode = child_text(props, "DefaultRunMode").map(str::to_owned);
+            // `same_ns_child_text`: a `DataLockControlMode` from another namespace, such as one
+            // nested in an `xr:` property, is not the configuration's own.
+            config.data_lock_control_mode = same_ns_child_text(props, "DataLockControlMode")
+                .and_then(crate::DataLockControlMode::from_source);
             config.extension_purpose =
                 child_text(props, "ConfigurationExtensionPurpose").map(str::to_owned);
             config.name_prefix = trimmed_child_text(props, "NamePrefix");
@@ -352,6 +363,8 @@ impl Configuration {
             edt_child_text(config_node, "compatibilityMode").map(str::to_owned);
         config.ordinary_forms_in_managed_app_declared = ordinary_declared;
         config.default_run_mode = edt_child_text(config_node, "defaultRunMode").map(str::to_owned);
+        config.data_lock_control_mode = edt_child_text(config_node, "dataLockControlMode")
+            .and_then(crate::DataLockControlMode::from_source);
         // In `MdClass.xcore`, `ConfigurationExtensionPurpose` enum literal 0 is `Patch`,
         // so EDT omits `<configurationExtensionPurpose>` on patch extensions while still
         // emitting `<objectBelonging>Adopted</objectBelonging>` / `<extension>`.
@@ -468,6 +481,7 @@ impl Configuration {
         self.declared_child_objects.clone_from(&header.declared_child_objects);
         self.default_run_mode.clone_from(&header.default_run_mode);
         self.ordinary_forms_in_managed_app_declared = header.ordinary_forms_in_managed_app_declared;
+        self.data_lock_control_mode = header.data_lock_control_mode;
         self.extension_purpose.clone_from(&header.extension_purpose);
         self.name_prefix.clone_from(&header.name_prefix);
         self.extension_compatibility_mode.clone_from(&header.extension_compatibility_mode);
@@ -1308,6 +1322,7 @@ mod tests {
   <usePurposes>PersonalComputer</usePurposes>
   <useManagedFormInOrdinaryApplication>true</useManagedFormInOrdinaryApplication>
   <useOrdinaryFormInManagedApplication>true</useOrdinaryFormInManagedApplication>
+  <dataLockControlMode>AutomaticAndManaged</dataLockControlMode>
   <compatibilityMode>8.3.27</compatibilityMode>
   <configurationExtensionPurpose>Customization</configurationExtensionPurpose>
   <namePrefix>Расш_</namePrefix>
@@ -1317,6 +1332,10 @@ mod tests {
         assert_eq!(config.uuid().to_string(), "12345678-1234-1234-1234-1234567890ab");
         assert_eq!(config.compatibility_mode(), Some("8.3.27"));
         assert_eq!(config.default_run_mode(), Some("ManagedApplication"));
+        assert_eq!(
+            config.data_lock_control_mode(),
+            Some(crate::DataLockControlMode::AutomaticAndManaged)
+        );
         assert!(config.use_managed_form_in_ordinary_application());
         assert!(config.use_ordinary_form_in_managed_application());
         assert!(config.is_extension());

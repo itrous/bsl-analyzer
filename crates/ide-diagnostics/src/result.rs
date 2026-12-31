@@ -38,8 +38,11 @@ const NOTIFY_PROJECTION_CONSUMERS: [DiagnosticCode; 4] = [
 ];
 
 /// SDBL diagnostics gated on `query_literal_flow_facts` attestation/rewriting.
-pub(crate) const QUERY_TEXT_FLOW_CONSUMERS: [DiagnosticCode; 2] =
-    [DiagnosticCode::IncorrectUseLikeInQuery, DiagnosticCode::ChainedInPredicateInQuery];
+pub(crate) const QUERY_TEXT_FLOW_CONSUMERS: [DiagnosticCode; 3] = [
+    DiagnosticCode::IncorrectUseLikeInQuery,
+    DiagnosticCode::ChainedInPredicateInQuery,
+    DiagnosticCode::QueryForUpdateUnderManagedLocks,
+];
 
 /// Determine completeness lazily so disabled projection consumers do not trigger
 /// the semantic summary query.

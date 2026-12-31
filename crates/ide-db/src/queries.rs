@@ -853,6 +853,17 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
                     match_kind: hir::SpanMatchKind::WholeSegment,
                 });
             }
+            // `QueryForUpdateUnderManagedLocks` is keyed by the two keywords; a replacement
+            // anywhere in the clause, its targets included, rewrites it.
+            syntax::SyntaxKind::SDBL_FOR_UPDATE => {
+                let Some(key) = sdbl_hir::for_update_keyword_range(&node) else { continue };
+                let clause = syntax::ast_utils::tight_text_range(&node);
+                spans.push(hir::TrackedQuerySpan {
+                    key_range: (u32::from(key.start()), u32::from(key.end())),
+                    match_range: (u32::from(clause.start()), u32::from(clause.end())),
+                    match_kind: hir::SpanMatchKind::Overlap,
+                });
+            }
             _ => {}
         }
     }

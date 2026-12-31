@@ -7,8 +7,9 @@ use crate::hir::{
 };
 use crate::standard_fields::{virtual_table_parameters_for, ParameterSlot, VirtualTableType};
 use crate::types::{MdoRef, SdblType};
-use bsl_metadata::{MdoType, QueryMetadataResolver};
+use bsl_metadata::{DataLockControlMode, MdoType, QueryMetadataResolver};
 use stdx::case::eq_ignore_case;
+use syntax::ast::AstNode;
 
 impl LoweringContext<'_> {
     /// Resolves virtual-table parameter slots for `mdo_type` / `vt_type`, taking
@@ -77,6 +78,25 @@ impl LoweringContext<'_> {
         }
     }
 
+    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed. The
+    /// mixed mode is left alone: there the clause follows the mode of the active transaction,
+    /// which the text of the query does not show.
+    pub(super) fn check_for_update_under_managed_locks(&mut self, query: &syntax::ast::SdblQuery) {
+        let Some(resolver) = self.resolver else { return };
+        if resolver.data_lock_control_mode() != Some(DataLockControlMode::Managed) {
+            return;
+        }
+        let Some(clause) = query
+            .syntax()
+            .children()
+            .find(|node| node.kind() == syntax::SyntaxKind::SDBL_FOR_UPDATE)
+        else {
+            return;
+        };
+        let Some(range) = for_update_keyword_range(&clause) else { return };
+        self.diagnostics.push(SdblDiagnostic::ForUpdateUnderManagedLocks { range });
+    }
+
     /// Reports subqueries inside virtual-table parameters that contain explicit joins,
     /// tabular-section sources (proven by metadata), or reference dereferences (proven implicit
     /// joins).
@@ -92,6 +112,18 @@ impl LoweringContext<'_> {
             }
         }
     }
+}
+
+/// The range of `ДЛЯ ИЗМЕНЕНИЯ` / `FOR UPDATE` in an `SDBL_FOR_UPDATE` clause, or `None` for a lone
+/// `ДЛЯ` that the parser kept as the clause: that is a syntax error, not a lock. Lowering and
+/// `ide-db` span tracking share it, so a rewrite of the clause is found under the same range.
+pub fn for_update_keyword_range(clause: &syntax::SyntaxNode) -> Option<text_size::TextRange> {
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let first = tokens.next()?;
+    let second = tokens.next().filter(|token| {
+        eq_ignore_case(token.text(), "ИЗМЕНЕНИЯ") || eq_ignore_case(token.text(), "UPDATE")
+    })?;
+    Some(text_size::TextRange::new(first.text_range().start(), second.text_range().end()))
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

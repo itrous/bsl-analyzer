@@ -4154,6 +4154,10 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::compatibility_mode(self)
     }
 
+    fn data_lock_control_mode(&self, file_id: FileId) -> Option<bsl_metadata::DataLockControlMode> {
+        self.data_lock_control_mode_for_file(file_id)
+    }
+
     fn screen_module_notify_projection(
         &self,
         module: ModuleId,

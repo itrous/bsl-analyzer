@@ -28,6 +28,7 @@ use crate::source_map::SdblSourceMap;
 
 pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
+pub use query_checks::for_update_keyword_range;
 
 use bsl_metadata::{Configuration, QueryMetadataResolver};
 
@@ -661,6 +662,8 @@ impl LoweringContext<'_> {
             self.check_register_totals_from_main_table(&hir);
 
             self.check_complex_subqueries_in_vt_params(&hir);
+
+            self.check_for_update_under_managed_locks(query);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }
