@@ -908,4 +908,20 @@ EndProcedure
         );
         check(&code, expect![""]);
     }
+
+    #[test]
+    fn a_nested_try_does_not_end_the_outer_handler() {
+        let nested =
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n\t\t\tА = 1;\n\t\tКонецПопытки;\n";
+        let write = "\t\tЗаписьЖурналаРегистрации(\"Банк.Выгрузка\", УровеньЖурналаРегистрации.Ошибка, , Ссылка, \"Отказ\");\n";
+        let reported = |handler: &str| {
+            crate::test_utils::check_diagnostics_for(
+                &in_except(handler),
+                DiagnosticCode::UsageWriteLogEvent,
+            )
+            .len()
+        };
+        assert_eq!(reported(write), 1);
+        assert_eq!(reported(&format!("{nested}{write}")), 1);
+    }
 }
