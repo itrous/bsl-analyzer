@@ -252,12 +252,10 @@ pub fn check_diagnostics_for_with_config(
 pub fn check_raw_text_for(code: &str, diagnostic: crate::DiagnosticCode) -> Vec<Diagnostic> {
     use ide_db::base_db::SourceDatabase;
 
-    let (mut db, file_id) = create_test_db(code);
+    let (mut db, file_id) = create_test_db("");
     db.set_file_text(file_id, code);
-    let config = crate::DiagnosticsConfig::all_enabled();
-    let provider = ide_db::SalsaProvider::new(&db, None);
-    let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
-    let mut diagnostics = crate::diagnostics(&ctx);
+    let mut diagnostics =
+        crate::file_diagnostics(&db, file_id, &crate::DiagnosticsConfig::all_enabled());
     diagnostics.retain(|d| d.code == diagnostic);
     diagnostics.sort_by_key(|d| (d.range.start(), d.range.end()));
     diagnostics
