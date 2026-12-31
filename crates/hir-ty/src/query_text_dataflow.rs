@@ -1879,10 +1879,11 @@ impl QueryFlowCtx<'_> {
                             return AbsVal::default();
                         }
                         let const_str = src.text.const_str.as_deref().map(|s| {
+                            use stdx::case::CaseExt as _;
                             let folded = if is_any_of(name, &["ВРег", "Upper"]) {
-                                s.to_uppercase()
+                                s.fold_upper()
                             } else if is_any_of(name, &["НРег", "Lower"]) {
-                                s.to_lowercase()
+                                s.fold_lower()
                             } else if is_any_of(name, &["СокрЛ", "TrimL"]) {
                                 s.trim_start().to_owned()
                             } else if is_any_of(name, &["СокрП", "TrimR"]) {

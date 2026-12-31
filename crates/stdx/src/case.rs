@@ -165,9 +165,28 @@ pub fn eq_case_folded(a: &str, b: &str) -> bool {
     }
 }
 
-/// Drop-in replacement for `str::to_lowercase`.
+/// Folds a 2-byte UTF-8 Russian Cyrillic pair (`А-Я`, `а-я`, `Ё`, `ё`) directly to its
+/// uppercase UTF-8 byte pair without decoding to `char`.
+#[inline]
+fn fold_cyrillic_utf8_pair_upper(b0: u8, b1: u8) -> Option<[u8; 2]> {
+    match b0 {
+        0xD0 => match b1 {
+            0x90..=0xAF | 0x81 => Some([0xD0, b1]),  // А..Я, Ё
+            0xB0..=0xBF => Some([0xD0, b1 & !0x20]), // а..п -> А..П
+            _ => None,
+        },
+        0xD1 => match b1 {
+            0x80..=0x8F => Some([0xD0, b1 + 0x20]), // р..я -> Р..Я
+            0x91 => Some([0xD0, 0x81]),             // ё -> Ё
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Drop-in replacements for `str::to_lowercase` / `str::to_uppercase`.
 ///
-/// Output is byte-identical to `str::to_lowercase` for every input: strings
+/// Output is byte-identical to the standard library for every input: strings
 /// made of ASCII and the Russian block fold arithmetically in one pass, and
 /// the first char outside that alphabet falls back to the standard library
 /// for the whole string (preserving its context-sensitive mappings). Folded
@@ -175,6 +194,7 @@ pub fn eq_case_folded(a: &str, b: &str) -> bool {
 /// persisted map keys.
 pub trait CaseExt {
     fn fold_lower(&self) -> String;
+    fn fold_upper(&self) -> String;
 }
 
 impl CaseExt for str {
@@ -184,6 +204,39 @@ impl CaseExt for str {
         let mut out = String::with_capacity(self.len());
         fold_lower_into(self, &mut out);
         out
+    }
+
+    fn fold_upper(&self) -> String {
+        let mut out = String::with_capacity(self.len());
+        fold_upper_into(self, &mut out);
+        out
+    }
+}
+
+/// Fold `s` to uppercase into `out`, reusing `out`'s allocation. Output is
+/// byte-identical to [`CaseExt::fold_upper`] (and `str::to_uppercase`).
+pub fn fold_upper_into(s: &str, out: &mut String) {
+    out.clear();
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len());
+    // SAFETY: Every byte pushed in the fast path is either ASCII (< 0x80) or a valid
+    // 2-byte UTF-8 sequence for uppercase Russian Cyrillic (`А..Я`, `Ё`). On any other
+    // leading byte the vector is cleared and populated via `str::to_uppercase`.
+    let dst = unsafe { out.as_mut_vec() };
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            dst.push(b0.to_ascii_uppercase());
+            i += 1;
+        } else if let Some(pair) = fold_cyrillic_utf8_pair_upper(b0, bytes[i + 1]) {
+            dst.extend_from_slice(&pair);
+            i += 2;
+        } else {
+            dst.clear();
+            out.push_str(&s.to_uppercase());
+            return;
+        }
     }
 }
 
@@ -654,6 +707,36 @@ mod starts_with_ignore_case_tests {
                 fold_lower_per_char(haystack).starts_with(needle),
                 "разошлись на {haystack:?} / {needle:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fold_upper_tests {
+    use super::CaseExt;
+
+    #[test]
+    fn fold_upper_is_byte_identical_to_std_to_uppercase() {
+        let mut full_alphabet = String::new();
+        for c in '\0'..='\x7f' {
+            full_alphabet.push(c);
+        }
+        for c in 'А'..='я' {
+            full_alphabet.push(c);
+        }
+        full_alphabet.push('Ё');
+        full_alphabet.push('ё');
+
+        for sample in [
+            "",
+            "SelectRef123_",
+            "ВЫБРАТЬ ёлка И справочник.Товары",
+            "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+            &full_alphabet,
+            "straße ß İ σ ς",
+            "Справочник.straße",
+        ] {
+            assert_eq!(sample.fold_upper(), sample.to_uppercase(), "mismatch on {sample:?}");
         }
     }
 }
