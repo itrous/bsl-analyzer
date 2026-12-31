@@ -28,7 +28,7 @@ use crate::source_map::SdblSourceMap;
 
 pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
-pub use query_checks::for_update_keyword_range;
+pub use query_checks::{for_update_clause_range, for_update_keyword_range};
 
 use bsl_metadata::{Configuration, QueryMetadataResolver};
 
@@ -263,12 +263,8 @@ fn lower_sdbl_to_hir_impl(
 
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
-            let for_update_diags = {
-                let members: Vec<&crate::hir::SdblHir> =
-                    sdbl_queries[first_member..].iter().map(|query| &query.hir).collect();
-                ctx.for_update_under_managed_locks_diagnostics(&member_asts, &members)
-            };
-            for (index, diagnostic) in for_update_diags {
+            for (index, diagnostic) in ctx.for_update_under_managed_locks_diagnostics(&member_asts)
+            {
                 sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
             }
             if let Some(first) = sdbl_queries.get_mut(first_member) {

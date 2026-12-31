@@ -50,15 +50,57 @@ pub(crate) fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQ
                 });
             }
             // `QueryForUpdateUnderManagedLocks` is keyed by the two keywords; a replacement
-            // anywhere in the clause, its targets included, rewrites it.
+            // anywhere in the clause, its targets included, rewrites it. When no target is named
+            // explicitly, rewriting any source table of the enclosing statement also invalidates
+            // the lock classification (e.g. substituting an `ExternalDataSource`).
             syntax::SyntaxKind::SDBL_FOR_UPDATE => {
                 let Some(key) = sdbl_hir::for_update_keyword_range(&node) else { continue };
-                let clause = syntax::ast_utils::tight_text_range(&node);
+                let key_range = (u32::from(key.start()), u32::from(key.end()));
+                let clause = sdbl_hir::for_update_clause_range(&node);
                 spans.push(hir::TrackedQuerySpan {
-                    key_range: (u32::from(key.start()), u32::from(key.end())),
+                    key_range,
                     match_range: (u32::from(clause.start()), u32::from(clause.end())),
                     match_kind: hir::SpanMatchKind::Overlap,
                 });
+                let has_explicit_target =
+                    syntax::ast_utils::significant_tokens(&node).nth(2).is_some();
+                if !has_explicit_target {
+                    if let Some(scope) =
+                        node.ancestors().find(|a| a.kind() == syntax::SyntaxKind::SDBL_SUBQUERY)
+                    {
+                        for table_ref in scope
+                            .descendants()
+                            .filter(|n| n.kind() == syntax::SyntaxKind::SDBL_TABLE_REF)
+                        {
+                            let mut name_tokens = table_ref
+                                .children_with_tokens()
+                                .filter_map(|el| el.into_token())
+                                .filter(|tok| tok.kind().is_name_token());
+                            let (match_range, match_kind) = if let Some(first) = name_tokens.next()
+                            {
+                                let last = name_tokens.last().unwrap_or_else(|| first.clone());
+                                (
+                                    (
+                                        u32::from(first.text_range().start()),
+                                        u32::from(last.text_range().end()),
+                                    ),
+                                    hir::SpanMatchKind::WholeSegment,
+                                )
+                            } else {
+                                let tight = syntax::ast_utils::tight_text_range(&table_ref);
+                                (
+                                    (u32::from(tight.start()), u32::from(tight.end())),
+                                    hir::SpanMatchKind::Overlap,
+                                )
+                            };
+                            spans.push(hir::TrackedQuerySpan {
+                                key_range,
+                                match_range,
+                                match_kind,
+                            });
+                        }
+                    }
+                }
             }
             _ => {}
         }

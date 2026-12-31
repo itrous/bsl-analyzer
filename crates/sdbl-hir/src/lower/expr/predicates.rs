@@ -86,12 +86,14 @@ impl LoweringContext<'_> {
                     let mut main_hir = self.lower_query(&main_query, has_union_siblings, true);
                     self.scope.pop_frame();
 
+                    let mut member_asts = vec![main_query];
                     let mut union_entries = Vec::new();
                     for union_clause in subquery.union_clauses() {
                         if let Some(union_query) = union_clause.query() {
                             self.scope.push_frame();
                             let union_hir = self.lower_query(&union_query, true, false);
                             self.scope.pop_frame();
+                            member_asts.push(union_query);
                             union_entries.push((
                                 union_clause.has_all(),
                                 union_clause.syntax().text_range(),
@@ -113,6 +115,18 @@ impl LoweringContext<'_> {
                                 union_entries[union_index].2.diagnostics.push(diagnostic)
                             }
                             None => main_hir.diagnostics.push(diagnostic),
+                        }
+                    }
+                    if !self.graph_only {
+                        for (index, diagnostic) in
+                            self.for_update_under_managed_locks_diagnostics(&member_asts)
+                        {
+                            match index.checked_sub(1) {
+                                Some(union_index) => {
+                                    union_entries[union_index].2.diagnostics.push(diagnostic)
+                                }
+                                None => main_hir.diagnostics.push(diagnostic),
+                            }
                         }
                     }
                     for (all, range, union_hir) in union_entries {

@@ -2,8 +2,8 @@ use super::context::LoweringContext;
 use super::diagnostics::direct_operands;
 use crate::diagnostics::{ComplexSubqueryReason, SdblDiagnostic};
 use crate::hir::{
-    BinaryOp, ExprHir, FunctionKind, InValues, JoinType, LiteralValue, Name, ResolvedTable,
-    SdblHir, TableRef, UnaryOp,
+    BinaryOp, ExprHir, FunctionKind, InValues, JoinType, LiteralValue, Name, SdblHir, TableRef,
+    UnaryOp,
 };
 use crate::standard_fields::{virtual_table_parameters_for, ParameterSlot, VirtualTableType};
 use crate::types::{MdoRef, SdblType};
@@ -86,7 +86,6 @@ impl LoweringContext<'_> {
     pub(super) fn for_update_under_managed_locks_diagnostics(
         &self,
         member_asts: &[syntax::ast::SdblQuery],
-        members: &[&SdblHir],
     ) -> Vec<(usize, SdblDiagnostic)> {
         let mut out = Vec::new();
         let mut cached_is_managed: Option<bool> = None;
@@ -100,7 +99,7 @@ impl LoweringContext<'_> {
                 continue;
             };
             let Some(range) = for_update_keyword_range(&clause) else { continue };
-            if for_update_targets_only_external_data_source(&clause, members) {
+            if for_update_targets_only_external_data_source(&clause, member_asts) {
                 continue;
             }
             let is_managed = *cached_is_managed.get_or_insert_with(|| {
@@ -145,179 +144,131 @@ pub fn for_update_keyword_range(clause: &syntax::SyntaxNode) -> Option<text_size
     Some(text_size::TextRange::new(first.text_range().start(), second.text_range().end()))
 }
 
+/// Full text range of a `FOR UPDATE` clause including any comma-separated target tables that
+/// follow `clause` in the token stream (the parser closes `SDBL_FOR_UPDATE` after the first
+/// target).
+pub fn for_update_clause_range(clause: &syntax::SyntaxNode) -> text_size::TextRange {
+    let base = syntax::ast_utils::tight_text_range(clause);
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let _for_kw = tokens.next();
+    let _update_kw = tokens.next();
+    if tokens.next().is_none() {
+        return base;
+    }
+
+    let mut end = base.end();
+    let mut cursor = next_non_trivia_token_after(clause);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::COMMA {
+            break;
+        }
+        let Some(head) = next_non_trivia_token(tok) else {
+            break;
+        };
+        if !head.kind().is_name_token() {
+            break;
+        }
+        end = head.text_range().end();
+        cursor = advance_qualified_target(head, &mut end);
+    }
+    text_size::TextRange::new(base.start(), end)
+}
+
 /// Whether `clause` locks only `ExternalDataSource` tables, which carry their own
 /// `DataLockControlMode` and `BeginTransaction` independent of the main configuration.
 fn for_update_targets_only_external_data_source(
     clause: &syntax::SyntaxNode,
-    members: &[&SdblHir],
+    member_asts: &[syntax::ast::SdblQuery],
 ) -> bool {
     let mut tokens = syntax::ast_utils::significant_tokens(clause);
     let _for_kw = tokens.next();
     let _update_kw = tokens.next();
     if let Some(target_first) = tokens.next() {
-        let has_trailing_comma =
-            next_non_trivia_token_kind(clause) == Some(syntax::SyntaxKind::COMMA);
-        return !has_trailing_comma
-            && target_first.text().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource);
+        return explicit_for_update_targets_all_eds(clause, &target_first);
     }
 
-    let (mut has_eds, mut has_non_eds) = (false, false);
-    for hir in members {
-        classify_for_update_sources(hir, &mut has_eds, &mut has_non_eds);
-        if has_non_eds {
-            return false;
+    let mut has_eds = false;
+    for ast in member_asts {
+        for table_ref in
+            ast.syntax().descendants().filter(|n| n.kind() == syntax::SyntaxKind::SDBL_TABLE_REF)
+        {
+            if is_external_data_source_table_ref(&table_ref) {
+                has_eds = true;
+            } else {
+                return false;
+            }
         }
     }
-    has_eds && !has_non_eds
+    has_eds
 }
 
-fn next_non_trivia_token_kind(node: &syntax::SyntaxNode) -> Option<syntax::SyntaxKind> {
-    std::iter::successors(node.next_sibling_or_token(), |el| el.next_sibling_or_token()).find_map(
-        |el| match el {
-            syntax::SyntaxElement::Token(tok) if !tok.kind().is_trivia() => Some(tok.kind()),
-            syntax::SyntaxElement::Node(child) => child
-                .descendants_with_tokens()
-                .filter_map(|it| it.into_token())
-                .find(|tok| !tok.kind().is_trivia())
-                .map(|tok| tok.kind()),
-            _ => None,
-        },
-    )
-}
-
-fn is_external_data_source_table(table: &TableRef) -> bool {
-    if table.parameter.is_some() {
+fn explicit_for_update_targets_all_eds(
+    clause: &syntax::SyntaxNode,
+    first_target: &syntax::SyntaxToken,
+) -> bool {
+    if first_target.text().parse::<MdoType>().ok() != Some(MdoType::ExternalDataSource) {
         return false;
     }
-    matches!(
-        table.metadata,
-        Some(ResolvedTable::Metadata { mdo_type: MdoType::ExternalDataSource, .. })
-    ) || table
-        .parts
-        .first()
-        .is_some_and(|p| p.as_str().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource))
+    let mut cursor = next_non_trivia_token_after(clause);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::COMMA {
+            break;
+        }
+        let Some(head) = next_non_trivia_token(tok) else {
+            return false;
+        };
+        if head.text().parse::<MdoType>().ok() != Some(MdoType::ExternalDataSource) {
+            return false;
+        }
+        let mut ignored_end = head.text_range().end();
+        cursor = advance_qualified_target(head, &mut ignored_end);
+    }
+    true
 }
 
-fn classify_for_update_sources(hir: &SdblHir, has_eds: &mut bool, has_non_eds: &mut bool) {
-    if hir.has_unlowered_joins {
-        *has_non_eds = true;
-        return;
-    }
-    for table in hir.all_tables() {
-        for param in &table.virtual_table_params {
-            classify_expr_sources(param, has_eds, has_non_eds);
+fn advance_qualified_target(
+    head: syntax::SyntaxToken,
+    end: &mut text_size::TextSize,
+) -> Option<syntax::SyntaxToken> {
+    let mut cursor = next_non_trivia_token(head);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::DOT {
+            return Some(tok);
         }
-        if !table.subquery.is_empty() {
-            for sub in &table.subquery {
-                classify_for_update_sources(sub, has_eds, has_non_eds);
-            }
-        } else if is_external_data_source_table(table) {
-            *has_eds = true;
-        } else {
-            *has_non_eds = true;
-        }
+        let Some(seg) = next_non_trivia_token(tok) else {
+            return None;
+        };
+        *end = seg.text_range().end();
+        cursor = next_non_trivia_token(seg);
     }
-    for field in &hir.select.fields {
-        classify_expr_sources(&field.expr, has_eds, has_non_eds);
-    }
-    for join in &hir.joins {
-        if let Some(cond) = &join.condition {
-            classify_expr_sources(cond, has_eds, has_non_eds);
-        }
-    }
-    if let Some(where_expr) = &hir.where_clause {
-        classify_expr_sources(where_expr, has_eds, has_non_eds);
-    }
-    if let Some(group_by) = &hir.group_by {
-        for expr in &group_by.exprs {
-            classify_expr_sources(expr, has_eds, has_non_eds);
-        }
-    }
-    if let Some(having) = &hir.having {
-        classify_expr_sources(having, has_eds, has_non_eds);
-    }
-    if let Some(order_by) = &hir.order_by {
-        for item in &order_by.items {
-            classify_expr_sources(&item.expr, has_eds, has_non_eds);
-        }
-    }
-    for union in &hir.unions {
-        classify_for_update_sources(&union.query, has_eds, has_non_eds);
-    }
+    None
 }
 
-fn classify_expr_sources(expr: &ExprHir, has_eds: &mut bool, has_non_eds: &mut bool) {
-    match expr {
-        ExprHir::Subquery { query, .. } => {
-            classify_for_update_sources(query, has_eds, has_non_eds);
+fn next_non_trivia_token_after(node: &syntax::SyntaxNode) -> Option<syntax::SyntaxToken> {
+    let last = node.last_token()?;
+    next_non_trivia_token(last)
+}
+
+fn next_non_trivia_token(tok: syntax::SyntaxToken) -> Option<syntax::SyntaxToken> {
+    let mut cur = tok.next_token();
+    while let Some(next) = cur {
+        if !next.kind().is_trivia() {
+            return Some(next);
         }
-        ExprHir::In { expr: inner, values, .. } => {
-            classify_expr_sources(inner, has_eds, has_non_eds);
-            match values {
-                InValues::List(items) => {
-                    for item in items {
-                        classify_expr_sources(item, has_eds, has_non_eds);
-                    }
-                }
-                InValues::Subquery(query) => {
-                    classify_for_update_sources(query, has_eds, has_non_eds);
-                }
-            }
-        }
-        ExprHir::BinaryOp { lhs, rhs, .. } => {
-            classify_expr_sources(lhs, has_eds, has_non_eds);
-            classify_expr_sources(rhs, has_eds, has_non_eds);
-        }
-        ExprHir::UnaryOp { expr: inner, .. }
-        | ExprHir::IsNull { expr: inner, .. }
-        | ExprHir::Refs { expr: inner, .. } => {
-            classify_expr_sources(inner, has_eds, has_non_eds);
-        }
-        ExprHir::FunctionCall { args, .. } => {
-            for arg in args {
-                classify_expr_sources(arg, has_eds, has_non_eds);
-            }
-        }
-        ExprHir::Case { operand, when_clauses, else_expr, .. } => {
-            if let Some(op) = operand {
-                classify_expr_sources(op, has_eds, has_non_eds);
-            }
-            for clause in when_clauses {
-                classify_expr_sources(&clause.condition, has_eds, has_non_eds);
-                classify_expr_sources(&clause.result, has_eds, has_non_eds);
-            }
-            if let Some(else_e) = else_expr {
-                classify_expr_sources(else_e, has_eds, has_non_eds);
-            }
-        }
-        ExprHir::Between { expr: inner, low, high, .. } => {
-            classify_expr_sources(inner, has_eds, has_non_eds);
-            classify_expr_sources(low, has_eds, has_non_eds);
-            classify_expr_sources(high, has_eds, has_non_eds);
-        }
-        ExprHir::Like { expr: inner, pattern, escape, .. } => {
-            classify_expr_sources(inner, has_eds, has_non_eds);
-            classify_expr_sources(pattern, has_eds, has_non_eds);
-            if let Some(esc) = escape {
-                classify_expr_sources(esc, has_eds, has_non_eds);
-            }
-        }
-        ExprHir::Tuple { elements, .. } => {
-            for elem in elements {
-                classify_expr_sources(elem, has_eds, has_non_eds);
-            }
-        }
-        ExprHir::InlineTable { column, fields, .. } => {
-            classify_expr_sources(column, has_eds, has_non_eds);
-            for field in fields {
-                classify_expr_sources(&field.expr, has_eds, has_non_eds);
-            }
-        }
-        ExprHir::ColumnRef { .. }
-        | ExprHir::Literal { .. }
-        | ExprHir::Parameter { .. }
-        | ExprHir::Missing { .. } => {}
+        cur = next.next_token();
     }
+    None
+}
+
+fn is_external_data_source_table_ref(table_ref: &syntax::SyntaxNode) -> bool {
+    if table_ref.children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_PARAMETER) {
+        return false;
+    }
+    table_ref
+        .children_with_tokens()
+        .filter_map(|el| el.into_token())
+        .find(|tok| !tok.kind().is_trivia())
+        .is_some_and(|tok| tok.text().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource))
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

@@ -108,10 +108,10 @@ impl LoweringContext<'_> {
             let queries: Vec<_> = subquery.queries().collect();
             let has_union_siblings = queries.len() > 1;
 
-            for (query_index, query) in queries.into_iter().enumerate() {
+            for (query_index, query) in queries.iter().enumerate() {
                 self.scope.push_derived_table_frame();
 
-                let nested_hir = self.lower_query(&query, has_union_siblings, query_index == 0);
+                let nested_hir = self.lower_query(query, has_union_siblings, query_index == 0);
 
                 self.scope.pop_frame();
 
@@ -140,6 +140,12 @@ impl LoweringContext<'_> {
             };
             for (index, diagnostic) in mismatches {
                 all_hirs[index].diagnostics.push(diagnostic);
+            }
+            if !self.graph_only {
+                for (index, diagnostic) in self.for_update_under_managed_locks_diagnostics(&queries)
+                {
+                    all_hirs[index].diagnostics.push(diagnostic);
+                }
             }
 
             let alias_name = ds.alias().and_then(|a| a.name().map(|n| Name::from(n.as_str())));
