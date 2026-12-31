@@ -448,6 +448,7 @@ impl InferenceContext<'_> {
                 })
             })
             .as_mut()?;
+        walk.resolved.clear();
         walk.no_flow_state = false;
         Some(walk)
     }

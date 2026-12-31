@@ -766,4 +766,53 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
     assert!(hir::file_arg_diagnostics(&setup(&via_max), TEXT_FILE)
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    // Multiple returns where an earlier concat visits a shared local in a closed prefix
+    // must not hide an untyped return of that same local, and an addition whose left operand
+    // is untyped on one branch stays open.
+    let multi_return = "Перем ПрефиксКода;
+Процедура Настроить() Экспорт
+	ПрефиксКода = \"код:\";
+КонецПроцедуры
+Функция Подпись(СФорматом, Вход) Экспорт
+	Копия = Вход;
+	Если СФорматом Тогда
+		Возврат ПрефиксКода + Копия;
+	КонецЕсли;
+	Возврат Копия;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", Подпись(Ложь, 2));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(multi_return), TEXT_FILE).is_empty());
+
+    let branch_sum = "Перем ПрефиксКода;
+Процедура Настроить() Экспорт
+	ПрефиксКода = \"код:\";
+КонецПроцедуры
+Функция ДлинаЧасти(СФорматом, Вход) Экспорт
+	Основа = Вход;
+	Если СФорматом Тогда
+		Основа = ПрефиксКода;
+	КонецЕсли;
+	Возврат Основа + 1;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", ДлинаЧасти(Ложь, 1));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(branch_sum), TEXT_FILE).is_empty());
+}
+
+#[test]
+fn a_deep_chain_for_one_variable_does_not_poison_a_shorter_chain_for_another() {
+    let mut text = String::from(
+        "Перем Другая, Общая;\nПроцедура Подготовить() Экспорт\n\tА0 = Новый Массив;\n",
+    );
+    for i in 1..=16 {
+        text.push_str(&format!("\tА{i} = А{};\n", i - 1));
+    }
+    text.push_str("\tДругая = А16;\n\tОбщая = А2;\nКонецПроцедуры\n");
+    assert_array(&text);
 }

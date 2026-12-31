@@ -6202,9 +6202,9 @@ impl<'db> InferenceContext<'db> {
         expr: ExprId,
         untyped: bool,
         member_read: bool,
-        seen: &mut FxHashSet<(ExprId, bool)>,
+        seen: &mut FxHashSet<(ExprId, bool, bool)>,
     ) -> bool {
-        if !seen.insert((expr, member_read)) {
+        if !seen.insert((expr, untyped, member_read)) {
             return false;
         }
         let node = self.body.expr(expr).clone();
@@ -6244,7 +6244,7 @@ impl<'db> InferenceContext<'db> {
                         || args.first().is_some_and(|first| {
                             self.value_may_be_open(
                                 ExprId::from_idx(*first),
-                                false,
+                                untyped,
                                 member_read,
                                 seen,
                             )
@@ -6260,21 +6260,35 @@ impl<'db> InferenceContext<'db> {
                 op: hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus,
             } => {
                 (untyped && self.is_expr_unknown(expr))
-                    || self.value_may_be_open(ExprId::from_idx(inner), false, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::BinaryOp { lhs, rhs, op: hir_def::hir::BinaryOp::Add } => {
+                let lhs_id = ExprId::from_idx(lhs);
+                let lhs_open = self.value_may_be_open(lhs_id, untyped, member_read, seen);
+                if !lhs_open
+                    && self
+                        .expr_types
+                        .get(&lhs_id)
+                        .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
+                {
+                    return false;
+                }
+                (untyped && self.is_expr_unknown(expr))
+                    || lhs_open
+                    || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
             }
             Expr::BinaryOp {
                 lhs,
                 rhs,
                 op:
-                    hir_def::hir::BinaryOp::Add
-                    | hir_def::hir::BinaryOp::Sub
+                    hir_def::hir::BinaryOp::Sub
                     | hir_def::hir::BinaryOp::Mul
                     | hir_def::hir::BinaryOp::Div
                     | hir_def::hir::BinaryOp::Mod,
             } => {
                 (untyped && self.is_expr_unknown(expr))
-                    || self.value_may_be_open(ExprId::from_idx(lhs), false, member_read, seen)
-                    || self.value_may_be_open(ExprId::from_idx(rhs), false, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(lhs), untyped, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
             }
             Expr::Ternary { then_expr, else_expr, .. } => {
                 let then_id = ExprId::from_idx(then_expr);
