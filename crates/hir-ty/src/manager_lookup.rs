@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
 use bsl_metadata::{MdoType, MetadataObject};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::ManagerFacet;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, MetadataKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::Name;
 
 use crate::field_enum::{FieldInfo, FieldOrigin};
 use crate::object_resolver::ObjectResolver;
-use crate::this_object::FixedConfigCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerMemberInfo {
@@ -131,7 +129,7 @@ fn promote_collection_member(
             .then(|| ManagerMemberInfo { ty: db.platform_object("Цвет".to_string()) });
     }
     collection_member_exists(resolver, kind, mdo_name.as_str()).then(|| ManagerMemberInfo {
-        ty: db.object_manager(kind, mdo_name.as_str().to_string(), &RootConfigCtx),
+        ty: db.object_manager(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT),
     })
 }
 
@@ -269,7 +267,7 @@ mod tests {
     use bsl_config::VisibleConfig;
     use bsl_metadata::metadata_object::{EnumValue, PredefinedItem};
     use bsl_metadata::Configuration;
-    use bsl_types::testing::InMemoryDb;
+    use bsl_types::testing::{InMemoryDb, RootConfigCtx};
 
     use crate::object_resolver::ConfigsObjectResolver;
 
@@ -351,7 +349,7 @@ mod tests {
         .expect("ManagerCollection(Catalog).Валюты must promote when MDO exists");
         assert_eq!(
             info.ty,
-            db.object_manager(MdoType::Catalog, "Валюты".to_string(), &RootConfigCtx)
+            db.object_manager(MdoType::Catalog, "Валюты".to_string(), &FixedConfigCtx::ROOT)
         );
     }
 

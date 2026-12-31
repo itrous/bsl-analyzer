@@ -59,7 +59,9 @@ pub use cfg_types::{
 };
 
 pub use common_module_ref::EnvScope;
-pub use conditional_tree::{ConditionalData, ConditionalIdx, ConditionalKind, ConditionalTree};
+pub use conditional_tree::{
+    ConditionalData, ConditionalIdx, ConditionalKind, ConditionalTree, TornGroups,
+};
 pub use configs::{
     ApplicationModuleKind, BodySearch, CommonModuleBodies, CommonModuleBody, ConfigsDatabase,
     MdoModuleRole,

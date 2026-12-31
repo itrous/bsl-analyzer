@@ -6,15 +6,19 @@ license.workspace = true
 rust-version.workspace = true
 description = "Type kernel for bsl-analyzer — single source of truth for BSL/SDBL/form/doc types"
 
+[features]
+test-support = ["dep:elsa"]
+
 [dependencies]
 bsl-config.workspace = true
 bsl-metadata.workspace = true
 bsl-platform.workspace = true
 stdx.workspace = true
 rustc-hash.workspace = true
-elsa.workspace = true
+elsa = { workspace = true, optional = true }
 
 [dev-dependencies]
+elsa.workspace = true
 expect-test.workspace = true
 
 [lints]

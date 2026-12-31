@@ -1,9 +1,8 @@
 use bsl_metadata::{AttributeType, FormAttribute, MdoType, MetadataResolver};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{FormDataFacet, MdoRefFacet};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::resolver::Resolver;
 use hir_def::Name;
 
@@ -93,7 +92,7 @@ pub(crate) fn form_attribute_value_typeid(
             let kind = MetadataKind::object_kind_for(mdo_type).or_else(|| {
                 attr.is_main.then(|| MetadataKind::record_set_kind_for(mdo_type)).flatten()
             })?;
-            Some(db.metadata_ref(kind, name.to_string(), &RootConfigCtx))
+            Some(db.metadata_ref(kind, name.to_string(), &FixedConfigCtx::ROOT))
         }
         AttributeType::Platform(
             bsl_metadata::PlatformValueType::ValueTable

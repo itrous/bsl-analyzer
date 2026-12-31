@@ -25,8 +25,11 @@ pub enum ParsedSource {
 }
 
 /// Whether `attrs` marks a test-only item, statement, expression, field, parameter, or file
-/// (`#[test]`, `#[tokio::test(...)]`, `#[cfg(test)]`, `#[cfg(all(..., test, ...))]`,
+/// (`#[test]`, `#[tokio::test(...)]`, `#[cfg(test)]`, `#[cfg(feature = "test-support")]`,
+/// `#[cfg(any(test, feature = "test-support"))]`, `#[cfg(all(..., test, ...))]`,
 /// `#[cfg(any(test))]`).
+///
+/// `feature = "test-support"` is enforced to be dev-only by `arch_gate` (`g2_testing_in_prod`).
 pub fn is_test_only_attrs(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let segs: Vec<String> = attr.path().segments.iter().map(|s| s.ident.to_string()).collect();
@@ -45,6 +48,11 @@ pub fn is_test_only_attrs(attrs: &[syn::Attribute]) -> bool {
 fn cfg_requires_test(meta: &syn::Meta) -> bool {
     match meta {
         syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(nv) if nv.path.is_ident("feature") => matches!(
+            &nv.value,
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. })
+                if s.value() == "test-support"
+        ),
         syn::Meta::List(list) if list.path.is_ident("all") => list
             .parse_args_with(
                 syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
@@ -1143,6 +1151,23 @@ mod tests {
         assert!(!files.iter().any(|p| p.file_name().is_some_and(|n| n == "fixtures.rs")));
         assert!(!files.iter().any(|p| p.file_name().is_some_and(|n| n == "helper.rs")));
         assert!(files.iter().any(|p| p.file_name().is_some_and(|n| n == "prod_helper.rs")));
+    }
+
+    #[test]
+    fn test_support_feature_cfg_is_test_only_while_other_features_stay_prod() {
+        let tmp = stdx::test_temp::unique_dir("rust_sources_test_support_feature");
+        fs::write(
+            tmp.join("lib.rs"),
+            "#[cfg(any(test, feature = \"test-support\"))]\npub mod testing;\n#[cfg(any(test, feature = \"other\"))]\npub mod prod_opt;\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("testing.rs"), "pub fn t() {}\n").unwrap();
+        fs::write(tmp.join("prod_opt.rs"), "pub fn p() {}\n").unwrap();
+
+        let files = production_files_in_dir(&tmp, &[]);
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(!files.iter().any(|p| p.file_name().is_some_and(|n| n == "testing.rs")));
+        assert!(files.iter().any(|p| p.file_name().is_some_and(|n| n == "prod_opt.rs")));
     }
 
     #[test]

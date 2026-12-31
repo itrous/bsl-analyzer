@@ -438,10 +438,10 @@ impl ConditionalTreeBuilder {
 
 /// Includes the parsed arm between the opaque parts, which may themselves
 /// belong to different constructs.
-pub(crate) struct TornGroups(Vec<(u32, text_size::TextSize)>);
+pub struct TornGroups(Vec<(u32, text_size::TextSize)>);
 
 impl TornGroups {
-    pub(crate) fn new(root: &SyntaxNode) -> Self {
+    pub fn new(root: &SyntaxNode) -> Self {
         let mut groups: Vec<_> = torn_group_ends(root, true).into_iter().collect();
         groups.sort_unstable_by_key(|&(start, _)| start);
         // Nested groups must not shorten the enclosing interval.
@@ -451,7 +451,7 @@ impl TornGroups {
         Self(groups)
     }
 
-    pub(crate) fn overlaps(&self, range: TextRange) -> bool {
+    pub fn overlaps(&self, range: TextRange) -> bool {
         self.overlap_end(range).is_some()
     }
 
