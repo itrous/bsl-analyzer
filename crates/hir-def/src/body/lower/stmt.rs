@@ -962,13 +962,17 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)
         .and_then(|except_clause| {
             except_clause.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| {
-                ctx.in_except_block = true;
-                ctx.except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                let except_has_raise = except_block_has_raise(&n);
+                // Вложенная `Попытка` стоит внутри внешнего `Исключение`: после неё
+                // продолжается внешний обработчик.
+                let outer_in_except = std::mem::replace(&mut ctx.in_except_block, true);
+                let outer_has_raise =
+                    std::mem::replace(&mut ctx.except_has_raise, except_has_raise);
 
                 let stmts = lower_stmt_list(ctx, &n).into_boxed_slice();
 
-                ctx.in_except_block = false;
-                ctx.except_has_raise = false;
+                ctx.in_except_block = outer_in_except;
+                ctx.except_has_raise = outer_has_raise;
 
                 stmts
             })
@@ -976,6 +980,50 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .unwrap_or_default();
 
     Some(Stmt::Try { body, except })
+}
+
+/// Whether this `Исключение` block itself contains an active `ВызватьИсключение`,
+/// excluding statements inside nested `Попытка ... Исключение` blocks and removed
+/// extension directives.
+fn except_block_has_raise(stmt_list: &SyntaxNode) -> bool {
+    let mut stack: Vec<SyntaxNode> = active_children(stmt_list).collect();
+    while let Some(child) = stack.pop() {
+        match child.kind() {
+            SyntaxKind::RAISE_STMT => return true,
+            SyntaxKind::TRY_STMT => {}
+            SyntaxKind::PRE_INSERT_DIR => {
+                if opaque_insert_has_raise(&child) {
+                    return true;
+                }
+            }
+            _ => stack.extend(active_children(&child)),
+        }
+    }
+    false
+}
+
+/// Scans raw tokens of a standalone `#Вставка ... #КонецВставки` region for an
+/// unnested `ВызватьИсключение` / `Raise` statement, ignoring member accesses
+/// and nested `Попытка ... КонецПопытки` blocks.
+fn opaque_insert_has_raise(node: &SyntaxNode) -> bool {
+    let mut try_depth = 0usize;
+    let mut prev_sig: Option<SyntaxKind> = None;
+    for token in node.descendants_with_tokens().filter_map(|el| el.into_token()) {
+        let kind = token.kind();
+        if kind.is_trivia() {
+            continue;
+        }
+        if prev_sig != Some(SyntaxKind::DOT) {
+            match kind {
+                SyntaxKind::KW_TRY => try_depth += 1,
+                SyntaxKind::KW_END_TRY => try_depth = try_depth.saturating_sub(1),
+                SyntaxKind::KW_RAISE if try_depth == 0 => return true,
+                _ => {}
+            }
+        }
+        prev_sig = Some(kind);
+    }
+    false
 }
 
 fn lower_raise_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
