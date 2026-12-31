@@ -926,6 +926,56 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Storing a kept owner into a nested slot via a container copy and writing through the
+    // original container still synthesizes and tracks the owner's field.
+    assert_eq!(
+        reported(
+            "Адрес",
+            "Кэш = Новый Структура(\"Адрес\");\n\
+             Пакет = Новый Структура(\"Узел\");\n\
+             Копия = Пакет;\n\
+             Копия.Узел = Кэш;\n\
+             Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+             Пакет.Узел.Адрес = Адрес;"
+        ),
+        0
+    );
+
+    // Unobserved writes into sibling fields of a local structure whose other field is read do
+    // not split environment compaction keys.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Пакет = Новый Структура(\"Основной,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Пакет.Основной = Адрес;\n\
+                 {both_kept}\n\
+                 {field_copies}\
+                 Е = ПолучитьИзВременногоХранилища(Пакет.Основной);"
+            )
+        ),
+        0
+    );
+
+    // Branch-dependent kept container stored through a container copy survives compaction past
+    // unobserved sibling writes on the same container.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Кэш = Новый Структура(\"Адрес\");\n\
+                 Настройки = Новый Структура(\"Адрес\");\n\
+                 Пакет = Новый Структура(\"Узел,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Копия = Пакет;\n\
+                 Если Флаг Тогда\nКопия.Узел = Кэш;\nИначе\nКопия.Узел = Настройки;\nКонецЕсли;\n\
+                 {field_copies}\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Пакет.Узел.Адрес = Адрес;"
+            )
+        ),
+        0
+    );
 }
 
 #[test]

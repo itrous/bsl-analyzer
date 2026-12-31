@@ -80,10 +80,10 @@ pub fn unreleased_reads(
     for (expr, _) in body.exprs_iter() {
         places.of_expr(body, provider, &calls, expr.to_idx());
     }
-    let mut relevant = places.relevant_places(body, &calls);
-    places.add_fields_of_copies(body, &calls, &relevant);
+    let syntactic_count = places.shapes.len() as Place;
+    places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
-    places.extend_relevant_synthesized(&mut relevant);
+    let relevant = places.relevant_places(body, &calls, syntactic_count);
     let named_through = places.named_through();
     let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone() });
     let transfer = AddressTransfer { calls, places, named_through, provider };
