@@ -278,7 +278,12 @@ pub(crate) fn workspace_fingerprint_over(
     project: &super::input::ProjectSnapshot,
 ) -> crate::graph_db::GraphFp {
     let (stats, _) = scan_stats_over_roots_excluding(&project.scan_roots, &project.excluded);
-    fingerprint_of_project(&stats, project).expect("test project scan has owned readable files")
+    fingerprint_of_project(
+        &stats,
+        project,
+        bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+    )
+    .expect("test project scan has owned readable files")
 }
 
 /// Fingerprint the graph input in its durable address space. Physical paths are
@@ -291,6 +296,7 @@ pub(crate) fn portable_fingerprint_of(
     stats: &[FileStat],
     roots: Option<&bsl_search::WorkspaceRoots>,
     topology: u64,
+    platform_help: u64,
 ) -> Option<crate::graph_db::GraphFp> {
     let roots = roots?;
     let mut entries: Vec<(String, String, [u8; 32])> = stats
@@ -315,23 +321,29 @@ pub(crate) fn portable_fingerprint_of(
             digest.as_bytes()[..8].try_into().expect("blake3 yields >= 8 bytes"),
         ),
         topology,
-        platform_help: bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        platform_help,
     })
 }
 
 pub(crate) fn fingerprint_of_project(
     stats: &[FileStat],
     project: &super::input::ProjectSnapshot,
+    platform_help: u64,
 ) -> Option<crate::graph_db::GraphFp> {
-    fingerprint_with_dependencies(stats, project).map(|(fingerprint, _)| fingerprint)
+    fingerprint_with_dependencies(stats, project, platform_help).map(|(fingerprint, _)| fingerprint)
 }
 
 pub(super) fn fingerprint_with_dependencies(
     stats: &[FileStat],
     project: &super::input::ProjectSnapshot,
+    platform_help: u64,
 ) -> Option<(crate::graph_db::GraphFp, Option<[u8; 32]>)> {
-    let fingerprint =
-        portable_fingerprint_of(stats, project.search_roots.as_ref(), project.portable_topology)?;
+    let fingerprint = portable_fingerprint_of(
+        stats,
+        project.search_roots.as_ref(),
+        project.portable_topology,
+        platform_help,
+    )?;
     let dependencies = if project.semantic_dependency_roots().is_empty() {
         None
     } else {
@@ -431,11 +443,10 @@ pub(crate) fn graph_matches_live_project(
 
 /// A stale graph may tolerate source-file drift, but not a different platform-help
 /// snapshot: its semantic answers were built from a different set of platform facts.
-pub(crate) fn graph_matches_platform_help(graph: &GraphDb) -> bool {
-    graph.freshness_token().is_ok_and(|(_, fingerprint, _)| {
-        fingerprint.platform_help
-            == bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
-    })
+pub(crate) fn graph_matches_platform_help(graph: &GraphDb, platform_help: u64) -> bool {
+    graph
+        .freshness_token()
+        .is_ok_and(|(_, fingerprint, _)| fingerprint.platform_help == platform_help)
 }
 
 /// Strict variant used before handing a cached graph to a long-lived search context provider.
@@ -445,6 +456,7 @@ pub(crate) fn graph_matches_platform_help(graph: &GraphDb) -> bool {
 pub(crate) fn graph_matches_live_project_strict(
     graph: &GraphDb,
     project: &super::ProjectSnapshot,
+    platform_help: u64,
 ) -> bool {
     let Ok((_, fingerprint, force_stale)) = graph.freshness_token() else {
         return false;
@@ -456,7 +468,7 @@ pub(crate) fn graph_matches_live_project_strict(
     if !universe.clean() {
         return false;
     }
-    let Some(current) = fingerprint_of_project(&universe.stats, project) else {
+    let Some(current) = fingerprint_of_project(&universe.stats, project, platform_help) else {
         return false;
     };
     current == fingerprint

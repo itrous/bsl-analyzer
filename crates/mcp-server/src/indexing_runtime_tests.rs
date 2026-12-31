@@ -169,7 +169,11 @@ impl Workspace {
             )
             .unwrap();
         }
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         Self { server: McpServer::new(McpProfile::Workspace, state), _dir: dir }
     }
 }

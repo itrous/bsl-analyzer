@@ -40,7 +40,9 @@ fn stage_workspace() -> TempDir {
 }
 
 async fn workspace_client(root: &Path, warm: bool) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     state_client(state, warm).await
 }
 
@@ -72,8 +74,12 @@ async fn client_without_graph(root: &Path) -> (Client, std::fs::File) {
         .open(cache.root().join("bsl-graph.replacement.lock"))
         .unwrap();
     lock.lock().unwrap();
-    let state = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-        .expect("valid workspace project with the held graph cache");
+    let state = SharedState::workspace_with_cache(
+        root.to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("valid workspace project with the held graph cache");
     (state_client(state, true).await, lock)
 }
 

@@ -297,19 +297,15 @@ impl Drop for ReferenceWorkerDone {
     }
 }
 
-impl ReferenceSearchState {
-    fn new(project_root: Option<&Path>) -> Self {
-        Self::new_with_reference_cache(
-            project_root,
-            SharedState::reference_search_db_path().as_deref(),
-        )
-    }
+type Platform = bsl_platform::ProcessPlatform;
 
-    fn new_deferred(project_root: Option<&Path>) -> Self {
+impl ReferenceSearchState {
+    fn new(project_root: Option<&Path>, defer_credentials: bool, platform: Platform) -> Self {
         Self::new_with_reference_cache_and_deferral(
             project_root,
             SharedState::reference_search_db_path().as_deref(),
-            true,
+            defer_credentials,
+            platform,
         )
     }
 
@@ -320,8 +316,10 @@ impl ReferenceSearchState {
         reference_cache: Option<&Path>,
         db_lock: Option<Arc<std::fs::File>>,
         lifecycle: ReferenceSearchLifecycle,
+        platform: Platform,
     ) -> Self {
         Self {
+            platform,
             engine: super::shared_engine(None),
             progress: IndexProgress::new(),
             semantic_runtime: Arc::new(Mutex::new(initial_semantic_runtime_status(
@@ -342,17 +340,11 @@ impl ReferenceSearchState {
         }
     }
 
-    fn new_with_reference_cache(
-        project_root: Option<&Path>,
-        reference_cache: Option<&Path>,
-    ) -> Self {
-        Self::new_with_reference_cache_and_deferral(project_root, reference_cache, false)
-    }
-
     fn new_with_reference_cache_and_deferral(
         project_root: Option<&Path>,
         reference_cache: Option<&Path>,
         defer_credentials: bool,
+        platform: Platform,
     ) -> Self {
         // The process accessor, not `ProjectConfig::load`: the reference corpus is
         // built without a workspace root too, and an external baseline patch has to
@@ -405,11 +397,11 @@ impl ReferenceSearchState {
             None
         } else {
             Some(
-                if defer_credentials {
-                    BaselineRuntime::reference_bootstrap_deferred(project_config.as_ref())
-                } else {
-                    BaselineRuntime::reference_bootstrap(project_config.as_ref())
-                }
+                BaselineRuntime::reference_bootstrap(
+                    project_config.as_ref(),
+                    defer_credentials,
+                    platform.as_data(),
+                )
                 .with_token_layout_claim(
                     SharedState::embedding_config_with_prefixes(Some(&embedding_prefixes))
                         .ok()
@@ -439,6 +431,7 @@ impl ReferenceSearchState {
             },
         };
         Self {
+            platform,
             engine: super::shared_engine(None),
             progress: IndexProgress::new(),
             semantic_runtime: Arc::new(Mutex::new(initial_semantic_runtime_status(
@@ -523,6 +516,7 @@ impl ReferenceSearchState {
                             &state.progress,
                             baseline.external,
                             Some(&state.embedding_prefixes),
+                            state.platform.as_data(),
                             Some(Arc::clone(&state.stopped)),
                         ),
                         None => Err((
@@ -913,7 +907,7 @@ impl SharedState {
     /// Errors when the project config or its extension topology is invalid: a
     /// daemon must not come up analyzing a differently-shaped project than the
     /// one configured.
-    pub fn workspace(source_dir: PathBuf) -> Result<Self, WorkspaceInitError> {
+    pub fn workspace(source_dir: PathBuf, platform: Platform) -> Result<Self, WorkspaceInitError> {
         let root = source_dir.canonicalize().map_err(WorkspaceInitError::Cache)?;
         // Cover the workspace before the first project read: a pause signal may already
         // exist when the daemon starts, and project::at must wait for it like every reader.
@@ -926,7 +920,7 @@ impl SharedState {
             crate::cache::expected_scope_from_env().map_err(WorkspaceInitError::Cache)?.as_deref(),
         )
         .map_err(WorkspaceInitError::Cache)?;
-        Self::workspace_with_cache(root, cache)
+        Self::workspace_with_cache(root, cache, platform)
     }
 
     /// Construct workspace state with a manual change hub (no OS watcher thread),
@@ -943,42 +937,15 @@ impl SharedState {
         }
         let previous = USE_MANUAL_HUB.with(|flag| flag.replace(true));
         let _reset = Reset(previous);
-        Self::workspace(source_dir)
+        Self::workspace(source_dir, bsl_platform::ProcessPlatform::instance())
     }
 
-    /// Construct workspace state with all rebuildable derived files rooted in `cache`.
-    pub fn workspace_with_cache(
-        source_dir: PathBuf,
-        cache: crate::cache::WorkspaceCacheLayout,
-    ) -> Result<Self, WorkspaceInitError> {
-        Self::workspace_with_cache_and_prefixes(source_dir, cache, None)
-    }
-
-    /// Construct workspace state with the embedding input profile frozen by its launcher.
-    pub fn workspace_with_cache_and_prefixes(
-        source_dir: PathBuf,
-        cache: crate::cache::WorkspaceCacheLayout,
-        frozen_prefixes: Option<super::types::EmbeddingPrefixes>,
-    ) -> Result<Self, WorkspaceInitError> {
-        Self::workspace_with_cache_and_prefixes_impl(source_dir, cache, frozen_prefixes, false)
-    }
-
-    /// Construct the common disk owner without starting graph/search consumers.
-    /// The first MCP workspace session activates those consumers through
-    /// [`SharedState::ensure_workspace_services`].
-    pub fn shared_workspace_with_cache_and_prefixes(
-        source_dir: PathBuf,
-        cache: crate::cache::WorkspaceCacheLayout,
-        frozen_prefixes: Option<super::types::EmbeddingPrefixes>,
-    ) -> Result<Self, WorkspaceInitError> {
-        Self::workspace_with_cache_and_prefixes_impl(source_dir, cache, frozen_prefixes, true)
-    }
-
-    fn workspace_with_cache_and_prefixes_impl(
+    pub(super) fn workspace_with_cache_and_prefixes_impl(
         source_dir: PathBuf,
         cache: crate::cache::WorkspaceCacheLayout,
         frozen_prefixes: Option<super::types::EmbeddingPrefixes>,
         disk_only: bool,
+        platform: Platform,
     ) -> Result<Self, WorkspaceInitError> {
         stdx::read_gate::register(&source_dir);
         stdx::read_gate::wait_until_open(&source_dir, &|| false);
@@ -1178,8 +1145,12 @@ impl SharedState {
         let embed_flight = EmbedFlight::new();
         let root_drift_epoch = Arc::new(AtomicU64::new(0));
         // The hub first: the provider this hook installs reports owed marks through it.
-        let graph = GraphState::for_workspace_with_cache(source_dir.clone(), cache.clone())
-            .with_change_hub(change_hub.clone());
+        let graph = GraphState::for_workspace_with_cache_and_platform(
+            source_dir.clone(),
+            cache.clone(),
+            platform,
+        )
+        .with_change_hub(change_hub.clone());
         let publish_hook = Self::build_publish_hook(
             Arc::clone(&search_engine),
             owners.clone(),
@@ -1364,11 +1335,7 @@ impl SharedState {
             })
         };
 
-        let reference_search = if disk_only {
-            ReferenceSearchState::new_deferred(Some(&source_dir))
-        } else {
-            ReferenceSearchState::new(Some(&source_dir))
-        };
+        let reference_search = ReferenceSearchState::new(Some(&source_dir), disk_only, platform);
         // The complete workspace snapshot has passed its validation and owner setup;
         // emit the aggregate advisory once from this accepted snapshot.
         project.warn_about_legacy_extension_scope();
@@ -1912,8 +1879,8 @@ impl SharedState {
         }
     }
 
-    pub fn reference(project_root: Option<PathBuf>) -> Self {
-        let reference_search = ReferenceSearchState::new(project_root.as_deref());
+    pub fn reference(project_root: Option<PathBuf>, platform: Platform) -> Self {
+        let reference_search = ReferenceSearchState::new(project_root.as_deref(), false, platform);
         Self::from_prepared_reference(
             reference_search,
             DiagnosticsState::disabled(),
@@ -1926,7 +1893,7 @@ impl SharedState {
     /// Construct the lite profile over a canonical project root: a resident diagnostics
     /// database plus its own help index, with no graph, project code index, watcher, cache
     /// layout, lease or 1C connection.
-    pub fn lite(source_dir: PathBuf) -> Result<Self, WorkspaceInitError> {
+    pub fn lite(source_dir: PathBuf, platform: Platform) -> Result<Self, WorkspaceInitError> {
         let root = source_dir.canonicalize().map_err(WorkspaceInitError::Cache)?;
         if !root.is_dir() {
             return Err(WorkspaceInitError::Cache(std::io::Error::new(
@@ -1970,6 +1937,7 @@ impl SharedState {
             .with_lite_fresh_read();
         let embedding_prefixes = Self::lite_embedding_prefixes(&project, &root);
         let db_path = Self::lite_reference_search_db_path(
+            platform.snapshot_fingerprint(),
             Self::lite_embedding_profile_suffix_for(&embedding_prefixes).as_deref(),
         );
         let storage_message = match db_path.as_deref() {
@@ -2004,6 +1972,7 @@ impl SharedState {
             db_path.as_deref(),
             db_lock,
             lifecycle,
+            platform,
         );
         let notice = super::StandaloneNotice::tracked(super::standalone_notice_of(&project));
         Ok(Self::from_prepared_reference(
@@ -2055,8 +2024,8 @@ impl SharedState {
         }
     }
 
-    pub fn shared() -> Self {
-        let reference_search = ReferenceSearchState::new(None);
+    pub fn shared(platform: Platform) -> Self {
+        let reference_search = ReferenceSearchState::new(None, false, platform);
         Self {
             workspace_root: None,
             source_root: None,
@@ -2240,6 +2209,7 @@ impl SharedState {
                 crate::graph::scan::graph_matches_live_project_strict(
                     &snapshot.graph,
                     graph_project,
+                    graph.platform_help_fingerprint(),
                 )
                 .then(|| snapshot.generation())
             });
@@ -3348,6 +3318,7 @@ impl SharedState {
         progress: &Arc<IndexProgress>,
         external_baseline: Option<Arc<ExternalBaselineService>>,
         prefixes: Option<&super::types::EmbeddingPrefixes>,
+        platform: &PlatformDataInner,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(SearchEngine, Option<EmbeddingFailure>), ReferenceInitError> {
         if let Some(parent) = db_path.parent() {
@@ -3417,7 +3388,7 @@ impl SharedState {
             );
             initial_failure
         } else {
-            Self::index_platform_docs(&mut engine, progress, cancelled)
+            Self::index_platform_docs_from(&mut engine, progress, platform, cancelled)
                 .map_err(search_failure)?
                 .or(initial_failure)
         };
@@ -3468,14 +3439,6 @@ impl SharedState {
                 tracing::warn!("failed to clear stale reference docs cache: {error}");
             }
         }
-    }
-
-    fn index_platform_docs(
-        engine: &mut SearchEngine,
-        progress: &Arc<IndexProgress>,
-        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<Option<EmbeddingFailure>, SearchError> {
-        Self::index_platform_docs_from(engine, progress, PlatformDataInner::instance(), cancelled)
     }
 
     /// Keeps the local `platform://docs` document in step with `platform`: the
@@ -3573,9 +3536,11 @@ impl SharedState {
         Self::reference_search_db_path().and_then(|path| path.parent().map(Path::to_path_buf))
     }
 
-    fn lite_reference_search_db_path(profile_suffix: Option<&str>) -> Option<PathBuf> {
+    fn lite_reference_search_db_path(
+        fingerprint: u64,
+        profile_suffix: Option<&str>,
+    ) -> Option<PathBuf> {
         let base = Self::lite_reference_cache_base()?;
-        let fingerprint = bsl_platform::PlatformDataInner::instance().snapshot_fingerprint();
         let name = match profile_suffix {
             Some(suffix) => format!("lite-reference-{fingerprint:016x}-{suffix}.db"),
             None => format!("lite-reference-{fingerprint:016x}.db"),
@@ -3605,9 +3570,10 @@ impl SharedState {
 mod tests {
     use super::super::test_support::{env_lock, write_common_module_tree, EnvVarGuard};
     use super::{
-        DiagnosticsState, EmbedFlight, GraphState, OverlayInit, SemanticRuntimeStatus, SharedState,
-        WorkspaceSearchMode, BOOT_GRAPH_RETRY_HOOK, DEFAULT_EMBEDDING_PUBLISH_RETRY_BUDGET,
-        EMBEDDING_PUBLISH_RETRY_BUDGET_ENV, EMBEDDING_PUBLISH_RETRY_BUDGET_WARNINGS,
+        DiagnosticsState, EmbedFlight, GraphState, OverlayInit, PlatformDataInner,
+        SemanticRuntimeStatus, SharedState, WorkspaceSearchMode, BOOT_GRAPH_RETRY_HOOK,
+        DEFAULT_EMBEDDING_PUBLISH_RETRY_BUDGET, EMBEDDING_PUBLISH_RETRY_BUDGET_ENV,
+        EMBEDDING_PUBLISH_RETRY_BUDGET_WARNINGS,
     };
     use crate::baseline::{
         BaselineBootstrap, BaselineRuntime, ConfiguredBaselineStatus, DeferredBaselineRuntime,
@@ -3694,7 +3660,11 @@ mod tests {
             body: "payloadrefmarker".to_owned(),
             kind: "type".to_owned(),
         }];
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let mut limited = mock_semantic_config(&server);
         limited.embedder.max_request_bytes = 1;
         let mut engine = SearchEngine::new(&db_path, limited).unwrap();
@@ -3750,12 +3720,17 @@ mod tests {
         let _limit = EnvVarGuard::set("EMBEDDING_MAX_REQUEST_BYTES", "private-invalid-value");
         let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference.db");
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let initialization = SharedState::init_reference_search_engine_at(
             &db_path,
             &state.progress,
             None,
             None,
+            PlatformDataInner::instance(),
             None,
         );
         assert!(!db_path.exists(), "invalid configuration must fail before storage opens");
@@ -3807,12 +3782,17 @@ mod tests {
             token_profile: Some(super::invalid_token_profile()),
             ..Default::default()
         };
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let initialization = SharedState::init_reference_search_engine_at(
             &db_path,
             &state.progress,
             None,
             Some(&prefixes),
+            PlatformDataInner::instance(),
             None,
         );
         assert!(db_path.exists(), "invalid requested token policy keeps reference FTS available");
@@ -4689,7 +4669,11 @@ mod tests {
         let parent = crate::cache::WorkspaceCacheLayout::from_root(
             workspace.path().parent().unwrap().to_path_buf(),
         );
-        let refused = SharedState::workspace_with_cache(workspace.path().to_path_buf(), parent);
+        let refused = SharedState::workspace_with_cache(
+            workspace.path().to_path_buf(),
+            parent,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let Err(error) = refused else {
             panic!("a cache above the source root must be refused");
         };
@@ -4721,8 +4705,11 @@ mod tests {
         .unwrap();
         let over_project_root =
             crate::cache::WorkspaceCacheLayout::from_root(nested.path().to_path_buf());
-        let refused_config =
-            SharedState::workspace_with_cache(nested.path().to_path_buf(), over_project_root);
+        let refused_config = SharedState::workspace_with_cache(
+            nested.path().to_path_buf(),
+            over_project_root,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let Err(error) = refused_config else {
             panic!("a cache covering the workspace root must be refused");
         };
@@ -4736,8 +4723,12 @@ mod tests {
         // every cache it is given.
         let beside = stdx::test_temp::tempdir().unwrap();
         let ok = crate::cache::WorkspaceCacheLayout::from_root(beside.path().to_path_buf());
-        SharedState::workspace_with_cache(workspace.path().to_path_buf(), ok)
-            .expect("a cache outside every source root must be accepted");
+        SharedState::workspace_with_cache(
+            workspace.path().to_path_buf(),
+            ok,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("a cache outside every source root must be accepted");
     }
 
     /// A scan root inside a service directory is refused by the same rule, and named as the
@@ -4757,7 +4748,10 @@ mod tests {
         fs::write(workspace.path().join("bsl-analyzer.toml"), "[source]\nroot = \"target\"\n")
             .unwrap();
 
-        let refused = SharedState::workspace(workspace.path().to_path_buf());
+        let refused = SharedState::workspace(
+            workspace.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let Err(error) = refused else {
             panic!("a source root inside `target` must be refused");
         };
@@ -4784,7 +4778,11 @@ mod tests {
             .unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::from_root(workspace.path().join("target"));
 
-        let refused = SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache);
+        let refused = SharedState::workspace_with_cache(
+            workspace.path().to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let Err(error) = refused else {
             panic!("a source root inside `target` must be refused");
         };
@@ -4805,8 +4803,12 @@ mod tests {
         let cache_dir = stdx::test_temp::tempdir().unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::from_root(cache_dir.path().to_path_buf());
 
-        SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
-            .expect("an intentionally empty user source scope must remain a valid workspace");
+        SharedState::workspace_with_cache(
+            workspace.path().to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("an intentionally empty user source scope must remain a valid workspace");
     }
 
     #[test]
@@ -4834,7 +4836,12 @@ mod tests {
         let cache_parent = stdx::test_temp::tempdir().unwrap();
         let cache_root = cache_parent.path().join("внешний кеш");
         let cache = crate::cache::WorkspaceCacheLayout::from_root(cache_root);
-        let state = SharedState::workspace_with_cache(workspace.clone(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            workspace.clone(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
 
         let mut deadline = crate::change_hub::test_support::Patience::new(
             crate::change_hub::test_support::STATE_CEILING,
@@ -4917,7 +4924,14 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let state = test_utils::with_subscriber(
             tracing_subscriber::registry().with(Capture(warnings.clone())),
-            || SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap(),
+            || {
+                SharedState::workspace_with_cache(
+                    root.to_path_buf(),
+                    cache,
+                    bsl_platform::ProcessPlatform::instance(),
+                )
+                .unwrap()
+            },
         );
         state.shutdown();
 
@@ -4973,8 +4987,12 @@ mod tests {
         let cache =
             crate::cache::WorkspaceCacheLayout::for_project(&project, Some(&base), workspace, None)
                 .unwrap();
-        let state = SharedState::workspace_with_cache(workspace.to_path_buf(), cache.clone())
-            .expect("a sibling source tree beside the owned namespace is valid");
+        let state = SharedState::workspace_with_cache(
+            workspace.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("a sibling source tree beside the owned namespace is valid");
         state.graph().ensure_loading();
         let hub = state.change_hub().expect("workspace installs its watcher");
 
@@ -5809,7 +5827,11 @@ mod tests {
         let _cache = EnvVarGuard::set("XDG_CACHE_HOME", dir.path().to_str().unwrap());
         let _embedding_url = EnvVarGuard::unset("EMBEDDING_URL");
         let _embedding_model = EnvVarGuard::unset("EMBEDDING_MODEL");
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         assert_eq!(state.lifecycle(), super::ReferenceSearchLifecycle::Uninitialized);
 
         state.ensure_loading();
@@ -5845,7 +5867,11 @@ mod tests {
         let _cache = EnvVarGuard::set("XDG_CACHE_HOME", dir.path().to_str().unwrap());
         let _url = EnvVarGuard::unset("EMBEDDING_URL");
         let _model = EnvVarGuard::unset("EMBEDDING_MODEL");
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let engine = state.engine.clone();
         let _ = std::thread::spawn(move || {
             let _held = engine.lock().unwrap();
@@ -5880,7 +5906,11 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         fs::write(dir.path().join("bsl-analyzer.toml"), "invalid {{{{ toml").unwrap();
 
-        let state = super::ReferenceSearchState::new(Some(dir.path()));
+        let state = super::ReferenceSearchState::new(
+            Some(dir.path()),
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
 
         assert!(matches!(
             state.lifecycle(),
@@ -5894,9 +5924,11 @@ mod tests {
     fn workspace_cache_reference_overlap_disables_optional_owner_without_creating_output() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let reference_cache = dir.path().join("reference-search.db");
-        let state = super::ReferenceSearchState::new_with_reference_cache(
+        let state = super::ReferenceSearchState::new_with_reference_cache_and_deferral(
             Some(dir.path()),
             Some(&reference_cache),
+            false,
+            bsl_platform::ProcessPlatform::instance(),
         );
 
         assert!(matches!(
@@ -6058,9 +6090,13 @@ mod tests {
         .expect("new Project selects its own frozen scope");
         assert_ne!(new_cache.root(), old_cache.root());
 
-        let error = SharedState::workspace_with_cache(root.clone(), old_cache.clone())
-            .err()
-            .expect("the old frozen session must reconnect after scope drift");
+        let error = SharedState::workspace_with_cache(
+            root.clone(),
+            old_cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .err()
+        .expect("the old frozen session must reconnect after scope drift");
         assert!(error.to_string().contains("cache scope no longer matches"));
         assert!(!old_leaf.exists(), "the invalidated session never creates its old cache leaf");
         hub.shutdown();
@@ -6097,9 +6133,13 @@ mod tests {
         )
         .expect("legacy Project selects its own frozen scope");
         assert_ne!(legacy_cache.root(), new_cache.root());
-        let error = SharedState::workspace_with_cache(root.clone(), new_cache)
-            .err()
-            .expect("the explicit frozen session must reconnect after scope drift");
+        let error = SharedState::workspace_with_cache(
+            root.clone(),
+            new_cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .err()
+        .expect("the explicit frozen session must reconnect after scope drift");
         assert!(error.to_string().contains("cache scope no longer matches"));
         reverse_hub.shutdown();
         assert!(reverse_owners.wait_empty(crate::change_hub::test_support::STATE_CEILING));
@@ -6136,9 +6176,13 @@ mod tests {
         )
         .expect("InfoBase frozen scope resolves");
         assert_ne!(info_base_cache.root(), legacy_cache.root());
-        let error = SharedState::workspace_with_cache(root.clone(), legacy_cache.clone())
-            .err()
-            .expect("legacy session cannot reconnect as InfoBase");
+        let error = SharedState::workspace_with_cache(
+            root.clone(),
+            legacy_cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .err()
+        .expect("legacy session cannot reconnect as InfoBase");
         assert!(error.to_string().contains("cache scope no longer matches"));
         explicit_hub.shutdown();
         assert!(explicit_owners.wait_empty(crate::change_hub::test_support::STATE_CEILING));
@@ -6173,9 +6217,13 @@ mod tests {
         )
         .expect("DataSeparation frozen scope resolves");
         assert_ne!(data_separation_cache.root(), info_base_cache.root());
-        let error = SharedState::workspace_with_cache(root, info_base_cache)
-            .err()
-            .expect("InfoBase session cannot reconnect as DataSeparation");
+        let error = SharedState::workspace_with_cache(
+            root,
+            info_base_cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .err()
+        .expect("InfoBase session cannot reconnect as DataSeparation");
         assert!(error.to_string().contains("cache scope no longer matches"));
         data_separation_hub.shutdown();
         assert!(data_separation_owners.wait_empty(crate::change_hub::test_support::STATE_CEILING));
@@ -6200,16 +6248,24 @@ mod tests {
         assert!(!leaf.exists());
 
         fs::write(root.join("bsl-analyzer.toml"), "[source]\nexclude = [\"generated\"]\n").unwrap();
-        let error = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-            .err()
-            .expect("a stale parent layout must fail in the child before writes");
+        let error = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .err()
+        .expect("a stale parent layout must fail in the child before writes");
         assert!(error.to_string().contains("cache scope no longer matches"));
         assert!(!leaf.exists(), "old namespace was touched after Project drift");
     }
 
     #[test]
     fn reference_search_keeps_pending_external_baseline_loading_until_shutdown() {
-        let mut state = super::ReferenceSearchState::new(None);
+        let mut state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         state.baseline = DeferredBaselineRuntime::pending_for_test();
 
         state.ensure_loading_with_wait(std::time::Duration::from_millis(10));
@@ -6242,7 +6298,11 @@ mod tests {
     /// backend forever, so the lifecycle is read the way every other reader reads it.
     #[test]
     fn a_poisoned_lifecycle_does_not_read_as_forever_loading() {
-        let state = super::ReferenceSearchState::new(None);
+        let state = super::ReferenceSearchState::new(
+            None,
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
         let poisoner = state.clone();
         let _ = std::thread::spawn(move || {
             let _held = poisoner.lifecycle.lock().unwrap();
@@ -6264,7 +6324,11 @@ mod tests {
             "[search.baseline]\nbackend = \"postgres\"\n",
         )
         .unwrap();
-        let state = super::ReferenceSearchState::new(Some(dir.path()));
+        let state = super::ReferenceSearchState::new(
+            Some(dir.path()),
+            false,
+            bsl_platform::ProcessPlatform::instance(),
+        );
 
         state.ensure_loading();
         let mut patience = crate::change_hub::test_support::Patience::new(
@@ -6403,6 +6467,7 @@ mod tests {
             workspace.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("shared disk-only workspace starts");
 
@@ -6523,7 +6588,9 @@ mod tests {
         assert!(rejected.is_empty());
         assert!(roots.configuration().is_none());
 
-        let state = SharedState::workspace(ws.to_path_buf()).expect("extension-only workspace");
+        let state =
+            SharedState::workspace(ws.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("extension-only workspace");
         assert!(
             state.source_root().is_none(),
             "workspace directory must not become a synthetic base configuration"
@@ -6544,7 +6611,9 @@ mod tests {
             .unwrap();
         fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
 
-        let state = SharedState::workspace(ws.to_path_buf()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(ws.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         let source_root =
             state.source_root().cloned().expect("source_root is set for a workspace profile");
         assert!(
@@ -6590,7 +6659,9 @@ mod tests {
         );
         let module = workspace.join("CommonModules").join("Сервер").join("Ext").join("Module.bsl");
 
-        let state = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
 
         // Wait for the background init to publish the engine (the overlay is initialized just
         // before publish, so a visible engine already has it online).
@@ -7649,7 +7720,9 @@ mod tests {
         cache.ensure().unwrap();
         fs::create_dir(cache.search_db_path()).unwrap();
 
-        let state = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         wait_until_graph_ready(state.graph());
         assert!(
             crate::change_hub::test_support::eventually(|| {
@@ -7701,7 +7774,9 @@ mod tests {
         fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         crate::graph::test_support::sample_workspace(&cf);
 
-        let state = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         let eventually = |f: &dyn Fn() -> bool| crate::change_hub::test_support::eventually(f);
         assert!(
             eventually(&|| state.change_hub().unwrap().is_polling()),
@@ -7760,7 +7835,8 @@ mod tests {
         fs::create_dir_all(&cf).unwrap();
         fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         crate::graph::test_support::sample_workspace(&cf);
-        let state = SharedState::workspace(workspace).expect("valid workspace project");
+        let state = SharedState::workspace(workspace, bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
         let eventually = |f: &dyn Fn() -> bool| crate::change_hub::test_support::eventually(f);
         assert!(eventually(&|| state.search_watch().drift_watch == Some(DriftWatch::Watching)));
         wait_until_graph_ready(state.graph());
@@ -7795,7 +7871,8 @@ mod tests {
         fs::create_dir_all(&cf).unwrap();
         fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         crate::graph::test_support::sample_workspace(&cf);
-        let state = SharedState::workspace(workspace).expect("valid workspace project");
+        let state = SharedState::workspace(workspace, bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
         let eventually = |f: &dyn Fn() -> bool| crate::change_hub::test_support::eventually(f);
         assert!(eventually(&|| state.search_watch().drift_watch == Some(DriftWatch::Watching)));
         wait_until_graph_ready(state.graph());
@@ -7835,7 +7912,9 @@ mod tests {
         fs::create_dir_all(&cf).unwrap();
         fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         crate::graph::test_support::sample_workspace(&cf);
-        let state = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         let eventually = |f: &dyn Fn() -> bool| crate::change_hub::test_support::eventually(f);
         assert!(eventually(&|| state.search_watch().drift_watch == Some(DriftWatch::Watching)));
         wait_until_graph_ready(state.graph());
@@ -7933,7 +8012,8 @@ mod tests {
         let cache = resolved_workspace_cache(&workspace);
         cache.ensure().unwrap();
         fs::create_dir(cache.search_db_path()).unwrap();
-        let state = SharedState::workspace(workspace).expect("valid workspace project");
+        let state = SharedState::workspace(workspace, bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
         let abandoned = crate::change_hub::test_support::eventually(|| {
             state.search_watch().drift_watch == Some(DriftWatch::Unobserved)
         });
@@ -8002,12 +8082,16 @@ mod tests {
         let (_dir, workspace) = workspace_with_two_extensions();
         let graph_db = resolved_workspace_cache(&workspace).graph_db_path();
 
-        let first = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let first =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         wait_until_graph_ready(first.graph());
         first.shutdown();
         let built_at_before = crate::graph::test_support::meta_string(&graph_db, "built_at");
 
-        let second = SharedState::workspace(workspace.clone()).expect("valid workspace project");
+        let second =
+            SharedState::workspace(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         wait_until_graph_ready(second.graph());
 
         let built_at_now = crate::graph::test_support::meta_string(&graph_db, "built_at");
@@ -8426,7 +8510,8 @@ mod tests {
 
         let over = project_model::ExternalSearchBaseline::load(&dir.join("external.toml")).unwrap();
         assert!(crate::project::set_baseline_override(over));
-        let state = super::ReferenceSearchState::new_deferred(None);
+        let state =
+            super::ReferenceSearchState::new(None, true, bsl_platform::ProcessPlatform::instance());
         assert!(
             state.baseline_resolution.lock().unwrap().is_some(),
             "the reference loader must resolve the patched PostgreSQL target without a root"
@@ -8499,7 +8584,8 @@ mod lite_tests {
         let module = workspace.join(diag_support::SHARED_MODULE_REL);
         let before = crate::lite_probe::snapshot();
 
-        let state = SharedState::lite(workspace.clone()).expect("lite state");
+        let state = SharedState::lite(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+            .expect("lite state");
         join_help_ready(&state);
         diag_support::join_load(state.diagnostics());
         let handle = state.workspace_handle();
@@ -8614,8 +8700,12 @@ mod lite_tests {
         )
         .unwrap();
         let control_before = crate::lite_probe::snapshot();
-        let workspace_state =
-            SharedState::workspace_with_cache(workspace.clone(), cache).expect("control workspace");
+        let workspace_state = SharedState::workspace_with_cache(
+            workspace.clone(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("control workspace");
         let control_after = crate::lite_probe::snapshot();
         assert!(
             control_after.graph_watcher_starts > control_before.graph_watcher_starts,
@@ -8645,12 +8735,13 @@ mod lite_tests {
         let _model_a = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "model-a");
         let suffix_a = SharedState::lite_embedding_profile_suffix(&project, dir.path())
             .expect("profile A identity");
-        let path_a = SharedState::lite_reference_search_db_path(Some(&suffix_a)).unwrap();
+        let fp = PlatformDataInner::instance().snapshot_fingerprint();
+        let path_a = SharedState::lite_reference_search_db_path(fp, Some(&suffix_a)).unwrap();
         assert!(path_a.starts_with(cache_home.path()), "{}", path_a.display());
         let _model_b = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "model-b");
         let suffix_b = SharedState::lite_embedding_profile_suffix(&project, dir.path())
             .expect("profile B identity");
-        let path_b = SharedState::lite_reference_search_db_path(Some(&suffix_b)).unwrap();
+        let path_b = SharedState::lite_reference_search_db_path(fp, Some(&suffix_b)).unwrap();
         assert_ne!(path_a, path_b, "incompatible embedding profiles must not share a file");
 
         std::fs::create_dir_all(path_a.parent().unwrap()).unwrap();
@@ -8713,7 +8804,9 @@ mod lite_tests {
         std::fs::write(&victim_a, b"keep-a").unwrap();
         std::fs::write(&victim_b, b"keep-b").unwrap();
 
-        let state = SharedState::lite(root.to_path_buf()).expect("lite state");
+        let state =
+            SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("lite state");
         state.shutdown();
         assert!(unrelated.exists(), "unrelated user file must survive rejected cache overlap");
         assert!(victim_a.exists(), "overlap gate must run before stale-file cleanup");
@@ -8758,7 +8851,9 @@ mod lite_tests {
         )
         .unwrap();
 
-        let state = SharedState::lite(root.to_path_buf()).expect("lite state");
+        let state =
+            SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("lite state");
         join_help_ready(&state);
         diag_support::join_load(state.diagnostics());
         let handle = state.workspace_handle();
@@ -8863,7 +8958,8 @@ mod lite_tests {
         );
 
         let probes_before = crate::lite_probe::snapshot();
-        let lite = SharedState::lite(root).expect("lite state");
+        let lite =
+            SharedState::lite(root, bsl_platform::ProcessPlatform::instance()).expect("lite state");
         join_help_ready(&lite);
         diag_support::join_load(lite.diagnostics());
         assert_eq!(
@@ -8955,7 +9051,8 @@ mod lite_tests {
             "the abandoned neighbor must be sweep-eligible: {before:?}"
         );
 
-        let lite = SharedState::lite(workspace.clone()).expect("lite state");
+        let lite = SharedState::lite(workspace.clone(), bsl_platform::ProcessPlatform::instance())
+            .expect("lite state");
         join_help_ready(&lite);
         diag_support::join_load(lite.diagnostics());
         lite.shutdown();
@@ -8984,7 +9081,8 @@ mod lite_tests {
         let root = dir.path();
         diag_support::sample_workspace(root);
         let module = diag_support::module_path(root, "Сервер");
-        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        let lite = SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("lite state");
         join_help_ready(&lite);
         diag_support::join_load(lite.diagnostics());
         let handle = lite.workspace_handle();
@@ -9009,8 +9107,12 @@ mod lite_tests {
             None,
         )
         .unwrap();
-        let workspace = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-            .expect("workspace session");
+        let workspace = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("workspace session");
         workspace.ensure_workspace_services();
         diag_support::join_load(workspace.diagnostics());
         workspace.shutdown();
@@ -9077,7 +9179,8 @@ mod lite_tests {
         let root = dir.path();
         diag_support::sample_workspace(root);
         let module = diag_support::module_path(root, "Сервер");
-        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        let lite = SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("lite state");
         join_help_ready(&lite);
         diag_support::join_load(lite.diagnostics());
         assert!(
@@ -9181,7 +9284,8 @@ mod lite_tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         diag_support::sample_workspace(root);
-        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        let lite = SharedState::lite(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("lite state");
         join_help_ready(&lite);
         assert!(
             lite.reference_semantic_runtime()

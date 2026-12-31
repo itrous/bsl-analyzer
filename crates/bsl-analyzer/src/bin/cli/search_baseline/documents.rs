@@ -196,7 +196,9 @@ pub(super) fn build_reference(
 }
 
 pub(super) fn build_reference_source_documents() -> Vec<bsl_search::Document> {
-    mcp_server::build_reference_documents()
+    mcp_server::build_reference_documents_from(
+        bsl_analyzer::help_bootstrap::active_platform_data().as_data(),
+    )
 }
 
 #[cfg(test)]

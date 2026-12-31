@@ -46,7 +46,9 @@ fn stage_workspace() -> TempDir {
 /// A workspace server. `warm` decides whether the resident is asked to build BEFORE the
 /// session starts — the difference between the two stands below.
 async fn workspace_client(root: &Path, warm: bool) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     if warm {
         state.warm_start();
     }
@@ -57,7 +59,10 @@ async fn workspace_client(root: &Path, warm: bool) -> Client {
 }
 
 async fn reference_client() -> Client {
-    let server = McpServer::new(McpProfile::Reference, SharedState::reference(None));
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));
     ().serve(client_io).await.expect("session initialized")

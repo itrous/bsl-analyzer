@@ -209,8 +209,11 @@ fn run_publish(
             // Fix the platform-help snapshot identically to `mcp serve` so
             // `platform_help_fp` in PG matches container/workspace readers.
             bsl_analyzer::help_bootstrap::bootstrap_for_root(&project.root, None);
-            let modules =
-                mcp_server::graph_pg_overlay::build_sqlite_graph_for_cli(&project.root, &tmp)?;
+            let modules = mcp_server::graph_pg_overlay::build_sqlite_graph_for_cli(
+                &project.root,
+                &tmp,
+                bsl_analyzer::help_bootstrap::active_platform_data(),
+            )?;
             eprintln!("Built portable call graph ({modules} modules) at {}", tmp.display());
             tmp
         }
