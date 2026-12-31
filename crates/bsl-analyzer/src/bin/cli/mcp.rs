@@ -1836,7 +1836,10 @@ fn build_server(
     match source_dir.as_deref() {
         Some(root) => bsl_analyzer::help_bootstrap::bootstrap_for_root(root, None),
         None => {
-            platform_help::bootstrap(None, &env::current_dir().unwrap_or_default());
+            bsl_analyzer::help_bootstrap::bootstrap_optional(
+                None,
+                &env::current_dir().unwrap_or_default(),
+            );
         }
     }
     let state = match profile {

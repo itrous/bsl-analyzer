@@ -28,12 +28,6 @@ g3_no_platform_singleton	crates/mcp-server/src/graph/snapshot.rs	2
 g3_no_platform_singleton	crates/mcp-server/src/lib.rs	1
 g3_no_platform_singleton	crates/mcp-server/src/state/bootstrap.rs	2
 g3_no_platform_singleton	crates/mcp-server/src/tools/platform.rs	9
-g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/mcp.rs	1
-g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/mcp/shared.rs	13
-g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/platform_help.rs	3
-g3_single_help_bootstrap	crates/bsl-analyzer/src/bin/cli/worktree.rs	2
-g3_single_help_bootstrap	crates/bsl-analyzer/src/features_state.rs	1
-g3_single_help_bootstrap	crates/bsl-analyzer/src/server.rs	1
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/diagnostics.rs	48
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/expr.rs	17
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/platform_helpers.rs	1

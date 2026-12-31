@@ -41,9 +41,52 @@ pub fn bootstrap_for_root(root: &Path, explicit_config: Option<&Path>) {
     }
 }
 
-/// Selects the platform help from an already loaded project config.
-pub fn bootstrap_for_config(config: &ProjectConfig, root: &Path) {
-    platform_help::bootstrap(Some(config), root);
+/// Selects the platform help from an optional already loaded project config.
+pub fn bootstrap_optional(config: Option<&ProjectConfig>, root: &Path) {
+    platform_help::bootstrap(config, root);
+}
+
+/// Reports a warning when `config` requests a different help source than the
+/// one active in this process.
+pub fn source_change_warning(config: &ProjectConfig, root: &Path) -> Option<String> {
+    platform_help::source_change_warning(Some(config), root)
+}
+
+/// Primes the configured external URL help cache if it is cold.
+pub fn prime_external_cache(config: &ProjectConfig, root: &Path) {
+    platform_help::prime_external_cache(Some(config), root);
+}
+
+/// Stable 32-byte identity digest for the configured platform help source.
+pub fn source_identity_fingerprint(
+    config: &ProjectConfig,
+    root: &Path,
+    include_bundled_version: bool,
+) -> [u8; 32] {
+    platform_help::source_identity_fingerprint(Some(config), root, include_bundled_version)
+}
+
+/// Output paths owned by the configured platform help source.
+pub fn output_paths(config: &ProjectConfig, root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    platform_help::output_paths_for_config(Some(config), root)
+}
+
+/// Prepares a platform help package for publication and returns its pretty-printed
+/// JSON manifest.
+pub fn prepare_package_manifest_json(
+    hbk_dir: Option<&Path>,
+    corpus: Option<&Path>,
+    output: &Path,
+    corpus_id: &str,
+    platform_version: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let input = match (hbk_dir, corpus) {
+        (Some(dir), None) => platform_help::PackageInput::Archives(dir),
+        (None, Some(corpus)) => platform_help::PackageInput::CorpusJson(corpus),
+        _ => return Err("exactly one of --hbk-dir or --corpus is required".into()),
+    };
+    let manifest = platform_help::prepare_package(input, output, corpus_id, platform_version)?;
+    Ok(serde_json::to_string_pretty(&manifest)?)
 }
 
 fn begin_help_progress(state: &mut GlobalState) {
