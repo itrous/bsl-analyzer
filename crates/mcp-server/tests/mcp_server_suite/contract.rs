@@ -713,15 +713,29 @@ async fn enum_filter_typos_are_rejected_with_invalid_params() {
     let client = ().serve(client_io).await.expect("session initialized");
 
     // Wait for the tiny 1-file graph to finish building so `graph` reaches parameter validation.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut deadline = super::common::Patience::new(
+        super::common::STATE_CEILING,
+        std::time::Duration::from_millis(100),
+    );
     loop {
-        let resp = client
+        let resp = match client
             .call_tool(
                 CallToolRequestParams::new("graph")
                     .with_arguments(Map::from_iter([("action".to_owned(), json!("overview"))])),
             )
             .await
-            .expect("graph overview call");
+        {
+            Ok(resp) => resp,
+            Err(ServiceError::McpError(err))
+                if err.data.as_ref().and_then(|d| d.get("reason")).and_then(Value::as_str)
+                    == Some("graph_busy")
+                    && deadline.allows() =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(err) => panic!("graph overview call: {err:?}"),
+        };
         let is_loading = resp
             .structured_content
             .as_ref()
@@ -729,11 +743,8 @@ async fn enum_filter_typos_are_rejected_with_invalid_params() {
         if !is_loading {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "1-file graph did not become ready within 30s"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(deadline.allows(), "1-file graph did not become ready");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     let cases: &[(&str, &str, Value, &str)] = &[

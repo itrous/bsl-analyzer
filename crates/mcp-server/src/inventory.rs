@@ -354,6 +354,8 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ),
     // The build watchdog holds a stop of its own and goes with the build.
     ("graph_db.rs", "spawn_build_watchdog", ".wait_timeout(", Waiting::OwnProtocol),
+    // The moment the stall report gets to leave stderr before the process aborts.
+    ("graph_db.rs", "spawn_build_watchdog", "thread::sleep", Waiting::Bounded),
     // A scan worker waiting for bytes in flight to come back under the cap: released by the
     // reads in flight, each of which ends with its file.
     ("graph/byte_budget.rs", "with", ".wait(", Waiting::Bounded),

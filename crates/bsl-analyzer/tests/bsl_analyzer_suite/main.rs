@@ -30,6 +30,7 @@ mod lsp_diagnostic_tags;
 mod lsp_harness_teardown;
 mod lsp_live_vfs_g1;
 mod lsp_semantic_tokens_refresh;
+mod mcp_client_stderr;
 mod mcp_install_cli;
 mod method_declaration_diagnostics_cli;
 mod missing_form_event_handler_cli;

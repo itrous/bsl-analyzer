@@ -75,7 +75,7 @@ where
         let data = JsonDataInner { name: data.name, elapsed_ms: data.start.elapsed().as_millis() };
         let mut out = serde_json::to_string(&data).expect("Unable to serialize data");
         out.push('\n');
-        self.writer.make_writer().write_all(out.as_bytes()).expect("Unable to write data");
+        let _ = self.writer.make_writer().write_all(out.as_bytes());
     }
 }
 

@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use rustc_hash::FxHashSet;
 use tracing::{
     field::{Field, Visit},
@@ -26,7 +27,11 @@ where
 {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(spec: &str) -> impl Layer<S> {
-        let (write_filter, allowed_names) = WriteFilter::from_spec(spec);
+        Self::try_new(spec).expect("invalid profile spec")
+    }
+
+    pub fn try_new(spec: &str) -> anyhow::Result<impl Layer<S>> {
+        let (write_filter, allowed_names) = WriteFilter::from_spec(spec)?;
 
         let profile_filter = filter::filter_fn(move |metadata| {
             let allowed = match &allowed_names {
@@ -37,7 +42,7 @@ where
             allowed && metadata.is_span() && metadata.level() >= &Level::INFO
         });
 
-        Self { aggregate: true, write_filter, _inner: PhantomData }.with_filter(profile_filter)
+        Ok(Self { aggregate: true, write_filter, _inner: PhantomData }.with_filter(profile_filter))
     }
 
     pub fn disabled() -> impl Layer<S> {
@@ -185,9 +190,11 @@ struct WriteFilter {
 }
 
 impl WriteFilter {
-    fn from_spec(mut spec: &str) -> (WriteFilter, Option<FxHashSet<String>>) {
+    fn from_spec(mut spec: &str) -> anyhow::Result<(WriteFilter, Option<FxHashSet<String>>)> {
         let longer_than = if let Some(idx) = spec.rfind('>') {
-            let longer_than = spec[idx + 1..].parse().expect("invalid profile longer_than");
+            let longer_than = spec[idx + 1..]
+                .parse()
+                .with_context(|| format!("invalid profile longer_than in `{spec}`"))?;
             spec = &spec[..idx];
             Duration::from_millis(longer_than)
         } else {
@@ -195,7 +202,9 @@ impl WriteFilter {
         };
 
         let depth = if let Some(idx) = spec.rfind('@') {
-            let depth: usize = spec[idx + 1..].parse().expect("invalid profile depth");
+            let depth: usize = spec[idx + 1..]
+                .parse()
+                .with_context(|| format!("invalid profile depth in `{spec}`"))?;
             spec = &spec[..idx];
             depth
         } else {
@@ -205,6 +214,6 @@ impl WriteFilter {
         let allowed =
             if spec == "*" { None } else { Some(spec.split('|').map(String::from).collect()) };
 
-        (WriteFilter { depth, longer_than }, allowed)
+        Ok((WriteFilter { depth, longer_than }, allowed))
     }
 }

@@ -7,11 +7,41 @@ use std::{
 
 mod bounded;
 mod journal;
+mod stderr_queue;
 pub(crate) use journal::workspace_target as vector_journal_target;
-pub use journal::JournalGuard;
+use journal::JournalGuard;
+pub use stderr_queue::StderrQueue;
+
+/// Writes a single diagnostic message to stderr without blocking on an unread client pipe.
+pub fn write_stderr_bounded(message: &str) {
+    StderrQueue::write_once(message);
+}
 
 pub fn activate_vector_journal(source: Option<&std::path::Path>) {
     journal::activate(source);
+}
+
+/// Keeps the process's logging alive; dropping it lets the queued text leave, for a bounded time.
+pub struct LoggingGuard {
+    // Declared first to be dropped first: what the journal reports at its end still goes out.
+    _journal: JournalGuard,
+    stderr: Option<FlushOnDrop>,
+}
+
+impl LoggingGuard {
+    /// The queue in front of stderr, when a client holds its other end. Text the process has
+    /// for stderr outside the log goes here too: a direct write waits for the client.
+    pub fn stderr_queue(&self) -> Option<&StderrQueue> {
+        self.stderr.as_ref().map(|FlushOnDrop(queue)| queue)
+    }
+}
+
+struct FlushOnDrop(StderrQueue);
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        self.0.flush_before_exit();
+    }
 }
 
 /// Placeholder in `BSL_LOG_FILE` that is replaced with the current process id.
@@ -49,7 +79,9 @@ fn non_empty(value: String) -> Option<String> {
 /// Set up the process's logging, failing the start when a log file the user named cannot
 /// be set up. `default_log` marks the daemon's own default log instead: it falls back to
 /// stderr. `bounded_file` selects the tighter daemon segment limit; non-daemon file logs
-/// rotate through the same bounded writer at [`bounded::EXPLICIT_LOG_BYTES`]. When
+/// rotate through the same bounded writer at [`bounded::EXPLICIT_LOG_BYTES`].
+/// `client_stderr` says that a client holds the other end of stderr: a log that goes there passes
+/// a bounded queue and leaves the graph-build heartbeat out by default. When
 /// `pid_log_pattern` is given for an explicit log, stale `{pid}` siblings of exited
 /// processes are pruned once logging is active. A failure never truncates the file; the
 /// reason is appended to it when it can be opened.
@@ -57,16 +89,18 @@ pub fn start_logging(
     log_file: Option<PathBuf>,
     default_log: bool,
     bounded_file: bool,
+    client_stderr: bool,
     pid_log_pattern: Option<PathBuf>,
     profile_filter: Option<String>,
     json_profile_filter: Option<String>,
-) -> anyhow::Result<JournalGuard> {
+) -> anyhow::Result<LoggingGuard> {
     use std::io::Write;
 
     let limit = log_file_limit(bounded_file);
     match setup_logging(
         log_file.clone(),
         bounded_file,
+        client_stderr,
         profile_filter.clone(),
         json_profile_filter.clone(),
     ) {
@@ -79,9 +113,22 @@ pub fn start_logging(
             Ok(guard)
         }
         Err(error) => {
-            eprintln!("Failed to setup logging: {error}");
+            let notice = format!("Failed to setup logging: {error}\n");
             if default_log {
-                return setup_logging(None, false, profile_filter, json_profile_filter);
+                let fallback =
+                    setup_logging(None, false, client_stderr, profile_filter, json_profile_filter);
+                match &fallback {
+                    Ok(guard) => match guard.stderr_queue() {
+                        Some(queue) => queue.push(notice.as_bytes()),
+                        None => eprint!("{notice}"),
+                    },
+                    Err(_) if client_stderr => {}
+                    Err(_) => eprint!("{notice}"),
+                }
+                return fallback;
+            }
+            if !client_stderr {
+                eprint!("{notice}");
             }
             if let Some(path) = &log_file {
                 let _ = bounded::BoundedLog::with_limit(path, true, limit)
@@ -249,36 +296,58 @@ fn process_may_be_alive(_pid: u32) -> bool {
 fn setup_logging(
     log_file: Option<PathBuf>,
     bounded_file: bool,
+    client_stderr: bool,
     profile_filter: Option<String>,
     json_profile_filter: Option<String>,
-) -> anyhow::Result<JournalGuard> {
+) -> anyhow::Result<LoggingGuard> {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
     // A file log is appended to and bounded in place (keeping the inode): a restart keeps
     // the previous run's trail, concurrent processes sharing `BSL_LOG_FILE` follow the same
     // live file, and losing broker spawn candidates do not truncate or rename the winner's log.
-    let writer: BoxMakeWriter = match log_file {
-        Some(file) => BoxMakeWriter::new(Mutex::new(bounded::BoundedLog::with_limit(
-            &file,
-            true,
-            log_file_limit(bounded_file),
-        )?)),
+    // Open the file before starting the stderr writer thread so an unwritable path fails
+    // without spawning a throwaway thread.
+    let bounded_log = log_file
+        .as_ref()
+        .map(|file| bounded::BoundedLog::with_limit(file, true, log_file_limit(bounded_file)))
+        .transpose()?;
+    // Every `mcp serve` with non-terminal stderr keeps a bounded queue ready for stderr logs,
+    // JSON profiling, panics, and startup/exit errors even when `BSL_LOG_FILE` redirects text logs.
+    let stderr = client_stderr.then(StderrQueue::start).transpose()?;
+    let writer: BoxMakeWriter = match bounded_log {
+        Some(file) => BoxMakeWriter::new(Mutex::new(file)),
+        None => match stderr.clone() {
+            Some(queue) => BoxMakeWriter::new(move || queue.clone()),
+            None => BoxMakeWriter::new(io::stderr),
+        },
+    };
+    let json_writer: BoxMakeWriter = match stderr.clone() {
+        Some(queue) => BoxMakeWriter::new(move || queue.clone()),
         None => BoxMakeWriter::new(io::stderr),
     };
 
     let user_filter = non_empty_env("BSL_LOG").unwrap_or_else(|| "warn".to_owned());
-    // The graph-build heartbeat (target `bsl_graph`) stays visible at the default
-    // `warn` level: it is the only trail that localises a wedged cold build. The
-    // directive precedes the user filter, so an explicit `bsl_graph=off` wins.
-    let filter = format!("bsl_graph=info,{},salsa=warn", user_filter);
+    let filter = text_filter(&user_filter, log_file.is_some() || !client_stderr);
 
     use tracing_subscriber::Layer;
     bsl_search::lifecycle::set_process_id(uuid::Uuid::new_v4().to_string());
     let (layer, guard) = journal::layer();
     bsl_analyzer::tracing::Config { writer, filter, profile_filter, json_profile_filter }
-        .init_with_layer(layer.with_filter(journal::filter(&user_filter)))?;
+        .init_with_layer_and_json_writer(
+            layer.with_filter(journal::filter(&user_filter)),
+            json_writer,
+        )?;
 
-    Ok(guard)
+    Ok(LoggingGuard { _journal: guard, stderr: stderr.map(FlushOnDrop) })
+}
+
+/// The graph-build heartbeat (target `bsl_graph`) stays visible at the default `warn` level: it
+/// is the only trail that localises a wedged cold build. A client's stderr goes without it: a
+/// line per batch is what fills the pipe, and a wedged build is still reported there as an error.
+/// The directive precedes the user filter, so an explicit `bsl_graph` level wins either way.
+fn text_filter(user_filter: &str, graph_heartbeat: bool) -> String {
+    let heartbeat = if graph_heartbeat { "bsl_graph=info," } else { "" };
+    format!("{heartbeat}{user_filter},salsa=warn")
 }
 
 #[cfg(test)]
@@ -352,6 +421,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_client_stderr_goes_without_the_graph_heartbeat() {
+        assert_eq!(text_filter("warn", true), "bsl_graph=info,warn,salsa=warn");
+        assert_eq!(text_filter("warn", false), "warn,salsa=warn");
+        assert_eq!(text_filter("warn,bsl_graph=info", false), "warn,bsl_graph=info,salsa=warn");
+    }
+
     /// Set in a child this module's tests start: what the child does with its one process-wide
     /// logging setup, `start:<marker>` or `default` / `explicit` for an unwritable destination.
     const CHILD_ROLE: &str = "BSL_LOGGING_TEST_CHILD";
@@ -389,20 +465,21 @@ mod tests {
         let log = PathBuf::from(env::var_os(CHILD_LOG).unwrap());
         match role.split_once(':') {
             Some(("start", marker)) => {
-                let _guard = start_logging(Some(log), false, false, None, None, None).unwrap();
+                let _guard =
+                    start_logging(Some(log), false, false, false, None, None, None).unwrap();
                 tracing::warn!("{marker}");
             }
             Some(("fail", _)) => {
-                assert!(start_logging(Some(log), false, false, None, None, None).is_err());
+                assert!(start_logging(Some(log), false, false, false, None, None, None).is_err());
             }
             Some(("default", marker)) => {
-                let _guard = start_logging(Some(log), true, true, None, None, None)
+                let _guard = start_logging(Some(log), true, true, false, None, None, None)
                     .expect("the daemon's default log falls back to stderr");
                 tracing::warn!("{marker}");
             }
             Some(("explicit", _)) => {
                 assert!(
-                    start_logging(Some(log), false, false, None, None, None).is_err(),
+                    start_logging(Some(log), false, false, false, None, None, None).is_err(),
                     "an explicit log that cannot be opened must fail the start"
                 );
             }

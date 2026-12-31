@@ -53,6 +53,7 @@ mod cli;
 use std::{
     env,
     error::Error,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
@@ -348,7 +349,14 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() && !std::io::stderr().is_terminal() => {
+            cli::logging::write_stderr_bounded(&error.render().to_string());
+            std::process::exit(error.exit_code());
+        }
+        Err(error) => error.exit(),
+    };
     let daemon = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_daemon());
 
     // The LSP root arrives in initialize, after logging starts. An unvalidated
@@ -376,14 +384,26 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let json_profile_filter =
         cli.profile_json.clone().or_else(|| non_empty_env("BSL_PROFILE_JSON"));
 
-    let _journal_guard = start_logging(
+    let client_stderr = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_serve())
+        && !std::io::stderr().is_terminal();
+    let logging = match start_logging(
         log_file.clone(),
         default_log,
         daemon,
+        client_stderr,
         pid_log_pattern,
         profile_filter.clone(),
         json_profile_filter.clone(),
-    )?;
+    ) {
+        Ok(logging) => logging,
+        Err(error) if client_stderr => {
+            cli::logging::write_stderr_bounded(&format!(
+                "Failed to setup logging: {error}\nError: {error:?}\n"
+            ));
+            std::process::exit(1);
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     // A panic inside a Salsa query leaves no useful trace of *which* query blew
     // up once `catch_unwind` has unwound past the query stack: Salsa attaches the
@@ -394,6 +414,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     // thread not currently executing a query; hangs are out of reach entirely
     // (the query stack lives on the stuck thread's thread-local, not ours). The
     // per-request panic log in `handlers::dispatch` is complementary, not replaced.
+    let panic_queue = logging.stderr_queue().cloned();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if daemon {
@@ -402,7 +423,12 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(backtrace) = salsa::Backtrace::capture() {
             tracing::error!(query_backtrace = %backtrace, "panic inside salsa query");
         }
-        prev_hook(info);
+        // The standard hook writes to stderr itself and would wait for a client that does not
+        // read, so its text goes through the queue.
+        match &panic_queue {
+            Some(queue) => queue.push(panic_text(info).as_bytes()),
+            None => prev_hook(info),
+        }
     }));
 
     if log_file.is_some() {
@@ -419,7 +445,14 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     if cli.stdio && cli.command.is_some() {
         tracing::error!("Cannot use --stdio with other commands");
-        eprintln!("Error: --stdio flag cannot be used with other subcommands");
+        let message = "Error: --stdio flag cannot be used with other subcommands\n";
+        match logging.stderr_queue() {
+            Some(queue) => {
+                queue.push(message.as_bytes());
+                drop(logging);
+            }
+            None => eprint!("{message}"),
+        }
         std::process::exit(1);
     }
 
@@ -529,12 +562,74 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let (true, Err(error)) = (daemon, &result) {
         tracing::error!(error = %error, "broker daemon stopped with an error");
     }
+    if let (Some(queue), Err(error)) = (logging.stderr_queue(), &result) {
+        // Returned from `main`, the error would be printed by a direct write to stderr.
+        queue.push(format!("Error: {error:?}\n").as_bytes());
+        drop(logging);
+        std::process::exit(1);
+    }
     result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanicBacktraceStyle {
+    Off,
+    Short,
+    Full,
+}
+
+/// Matches Rust's standard panic hook, which checks `RUST_BACKTRACE` (not `RUST_LIB_BACKTRACE`).
+fn panic_backtrace_style_from(value: Option<&std::ffi::OsStr>) -> PanicBacktraceStyle {
+    match value {
+        None => PanicBacktraceStyle::Off,
+        Some(v) if v == "0" => PanicBacktraceStyle::Off,
+        Some(v) if v == "full" => PanicBacktraceStyle::Full,
+        Some(_) => PanicBacktraceStyle::Short,
+    }
+}
+
+/// Formats panic details for the bounded stderr queue without invoking the blocking default hook.
+fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let style = panic_backtrace_style_from(env::var_os("RUST_BACKTRACE").as_deref());
+    format_panic_text(name, &info.to_string(), style)
+}
+
+fn format_panic_text(name: &str, info: &str, style: PanicBacktraceStyle) -> String {
+    let trailer = match style {
+        PanicBacktraceStyle::Off => {
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+                .to_owned()
+        }
+        PanicBacktraceStyle::Short => {
+            format!("stack backtrace:\n{}", std::backtrace::Backtrace::force_capture())
+        }
+        PanicBacktraceStyle::Full => {
+            format!("stack backtrace:\n{:#}", std::backtrace::Backtrace::force_capture())
+        }
+    };
+    format!("\nthread '{name}' {info}\n{trailer}")
 }
 
 #[cfg(test)]
 mod contract_surface {
     use super::*;
+
+    #[test]
+    fn panic_backtrace_follows_rust_backtrace_setting() {
+        use std::ffi::OsStr;
+
+        assert_eq!(panic_backtrace_style_from(None), PanicBacktraceStyle::Off);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("0"))), PanicBacktraceStyle::Off);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new(""))), PanicBacktraceStyle::Short);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("1"))), PanicBacktraceStyle::Short);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("full"))), PanicBacktraceStyle::Full);
+
+        let off = format_panic_text("main", "panicked at boom", PanicBacktraceStyle::Off);
+        assert!(off.contains("thread 'main' panicked at boom\n"), "{off}");
+        assert!(off.contains("RUST_BACKTRACE=1"), "{off}");
+    }
     use expect_test::expect;
     use serde_json::Value;
     use std::fmt::Write;
