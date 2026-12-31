@@ -230,6 +230,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MissingNotifyHandler => &[],
         DiagnosticCode::OrdinaryAppSupport => &[467],
         DiagnosticCode::OrdinaryFormDialogUnread => &[],
+        DiagnosticCode::OrdinaryFormsInManagedApplication => &[],
         DiagnosticCode::PrivilegedModuleMethodCall => &[],
         DiagnosticCode::ProtectedModule => &[],
         DiagnosticCode::RedundantAccessToObject => &[],
@@ -270,6 +271,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::DuplicateAliasInQuery => &[],
         DiagnosticCode::UnavailableAliasInQuery => &[],
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => &[412],
+        DiagnosticCode::ChainedInPredicateInQuery => &[],
         DiagnosticCode::FullOuterJoinQuery => &[435],
         DiagnosticCode::IncorrectUseLikeInQuery => &[726],
         DiagnosticCode::JoinWithSubQuery => &[655],
@@ -472,7 +474,8 @@ mod tests {
             fixes: Vec::new(),
         };
         assert!(!diag.message.contains("v8std.ru"), "суффикс просочился в Diagnostic");
-        let out = diag.to_output("А = 1;");
+        let line_index = line_index::LineIndex::new("А = 1;");
+        let out = diag.to_output_with_index("А = 1;", &line_index);
         assert!(!out.message.contains("v8std.ru"), "суффикс просочился в DiagnosticOutput");
         assert!(
             message_with_standards(diag.code, &diag.message).contains("v8std.ru"),

@@ -69,7 +69,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_timeout_keeps_one_initializer_for_the_next_client() {
-        let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+        let server = McpServer::new(
+            McpProfile::Reference,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        );
         let readiness = Arc::new(OwnerStartup::default());
         let calls = Arc::new(AtomicUsize::new(0));
         let (finish, gate) = tokio::sync::oneshot::channel();
@@ -116,7 +119,10 @@ mod tests {
         )
         .await;
         assert!(matches!(first, Err(InitializationFailure::Failed)));
-        let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+        let server = McpServer::new(
+            McpProfile::Reference,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        );
         let retry =
             wait_for_mcp_owner(&readiness, async move { Ok(server) }, CancellationToken::new())
                 .await;

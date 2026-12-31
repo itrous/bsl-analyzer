@@ -87,6 +87,12 @@ pub enum MetadataKind {
     TabularSectionRow {
         parent: MdoType,
     },
+    /// `СправочникВыборка.<Имя>` (`CatalogSelection.<Name>`): the cursor `Выбрать()` of an
+    /// object manager returns. It reads the members of the reference it stands on, and none
+    /// of them can be written.
+    Selection {
+        parent: MdoType,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -211,6 +217,54 @@ impl MetadataKind {
         }
     }
 
+    /// The selection of the objects of `mdo_type`, for the kinds whose selection answers the
+    /// members of a reference.
+    pub fn selection_kind_for(mdo_type: MdoType) -> Option<Self> {
+        Self::selection_type_names(mdo_type).map(|_| MetadataKind::Selection { parent: mdo_type })
+    }
+
+    const SELECTION_TYPE_NAMES: &'static [(MdoType, &'static str, &'static str)] = &[
+        (MdoType::Catalog, "СправочникВыборка", "CatalogSelection"),
+        (MdoType::Document, "ДокументВыборка", "DocumentSelection"),
+        (MdoType::Task, "ЗадачаВыборка", "TaskSelection"),
+        (MdoType::BusinessProcess, "БизнесПроцессВыборка", "BusinessProcessSelection"),
+        (MdoType::ExchangePlan, "ПланОбменаВыборка", "ExchangePlanSelection"),
+        (MdoType::ChartOfAccounts, "ПланСчетовВыборка", "ChartOfAccountsSelection"),
+        (
+            MdoType::ChartOfCharacteristicTypes,
+            "ПланВидовХарактеристикВыборка",
+            "ChartOfCharacteristicTypesSelection",
+        ),
+        (
+            MdoType::ChartOfCalculationTypes,
+            "ПланВидовРасчетаВыборка",
+            "ChartOfCalculationTypesSelection",
+        ),
+    ];
+
+    /// Both spellings of the platform type behind [`Self::Selection`].
+    pub fn selection_type_names(mdo_type: MdoType) -> Option<(&'static str, &'static str)> {
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|(kind, _, _)| *kind == mdo_type)
+            .map(|&(_, ru, en)| (ru, en))
+    }
+
+    /// Canonical Russian spelling for a generic platform selection type name (RU or EN, case-folded).
+    pub fn canonical_selection_type_name(name: &str) -> Option<&'static str> {
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|&&(_, ru, en)| {
+                stdx::case::eq_ignore_case(name, ru) || name.eq_ignore_ascii_case(en)
+            })
+            .map(|&(_, ru, _)| ru)
+    }
+
+    /// Whether `name` is one of the generic platform selection type names (RU or EN, case-folded).
+    pub fn is_selection_type_name(name: &str) -> bool {
+        Self::canonical_selection_type_name(name).is_some()
+    }
+
     pub fn record_set_kind_for(mdo_type: MdoType) -> Option<Self> {
         match mdo_type {
             MdoType::InformationRegister => Some(MetadataKind::InformationRegisterRecordSet),
@@ -284,7 +338,8 @@ impl MetadataKind {
             | Self::RegisterDimension { parent }
             | Self::RegisterResource { parent }
             | Self::RegisterAttribute { parent }
-            | Self::RegisterFilter { parent } => parent,
+            | Self::RegisterFilter { parent }
+            | Self::Selection { parent } => parent,
             Self::CatalogRef
             | Self::CatalogObject
             | Self::DocumentRef
@@ -347,6 +402,7 @@ impl MetadataKind {
             Self::CalculationRegisterRecord => Some("CalculationRegisterRecord"),
             Self::ConstantValueManager => Some("ConstantValueManager"),
             Self::QueueMessage => Some("QueueMessage"),
+            Self::Selection { parent } => Self::selection_type_names(parent).map(|(_, en)| en),
             // The platform corpus keys an external object's members under the bare
             // type, not under a dotted `<Kind>.<Name>` prefix: see `bare_platform_type`.
             Self::ExternalDataProcessorObject
@@ -481,6 +537,12 @@ impl MetadataKind {
             (Self::TabularSection { .. }, Locale::En) => "TabularSection",
             (Self::TabularSectionRow { .. }, Locale::Ru) => "СтрокаТабличнойЧасти",
             (Self::TabularSectionRow { .. }, Locale::En) => "TabularSectionRow",
+            (Self::Selection { parent }, Locale::Ru) => {
+                Self::selection_type_names(parent).map_or("Выборка", |(ru, _)| ru)
+            }
+            (Self::Selection { parent }, Locale::En) => {
+                Self::selection_type_names(parent).map_or("Selection", |(_, en)| en)
+            }
         }
     }
 }

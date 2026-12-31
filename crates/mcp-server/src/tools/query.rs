@@ -246,7 +246,8 @@ fn parse_only(config: &ide::DiagnosticsConfig, query: &str) -> Vec<ide::Diagnost
 }
 
 fn to_output(query: &str, diagnostics: Vec<ide::Diagnostic>) -> Vec<ide::DiagnosticOutput> {
-    diagnostics.iter().map(|d| d.to_output(query)).collect()
+    let line_index = line_index::LineIndex::new(query);
+    diagnostics.iter().map(|d| d.to_output_with_index(query, &line_index)).collect()
 }
 
 /// The project's effective diagnostics settings, read independently of the resident.
@@ -768,7 +769,7 @@ fn render_query_result(
 
 #[cfg(test)]
 fn test_shared_state() -> crate::SharedState {
-    crate::SharedState::shared()
+    crate::SharedState::shared(bsl_platform::ProcessPlatform::instance())
 }
 
 fn format_query_result(result: &onec_client::QueryResult) -> String {

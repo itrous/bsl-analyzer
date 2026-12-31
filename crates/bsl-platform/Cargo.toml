@@ -16,6 +16,7 @@ blake3 = "1.8"
 
 [build-dependencies]
 serde_json = { workspace = true }
+stdx.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }

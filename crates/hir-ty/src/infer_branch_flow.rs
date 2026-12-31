@@ -688,6 +688,87 @@ impl<'db> InferenceContext<'db> {
         !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
     }
 
+    /// Whether `ty` is (or is a union containing) a metadata reference or `ЭтотОбъект`,
+    /// where `ReadOnlyPropertyAssignment` must hold across all executable paths reaching the write.
+    pub(super) fn needs_readonly_path_proof(&self, ty: TypeId) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => true,
+            TypeKind::Union(arms) => arms.iter().any(|arm| self.needs_readonly_path_proof(*arm)),
+            _ => false,
+        }
+    }
+
+    /// False when a write reaching `receiver_expr` may hold a value on which `field` is writable
+    /// (for example, when a read-only selection was assigned only in an early-return or sibling
+    /// branch, or replaced via a by-reference call or open call result).
+    pub(super) fn readonly_field_holds_on_every_write(
+        &mut self,
+        receiver_expr: ExprId,
+        base_ty: TypeId,
+        field: &hir_def::Name,
+    ) -> bool {
+        if self.receiver_may_hold_open_result(receiver_expr) {
+            return false;
+        }
+        let obj_resolver =
+            crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+        if !self.read_through_local_or_ternary(receiver_expr) {
+            return self.value_field_is_certainly_readonly(&obj_resolver, base_ty, field);
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        self.global_export_map();
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            // shortcut: intraprocedural reaching definitions do not model caller-side aliasing
+            // between distinct non-`Val` parameters or a non-`Val` parameter and a module var
+            // (same boundary as `closed_form_data_field_receiver` and `form_data_method_miss_allowed`);
+            // enabling `reject_by_ref_params` drops valid diagnostics on ordinary single-param bodies.
+            ..PathWalk::default()
+        };
+        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
+            return false;
+        };
+        let live: Vec<TypeId> = types
+            .into_iter()
+            .filter(|ty| !matches!(self.db.lookup_type(*ty), TypeKind::Undefined | TypeKind::Null))
+            .collect();
+        !live.is_empty()
+            && live
+                .iter()
+                .all(|ty| self.value_field_is_certainly_readonly(&obj_resolver, *ty, field))
+    }
+
+    fn value_field_is_certainly_readonly(
+        &self,
+        obj_resolver: &dyn crate::object_resolver::MetadataResolution,
+        ty: TypeId,
+        field: &hir_def::Name,
+    ) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::Union(arms) => {
+                let live: Vec<TypeId> = arms
+                    .iter()
+                    .copied()
+                    .filter(|arm| {
+                        !matches!(self.db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null)
+                    })
+                    .collect();
+                !live.is_empty()
+                    && live.iter().all(|arm| {
+                        self.value_field_is_certainly_readonly(obj_resolver, *arm, field)
+                    })
+            }
+            _ => crate::field_lookup::lookup_field(self.db, obj_resolver, ty, field)
+                .is_some_and(|info| info.is_readonly),
+        }
+    }
+
     /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
     /// field set is closed and lacks it. Every alternative of a union must be such a value.
     pub(super) fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {

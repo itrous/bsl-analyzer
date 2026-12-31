@@ -101,6 +101,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
         })
     }
 
+    fn platform_help_available(&self) -> bool {
+        hir::platform_help_available(self.db.platform_data())
+    }
+
+    fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        hir::platform_facts::platform_type_english_name(self.db.platform_data(), type_name)
+    }
+
+    fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        hir::platform_facts::global_function_is_thick_client_only(self.db.platform_data(), name)
+    }
+
     fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
         let load = |name: Option<String>, path: std::path::PathBuf| {
             let path_input = intern_configuration_path(
@@ -762,6 +774,20 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.line_index(input)
     }
 
+    fn method_line_index(&self, method_id: hir::MethodId) -> Arc<line_index::LineIndex> {
+        if self.effective_for(method_id.module.file_id).is_some() {
+            let text = self
+                .method_syntax(method_id)
+                .map(|root| root.text().to_string())
+                .unwrap_or_default();
+            return Arc::new(line_index::LineIndex::new(&text));
+        }
+        crate::queries::method_line_index_query(
+            self.db,
+            hir::MethodIdInput::new(self.db, method_id),
+        )
+    }
+
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId {
         self.db.file_source_root_input(file_id).source_root_id(self.db)
     }
@@ -857,6 +883,15 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn has_metadata_source_root(&self) -> bool {
         self.db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
+    }
+
+    fn resolve_config_module_file(
+        &self,
+        source_root_id: base_db::SourceRootId,
+        config_root: &std::path::Path,
+        name: bsl_conventions::ConventionalName,
+    ) -> Option<FileId> {
+        crate::vfs_helpers::resolve_config_module_file(self.db, source_root_id, config_root, name)
     }
 
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId> {

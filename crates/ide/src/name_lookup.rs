@@ -1143,7 +1143,8 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
         out.push(candidate);
     };
 
-    for entry in hir::platform_name_entries() {
+    use hir::HirDatabase as _;
+    for entry in hir::platform_name_entries(db.platform_data()) {
         db.unwind_if_revision_cancelled();
         let Some(tier) = merge
             .best_tier(&[entry.name, entry.english_name])

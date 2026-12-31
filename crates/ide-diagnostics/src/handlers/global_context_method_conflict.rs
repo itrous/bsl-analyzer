@@ -79,8 +79,7 @@ fn conflicts_with_global_function(
     if module_type(ctx) != bsl_metadata::ModuleType::FormModule {
         return false;
     }
-    let Some(thick_client_only) = hir::platform_facts::global_function_is_thick_client_only(name)
-    else {
+    let Some(thick_client_only) = ctx.global_function_is_thick_client_only(name) else {
         return false;
     };
 

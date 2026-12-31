@@ -1023,7 +1023,8 @@ mod tests {
         ];
 
         for (name, type_name) in lookups {
-            let result = crate::tools::platform::bsl_syntax_help(name, type_name, 6000).unwrap();
+            let result =
+                crate::tools::platform::bsl_syntax_help(platform, name, type_name, 6000).unwrap();
             let card = result.structured_content.expect("structuredContent");
             for key in required_keys(&schema) {
                 assert!(card.get(&key).is_some(), "{name}: card omits required `{key}`");
@@ -1048,17 +1049,18 @@ mod tests {
         use crate::tools::platform::PlatformReferenceKind as Kind;
         use crate::tools::platform::{bsl_syntax_help_by_reference_id, list_platform};
 
+        let platform = bsl_platform::PlatformDataInner::instance();
         let schema = output_schema(McpProfile::Reference, "syntax_help").expect("outputSchema");
         for kind in
             [Kind::Type, Kind::Method, Kind::Property, Kind::Constructor, Kind::GlobalFunction]
         {
-            let listing = list_platform(Some(kind), None, 2_000).unwrap();
+            let listing = list_platform(platform, Some(kind), None, 2_000).unwrap();
             let reference_id = listing.structured_content.as_ref().expect("structuredContent")
                 ["items"][0]["reference_id"]
                 .as_str()
                 .unwrap_or_else(|| panic!("{kind:?}: the listing shows an item"))
                 .to_owned();
-            let result = bsl_syntax_help_by_reference_id(&reference_id, 6000).unwrap();
+            let result = bsl_syntax_help_by_reference_id(platform, &reference_id, 6000).unwrap();
             let card = result.structured_content.expect("structuredContent");
             for key in required_keys(&schema) {
                 assert!(card.get(&key).is_some(), "{reference_id}: card omits required `{key}`");

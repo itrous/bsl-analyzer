@@ -7522,7 +7522,9 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     use bsl_metadata::MdoType;
     use bsl_types::testing::RootConfigCtx;
     use hir::{Builders, HirDatabase, InferenceDiagnostic, MetadataKind, Name};
-    use hir_ty::{lookup_field, lookup_manager_field, DbObjectResolver};
+    use hir_ty::{
+        enumerate_fields, lookup_field, lookup_manager_field, DbObjectResolver, FieldOrigin,
+    };
 
     const BASE_OBJECT: &str = "Перем БазоваяОбъекта Экспорт; Перем ПриватнаяБазоваяОбъекта;";
     const EARLY_OBJECT: &str = "Перем РанняяОбъекта Экспорт; Перем ПриватнаяРанняяОбъекта;";
@@ -7640,6 +7642,31 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
         .is_none(),
         "base manager facet must not see an extension variable"
     );
+
+    // What a lookup finds is listed, and a private or an unseen variable is not.
+    let listed = |file: FileId, receiver| -> Vec<String> {
+        enumerate_fields(&db, &DbObjectResolver::new(&db, file), receiver)
+            .into_iter()
+            .filter(|field| field.origin == FieldOrigin::ModuleVariable)
+            .map(|field| field.name.to_string())
+            .collect()
+    };
+    let this_object = db.mk_this_object(
+        bsl_types::kind::ConfigId::Root,
+        bsl_types::facet::MdoRefFacet::new(MdoType::Catalog, "Товары".to_string()),
+    );
+    let all_object = ["БазоваяОбъекта", "РанняяОбъекта", "ПоздняяОбъекта"];
+    assert_eq!(listed(FileId(2), object_ty), all_object);
+    assert_eq!(listed(FileId(2), this_object), all_object);
+    assert_eq!(listed(FileId(0), object_ty), ["БазоваяОбъекта"]);
+    assert_eq!(
+        listed(FileId(5), manager_ty),
+        ["БазоваяМенеджера", "РанняяМенеджера", "ПоздняяМенеджера"]
+    );
+    assert_eq!(listed(FileId(3), manager_ty), ["БазоваяМенеджера"]);
+    let object_ref =
+        db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx);
+    assert!(listed(FileId(2), object_ref).is_empty(), "a reference has no module variables");
 
     let unresolved: Vec<_> = db
         .infer(FileId(2))

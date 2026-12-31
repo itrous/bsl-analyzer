@@ -108,7 +108,10 @@ pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};
 pub use scoped_fs::ScopedFs;
 pub use source_layout::{RootDescriptor, SourceFormat};
 pub use subsystem::{subsystem_address_from_path, Subsystem};
-pub use tabular_section::{TabularSection, TabularSectionAttribute};
+pub use tabular_section::{
+    is_calculation_type_dependency_section, TabularSection, TabularSectionAttribute,
+    CALCULATION_TYPE_DEPENDENCY_SECTIONS,
+};
 pub use traits::{MdObject, Module};
 pub use uuid::Uuid;
 pub use vendor_support::{SupportMode, VendorSupport, VendorSupportError};

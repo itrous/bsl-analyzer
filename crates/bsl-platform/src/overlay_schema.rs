@@ -414,7 +414,7 @@ pub(crate) fn parse_property_corrections(
     // loser's correction would silently not apply, so refuse the document.
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for correction in &corrections {
-        let key = (correction.type_name.to_lowercase(), correction.property_name.to_lowercase());
+        let key = (correction.type_name.fold_lower(), correction.property_name.fold_lower());
         if !seen.insert(key) {
             return Err(OverlayError(format!(
                 "duplicate type property correction for {}.{}",
@@ -452,7 +452,7 @@ pub(crate) fn parse_method_return_type_corrections(
         .collect::<Result<_, _>>()?;
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for correction in &corrections {
-        let key = (correction.type_name.to_lowercase(), correction.method_name.to_lowercase());
+        let key = (correction.type_name.fold_lower(), correction.method_name.fold_lower());
         if !seen.insert(key) {
             return Err(OverlayError(format!(
                 "duplicate method return type correction for {}.{}",
@@ -565,7 +565,7 @@ pub(crate) fn parse_member_surface_attestations(
         .collect::<Result<_, _>>()?;
     let mut seen: HashSet<String> = HashSet::new();
     for attestation in &attestations {
-        if !seen.insert(attestation.type_name.to_lowercase()) {
+        if !seen.insert(attestation.type_name.fold_lower()) {
             return Err(OverlayError(format!(
                 "duplicate type member surface attestation for {}",
                 attestation.type_name
@@ -602,7 +602,7 @@ pub(crate) fn parse_parameter_passing_attestations(
         .collect::<Result<_, _>>()?;
     let mut seen: HashSet<String> = HashSet::new();
     for attestation in &attestations {
-        if !seen.insert(attestation.scope.to_lowercase()) {
+        if !seen.insert(attestation.scope.fold_lower()) {
             return Err(OverlayError(format!(
                 "duplicate parameter passing attestation for {}",
                 attestation.scope

@@ -69,7 +69,9 @@ pub trait AnalysisProvider {
 
     fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
         let metadata = self.module_metadata(ModuleId::new(file_id));
-        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata);
+        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata, || {
+            bsl_platform::PlatformDataInner::instance()
+        });
         names.extend(self.module_implicit_field_names(file_id));
         Arc::new(names)
     }
@@ -103,7 +105,21 @@ pub trait AnalysisProvider {
 
     /// Whether the HIR semantic facade serves a platform-help snapshot.
     fn platform_help_available(&self) -> bool {
-        hir::platform_help_available()
+        hir::platform_help_available(bsl_platform::PlatformDataInner::instance())
+    }
+
+    fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        hir::platform_facts::platform_type_english_name(
+            bsl_platform::PlatformDataInner::instance(),
+            type_name,
+        )
+    }
+
+    fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        hir::platform_facts::global_function_is_thick_client_only(
+            bsl_platform::PlatformDataInner::instance(),
+            name,
+        )
     }
 
     fn visible_configurations(&self, _file_id: FileId) -> Vec<VisibleConfigWithRoot> {
@@ -795,6 +811,12 @@ pub trait AnalysisProvider {
 
     fn line_index(&self, file_id: FileId) -> Arc<line_index::LineIndex>;
 
+    fn method_line_index(&self, method_id: MethodId) -> Arc<line_index::LineIndex> {
+        let text =
+            self.method_syntax(method_id).map(|root| root.text().to_string()).unwrap_or_default();
+        Arc::new(line_index::LineIndex::new(&text))
+    }
+
     fn file_path(&self, file_id: FileId) -> Option<String>;
 
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId;
@@ -857,6 +879,19 @@ pub trait AnalysisProvider {
     /// "unbootstrapped" from "prepared snapshot has no header at this root").
     fn has_metadata_source_root(&self) -> bool {
         false
+    }
+
+    /// Resolve a configuration-level module (`SessionModule.bsl`, `ManagedApplicationModule.bsl`,
+    /// …) under `config_root` in its active storage format (`Designer` or `Edt`), matching
+    /// conventional segments case-insensitively and using the snapshot's precomputed root
+    /// spellings.
+    fn resolve_config_module_file(
+        &self,
+        _source_root_id: SourceRootId,
+        _config_root: &std::path::Path,
+        _name: bsl_conventions::ConventionalName,
+    ) -> Option<FileId> {
+        None
     }
 
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId>;

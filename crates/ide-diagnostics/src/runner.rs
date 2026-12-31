@@ -70,6 +70,7 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
 ];
 
 const CONFIGURATION_DIAGNOSTICS: &[DiagnosticCode] = &[
+    DiagnosticCode::OrdinaryFormsInManagedApplication,
     DiagnosticCode::ProtectedModule,
     DiagnosticCode::MissingEventSubscriptionHandler,
     DiagnosticCode::ScheduledJobHandler,
@@ -80,6 +81,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::AmbiguousFieldInQuery,
     DiagnosticCode::AssignAliasFieldsInQuery,
     DiagnosticCode::CalculationRegisterVirtualTableWithoutRecorder,
+    DiagnosticCode::ChainedInPredicateInQuery,
     DiagnosticCode::DuplicateAliasInQuery,
     DiagnosticCode::UnavailableAliasInQuery,
     DiagnosticCode::FieldsFromJoinsWithoutIsNull,
@@ -408,6 +410,11 @@ pub fn collect_configuration_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
 
     let mut diagnostics = Vec::new();
 
+    diagnostics.extend(run_diagnostic(
+        "OrdinaryFormsInManagedApplication",
+        ctx,
+        handlers::ordinary_forms_in_managed_application::check,
+    ));
     diagnostics.extend(run_diagnostic("ProtectedModule", ctx, handlers::protected_module::check));
 
     diagnostics.extend(run_diagnostic(
@@ -447,6 +454,7 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         DiagnosticCode::CalculationRegisterVirtualTableWithoutRecorder,
         handlers::calculation_register_virtual_table_without_recorder::dispatch,
     ),
+    (DiagnosticCode::ChainedInPredicateInQuery, handlers::chained_in_predicate_in_query::dispatch),
     (
         DiagnosticCode::FieldsFromJoinsWithoutIsNull,
         handlers::fields_from_joins_without_is_null::dispatch,

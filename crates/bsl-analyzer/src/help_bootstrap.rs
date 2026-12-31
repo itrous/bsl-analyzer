@@ -46,6 +46,11 @@ pub fn bootstrap_optional(config: Option<&ProjectConfig>, root: &Path) {
     platform_help::bootstrap(config, root);
 }
 
+/// Active process-wide platform help snapshot after bootstrap.
+pub fn active_platform_data() -> bsl_platform::ProcessPlatform {
+    bsl_platform::ProcessPlatform::instance()
+}
+
 /// Reports a warning when `config` requests a different help source than the
 /// one active in this process.
 pub fn source_change_warning(config: &ProjectConfig, root: &Path) -> Option<String> {

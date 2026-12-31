@@ -304,7 +304,8 @@ pub use state::{
     SharedState,
 };
 pub use tools::platform::{
-    build_reference_documents, reference_documents_fingerprint, REFERENCE_DOCUMENT_SCHEMA_VERSION,
+    build_reference_documents_from, reference_documents_fingerprint,
+    REFERENCE_DOCUMENT_SCHEMA_VERSION,
 };
 pub use workspace_handle::{WorkspaceHandle, WorkspaceRead, WorkspaceReadiness};
 
@@ -2023,8 +2024,10 @@ impl McpServer {
                 let max_output_tokens = params
                     .max_output_tokens
                     .unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
+                let platform = self.state.platform();
                 tokio::task::spawn_blocking(move || {
                     tools::platform::list_platform(
+                        platform,
                         params.kind,
                         params.name.as_deref(),
                         max_output_tokens,
@@ -2063,6 +2066,7 @@ impl McpServer {
                     _ => unreachable!(),
                 };
                 let engine = self.state.reference_search_engine();
+                let platform = self.state.platform();
                 let baseline = self.state.reference_baseline_view();
                 let configured = baseline.configured;
                 let external = baseline.external;
@@ -2073,6 +2077,7 @@ impl McpServer {
                         semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                     if semantic {
                         tools::search::search_docs_with_runtime(
+                            platform,
                             &engine,
                             cancel,
                             semantic_failure,
@@ -2085,6 +2090,7 @@ impl McpServer {
                         )
                     } else {
                         tools::search::find_docs_with_runtime(
+                            platform,
                             &engine,
                             cancel,
                             semantic_failure,
@@ -3946,6 +3952,7 @@ impl McpServer {
                 let limit = limit.unwrap_or(10).min(50);
                 let max_output_tokens = usize::MAX;
                 let engine = self.state.search_engine().clone();
+                let platform = self.state.platform();
                 let baseline = self.state.baseline_view();
                 let configured_baseline = baseline.configured;
                 let external_baseline = baseline.external;
@@ -3954,6 +3961,7 @@ impl McpServer {
                         semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
                     if semantic {
                         tools::search::search_docs_with_runtime(
+                            platform,
                             &engine,
                             cancel,
                             semantic_failure,
@@ -3966,6 +3974,7 @@ impl McpServer {
                         )
                     } else {
                         tools::search::find_docs_with_runtime(
+                            platform,
                             &engine,
                             cancel,
                             semantic_failure,
@@ -3988,8 +3997,10 @@ impl McpServer {
                 let max_output_tokens = params
                     .max_output_tokens
                     .unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
+                let platform = self.state.platform();
                 tokio::task::spawn_blocking(move || {
                     tools::platform::list_platform(
+                        platform,
                         params.kind,
                         params.name.as_deref(),
                         max_output_tokens,
@@ -4050,8 +4061,10 @@ impl McpServer {
         }
         let params: SyntaxHelpParams = serde_json::from_value(params.0)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let platform = self.state.platform();
         match params {
             SyntaxHelpParams::ByName(p) => tools::platform::bsl_syntax_help(
+                platform,
                 &p.name,
                 p.type_name.as_deref(),
                 p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS),
@@ -4061,6 +4074,7 @@ impl McpServer {
                     p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
                 tokio::task::spawn_blocking(move || {
                     tools::platform::bsl_syntax_help_by_reference_id(
+                        platform,
                         &p.reference_id,
                         max_output_tokens,
                     )
@@ -4225,7 +4239,7 @@ impl ServerHandler for McpServer {
             .into());
         }
         if request.uri == PLATFORM_HELP_URI && matches!(self.profile, McpProfile::Lite) {
-            let platform = bsl_platform::PlatformDataInner::instance();
+            let platform = self.state.platform();
             let origin = platform.help_origin();
             let body = serde_json::to_string_pretty(&serde_json::json!({
                 "source": origin.map(|origin| origin.source.as_str()),
@@ -4282,7 +4296,7 @@ mod session_config_tests {
 
     #[test]
     fn sessions_keep_native_context_and_tool_gates_separate() {
-        let shared = SharedState::shared();
+        let shared = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let backend = McpServer::new(McpProfile::Workspace, shared.clone());
 
         let mut first_config = SessionConfig::default();
@@ -4313,7 +4327,7 @@ mod session_config_tests {
     fn dropping_one_workspace_handle_keeps_other_leases_attached() {
         use std::sync::atomic::Ordering;
 
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let diagnostics = state.diagnostics().clone();
         let first = state.workspace_handle();
         let second = state.workspace_handle();
@@ -4338,7 +4352,10 @@ mod surface_guards {
 
     #[tokio::test]
     async fn metadata_source_only_actions_refuse_infobase_mode_before_selecting_connection() {
-        let server = McpServer::new(McpProfile::Workspace, SharedState::shared());
+        let server = McpServer::new(
+            McpProfile::Workspace,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        );
         for action in ["info", "form", "template"] {
             for (mode, connection) in [("infobase", None), ("auto", Some("absent"))] {
                 let params = serde_json::from_value::<MetadataParams>(
@@ -4936,7 +4953,12 @@ mod tests {
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
         let lease_path = cache.lease_path();
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let lease = state.workspace_lease().clone();
         let server = McpServer::new(McpProfile::Workspace, state);
         let held_lease = lease.hold_file_lock_for_test();
@@ -5175,7 +5197,12 @@ mod graph_supersession_contract {
         )
         .unwrap();
 
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let server = McpServer::new(McpProfile::Workspace, state.clone());
         let token = tokio_util::sync::CancellationToken::new;
         let refused = server
@@ -5213,7 +5240,12 @@ mod graph_supersession_contract {
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let graph = state.graph().clone();
@@ -5368,7 +5400,12 @@ mod graph_supersession_contract {
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let graph = state.graph().clone();
@@ -5440,7 +5477,12 @@ mod graph_supersession_contract {
         // The graph's first build is held by the stand, so the request below meets a graph that
         // has nothing published and has not started building either.
         let (state, held) = crate::graph::test_support::holding_the_first_build(|| {
-            SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap()
+            SharedState::workspace_with_cache(
+                root.to_path_buf(),
+                cache.clone(),
+                bsl_platform::ProcessPlatform::instance(),
+            )
+            .unwrap()
         });
         let graph = state.graph().clone();
         // The boot's own init is the other claimant. It is refused while the hold stands, and
@@ -5546,7 +5588,12 @@ mod graph_supersession_contract {
         // for then quietly becomes false.
         let (lock, release_the_lock) =
             crate::workspace_lease::WorkspaceLease::hold_cache_lock_until_released(&cache);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         assert!(
             !state.ownership_verdict_established(),
             "the stand needs a daemon whose claim did not go through",
@@ -5636,7 +5683,12 @@ mod graph_supersession_contract {
         // way, and one a slow stand cannot outlive.
         let (lock, release_the_lock) =
             crate::workspace_lease::WorkspaceLease::hold_cache_lock_until_released(&cache);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let server = McpServer::new(McpProfile::Workspace, state.clone());
 
         // A background owner doing exactly what the heartbeat does, on a thread named like one.
@@ -5698,7 +5750,12 @@ mod graph_supersession_contract {
         // lock, and a hold that ends on a clock takes that premise with it.
         let (lock, release_the_lock) =
             crate::workspace_lease::WorkspaceLease::hold_cache_lock_until_released(&cache);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let server = McpServer::new(McpProfile::Workspace, state.clone());
         let published = |server: &McpServer| {
             let server = server.clone();
@@ -5914,7 +5971,12 @@ mod graph_supersession_contract {
         // unknown — the window the status path used to close with a synchronous read of its own.
         let (lock, release_the_lock) =
             crate::workspace_lease::WorkspaceLease::hold_cache_lock_until_released(&cache);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let server = McpServer::new(McpProfile::Workspace, state.clone());
 
         let before = state.lease_disk_check_threads().len();
@@ -5969,7 +6031,11 @@ mod graph_supersession_contract {
         let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let graph = state.graph().clone();
         graph.ensure_loading();
         crate::graph::test_support::wait_ready(&graph);
@@ -6065,7 +6131,11 @@ mod graph_supersession_contract {
         let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         // The bounded wait for a handle plays out on the held clock.
         let graph = state
             .graph()
@@ -6116,7 +6186,11 @@ mod graph_supersession_contract {
         let dir = stdx::test_temp::tempdir().unwrap();
         crate::graph::test_support::sample_workspace(dir.path());
         std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let clock = std::sync::Arc::new(crate::test_clock::TestClock::default());
@@ -6268,7 +6342,11 @@ mod graph_supersession_contract {
             ide::diagnostics_baseline::diagnostics_baseline_json(&baseline).unwrap(),
         )
         .unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let graph = state.graph().clone();
         let diagnostics = state.diagnostics().clone();
         let hub = state.change_hub().expect("workspace installs its watcher").clone();
@@ -6610,7 +6688,12 @@ mod graph_supersession_contract {
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let graph = state.graph().clone();
         graph.ensure_first_build();
         crate::graph::test_support::wait_ready(&graph);
@@ -6642,7 +6725,12 @@ mod graph_supersession_contract {
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache.clone()).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         let graph = state.graph().clone();
         graph.ensure_first_build();
         crate::graph::test_support::wait_ready(&graph);
@@ -7256,8 +7344,12 @@ mod resolve_envelope {
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
         let (state, held) = crate::graph::test_support::holding_the_first_build(|| {
-            SharedState::workspace_with_cache(root.to_path_buf(), cache)
-                .expect("valid workspace project")
+            SharedState::workspace_with_cache(
+                root.to_path_buf(),
+                cache,
+                bsl_platform::ProcessPlatform::instance(),
+            )
+            .expect("valid workspace project")
         });
         assert!(
             held.holds_unconsulted(),
@@ -7315,8 +7407,12 @@ mod resolve_envelope {
                 }));
 
         let (state, _old_graph_hold) = crate::graph::test_support::holding_the_first_build(|| {
-            SharedState::workspace_with_cache(root.to_path_buf(), cache)
-                .expect("valid workspace project")
+            SharedState::workspace_with_cache(
+                root.to_path_buf(),
+                cache,
+                bsl_platform::ProcessPlatform::instance(),
+            )
+            .expect("valid workspace project")
         });
         let state = state.with_graph_for_test(graph.clone());
         let server = ServerUnderTest(McpServer::new(McpProfile::Workspace, state));
@@ -7354,9 +7450,13 @@ mod resolve_envelope {
         let graph =
             crate::graph::GraphState::for_workspace_with_cache(root.to_path_buf(), cache.clone());
         assert!(graph.try_begin_external_build(), "the stand owns the graph's build");
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-            .expect("valid workspace project")
-            .with_graph_for_test(graph.clone());
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("valid workspace project")
+        .with_graph_for_test(graph.clone());
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let server = ServerUnderTest(McpServer::new(McpProfile::Workspace, state));
@@ -7586,7 +7686,12 @@ mod rescan_hatch_consultations {
             None,
         )
         .unwrap();
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let server = McpServer::new(McpProfile::Workspace, state.clone());
@@ -7681,7 +7786,12 @@ mod module_members_warm_up {
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
-        let state = SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap();
+        let state = SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         test_support::join_load(state.diagnostics());
         let diag = state.diagnostics().clone();
         (dir, McpServer::new(McpProfile::Workspace, state), diag)
@@ -7834,7 +7944,9 @@ mod search_cancellation_matrix {
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         let code_engine = state.search_engine().clone();
         let docs_engine = state.reference_search_engine();
         let server = McpServer::new(McpProfile::Workspace, state);
@@ -7863,7 +7975,7 @@ mod search_cancellation_matrix {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_reference_search_cell_answers_a_cancelled_request_before_the_lock_frees() {
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let engine = state.search_engine().clone();
         let server = McpServer::new(McpProfile::Reference, state);
 
@@ -7913,7 +8025,9 @@ mod resident_failed_answers {
         let root = dir.path();
         crate::graph::test_support::sample_workspace(root);
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         // The pacing is stated on the SERVER's own handle, and the gates below read it back
@@ -8166,11 +8280,17 @@ mod platform_catalog_calls {
     /// that has none: it admits no owner, so `shutdown` finds nothing to wait for. A server over
     /// a real workspace starts a watcher, and the shutdown would wait for it to leave.
     fn workspace_server() -> McpServer {
-        McpServer::new(McpProfile::Workspace, SharedState::shared())
+        McpServer::new(
+            McpProfile::Workspace,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        )
     }
 
     fn reference_server() -> McpServer {
-        McpServer::new(McpProfile::Reference, SharedState::shared())
+        McpServer::new(
+            McpProfile::Reference,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        )
     }
 
     fn list_platform_params(arguments: &Value) -> (WorkspaceSearchParams, ReferenceSearchParams) {
@@ -8190,6 +8310,7 @@ mod platform_catalog_calls {
 
     fn reference_id_of_the_type_array() -> String {
         let listing = tools::platform::list_platform(
+            bsl_platform::PlatformDataInner::instance(),
             Some(tools::platform::PlatformReferenceKind::Type),
             Some("массив"),
             usize::MAX,
@@ -8211,8 +8332,9 @@ mod platform_catalog_calls {
         let workspace = workspace_server();
         let reference = reference_server();
 
+        let platform = bsl_platform::PlatformDataInner::instance();
         let default_budget = tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS;
-        let direct = tools::platform::list_platform(None, None, default_budget).unwrap();
+        let direct = tools::platform::list_platform(platform, None, None, default_budget).unwrap();
         assert_eq!(
             body(&direct)["budget_exhausted"],
             true,
@@ -8228,6 +8350,7 @@ mod platform_catalog_calls {
         assert_eq!(wire(&through_reference), wire(&direct), "reference, unfiltered");
 
         let direct = tools::platform::list_platform(
+            platform,
             Some(tools::platform::PlatformReferenceKind::Method),
             Some("массив"),
             100,
@@ -8254,7 +8377,8 @@ mod platform_catalog_calls {
         let reference_id = reference_id_of_the_type_array();
         for (budget, sent) in [(default_budget, None), (100, Some(100))] {
             let direct =
-                tools::platform::bsl_syntax_help_by_reference_id(&reference_id, budget).unwrap();
+                tools::platform::bsl_syntax_help_by_reference_id(platform, &reference_id, budget)
+                    .unwrap();
             if budget == 100 {
                 assert_eq!(
                     body(&direct)["budget_exhausted"],

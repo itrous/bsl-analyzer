@@ -338,6 +338,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::MissingFormEventHandler, "form metadata handler-name resolution"),
     (DiagnosticCode::OrdinaryAppSupport, "configuration compatibility diagnostic"),
     (DiagnosticCode::OrdinaryFormDialogUnread, "rejected form sidecar diagnostic; needs form metadata"),
+    (DiagnosticCode::OrdinaryFormsInManagedApplication, "configuration property diagnostic"),
     (
         DiagnosticCode::PrivilegedModuleMethodCall,
         "metadata/cross-module call diagnostic; requires privileged module fixture",
@@ -484,6 +485,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (
         DiagnosticCode::UnknownQueryFunction,
         "SDBL function vocabulary check; the message names the misspelled function by design",
+    ),
+    (
+        DiagnosticCode::ChainedInPredicateInQuery,
+        "SDBL predicate structure; RU/EN coverage lives in the handler tests",
     ),
     (
         DiagnosticCode::InvalidVirtualTableParameters,
@@ -1034,7 +1039,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 256, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 258, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

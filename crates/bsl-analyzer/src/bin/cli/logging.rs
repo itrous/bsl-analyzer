@@ -372,7 +372,10 @@ mod tests {
         let path = directory.path().join("daemon.log");
         let mut writer = bounded::BoundedLog::open(&path, true).unwrap();
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-        let server = McpServer::new(McpProfile::Reference, SharedState::reference(None));
+        let server = McpServer::new(
+            McpProfile::Reference,
+            SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+        );
         let task = tokio::spawn(mcp_server::serve_stream(server, server_io));
         let budget = test_utils::wait::ceiling(Duration::from_secs(20));
         let client = tokio::time::timeout(budget, ().serve(client_io)).await.unwrap().unwrap();

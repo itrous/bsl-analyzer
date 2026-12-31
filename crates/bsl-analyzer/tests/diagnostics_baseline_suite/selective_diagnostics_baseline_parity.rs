@@ -12,7 +12,11 @@ async fn mcp_client(root: &Path) -> McpClient {
     use rmcp::ServiceExt;
     let server = mcp_server::McpServer::new(
         mcp_server::McpProfile::Workspace,
-        mcp_server::SharedState::workspace(root.to_path_buf()).unwrap(),
+        mcp_server::SharedState::workspace(
+            root.to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap(),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(mcp_server::serve_stream(server, server_io));

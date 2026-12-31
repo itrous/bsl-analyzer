@@ -137,9 +137,10 @@ impl<'a> BodyContext<'a> {
     pub fn line_index(&self) -> &line_index::LineIndex {
         self.line_index.get_or_init(|| match self.owner {
             DefWithBodyId::ModuleCode => self.analysis.provider().line_index(self.file_id),
-            DefWithBodyId::Method(_) => {
-                Arc::new(line_index::LineIndex::new(&self.root.text().to_string()))
-            }
+            DefWithBodyId::Method(local_id) => self
+                .analysis
+                .provider()
+                .method_line_index(MethodId { module: self.module_id(), local_id }),
         })
     }
 

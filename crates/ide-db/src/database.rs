@@ -39,6 +39,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "infer_method_query",
     "interface_method_query",
     "method_syntax_query",
+    "method_line_index_query",
     "method_slab_query",
     "method_lower_query",
     "method_body_query",
@@ -591,6 +592,17 @@ impl RootDatabaseImpl {
         if seen.is_none_or(|previous| previous < revision) {
             *seen = Some(revision);
         }
+    }
+
+    /// Record a panic on whichever [`RootDatabaseImpl`] storage is attached to
+    /// the current thread, if any. Keeps the Salsa plumbing downcast inside
+    /// `ide-db` where the concrete database lives.
+    pub fn record_attached_query_panic() {
+        salsa::plumbing::with_attached_database(|attached| {
+            if let Some(db) = (attached as &dyn std::any::Any).downcast_ref::<Self>() {
+                db.record_query_panic(salsa::plumbing::current_revision(attached));
+            }
+        });
     }
 
     /// Whether a real panic in this storage can be replayed in `revision`.
@@ -4247,19 +4259,18 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::resolve_register_by_name_for_file(self, file_id, name)
     }
 
-    fn has_effective_module_variable(
+    fn effective_module_variables(
         &self,
         file_id: FileId,
         module_type: bsl_metadata::ModuleType,
         mdo_type: bsl_metadata::MdoType,
         object_name: &str,
-        variable_name: &str,
-    ) -> bool {
+    ) -> Vec<hir::Name> {
         let role = match module_type {
             bsl_metadata::ModuleType::ObjectModule => crate::EffectiveModuleRole::Object,
             bsl_metadata::ModuleType::ManagerModule => crate::EffectiveModuleRole::Manager,
             bsl_metadata::ModuleType::RecordSetModule => crate::EffectiveModuleRole::RecordSet,
-            _ => return false,
+            _ => return Vec::new(),
         };
         let source_root_id = self.file_source_root_input(file_id).source_root_id(self);
         crate::effective_module_exports_query(
@@ -4272,7 +4283,8 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         )
         .variables
         .iter()
-        .any(|item| stdx::case::eq_ignore_case(item.variable.name.as_str(), variable_name))
+        .map(|item| item.variable.name.clone())
+        .collect()
     }
 
     fn resolve_defined_type(

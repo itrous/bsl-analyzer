@@ -112,6 +112,9 @@ pub fn canonicalise(db: &dyn TypeKernelDb, kind: TypeKind) -> TypeKind {
 fn canonical_platform_name(name: String) -> String {
     let platform = bsl_platform::PlatformData::instance();
     let Some(ty) = platform.get_type(&name) else {
+        if let Some(canonical) = crate::kind::MetadataKind::canonical_selection_type_name(&name) {
+            return if canonical != name { canonical.to_string() } else { name };
+        }
         return name;
     };
 

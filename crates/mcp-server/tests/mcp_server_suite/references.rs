@@ -79,7 +79,9 @@ fn write_module(root: &Path, name: &str, body: &str) {
 
 /// A workspace server with the opt-in tool enabled, as `--enable-tool references` does.
 async fn client_with_references(root: &Path) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let gate = ToolGate::for_launch(McpProfile::Workspace, &[TOOL.to_owned()]);
     let server = McpServer::with_gate(McpProfile::Workspace, state, &gate);
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
@@ -2810,7 +2812,9 @@ async fn a_cancelled_call_publishes_nothing() {
         );
     }
 
-    let state = SharedState::workspace(dst.path().to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(dst.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let gate = ToolGate::for_launch(McpProfile::Workspace, &[TOOL.to_owned()]);
     let server = McpServer::with_gate(McpProfile::Workspace, state, &gate);
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);

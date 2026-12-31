@@ -1,6 +1,6 @@
 pub use crate::field_enum::FieldInfo;
 
-use bsl_metadata::{MdoType, ModuleType};
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::facet::{DescribedObject, DescribedPart, FormDataFacet};
 use bsl_types::intern::TypeKernelDb;
@@ -217,15 +217,19 @@ fn lookup_field_raw(
             let arms = arms.to_vec();
             return lookup_field_in_union_intersection(db, resolver, &arms, field_name);
         }
-        TypeKind::MetadataRef(_) => {
+        TypeKind::MetadataRef(_) | TypeKind::MetadataObject(_) => {
             let found = lookup_field_on_metadata_ref(db, resolver, effective_ty, field_name);
             // Form data proxies its object but is a platform object of its own too:
             // `Запись.ИсходныйКлючЗаписи` belongs to ДанныеФормыСтруктура, not to the
-            // register record behind it.
-            if found.is_none() && projected_ty != receiver {
-                return lookup_field_via_platform_property(db, receiver, field_name);
+            // register record behind it. The object's module does not run behind form
+            // data, so its exported variables are not among the members.
+            if projected_ty != receiver {
+                return found
+                    .or_else(|| lookup_field_via_platform_property(db, receiver, field_name));
             }
-            return found;
+            return found.or_else(|| {
+                crate::member_enum::module_variable_field(db, resolver, effective_ty, field_name)
+            });
         }
         _ => {}
     }
@@ -545,31 +549,17 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    let metadata_field = enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
+    let fields = enumerate_fields_inner(db, resolver, effective_ty);
+    if let Some(found) = fields.iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-    });
-    if metadata_field.is_some() {
-        return metadata_field;
+    }) {
+        return Some(found.clone());
     }
-
-    let TypeKind::MetadataRef(facet) = db.lookup_type(effective_ty) else { return None };
-    let object = crate::method_resolution::object_kind_to_mdo(facet.kind)
-        .map(|mdo_type| (ModuleType::ObjectModule, mdo_type));
-    let (module_type, mdo_type) = object.or_else(|| {
-        crate::method_resolution::record_set_kind_to_mdo(facet.kind)
-            .map(|mdo_type| (ModuleType::RecordSetModule, mdo_type))
-    })?;
-    resolver.has_effective_module_variable(module_type, mdo_type, facet.name.as_str(), needle).then(
-        || FieldInfo {
-            name: field_name.clone(),
-            name_en: None,
-            ty: db.unknown(),
-            value_ty: None,
-            is_readonly: false,
-            origin: crate::field_enum::FieldOrigin::UserAttribute,
-        },
-    )
+    fields.into_iter().find(|f| {
+        f.origin == crate::field_enum::FieldOrigin::StandardAttribute
+            && bsl_platform::standard_attribute_english_alias_matches(f.name.as_str(), needle)
+    })
 }
 
 fn lookup_field_in_query_projection(
@@ -2117,5 +2107,37 @@ mod tests {
             lookup_field(&configs, &receiver, &Name::new("ИспользуемоеИмяФайла")).is_some(),
             "ВнешняяОбработка's own platform property resolves through the bare type"
         );
+    }
+
+    #[test]
+    fn user_attribute_named_like_placeholder_does_not_gain_english_placeholder_alias() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(catalog(
+            "Настройки",
+            vec![attr("ИмяРеквизита", None, AttributeType::Boolean)],
+        ));
+        let configs = wrap(config);
+        let receiver =
+            metadata_ref(MetadataKind::Selection { parent: MdoType::Catalog }, "Настройки");
+        assert!(lookup_field(&configs, &receiver, &Name::new("ИмяРеквизита")).is_some());
+        assert!(lookup_field(&configs, &receiver, &Name::new("AttributeName")).is_none());
+    }
+
+    #[test]
+    fn explicit_user_attribute_wins_over_standard_attribute_english_alias() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(mdo_of(
+            MdoType::ChartOfCalculationTypes,
+            "Начисления",
+            vec![
+                attr("ПериодДействияБазовый", Some("ActionPeriodIsBasic"), AttributeType::Boolean),
+                attr("EffectivePeriodIsBase", None, AttributeType::String { length: None }),
+            ],
+        ));
+        let configs = wrap(config);
+        let receiver = metadata_ref(MetadataKind::ChartOfCalculationTypesObject, "Начисления");
+        let found = lookup_field(&configs, &receiver, &Name::new("EffectivePeriodIsBase"))
+            .expect("explicit user attribute must resolve");
+        assert_eq!(found.ty, string());
     }
 }

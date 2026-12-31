@@ -122,6 +122,37 @@ impl StandardKind {
             Self::ActionPeriodIsBasic => "ActionPeriodIsBasic",
         }
     }
+
+    pub fn english_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::ActionPeriodIsBasic => &["EffectivePeriodIsBase"],
+            _ => &[],
+        }
+    }
+}
+
+/// Whether a property entry from the platform help corpus is a generic documentation placeholder
+/// (`<Attribute name>`, `<Tabular section name>`, ...) rather than a real platform property.
+pub fn is_placeholder_property_name(ru: &str, en: &str) -> bool {
+    const PLACEHOLDERS: &[(&str, &str)] = &[
+        ("ИмяРеквизита", "AttributeName"),
+        ("ИмяОбщегоРеквизита", "CommonAttributeName"),
+        ("ИмяТабличнойЧасти", "TabularSectionName"),
+        ("ИмяРеквизитаАдресации", "AddressingAttributeName"),
+        ("ИмяПризнакаУчета", "AccountingFlagName"),
+    ];
+    PLACEHOLDERS
+        .iter()
+        .any(|&(p_ru, p_en)| stdx::case::eq_ignore_case(ru, p_ru) || en.eq_ignore_ascii_case(p_en))
+}
+
+/// Whether `needle` is an alternate English spelling of the standard attribute named `ru`
+/// (e.g. `EffectivePeriodIsBase` for `ПериодДействияБазовый`).
+pub fn standard_attribute_english_alias_matches(ru: &str, needle: &str) -> bool {
+    [StandardKind::ActionPeriodIsBasic].into_iter().any(|kind| {
+        stdx::case::eq_ignore_case(ru, kind.russian_name())
+            && kind.english_aliases().iter().any(|alias| needle.eq_ignore_ascii_case(alias))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

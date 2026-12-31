@@ -400,8 +400,12 @@ fn moved_cached_graph_reuses_revision_reads_new_sources_and_preserves_search_vec
         .expect("moved graph database metadata")
         .modified()
         .expect("moved graph database modification time");
-    let state = crate::state::SharedState::workspace_with_cache(new_root.clone(), cache.clone())
-        .expect("initialize workspace state over moved cache");
+    let state = crate::state::SharedState::workspace_with_cache(
+        new_root.clone(),
+        cache.clone(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("initialize workspace state over moved cache");
     wait_for_search_initialization(&state);
     wait_ready(state.graph());
     state.graph().flush_hook_obligations();
@@ -554,8 +558,12 @@ fn moved_external_cache_reuses_graph_without_a_full_build() {
         &old_project.scan_roots,
         &old_project.excluded,
     );
-    let fingerprint = super::scan::fingerprint_of_project(&old_universe.stats, &old_project)
-        .expect("external-cache project has a portable fingerprint");
+    let fingerprint = super::scan::fingerprint_of_project(
+        &old_universe.stats,
+        &old_project,
+        bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+    )
+    .expect("external-cache project has a portable fingerprint");
     seed_cache_with_layout(&old_root, &old_cache, fingerprint);
 
     let new_dir = stdx::test_temp::tempdir().expect("new workspace tempdir");
@@ -574,8 +582,12 @@ fn moved_external_cache_reuses_graph_without_a_full_build() {
     );
     let graph_path = new_cache.graph_db_path();
     let database_before = fs::read(&graph_path).expect("read moved external graph database");
-    let state = crate::state::SharedState::workspace_with_cache(new_root, new_cache)
-        .expect("initialize workspace state over moved external cache");
+    let state = crate::state::SharedState::workspace_with_cache(
+        new_root,
+        new_cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("initialize workspace state over moved external cache");
     wait_ready(state.graph());
     assert_eq!(
         state.graph().full_builds_started.load(Ordering::SeqCst),
@@ -876,8 +888,12 @@ fn incompatible_graph_format_builds_once_without_reembedding_ready_search_index(
     // its semantic engine. This forces the old-format graph through the ordinary background
     // loader, so the counter below measures one actual rebuild rather than a fused startup pass.
     let (state, held) = holding_the_first_build(|| {
-        crate::state::SharedState::workspace_with_cache(root.to_path_buf(), cache.clone())
-            .expect("initialize workspace state over old graph format")
+        crate::state::SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("initialize workspace state over old graph format")
     });
     wait_for_search_initialization(&state);
     let (vectors_before, contexts_before) = search_vectors_and_hit(&state, &vector);
@@ -960,8 +976,12 @@ fn schema_27_graph_rebuilds_instead_of_serving_speculative_notify_edges() {
     let _embedding_dim = crate::state::test_support::EnvVarGuard::set("EMBEDDING_DIM", "3");
 
     let (state, held) = holding_the_first_build(|| {
-        crate::state::SharedState::workspace_with_cache(root.to_path_buf(), cache.clone())
-            .expect("initialize workspace state over a schema 27 graph")
+        crate::state::SharedState::workspace_with_cache(
+            root.to_path_buf(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("initialize workspace state over a schema 27 graph")
     });
     drop(held);
     state.graph().ensure_loading();
@@ -1027,7 +1047,11 @@ fn a_restarted_process_reuses_the_hashes_its_graph_recorded() {
         super::universe::ScannedUniverse::scan_excluding(&project.scan_roots, &project.excluded);
     assert_eq!(seeded.hashed_files, 0, "the recorded hashes stand in for the reads");
     assert_eq!(
-        super::scan::fingerprint_of_project(&seeded.stats, &project),
+        super::scan::fingerprint_of_project(
+            &seeded.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+        ),
         Some(fingerprint),
         "reused hashes describe the same content",
     );
@@ -1047,7 +1071,12 @@ fn a_restarted_process_reuses_the_hashes_its_graph_recorded() {
     #[cfg(unix)]
     assert_eq!(copied.hashed_files, copied.stats.len(), "a copy is read in full");
     assert_eq!(
-        super::scan::fingerprint_of_project(&copied.stats, &copy_project).map(|fp| fp.files),
+        super::scan::fingerprint_of_project(
+            &copied.stats,
+            &copy_project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+        )
+        .map(|fp| fp.files),
         Some(fingerprint.files),
         "the copy has the same content identity",
     );

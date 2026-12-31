@@ -1871,10 +1871,12 @@ fn build_server(
                 }
             };
             let embedding_prefixes = resolve_embedding_prefixes(Some(&source_dir))?;
+            let platform = bsl_analyzer::help_bootstrap::active_platform_data();
             let mut state = mcp_server::SharedState::workspace_with_cache_and_prefixes(
                 source_dir,
                 workspace_cache,
                 Some(embedding_prefixes),
+                platform,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             if let Some(ref url) = onec_url {
@@ -1885,14 +1887,20 @@ fn build_server(
             state.warm_start();
             state
         }
-        mcp_server::McpProfile::Reference => mcp_server::SharedState::reference(source_dir),
+        mcp_server::McpProfile::Reference => mcp_server::SharedState::reference(
+            source_dir,
+            bsl_analyzer::help_bootstrap::active_platform_data(),
+        ),
         mcp_server::McpProfile::Lite => {
             let source_dir = source_dir.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "lite profile requires --source-dir")
             })?;
             let source_dir = source_dir.canonicalize().unwrap_or(source_dir);
-            mcp_server::SharedState::lite(source_dir)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+            mcp_server::SharedState::lite(
+                source_dir,
+                bsl_analyzer::help_bootstrap::active_platform_data(),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         }
     };
 
