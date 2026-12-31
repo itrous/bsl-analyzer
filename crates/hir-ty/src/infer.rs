@@ -42,6 +42,8 @@ mod form_self_members;
 #[path = "infer_guarded_calls.rs"]
 mod guarded_calls;
 use guarded_calls::{guarded_global_call, guarded_module_call};
+#[path = "infer_module_variables.rs"]
+mod module_variables;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_register_records.rs"]
@@ -1418,6 +1420,9 @@ pub struct InferenceContext<'db> {
     /// that solve outside its own budget defers them; `finish` then returns no
     /// facts and marks them incomplete instead of presenting an empty answer.
     query_facts_deferred: bool,
+    /// Set while a body is read for the summary of module variables: it reads none itself, and
+    /// keeps a local as plain as the receivers the path walk compares it with.
+    module_variables_suspended: bool,
 
     /// The same rule for every reaching-definitions read inference itself makes.
     /// When deferred, such a read answers unknown and records that the result
@@ -3130,6 +3135,7 @@ impl<'db> InferenceContext<'db> {
             body: Arc::clone(body),
             flow,
             query_facts_deferred: false,
+            module_variables_suspended: false,
             reaching_defs_deferred: false,
             reaching_defs_skipped: Cell::new(false),
             reaching_defs_work_remaining: Cell::new(0),
@@ -5276,6 +5282,9 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn refine_flow_local_type(&mut self, name: &Name, expr: ExprId, ty: TypeId) -> TypeId {
+        if self.module_variables_suspended {
+            return ty;
+        }
         if matches!(self.db.lookup_type(ty), TypeKind::Structure(_)) {
             let key = name.as_str().fold_lower();
             if let Some(rich) =
@@ -6513,8 +6522,9 @@ impl<'db> InferenceContext<'db> {
     /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
     /// receiver has the type of the values the call is known to give and may be anything else.
     fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
-        !self.user_call_targets.is_empty()
-            && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
+        self.read_through_variable_with_lost_writes(receiver)
+            || !self.user_call_targets.is_empty()
+                && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
     }
 
     /// True when `receiver_expr` holds a metadata description with a closed member list on
@@ -6730,6 +6740,7 @@ impl<'db> InferenceContext<'db> {
             TypeKind::Structure(_) => Some("Структура".to_string()),
             TypeKind::ValueList(_) => Some("СписокЗначений".to_string()),
             TypeKind::Query { .. } => Some("Запрос".to_string()),
+            TypeKind::QueryResultSelection(_) => Some("ВыборкаИзРезультатаЗапроса".to_string()),
             _ => None,
         }
     }
@@ -6891,6 +6902,11 @@ impl<'db> InferenceContext<'db> {
                     return None;
                 }
                 if !self.body_writes_name(name) {
+                    if let Some(shared) = self.module_variable_types(name, expr) {
+                        // The variable holds no value before its first assignment.
+                        let proven = !walk.require_known_on_every_path && !shared.writes_lost;
+                        return proven.then(|| shared.types.clone());
+                    }
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
                     // path, unless the walk trusts the value's own inferred type.
@@ -8709,7 +8725,8 @@ impl<'db> InferenceContext<'db> {
         }
 
         if user_shadows || body_binding_shadows {
-            return found(self.db.unknown(), BareNameOrigin::UserBinding, all_env);
+            let ty = self.module_variable_type(name, expr_id);
+            return found(ty, BareNameOrigin::UserBinding, all_env);
         }
 
         // BSL procedures/functions are not first-class values: EDT accepts

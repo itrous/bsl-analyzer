@@ -1170,6 +1170,15 @@
       "rationale": "Запрос is a core platform type that real code calls constantly, and a mistyped member on it is the commonest defect the check could name. The extract lists its whole surface at 8.3.27, so a member outside it fails at run time and the miss is a defect of the checked code, not a gap in the extract."
     },
     {
+      "type": "QueryResultSelection",
+      "verified_against_version": "8.3.27",
+      "verified_surface": [
+        "methods"
+      ],
+      "evidence_source": "platform_facts.json holds ВыборкаИзРезультатаЗапроса / QueryResultSelection with 11 methods (ids 5386-5396, one contiguous block bounded by records of other types: Количество, НайтиСледующий, Получить, Группировка, Уровень, Следующий, СледующийПоЗначениюПоля, Владелец, ТипЗаписи, Сбросить, Выбрать) and one property (id 11361), the placeholder ИмяПоля. The type name is unique in the facts in both languages, and no docs-gap overlay of crates/bsl-platform/src/db.rs covers it.",
+      "rationale": "The fields of a selection come from the query and are reached as properties, so its field surface is never closed and stays unattested. The method list is the platform's own whatever the query selects, so a call outside it, such as `Выборка.Следущий()`, is a defect of the checked code."
+    },
+    {
       "type": "UserMessage",
       "verified_against_version": "8.3.17",
       "evidence_source": "platform_facts.json holds СообщениеПользователю / UserMessage with 2 methods (ids 2030-2031, one contiguous block bounded by records of other types) and 5 properties. The installed 8.3.17 platform help (HBK) lists the same 2 methods and the same 5 properties. The type name is unique in the facts in both languages (СообщениеПользователю / UserMessage resolve to one type).",
