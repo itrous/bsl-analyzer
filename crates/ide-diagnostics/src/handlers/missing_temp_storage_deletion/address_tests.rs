@@ -893,6 +893,39 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Unobserved writes into fields of a fresh local structure do not split env compaction keys.
+    let field_copies = alias_choices.replace("Вариант", "Пакет.Вариант");
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "{both_kept}\n\
+                 Пакет = Новый Структура(\"Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 {field_copies}Е = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Synthesized local-object fields used as indices of kept owners stay in relevant compaction
+    // keys after the temporary base variable is cleared.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Кэш = Новый Массив(2);\n\
+                 Левый = Новый Структура(\"Номер\", 0);\n\
+                 Правый = Новый Структура(\"Номер\", 1);\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Флаг Тогда\nРабочий = Левый;\nИначе\nРабочий = Правый;\nКонецЕсли;\n\
+                 Кэш[Рабочий.Номер] = Адрес;\n\
+                 Рабочий = Неопределено;\n\
+                 {alias_choices}"
+            )
+        ),
+        0
+    );
 }
 
 #[test]
