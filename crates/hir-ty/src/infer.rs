@@ -6264,17 +6264,12 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::BinaryOp { lhs, rhs, op: hir_def::hir::BinaryOp::Add } => {
                 let lhs_id = ExprId::from_idx(lhs);
-                let lhs_open = self.value_may_be_open(lhs_id, untyped, member_read, seen);
-                if !lhs_open
-                    && self
-                        .expr_types
-                        .get(&lhs_id)
-                        .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
+                if matches!(self.body.expr(lhs_id), Expr::Literal(hir_def::hir::Literal::String(_)))
                 {
                     return false;
                 }
                 (untyped && self.is_expr_unknown(expr))
-                    || lhs_open
+                    || self.value_may_be_open(lhs_id, untyped, member_read, seen)
                     || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
             }
             Expr::BinaryOp {

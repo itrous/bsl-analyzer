@@ -803,6 +803,15 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
 КонецПроцедуры
 ";
     assert!(hir::file_arg_diagnostics(&setup(branch_sum), TEXT_FILE).is_empty());
+
+    let mixed_lhs_open_rhs = branch_sum
+        .replace("Основа = Вход;", "Основа = 1;")
+        .replace("Основа + 1;", "Основа + Добавка(Вход);")
+        .replace(
+            "Функция ДлинаЧасти",
+            "Функция Добавка(Знач Аргумент) Экспорт\n\tВозврат Аргумент;\nКонецФункции\nФункция ДлинаЧасти",
+        );
+    assert!(hir::file_arg_diagnostics(&setup(&mixed_lhs_open_rhs), TEXT_FILE).is_empty());
 }
 
 #[test]
