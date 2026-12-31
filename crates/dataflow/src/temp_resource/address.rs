@@ -34,7 +34,6 @@ impl BranchAliases {
     fn join_in_place(&mut self, other: &Self) {
         intersect_same(&mut self.same, &other.same);
         self.may_alias.extend(other.may_alias.iter().copied());
-        sync_same_into_may(&self.same, &mut self.may_alias);
     }
 }
 
@@ -297,11 +296,19 @@ fn compute_must_copies(
     named_through: &[Vec<Place>],
     places: &Places,
 ) -> Vec<(BTreeSet<Place>, BTreeSet<Place>)> {
+    let gen_targets: Vec<Place> = must_targets
+        .iter()
+        .copied()
+        .filter(|&t| !places.parts_mention_any(t, may_targets))
+        .collect();
+    if gen_targets.is_empty() {
+        return Vec::new();
+    }
     unaffected_sources(named_through, source, may_targets, places)
         .into_iter()
         .filter_map(|place| {
             let to: BTreeSet<_> =
-                must_targets.iter().filter_map(|&t| places.renamed(place, source, t)).collect();
+                gen_targets.iter().filter_map(|&t| places.renamed(place, source, t)).collect();
             (!to.is_empty()).then(|| (group_in(same, place), to))
         })
         .collect()
@@ -321,13 +328,20 @@ fn update_may_alias(
 ) -> Vec<Place> {
     let may_targets: Vec<Place> =
         slot_aliases_with(target, places, &|p| may_group_in(may_alias, p)).into_iter().collect();
+    let gen_may_targets: Vec<Place> = may_targets
+        .iter()
+        .copied()
+        .filter(|&t| !places.parts_mention_any(t, must_targets))
+        .collect();
     let may_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = source
         .map(|src| {
             unaffected_sources(named_through, src, must_targets, places)
                 .into_iter()
                 .filter_map(|place| {
-                    let to_may: BTreeSet<Place> =
-                        may_targets.iter().filter_map(|&t| places.renamed(place, src, t)).collect();
+                    let to_may: BTreeSet<Place> = gen_may_targets
+                        .iter()
+                        .filter_map(|&t| places.renamed(place, src, t))
+                        .collect();
                     (!to_may.is_empty()).then(|| (may_group_in(may_alias, place), to_may))
                 })
                 .collect()
@@ -454,15 +468,11 @@ impl OpenRead {
                     continue;
                 }
             }
-            let branch_must_targets: Vec<Place> =
-                slot_aliases_with(target, places, &|p| group_in(&branch.same, p))
-                    .into_iter()
-                    .collect();
             let branch_may_targets = update_may_alias(
                 &mut branch.may_alias,
                 target,
                 source,
-                &branch_must_targets,
+                &must_targets,
                 named_through,
                 places,
             );
@@ -470,7 +480,7 @@ impl OpenRead {
                 .map(|src| {
                     compute_must_copies(
                         src,
-                        &branch_must_targets,
+                        &must_targets,
                         &branch_may_targets,
                         &branch.same,
                         named_through,
@@ -712,14 +722,19 @@ impl Held {
             .collect();
 
         let stays = |place: &Place| !places.mentions_any(*place, &may_targets);
+        let stable_targets: Vec<Place> = must_targets
+            .iter()
+            .copied()
+            .filter(|&t| !places.parts_mention_any(t, &may_targets))
+            .collect();
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
         if source_is_owned {
-            self.owned_places.extend(must_targets.iter().copied());
+            self.owned_places.extend(stable_targets.iter().copied());
         }
         self.owned_places.extend(owned_copies);
         if source_is_known {
-            self.known_addresses.extend(must_targets.iter().copied());
+            self.known_addresses.extend(stable_targets.iter().copied());
         }
         self.known_addresses.extend(known_copies);
         apply_same_updates(&mut self.same, &may_targets, &must_copies, places);

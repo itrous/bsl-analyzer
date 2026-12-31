@@ -393,6 +393,34 @@ fn different_state_owners_on_each_branch_keep_the_address() {
          Курсор.Узел = Позиция.Узел.Следующий;\n\
          УдалитьИзВременногоХранилища(Позиция.Узел.Адреса[Курсор.Узел.Номер]);";
     assert_eq!(reported("Флаг, Позиция, Запасная", weak_target_inside_and_outside_source), 1);
+
+    // Mutually exclusive branch container aliases keep their distinct kept owners separated.
+    let mutually_exclusive_container_aliases = "Кэш = Новый Массив(2);\n\
+                                                Кэш[0] = Новый Массив(1);\n\
+                                                Кэш[1] = Новый Массив(1);\n\
+                                                Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                                Если Флаг Тогда\nРабочий = Кэш[0];\nКэш[1][0] = Адрес;\n\
+                                                Иначе\nРабочий = Кэш[1];\nКэш[0][0] = Адрес;\nКонецЕсли;\n\
+                                                Рабочий[0] = Адрес;\n\
+                                                Рабочий[0] = Неопределено;";
+    assert_eq!(reported("Адрес, Флаг", mutually_exclusive_container_aliases), 0);
+
+    // A target alias whose own index is overwritten by the write does not become a kept owner.
+    let self_indexed_target_branch = "Кэш = Новый Соответствие;\n\
+                                      Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                      Если Флаг Тогда\nКэш[Ключ] = Ключ;\nСообщить(Кэш[Кэш[Ключ]]);\n\
+                                      Иначе\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                      Кэш[Ключ] = Адрес;\n\
+                                      Кэш[Ключ] = Неопределено;";
+    assert_eq!(reported("Адрес, Ключ, Флаг", self_indexed_target_branch), 1);
+
+    let self_indexed_target_straight = "Кэш = Новый Соответствие;\n\
+                                        Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                        Кэш[Ключ] = Ключ;\n\
+                                        Сообщить(Кэш[Кэш[Ключ]]);\n\
+                                        Кэш[Ключ] = Адрес;\n\
+                                        Кэш[Ключ] = Неопределено;";
+    assert_eq!(reported("Адрес, Ключ", self_indexed_target_straight), 1);
 }
 
 #[test]

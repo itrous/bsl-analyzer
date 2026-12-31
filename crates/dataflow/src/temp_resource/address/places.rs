@@ -339,6 +339,12 @@ impl Places {
         false
     }
 
+    /// True when any proper sub-place of `place` (`shape.parts`) mentions a place in `targets`,
+    /// meaning an assignment overwriting `targets` changes which slot `place` refers to afterwards.
+    pub(super) fn parts_mention_any(&self, place: Place, targets: &[Place]) -> bool {
+        self.shape(place).parts.iter().any(|&part| self.mentions_any(part, targets))
+    }
+
     /// True when `place` reaches any target in `targets` along a path that does not pass through
     /// `source` (so replacing `source` still leaves an occurrence of that target in the renamed
     /// expression).
