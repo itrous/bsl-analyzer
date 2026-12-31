@@ -4,7 +4,7 @@ use anyhow::Result;
 
 pub struct LifecycleGuard {
     #[cfg(windows)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "held for its drop, which closes the job")]
     job: windows_impl::JobHandle,
 }
 

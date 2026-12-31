@@ -1,5 +1,3 @@
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
 use super::common;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, UNIX_EPOCH};

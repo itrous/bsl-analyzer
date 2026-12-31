@@ -220,11 +220,10 @@ pub(crate) fn index_initialization(
 
 /// The status body, parameterized over the engine-acquire cap so tests can drive the timeout
 /// (busy) branch without a multi-second sleep. Production goes through [`search_status`].
-// Each argument is a distinct status input (engine, progress, runtime status, mode, warmup
-// outcome, baselines, the empty slot's own verdict) plus the test-only acquire cap; bundling
-// them into a context struct would only rename the same fields, so the one-over-limit arity is
-// accepted here.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "distinct status inputs plus the test-only acquire cap"
+)]
 pub(super) fn search_status_with_cap(
     profile: crate::McpProfile,
     engine: &crate::state::SharedSearchEngine,

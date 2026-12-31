@@ -795,7 +795,6 @@ fn verify_applied(env: &BenchEnv, post: &ResolvedTarget) -> Result<(), RunError>
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "two call sites; grouping would only rename the args")]
 fn run_edit_point(
     args: &RunArgs,
     env: &mut BenchEnv,

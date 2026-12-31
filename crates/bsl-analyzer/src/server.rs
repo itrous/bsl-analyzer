@@ -211,8 +211,13 @@ pub fn main_loop_resumed(
     )
 }
 
-// A per-session test probe avoids global state shared by concurrent LSP sessions.
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::too_many_arguments,
+        reason = "a per-session test probe avoids global state shared by concurrent sessions"
+    )
+)]
 fn run_shared_initialized(
     connection: Connection,
     workspace: impl FnOnce() -> Result<mcp_server::WorkspaceHandle>,
@@ -420,7 +425,7 @@ fn client_supports_work_done_progress(caps: &lsp_types::ClientCapabilities) -> b
 }
 
 pub fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "older clients send `root_uri` or `root_path` only")]
     if let Some(ref root_uri) = params.root_uri {
         if let Ok(path) = root_uri.to_file_path() {
             return Some(path);

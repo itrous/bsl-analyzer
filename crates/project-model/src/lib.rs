@@ -1178,7 +1178,10 @@ impl Project {
     /// Re-run full project topology discovery with this project's config so live
     /// watchers use the exact same resolution, deduplication, and exclusion rules
     /// as [`Project::new`].
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the config root, extensions and externals, taken apart at the call"
+    )]
     pub fn rediscover_topology(
         &self,
     ) -> Option<(Option<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, bsl_metadata::ExternalObjectKind)>)>

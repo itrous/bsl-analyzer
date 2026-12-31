@@ -172,7 +172,7 @@ fn collect_bsl_files_with_roots(
     Ok(bsl_files)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per command-line flag of `analyze`")]
 pub fn analyze(
     source_dir: PathBuf,
     workspace_dir: Option<PathBuf>,
@@ -462,7 +462,7 @@ fn resolve_analysis_workers(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one parameter per command-line flag of `analyze`")]
 fn analyze_salsa(
     source_dir: PathBuf,
     workspace_dir: Option<PathBuf>,

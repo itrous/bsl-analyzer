@@ -2,7 +2,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, reason = "token kinds follow the grammar's spelling")]
 pub enum SyntaxKind {
     #[doc(hidden)]
     TOMBSTONE,

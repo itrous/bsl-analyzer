@@ -4,7 +4,7 @@
 //! sibling test file, every `#[test]` in it would be compiled and RUN once per
 //! including target.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

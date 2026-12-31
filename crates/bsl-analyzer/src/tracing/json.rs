@@ -29,7 +29,10 @@ where
     S: Subscriber + for<'span> LookupSpan<'span>,
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    #[allow(clippy::new_ret_no_self)]
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "builds the layer; its concrete type cannot be named"
+    )]
     pub fn new(spec: &str, writer: W) -> impl Layer<S> {
         let filter = JsonFilter::from_spec(spec);
 

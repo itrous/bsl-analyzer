@@ -2083,7 +2083,7 @@ fn preproc_decision_classes(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the solver's own inputs, prepared by its callers")]
 fn solve_narrow_solution(
     cfg: Arc<cfg::ControlFlowGraph>,
     body: &Body,
@@ -2582,7 +2582,7 @@ struct CallRebound {
 /// variables, any non-constructor, non-guard call can overwrite narrowed module state; for
 /// `not_undefined` facts on module variables and by-reference parameters, pure state-free
 /// platform globals are additionally exempted.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "each argument is a separate source of rebinding")]
 fn call_rebound_names(
     db: &dyn HirDatabase,
     flow: &crate::body_flow::BodyFlow,

@@ -20,7 +20,7 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 
 const WRITE_LOG_EVENT_METHOD_PARAMS_COUNT: usize = 5;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "one argument per fact lowered from the call")]
 pub fn from_hir(
     in_except_block: bool,
     arg_count: usize,

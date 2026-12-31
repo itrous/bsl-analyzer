@@ -1270,10 +1270,10 @@ fn is_attach_data_change_handler(name_lower: &str) -> bool {
     name_lower == "подключитьобработчикизмененияданных" || name_lower == "attachdatachangehandler"
 }
 
-// One &mut accumulator per output list (call edges, constructor candidates, and the string-named
-// dispatch registries) plus the read-only inputs; bundling them into a struct would only move the
-// same fields behind one more indirection.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one accumulator per output list plus the read-only inputs"
+)]
 fn extract_from_body(
     body: &Body,
     source_map: crate::body::SourceMapAt<'_>,

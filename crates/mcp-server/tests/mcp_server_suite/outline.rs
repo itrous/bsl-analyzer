@@ -15,8 +15,6 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 

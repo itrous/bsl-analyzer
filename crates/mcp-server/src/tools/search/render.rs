@@ -301,7 +301,10 @@ pub(crate) fn embedding_mcp_error(failure: EmbeddingFailure) -> rmcp::ErrorData 
 
 /// Size the actual envelope (including every escaped note copy) before choosing hits.
 /// Only failure responses need this extension of the existing soft minimum.
-#[allow(clippy::too_many_arguments)] // The response carries the same independent fields as hits_response.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "carries the same independent fields as `hits_response`"
+)]
 pub(super) fn failure_hits_response(
     blocks: Vec<HitBlock>,
     prefix: &str,

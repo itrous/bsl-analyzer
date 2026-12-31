@@ -178,7 +178,10 @@ pub(crate) mod heap_estimate {
     /// entry lists plus each entry's owned name string (the other entry fields —
     /// `FileId`s, the MDO kind — are `Copy`). New heap-owning listing families
     /// must be added here too.
-    #[allow(clippy::type_complexity)] // mirrors MetadataListingInput's field tuple exactly
+    #[allow(
+        clippy::type_complexity,
+        reason = "mirrors the field tuple of `MetadataListingInput` exactly"
+    )]
     pub(crate) fn metadata_listing_input_heap(
         fields: &(
             Arc<Vec<super::MdoEntry>>,
@@ -2858,8 +2861,6 @@ pub fn find_metadata_object<DB: MetadataDb>(
             | MdoType::AccountingRegister
             | MdoType::CalculationRegister
     ) {
-        #[allow(unused_imports)]
-        use bsl_metadata::traits::MdObject;
         config
             .registers()
             .iter()
@@ -3222,7 +3223,7 @@ fn read_metadata_text_from_db(
     stdx::read_gate::read_to_string(path)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, reason = "borrowed reader callbacks, spelled once per signature")]
 pub(crate) fn load_form_from_path_with_reader_in(
     file_path: &Path,
     owner: Option<&bsl_metadata::xml_parser::EdtOwnerChildren>,
