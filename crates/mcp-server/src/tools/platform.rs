@@ -622,6 +622,8 @@ fn sort_platform_references(references: &mut [PlatformReference]) {
     });
 }
 
+/// The id is built from the names as the catalog keeps them, so ids handed out earlier still open;
+/// only what a reader sees is decoded.
 fn reference(
     kind: PlatformReferenceKind,
     owner: String,
@@ -641,9 +643,9 @@ fn reference(
             digest.to_hex()
         ),
         kind,
-        owner,
-        name: name.to_owned(),
-        english_name,
+        owner: display_type_name(&owner),
+        name: display_type_name(name),
+        english_name: english_name.as_deref().map(display_type_name),
         description,
     }
 }
@@ -1665,7 +1667,7 @@ fn method_card(
 
 /// A pattern owner as a reader writes it: the catalog keeps the placeholder
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
-fn display_type_name(type_name: &str) -> String {
+pub(crate) fn display_type_name(type_name: &str) -> String {
     type_name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
@@ -3169,6 +3171,35 @@ mod tests {
         ] {
             assert!(syntax_help_card(part, None).is_err(), "{part}");
         }
+    }
+
+    /// A pattern type is listed the way it is written in code, and what is listed opens.
+    #[test]
+    #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
+    fn list_platform_publishes_pattern_types_without_html_entities() {
+        let listed = list_platform(None, None, usize::MAX).unwrap();
+        let text = extract_text(&listed);
+        assert!(!text.contains("&lt;") && !text.contains("&gt;"), "an entity is left in the text");
+
+        let items = structured(&listed)["items"].as_array().unwrap();
+        let shown = |item: &serde_json::Value| {
+            ["name", "english_name", "owner"]
+                .iter()
+                .filter_map(|key| item[*key].as_str())
+                .any(|value| value.contains("&lt;") || value.contains("&gt;"))
+        };
+        assert!(!items.iter().any(shown), "an entity is left in the items");
+
+        let pattern = items
+            .iter()
+            .find(|item| item["kind"] == "type" && item["name"].as_str().unwrap().contains(".<"))
+            .expect("the corpus has pattern types");
+        let by_name = bsl_syntax_help(pattern["name"].as_str().unwrap(), None, 50_000).unwrap();
+        assert_eq!(structured(&by_name)["name"], pattern["name"]);
+        let by_id =
+            bsl_syntax_help_by_reference_id(pattern["reference_id"].as_str().unwrap(), 50_000)
+                .unwrap();
+        assert_eq!(structured(&by_id)["name"], pattern["name"]);
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
