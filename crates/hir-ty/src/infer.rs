@@ -6233,34 +6233,48 @@ impl<'db> InferenceContext<'db> {
                 self.value_may_be_open(recv_id, untyped, true, seen)
                     || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr))
             }
-            Expr::Call { callee, .. } => match self.body.expr_idx(callee).clone() {
+            Expr::Call { callee, args } => match self.body.expr_idx(callee).clone() {
                 Expr::Field { base, .. } => {
                     let base_id = ExprId::from_idx(base);
                     self.value_may_be_open(base_id, untyped, true, seen)
                         || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
+                }
+                Expr::Path(name) if builtin::returns_first_argument_type(name.as_str()) => {
+                    (untyped && self.is_expr_unknown(expr))
+                        || args.first().is_some_and(|first| {
+                            self.value_may_be_open(
+                                ExprId::from_idx(*first),
+                                false,
+                                member_read,
+                                seen,
+                            )
+                        })
                 }
                 _ => untyped && self.is_expr_unknown(expr),
             },
             Expr::Await { expr: inner } => {
                 self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
             }
-            Expr::UnaryOp { expr: inner, op }
-                if matches!(op, hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus) =>
-            {
-                self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            Expr::UnaryOp {
+                expr: inner,
+                op: hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus,
+            } => {
+                (untyped && self.is_expr_unknown(expr))
+                    || self.value_may_be_open(ExprId::from_idx(inner), false, member_read, seen)
             }
-            Expr::BinaryOp { lhs, rhs, op }
-                if matches!(
-                    op,
+            Expr::BinaryOp {
+                lhs,
+                rhs,
+                op:
                     hir_def::hir::BinaryOp::Add
-                        | hir_def::hir::BinaryOp::Sub
-                        | hir_def::hir::BinaryOp::Mul
-                        | hir_def::hir::BinaryOp::Div
-                        | hir_def::hir::BinaryOp::Mod
-                ) =>
-            {
-                self.value_may_be_open(ExprId::from_idx(lhs), untyped, member_read, seen)
-                    || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
+                    | hir_def::hir::BinaryOp::Sub
+                    | hir_def::hir::BinaryOp::Mul
+                    | hir_def::hir::BinaryOp::Div
+                    | hir_def::hir::BinaryOp::Mod,
+            } => {
+                (untyped && self.is_expr_unknown(expr))
+                    || self.value_may_be_open(ExprId::from_idx(lhs), false, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(rhs), false, member_read, seen)
             }
             Expr::Ternary { then_expr, else_expr, .. } => {
                 let then_id = ExprId::from_idx(then_expr);
@@ -6765,13 +6779,14 @@ impl<'db> InferenceContext<'db> {
             return None;
         }
         // A branch that checked the type fixed it on every path reaching the use inside it,
-        // unless a by-reference parameter may be aliased and overwritten via another parameter.
-        let checked_by_ref_param = walk.reject_by_ref_params
-            && matches!(
-                self.body.expr(expr),
-                Expr::Path(name) if is_non_val_param(&self.body, name.as_str())
-            );
-        if !checked_by_ref_param {
+        // unless a by-reference parameter or shared variable may be overwritten through an alias.
+        let skip_checked = matches!(
+            self.body.expr(expr),
+            Expr::Path(name)
+                if (walk.reject_by_ref_params && is_non_val_param(&self.body, name.as_str()))
+                    || (walk.reject_shared_vars && self.is_shared_var_at(name, expr))
+        );
+        if !skip_checked {
             if let Some(checked) = self.checked_receivers.get(&expr) {
                 return Some(vec![*checked]);
             }
@@ -6863,21 +6878,8 @@ impl<'db> InferenceContext<'db> {
                 // A module-level `Перем` or application-module export (not shadowed by a local
                 // declaration or parameter) can be mutated by any call without being passed as
                 // an argument, so intraprocedural reaching definitions cannot vouch for its type.
-                if walk.reject_shared_vars {
-                    let read_scope = self
-                        .enclosing_stmt_of(expr)
-                        .and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied());
-                    let shadowed_by_local = !matches!(self.owner, DefWithBodyId::ModuleCode)
-                        && self.body_definitely_declares_binding_at(name, read_scope);
-                    if !shadowed_by_local
-                        && (self.get_resolver().resolve_module_variable(self.db, name).is_some()
-                            || self
-                                .global_read_exports
-                                .as_ref()
-                                .is_some_and(|e| e.contains_key(&NormName::intern(name.as_str()))))
-                    {
-                        return None;
-                    }
+                if walk.reject_shared_vars && self.is_shared_var_at(name, expr) {
+                    return None;
                 }
                 if walk.reject_by_ref_params && is_non_val_param(&self.body, name.as_str()) {
                     return None;
@@ -7011,6 +7013,21 @@ impl<'db> InferenceContext<'db> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `name` read at `expr` refers to a module variable or application-module export
+    /// rather than a definitely-declared local binding.
+    fn is_shared_var_at(&self, name: &hir_def::Name, expr: ExprId) -> bool {
+        let read_scope =
+            self.enclosing_stmt_of(expr).and_then(|stmt| self.body_stmt_scopes.get(&stmt).copied());
+        let shadowed_by_local = !matches!(self.owner, DefWithBodyId::ModuleCode)
+            && self.body_definitely_declares_binding_at(name, read_scope);
+        !shadowed_by_local
+            && (self.get_resolver().resolve_module_variable(self.db, name).is_some()
+                || self
+                    .global_read_exports
+                    .as_ref()
+                    .is_some_and(|e| e.contains_key(&NormName::intern(name.as_str()))))
     }
 
     /// Whether the body declares `name` or writes it, i.e. whether it names a local rather

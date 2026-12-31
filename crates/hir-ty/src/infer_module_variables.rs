@@ -37,14 +37,14 @@ pub struct ModuleVariableTypes {
 /// flows from an open source (treat argument as unknown in `arg_diagnostics`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OpenArgSuppressions {
-    pub(crate) calls: Box<[ExprId]>,
-    pub(crate) args: Box<[ExprId]>,
+    pub(crate) calls: FxHashSet<ExprId>,
+    pub(crate) args: FxHashSet<ExprId>,
 }
 
 impl OpenArgSuppressions {
     pub(super) fn heap_bytes(&self) -> usize {
-        heap_estimate::vec_bytes::<ExprId>(self.calls.len())
-            + heap_estimate::vec_bytes::<ExprId>(self.args.len())
+        heap_estimate::map_table_bytes::<ExprId, ()>(self.calls.len())
+            + heap_estimate::map_table_bytes::<ExprId, ()>(self.args.len())
     }
 }
 
@@ -387,7 +387,7 @@ impl InferenceContext<'_> {
     fn live_variable_writes(&mut self, candidates: Vec<CandidateWrite>) -> BodyVariableWrites {
         self.global_export_map();
         let mut found = BodyVariableWrites::default();
-        let mut call_bindings: Option<FxHashMap<ExprId, usize>> = None;
+        let mut summary_walk: Option<Option<PathWalk>> = None;
         let mut proved_receivers: FxHashMap<ExprId, bool> = FxHashMap::default();
         for CandidateWrite { name, stmt, write } in candidates {
             let stmt = match write {
@@ -402,14 +402,14 @@ impl InferenceContext<'_> {
                 continue;
             };
             let types = match write {
-                VariableWrite::Value(value) => self.types_kept_from(value, &mut call_bindings),
+                VariableWrite::Value(value) => self.types_kept_from(value, &mut summary_walk),
                 VariableWrite::Argument { call, arg } => {
                     use crate::possible_writes::{argument_rebinding, Rebinding};
                     let passing = argument_passing_of(self.db, &self.call_arg_bindings, arg);
                     if argument_rebinding(passing) == Rebinding::Cannot
                         && self.argument_call_receiver_proved(
                             call,
-                            &mut call_bindings,
+                            &mut summary_walk,
                             &mut proved_receivers,
                         )
                     {
@@ -424,34 +424,38 @@ impl InferenceContext<'_> {
         found
     }
 
-    fn summary_path_walk(
+    fn summary_path_walk<'a>(
         &self,
-        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
-    ) -> Option<PathWalk> {
-        let own_defs = self.executable_reaching_defs()?;
-        let bindings = call_bindings.get_or_insert_with(|| {
-            self.call_arg_bindings
-                .iter()
-                .enumerate()
-                .map(|(index, binding)| (binding.call_expr, index))
-                .collect()
-        });
-        Some(PathWalk {
-            inferred_leaves: true,
-            own_defs: Some(own_defs),
-            weigh_possible_writes: true,
-            require_known_on_every_path: true,
-            reject_shared_vars: true,
-            reject_by_ref_params: true,
-            call_bindings: bindings.clone(),
-            ..PathWalk::default()
-        })
+        slot: &'a mut Option<Option<PathWalk>>,
+    ) -> Option<&'a mut PathWalk> {
+        let walk = slot
+            .get_or_insert_with(|| {
+                let own_defs = self.executable_reaching_defs()?;
+                Some(PathWalk {
+                    inferred_leaves: true,
+                    own_defs: Some(own_defs),
+                    weigh_possible_writes: true,
+                    require_known_on_every_path: true,
+                    reject_shared_vars: true,
+                    reject_by_ref_params: true,
+                    call_bindings: self
+                        .call_arg_bindings
+                        .iter()
+                        .enumerate()
+                        .map(|(index, binding)| (binding.call_expr, index))
+                        .collect(),
+                    ..PathWalk::default()
+                })
+            })
+            .as_mut()?;
+        walk.no_flow_state = false;
+        Some(walk)
     }
 
     fn argument_call_receiver_proved(
         &self,
         call: ExprId,
-        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
+        summary_walk: &mut Option<Option<PathWalk>>,
         proved_receivers: &mut FxHashMap<ExprId, bool>,
     ) -> bool {
         if let Some(&proved) = proved_receivers.get(&call) {
@@ -472,11 +476,11 @@ impl InferenceContext<'_> {
         let proved = if !has_receiver {
             true
         } else {
-            let Some(mut walk) = self.summary_path_walk(call_bindings) else {
+            let Some(walk) = self.summary_path_walk(summary_walk) else {
                 proved_receivers.insert(call, false);
                 return false;
             };
-            self.call_receiver_is_proved(call, &mut walk)
+            self.call_receiver_is_proved(call, walk)
         };
         proved_receivers.insert(call, proved);
         proved
@@ -486,20 +490,20 @@ impl InferenceContext<'_> {
     fn types_kept_from(
         &mut self,
         value: ExprId,
-        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
+        summary_walk: &mut Option<Option<PathWalk>>,
     ) -> Option<Vec<TypeId>> {
         if let Expr::Ternary { then_expr, else_expr, .. } = self.body.expr(value) {
             let (then_expr, else_expr) = (*then_expr, *else_expr);
-            let mut types = self.types_kept_from(ExprId::from_idx(then_expr), call_bindings)?;
-            types.extend(self.types_kept_from(ExprId::from_idx(else_expr), call_bindings)?);
+            let mut types = self.types_kept_from(ExprId::from_idx(then_expr), summary_walk)?;
+            types.extend(self.types_kept_from(ExprId::from_idx(else_expr), summary_walk)?);
             return Some(types);
         }
         if self.value_may_be_open(value, true, false, &mut FxHashSet::default()) {
             return None;
         }
-        let mut walk = self.summary_path_walk(call_bindings)?;
+        let walk = self.summary_path_walk(summary_walk)?;
         let mut kept = Vec::new();
-        for ty in self.types_on_every_path(value, &mut walk)? {
+        for ty in self.types_on_every_path(value, walk)? {
             let arms = match self.db.lookup_type(ty) {
                 TypeKind::Union(arms) => arms.to_vec(),
                 _ => vec![ty],
@@ -593,22 +597,22 @@ impl InferenceContext<'_> {
                 (binding.call_expr, receiver, binding.args.clone())
             })
             .collect();
-        let mut calls = Vec::new();
-        let mut args = Vec::new();
+        let mut calls = FxHashSet::default();
+        let mut args = FxHashSet::default();
         for (call_expr, receiver, call_args) in entries {
             if receiver.is_some_and(|recv| {
                 self.value_may_be_open(recv, false, false, &mut FxHashSet::default())
             }) {
-                calls.push(call_expr);
+                calls.insert(call_expr);
                 continue;
             }
             for arg in call_args {
                 if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
-                    args.push(arg);
+                    args.insert(arg);
                 }
             }
         }
-        OpenArgSuppressions { calls: calls.into_boxed_slice(), args: args.into_boxed_slice() }
+        OpenArgSuppressions { calls, args }
     }
 
     fn runtime_type_is_checked(&self, name: &Name, read: ExprId) -> bool {

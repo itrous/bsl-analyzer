@@ -571,6 +571,17 @@ fn a_by_ref_parameter_written_through_an_alias_leaves_no_type() {
 КонецПроцедуры
 ",
     );
+    assert_unknown(
+        "Перем Общая;
+Процедура Заполнить(Первый, Второй) Экспорт
+	Общая = Новый Массив;
+	Если ТипЗнч(Общая) = Тип(\"Массив\") Тогда
+		Второй = Новый ТаблицаЗначений;
+		Общая = Общая.Скопировать();
+	КонецЕсли;
+КонецПроцедуры
+",
+    );
     assert_array(
         "Перем Общая;
 Процедура Заполнить(Знач Первый, Второй) Экспорт
@@ -718,7 +729,8 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::MismatchedArgCount { .. })));
 
-    // Arithmetic over a lost-write variable stays open for argument checks.
+    // Arithmetic over a lost-write variable stays open for argument checks, while a string
+    // concatenation with a literal prefix and an ordinary untyped parameter stays closed.
     let via_arith = "Перем Общая;
 Процедура Первая() Экспорт
 	Общая = \"строка\";
@@ -730,6 +742,28 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
     assert!(hir::file_arg_diagnostics(&setup(&format!("{via_arith}{broken_body}")), TEXT_FILE)
         .is_empty());
     assert!(hir::file_arg_diagnostics(&setup(via_arith), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    let closed_concat = "Функция Подпись(Суффикс) Экспорт
+	Возврат \"код:\" + Суффикс;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", Подпись(\"А\"));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(closed_concat), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    // First-argument-typed builtins (Макс/Мин) preserve openness of their first argument.
+    let via_max = via_return
+        .replace("Новый Массив", "\"строка\"")
+        .replace(", Данные());", ", Макс(Данные(), Данные()));");
+    assert!(
+        hir::file_arg_diagnostics(&setup(&format!("{via_max}{broken_body}")), TEXT_FILE).is_empty()
+    );
+    assert!(hir::file_arg_diagnostics(&setup(&via_max), TEXT_FILE)
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 }
