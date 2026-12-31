@@ -190,7 +190,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
             }
         }
         let mut exceptional = state.exceptional.clone();
-        let track_exc = may_raise && (out.may_raise || aborted);
+        let can_fail = out.may_raise || out.const_bool.is_none() || aborted;
+        let track_exc = may_raise && can_fail;
         if track_exc {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
             if let Reach::Reached(exc) = &mut exceptional {
@@ -201,7 +202,7 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
                 }
             }
         }
-        if non_literal && (out.may_raise || aborted) {
+        if non_literal && can_fail {
             self.ctx.record_callee_exc_from_step(&step_exc, normal.sets.len());
             if !aborted {
                 self.ctx.record_callee_exc_snapshot(&normal);

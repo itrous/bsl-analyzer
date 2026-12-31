@@ -302,6 +302,36 @@ fn stays_silent_when_the_period_may_have_to_be_recalculated() {
         )) + "Процедура Подготовить(П, Флаг)\nЕсли Флаг Тогда\nВызватьИсключение \"Стоп\";\n\
           КонецЕсли;\nП = Движения.Начисления[0];\nП = 0;\nКонецПроцедуры\n"),
     );
+
+    // A non-boolean literal result of a ternary condition still raises on conversion to Boolean.
+    silent(&posting(&format!(
+        "{FULL}Попытка\nЕсли ?(Истина, Неопределено, Ложь) Тогда\nХ = 1;\nКонецЕсли;\n\
+         Исключение\nДвижения.Начисления[0].ПериодДействияКонец = Дата;\nКонецПопытки;\n\
+         {CALCULATE}{FULL}"
+    )));
+
+    // A method reached via an alias of `ЭтотОбъект` shadows a module variable with its parameter.
+    silent(
+        "Перем Данные;\n\
+         Процедура ОбработкаПроведения(Отказ, Режим)\n\
+         Док = ЭтотОбъект;\n\
+         Движения.Начисления.Записать();\n\
+         Док.Подготовить(Движения.Начисления[0]);\n\
+         Движения.Начисления.Записать();\n\
+         КонецПроцедуры\n\
+         Процедура Подготовить(Знач Данные) Экспорт\n\
+         Данные = Новый Структура(\"Результат\", 0);\n\
+         Данные.Результат = 1;\n\
+         КонецПроцедуры\n",
+    );
+
+    // An exported helper reached only via a `ЭтотОбъект` alias is still checked as an external entry point.
+    silent(&format!(
+        "{}Процедура Сохранить(Набор) Экспорт\nНабор.Записать();\nКонецПроцедуры\n",
+        posting(&format!(
+            "Док = ЭтотОбъект;\n{FULL}{CALCULATE}Док.Сохранить(Движения.Начисления);"
+        ))
+    ));
 }
 
 #[test]

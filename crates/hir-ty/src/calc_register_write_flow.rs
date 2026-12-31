@@ -127,14 +127,6 @@ pub fn calculation_register_repeated_full_writes(
         }
     }
 
-    let declared_names: FxHashMap<MethodKey, FxHashSet<String>> = relevant
-        .iter()
-        .filter_map(|&key| {
-            let body = bodies.body(key)?;
-            Some((key, collect_declared_names(body)))
-        })
-        .collect();
-
     let analyzer = ModuleAnalyzer {
         db,
         module,
@@ -143,29 +135,56 @@ pub fn calculation_register_repeated_full_writes(
         interface: &interface,
         registers: &registers,
         relevant,
-        declared_names,
+        declared_names: RefCell::new(FxHashMap::default()),
+        visited: RefCell::new(FxHashSet::default()),
         stack: RefCell::new(Vec::new()),
         remaining_work: Cell::new(WORK_BUDGET),
         budget_exhausted: Cell::new(false),
     };
     let mut observations = Observations::default();
-
-    for (key, _) in bodies.iter_bodies() {
+    let is_called_from_outside = |key: MethodKey| {
         let ambiguous = interface
             .find_method_by_key(key)
             .is_some_and(|method| bodies.body(MethodKey::nth(method.name.as_str(), 1)).is_some());
-        let called_from_outside = !called.contains(&key)
+        !called.contains(&key)
             || called_from_unanalyzed.contains(&key)
             || ambiguous
-            || interface.find_method_by_key(key).is_none_or(|method| method.is_export);
-        if !called_from_outside || !analyzer.relevant.contains(&key) {
+            || interface.find_method_by_key(key).is_none_or(|method| method.is_export)
+    };
+
+    let mut roots_run: FxHashSet<MethodKey> = FxHashSet::default();
+    for (key, _) in bodies.iter_bodies() {
+        if !is_called_from_outside(key) || !analyzer.relevant.contains(&key) {
             continue;
         }
+        roots_run.insert(key);
         let mut entry = State::new(registers.len());
         let mut sink = StepSink { obs: Some(&mut observations), exc: None, aborted: false };
         let _ = analyzer.run_method(key, &mut entry, &[], &mut sink);
         if analyzer.budget_exhausted.get() {
             return Vec::new();
+        }
+    }
+
+    loop {
+        let extra_roots: Vec<MethodKey> = analyzer
+            .visited
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|&key| !roots_run.contains(&key) && is_called_from_outside(key))
+            .collect();
+        if extra_roots.is_empty() {
+            break;
+        }
+        for key in extra_roots {
+            roots_run.insert(key);
+            let mut entry = State::new(registers.len());
+            let mut sink = StepSink { obs: Some(&mut observations), exc: None, aborted: false };
+            let _ = analyzer.run_method(key, &mut entry, &[], &mut sink);
+            if analyzer.budget_exhausted.get() {
+                return Vec::new();
+            }
         }
     }
 
@@ -254,7 +273,8 @@ struct ModuleAnalyzer<'a> {
     interface: &'a ModuleInterface,
     registers: &'a [Arc<Register>],
     relevant: FxHashSet<MethodKey>,
-    declared_names: FxHashMap<MethodKey, FxHashSet<String>>,
+    declared_names: RefCell<FxHashMap<MethodKey, FxHashSet<String>>>,
+    visited: RefCell<FxHashSet<MethodKey>>,
     stack: RefCell<Vec<MethodKey>>,
     remaining_work: Cell<usize>,
     budget_exhausted: Cell<bool>,
@@ -282,6 +302,8 @@ impl ModuleAnalyzer<'_> {
     ) -> Option<Value> {
         let body_arc = self.bodies.body_arc(key)?;
         let body = body_arc.as_ref();
+        self.visited.borrow_mut().insert(key);
+        self.declared_names.borrow_mut().entry(key).or_insert_with(|| collect_declared_names(body));
 
         if is_unreadable_body(body) {
             pass_args_external(args, state);
@@ -576,7 +598,10 @@ impl ModuleAnalyzer<'_> {
     }
 
     fn is_declared_in(&self, method_key: MethodKey, folded_name: &str) -> bool {
-        self.declared_names.get(&method_key).is_some_and(|names| names.contains(folded_name))
+        self.declared_names
+            .borrow()
+            .get(&method_key)
+            .is_some_and(|names| names.contains(folded_name))
     }
 
     fn store_binding_name(
