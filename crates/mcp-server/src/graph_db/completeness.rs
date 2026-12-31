@@ -1,7 +1,8 @@
 use anyhow::Context;
 use rusqlite::{params, Connection};
 use rustc_hash::FxHashMap;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use vfs::FileId;
 
 use super::{durable_file_key, durable_file_key_with_aliases};
@@ -13,6 +14,41 @@ pub(super) fn is_full_rebuild_only_mdo_owner(owner: &str) -> bool {
         || owner.starts_with("mdo/ScheduledJob/")
         || owner.starts_with("mdo/ExternalDataProcessor/")
         || owner.starts_with("mdo/ExternalReport/")
+}
+
+/// The graph id of the form whose module is `module_path`.
+pub(super) fn form_owner_id(module_path: &Path) -> Option<String> {
+    let (owner, form) = ide::form_key_for_path(&module_path.to_string_lossy().replace('\\', "/"))?;
+    let scope = owner.map_or_else(
+        || "common".to_owned(),
+        |(kind, object)| format!("{}/{object}", kind.english_name()),
+    );
+    Some(format!("form/{scope}/{form}"))
+}
+
+/// Add every form sharing a graph node with a `form/` id already in `owners`, together with its
+/// module. A base form and the extension form of the same name are one node, so replacing the
+/// rows of one takes away the rows of the other unless both are projected again.
+pub(super) fn append_namesake_forms(
+    files: &[(FileId, PathBuf)],
+    owners: &mut Vec<String>,
+    forms: &mut Vec<PathBuf>,
+) {
+    let replaced: HashSet<String> = owners
+        .iter()
+        .filter(|owner| owner.starts_with("form/"))
+        .map(|owner| stdx::case::fold_lower_per_char(owner))
+        .collect();
+    if replaced.is_empty() {
+        return;
+    }
+    for (_, module_path) in files {
+        let Some(owner_id) = form_owner_id(module_path) else { continue };
+        if replaced.contains(&stdx::case::fold_lower_per_char(&owner_id)) {
+            owners.push(owner_id);
+            forms.push(module_path.clone());
+        }
+    }
 }
 
 /// Collect form owners and BSL paths owned by the MDO owners of a single XML file.

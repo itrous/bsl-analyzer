@@ -14447,6 +14447,53 @@ mod form_twin_tests {
         assert_eq!(server_module_defined_by(root), xml_rel);
     }
 
+    /// Writes the module and the single input field `item` of the form at `rel`.
+    fn write_form_with_item(root: &Path, rel: &str, item: &str) {
+        write(root, &format!("{rel}/Ext/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+        write(
+            root,
+            &format!("{rel}/Ext/Form.xml"),
+            &format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='{item}' id='1'/></ChildItems></Form>"
+            ),
+        );
+    }
+
+    /// A base form and the extension form of the same name share one node, so a patch that
+    /// replaces it for one of them has to keep the elements of the other.
+    #[test]
+    fn form_module_edit_keeps_the_namesake_forms_elements() {
+        let edited = "Процедура П()\nА = 1;\nКонецПроцедуры";
+        for (base, extension) in [
+            ("CommonForms/Карточка", "CommonForms/Карточка"),
+            ("CommonForms/Карточка", "CommonForms/карточка"),
+            ("Catalogs/Товары/Forms/Карточка", "Catalogs/Товары/Forms/Карточка"),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            let extension = format!("ext/a/{extension}");
+            write_form_with_item(root, base, "Код");
+            write_form_with_item(root, &extension, "Цена");
+            write_form_with_item(root, "CommonForms/Список", "Отбор");
+            let graph = started_graph(root);
+
+            for form in [extension.as_str(), base] {
+                write(root, &format!("{form}/Ext/Form/Module.bsl"), edited);
+                assert_reload_matches_cold_build(&graph, root);
+                let items = full_projection(&crate::cache::graph_db_path(root))
+                    .0
+                    .iter()
+                    .filter(|row| row.contains("form_item/"))
+                    .count();
+                assert_eq!(items, 3, "an edit of {form} keeps the elements of every form");
+            }
+
+            std::fs::remove_file(root.join(format!("{extension}/Ext/Form/Module.bsl"))).unwrap();
+            assert_reload_matches_cold_build(&graph, root);
+        }
+    }
+
     #[test]
     fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
         let dir = stdx::test_temp::tempdir().unwrap();

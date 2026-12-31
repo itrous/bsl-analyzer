@@ -144,7 +144,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+// 45: a patch of one form's module dropped the elements of the namesake form that shares its
+// node (a base form and the extension form of the same name). A version-44 graph can lack those
+// elements while every source fingerprint matches, so it must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 45;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -1776,50 +1779,20 @@ pub(crate) fn local_metadata_delta(
             &mut owners,
             &mut forms,
         );
-        let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
             if !xml.eq_ignore_ascii_case(&xml_candidate) {
                 continue;
             }
-            let text = module_path.to_string_lossy().replace('\\', "/");
-            let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-            let scope = owner.as_ref().map_or_else(
-                || "common".to_owned(),
-                |(kind, object)| format!("{}/{}", kind.english_name(), object),
-            );
-            owners.push(format!("form/{scope}/{form_name}"));
-            matched_form_keys.push((owner, form_name));
+            let Some(owner) = completeness::form_owner_id(module_path) else { continue };
+            owners.push(owner);
             found_owner = true;
-        }
-        if !matched_form_keys.is_empty() {
-            for (_file_id, module_path) in &universe.files {
-                let text = module_path.to_string_lossy().replace('\\', "/");
-                let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-                let same_key = matched_form_keys.iter().any(|(target_owner, target_form)| {
-                    stdx::case::eq_ignore_case(&form_name, target_form)
-                        && match (&owner, target_owner) {
-                            (None, None) => true,
-                            (Some((k1, o1)), Some((k2, o2))) => {
-                                k1 == k2 && stdx::case::eq_ignore_case(o1, o2)
-                            }
-                            _ => false,
-                        }
-                });
-                if same_key {
-                    let scope = owner.as_ref().map_or_else(
-                        || "common".to_owned(),
-                        |(kind, object)| format!("{}/{}", kind.english_name(), object),
-                    );
-                    owners.push(format!("form/{scope}/{form_name}"));
-                    forms.push(module_path.clone());
-                }
-            }
         }
         if !found_owner {
             return Ok(None);
         }
     }
+    completeness::append_namesake_forms(&universe.files, &mut owners, &mut forms);
     owners.sort();
     owners.dedup();
     forms.sort();
@@ -2085,13 +2058,8 @@ pub(crate) fn compute_body_patch_with_metadata(
     let mut metadata_owner_ids = owner_ids.to_vec();
     let mut metadata_form_paths = form_paths.to_vec();
     for path in &effective_changed_paths {
-        let text = path.to_string_lossy().replace('\\', "/");
-        let Some((owner, form)) = ide::form_key_for_path(&text) else { continue };
-        let scope = owner.map_or_else(
-            || "common".to_owned(),
-            |(kind, name)| format!("{}/{}", kind.english_name(), name),
-        );
-        metadata_owner_ids.push(format!("form/{scope}/{form}"));
+        let Some(owner) = completeness::form_owner_id(path) else { continue };
+        metadata_owner_ids.push(owner);
         if let Some(xml) = form_xml_for_module(path).map(PathBuf::from) {
             if !metadata_form_paths.contains(&xml) {
                 metadata_form_paths.push(xml);
@@ -2105,16 +2073,16 @@ pub(crate) fn compute_body_patch_with_metadata(
         // prefixes join the same transaction, replacing rather than duplicating the
         // existing form→item/attribute and mdo→form rows.
         for (_, path) in files {
-            let Some((owner, form)) = ide::form_key_for_path(&path.to_string_lossy()) else {
-                continue;
-            };
-            let scope = owner.map_or_else(
-                || "common".to_owned(),
-                |(kind, name)| format!("{}/{}", kind.english_name(), name),
-            );
-            metadata_owner_ids.push(format!("form/{scope}/{form}"));
+            let Some(owner) = completeness::form_owner_id(path) else { continue };
+            metadata_owner_ids.push(owner);
             metadata_form_paths.push(path.clone());
         }
+    } else {
+        completeness::append_namesake_forms(
+            files,
+            &mut metadata_owner_ids,
+            &mut metadata_form_paths,
+        );
     }
     metadata_owner_ids.sort();
     metadata_owner_ids.dedup();
