@@ -998,7 +998,7 @@ mod tests {
     #[test]
     fn external_object_completes_its_bare_platform_type_surface() {
         use bsl_platform::PlatformDataInner;
-        use bsl_types::testing::RootConfigCtx;
+        use bsl_types::builders::FixedConfigCtx;
         use ide_db::base_db::Locale;
         use ide_db::RootDatabaseImpl;
 
@@ -1007,7 +1007,7 @@ mod tests {
         }
         let db = RootDatabaseImpl::new();
         let offers = |kind: hir::MetadataKind| {
-            let receiver = db.metadata_ref(kind, "АРМ".to_string(), &RootConfigCtx);
+            let receiver = db.metadata_ref(kind, "АРМ".to_string(), &FixedConfigCtx::ROOT);
             collect_platform_items(&db, receiver, Locale::Ru, &EnvFilter::permissive())
                 .iter()
                 .any(|item| item.label == "ПолучитьФорму")

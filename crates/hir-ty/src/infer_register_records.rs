@@ -106,12 +106,15 @@ impl<'db> InferenceContext<'db> {
         if records.is_empty() {
             return None;
         }
-        let cfg = crate::this_object::FixedConfigCtx(ConfigId::Root);
         let mut sets = Vec::with_capacity(records.len());
         for (mdo_type, register) in records {
             let kind = hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type)?;
             self.db.resolve_register(self.context_file_id, *mdo_type, register.as_str())?;
-            sets.push(self.db.metadata_ref(kind, register.as_str().to_string(), &cfg));
+            sets.push(self.db.metadata_ref(
+                kind,
+                register.as_str().to_string(),
+                &FixedConfigCtx::ROOT,
+            ));
         }
         Some(if sets.len() == 1 { sets[0] } else { self.db.union(sets) })
     }
@@ -148,7 +151,7 @@ impl<'db> InferenceContext<'db> {
         let kind = hir_def::ty::MetadataKind::record_set_kind_for(*mdo_type)?;
         let register =
             self.db.resolve_register(self.context_file_id, *mdo_type, reg_name.as_str())?;
-        let cfg = crate::this_object::FixedConfigCtx(config_id);
+        let cfg = FixedConfigCtx(config_id);
         Some(self.db.metadata_ref(kind, register.name().to_string(), &cfg))
     }
 

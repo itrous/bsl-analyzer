@@ -1,9 +1,8 @@
 use bsl_metadata::MdoType;
 use bsl_platform::split_type_alternatives;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
@@ -50,7 +49,7 @@ pub(crate) fn map_generic_metadata_return_type_typeid(
     mdo_name: &Name,
 ) -> Option<TypeId> {
     let kind = map_generic_metadata_return_type(raw, mdo_type)?;
-    Some(db.metadata_ref(kind, mdo_name.as_str().to_string(), &RootConfigCtx))
+    Some(db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub(crate) fn metadata_kind_to_prefix_and_mdo(

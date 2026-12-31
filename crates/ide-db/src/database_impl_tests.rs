@@ -7520,7 +7520,7 @@ fn effective_module_exports_cover_composition_matrix_for_all_module_roles() {
 fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     use crate::metadata::WorkspaceConfigsSnapshot;
     use bsl_metadata::MdoType;
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
     use hir::{Builders, HirDatabase, InferenceDiagnostic, MetadataKind, Name};
     use hir_ty::{
         enumerate_fields, lookup_field, lookup_manager_field, DbObjectResolver, FieldOrigin,
@@ -7585,7 +7585,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     }
 
     let object_ty =
-        db.metadata_ref(MetadataKind::CatalogObject, "Товары".to_string(), &RootConfigCtx);
+        db.metadata_ref(MetadataKind::CatalogObject, "Товары".to_string(), &FixedConfigCtx::ROOT);
     let late_object_resolver = DbObjectResolver::new(&db, FileId(2));
     for name in ["БазоваяОбъекта", "РанняяОбъекта", "ПоздняяОбъекта"]
     {
@@ -7622,7 +7622,8 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
         "non-exported base object-module variable stays private too"
     );
 
-    let manager_ty = db.object_manager(MdoType::Catalog, "Товары".to_string(), &RootConfigCtx);
+    let manager_ty =
+        db.object_manager(MdoType::Catalog, "Товары".to_string(), &FixedConfigCtx::ROOT);
     let late_manager_resolver = DbObjectResolver::new(&db, FileId(5));
     for name in ["БазоваяМенеджера", "РанняяМенеджера", "ПоздняяМенеджера"]
     {
@@ -7665,7 +7666,7 @@ fn ba010_effective_module_variables_resolve_for_object_and_manager_facets() {
     );
     assert_eq!(listed(FileId(3), manager_ty), ["БазоваяМенеджера"]);
     let object_ref =
-        db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx);
+        db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &FixedConfigCtx::ROOT);
     assert!(listed(FileId(2), object_ref).is_empty(), "a reference has no module variables");
 
     let unresolved: Vec<_> = db
@@ -10082,13 +10083,13 @@ fn an_external_root_matches_its_canonical_spelling_and_keys_by_the_configured_on
 #[test]
 #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
 fn navigation_resolves_a_platform_method_on_an_external_object() {
-    use bsl_types::builders::Builders;
+    use bsl_types::builders::{Builders, FixedConfigCtx};
     use bsl_types::kind::MetadataKind;
-    use bsl_types::testing::RootConfigCtx;
 
     let db = RootDatabaseImpl::new();
     let name = hir::Name::new("ПолучитьФорму");
-    let receiver = |kind: MetadataKind| db.metadata_ref(kind, "АРМ".to_string(), &RootConfigCtx);
+    let receiver =
+        |kind: MetadataKind| db.metadata_ref(kind, "АРМ".to_string(), &FixedConfigCtx::ROOT);
 
     hir_ty::resolve_method(&db, receiver(MetadataKind::DataProcessorObject), &name)
         .expect("control: an internal object's method resolves");

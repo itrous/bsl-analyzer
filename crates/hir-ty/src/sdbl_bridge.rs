@@ -3,13 +3,12 @@ use stdx::case::CaseExt;
 
 #[cfg(test)]
 use bsl_metadata::MdoType;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{DateComponent, ProjectionSource, SdblTypeShadowFacet, TableSource};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{
     Projection, ProjectionField, ProjectionFieldSource, ProjectionOrigin, TypeId,
 };
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
@@ -46,7 +45,7 @@ pub fn sdbl_type_to_typeid(db: &dyn TypeKernelDb, t: &sdbl_hir::SdblType) -> Typ
 
 fn mdo_ref_to_typeid(db: &dyn TypeKernelDb, mdo: &sdbl_hir::MdoRef) -> TypeId {
     match MetadataKind::ref_kind_for(mdo.mdo_type) {
-        Some(kind) => db.metadata_ref(kind, mdo.name.clone(), &RootConfigCtx),
+        Some(kind) => db.metadata_ref(kind, mdo.name.clone(), &FixedConfigCtx::ROOT),
         None => db.any_metadata_ref(mdo.mdo_type),
     }
 }
@@ -211,7 +210,11 @@ mod tests {
             ),
             (
                 SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Catalog, "Товары")),
-                db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx),
+                db.metadata_ref(
+                    MetadataKind::CatalogRef,
+                    "Товары".to_string(),
+                    &FixedConfigCtx::ROOT,
+                ),
             ),
             (
                 SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::CommonModule, "Х")),
@@ -292,13 +295,13 @@ mod tests {
         let r = SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Catalog, "Товары"));
         assert_eq!(
             sdbl_type_to_typeid(&db, &r),
-            db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &FixedConfigCtx::ROOT),
         );
 
         let r = SdblType::Ref(sdbl_hir::MdoRef::new(MdoType::Document, "ПКО"));
         assert_eq!(
             sdbl_type_to_typeid(&db, &r),
-            db.metadata_ref(MetadataKind::DocumentRef, "ПКО".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::DocumentRef, "ПКО".to_string(), &FixedConfigCtx::ROOT),
         );
     }
 
@@ -385,7 +388,7 @@ mod tests {
             db.metadata_ref(
                 MetadataKind::ChartOfCalculationTypesRef,
                 "ОсновныеНачисления".to_string(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             ),
         );
     }
@@ -402,7 +405,7 @@ mod tests {
             db.metadata_ref(
                 MetadataKind::ChartOfCharacteristicTypesRef,
                 "ВидыНоменклатуры".to_string(),
-                &RootConfigCtx,
+                &FixedConfigCtx::ROOT,
             ),
         );
     }
