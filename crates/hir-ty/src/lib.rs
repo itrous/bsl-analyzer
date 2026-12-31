@@ -3,10 +3,12 @@ pub mod body_flow;
 pub mod builtin;
 mod call_binding;
 pub mod call_resolution;
+pub mod catch_log_wrapper;
 pub mod compat_mode;
 pub mod db;
 mod definite_init;
 pub mod doc_see;
+pub mod doc_type_validation;
 pub mod field_enum;
 pub mod field_lookup;
 pub mod form_attr;
@@ -17,6 +19,7 @@ pub mod iteration_lookup;
 pub mod lower;
 pub mod manager_lookup;
 mod map_keys;
+mod member_enum;
 pub mod metadata_path;
 pub mod metadata_symbol;
 pub mod method_declarations;
@@ -25,8 +28,10 @@ pub mod method_graph;
 pub mod method_lookup;
 pub mod method_resolution;
 pub mod min_platform;
+pub mod module_code_locals;
 pub mod module_implicit;
 pub mod narrow;
+mod narrow_queries;
 pub(crate) mod notify_array;
 pub mod notify_export_protection;
 pub mod notify_targets;
@@ -64,7 +69,8 @@ pub use call_resolution::{
     CandidateOrigin, CandidateProvenance, CandidateRejection, CandidateScore, DuplicateCandidateId,
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
-pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
+pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
+pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
     is_form_items_collection_ty, lower_form_element_for_file, FORM_ITEMS_TYPE_EN,
@@ -80,14 +86,15 @@ pub use hir_def::ConfigsDatabase;
 pub use infer::{
     owner_possible_env_modes, unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap,
     BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
-    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, ImplicitDatabaseReadKind,
-    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
-    UninitializedPath, UnresolvedMethodKind,
+    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, FormDataMetadataCall,
+    ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult,
+    InferenceContext, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
+    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
 pub use manager_lookup::{lookup_manager_field, ManagerMemberInfo};
+pub use member_enum::enumerate_fields;
 pub use method_environment::{
     method_has_form_context, notify_foreign_module_methods,
     notify_handler_availability_for_method_bodies_in_registration,
@@ -97,6 +104,9 @@ pub use method_environment::{
 };
 pub use method_lookup::{lookup_method, MethodInfo};
 pub use method_resolution::{resolve_qualified_call, MethodResolution};
+pub use module_code_locals::{
+    is_implicit_local_write, module_code_locals_at, ModuleCodeClause, ModuleCodeCursor,
+};
 pub use module_implicit::module_implicit_fields;
 pub use notify_export_protection::{
     command_module_export_protection, command_module_export_verdict, CommandModuleExportProtection,
@@ -111,9 +121,9 @@ pub use platform_global_lookup::{
     BodyShadowScope,
 };
 pub use platform_manager_lookup::{
-    platform_methods_for_manager, platform_methods_for_metadata_kind,
-    resolve_platform_manager_method, resolve_platform_metadata_ref_method,
-    PlatformMethodResolution,
+    lower_platform_metadata_return_type, platform_methods_for_manager,
+    platform_methods_for_metadata_kind, resolve_platform_manager_method,
+    resolve_platform_metadata_ref_method, PlatformMethodResolution,
 };
 pub use platform_property_lookup::{lookup_platform_property, PlatformPropertyResolution};
 pub use platform_resolution::{

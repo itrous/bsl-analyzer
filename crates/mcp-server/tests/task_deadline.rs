@@ -83,7 +83,9 @@ struct Wire {
 
 impl Wire {
     async fn connect(root: &Path) -> Self {
-        let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+        let state =
+            SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .expect("valid workspace project");
         let gate = ToolGate::for_launch(McpProfile::Workspace, &[TOOL.to_owned()]);
         let server = Retired(McpServer::with_gate(McpProfile::Workspace, state, &gate));
         let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);

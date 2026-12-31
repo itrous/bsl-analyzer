@@ -530,7 +530,8 @@ pub(crate) fn apply_type_property_additions(
             )));
         }
         for name in [&addition.russian_name, &addition.english_name] {
-            let key = (addition.canonical_type.clone(), name.to_lowercase());
+            use stdx::case::CaseExt as _;
+            let key = (addition.canonical_type.clone(), name.fold_lower());
             if !seen.insert(key) {
                 return Err(OverlayError(format!(
                     "duplicate type property addition for {}.{}",
@@ -1177,7 +1178,7 @@ fn existing_property(data: &Value, addition: &TypePropertyAddition) -> ExistingP
         object
             .get(field)
             .and_then(Value::as_str)
-            .is_some_and(|existing| existing.to_lowercase() == name.to_lowercase())
+            .is_some_and(|existing| stdx::case::eq_ignore_case(existing, name))
     };
     let properties = data
         .get("properties")
@@ -1252,7 +1253,7 @@ fn method_matches(
                 None => true,
             };
             let method_name = object.get(name_field)?.as_str()?;
-            (owned && method_name.to_lowercase() == name.to_lowercase()).then_some(index)
+            (owned && stdx::case::eq_ignore_case(method_name, name)).then_some(index)
         })
         .collect()
 }

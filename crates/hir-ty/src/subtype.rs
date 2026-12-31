@@ -50,6 +50,17 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         }
     }
 
+    if let (TypeKind::MetadataRef(from_facet), TypeKind::MetadataRef(to_facet)) =
+        (from_kind, to_kind)
+    {
+        if from_facet.kind == to_facet.kind
+            && from_facet.config_id == to_facet.config_id
+            && stdx::case::eq_ignore_case(&from_facet.name, &to_facet.name)
+        {
+            return true;
+        }
+    }
+
     // Cold-kind metadata references (`Метаданные.Роли.X`, `.РегламентныеЗадания.X`, `.HTTPСервисы.X`,
     // …) are a soft, navigation-only inference. Before this type existed the expression was
     // `Unknown`, which assigns freely; keep them Unknown-like for assignability so a cold-kind
@@ -355,7 +366,10 @@ fn is_concrete_to_generic_platform_bridge(from: &TypeKind, to: &TypeKind) -> boo
                 matches(("КонстантаМенеджерЗначения", "ConstantValueManager"))
             }
             MetadataKind::QueueMessage => matches(("ОчередьСообщение", "QueueMessage")),
-            kind => object_mdo_of_kind(kind).and_then(generic_object_names).is_some_and(matches),
+            MetadataKind::Selection { parent } => {
+                MetadataKind::selection_type_names(parent).is_some_and(matches)
+            }
+            kind => kind.object_mdo_type().and_then(generic_object_names).is_some_and(matches),
         },
         TypeKind::FormControl { kind, .. } => {
             generic_form_control_names(*kind).is_some_and(matches)
@@ -420,25 +434,6 @@ fn is_platform_object_supertype_bridge(from: &TypeKind, to: &TypeKind) -> bool {
         platform_name_eq_ci(&from_facet.name, sub_ru, sub_en)
             && platform_name_eq_ci(&to_facet.name, sup_ru, sup_en)
     })
-}
-
-fn object_mdo_of_kind(kind: MetadataKind) -> Option<bsl_metadata::MdoType> {
-    use bsl_metadata::MdoType as M;
-    match kind {
-        MetadataKind::CatalogObject => Some(M::Catalog),
-        MetadataKind::DocumentObject => Some(M::Document),
-        MetadataKind::TaskObject => Some(M::Task),
-        MetadataKind::BusinessProcessObject => Some(M::BusinessProcess),
-        MetadataKind::ExchangePlanObject => Some(M::ExchangePlan),
-        MetadataKind::ChartOfAccountsObject => Some(M::ChartOfAccounts),
-        MetadataKind::DataProcessorObject => Some(M::DataProcessor),
-        MetadataKind::ReportObject => Some(M::Report),
-        MetadataKind::ExternalDataProcessorObject => Some(M::ExternalDataProcessor),
-        MetadataKind::ExternalReportObject => Some(M::ExternalReport),
-        MetadataKind::ChartOfCharacteristicTypesObject => Some(M::ChartOfCharacteristicTypes),
-        MetadataKind::ChartOfCalculationTypesObject => Some(M::ChartOfCalculationTypes),
-        _ => None,
-    }
 }
 
 fn generic_manager_names(mdo: bsl_metadata::MdoType) -> Option<(&'static str, &'static str)> {
@@ -898,6 +893,25 @@ mod tests {
         assert!(is_coercible_to(&db, specific, generic));
         // not the reverse — a generic `ОбщийМодуль` is not a specific module
         assert!(!is_assignable(&db, generic, specific));
+    }
+
+    #[test]
+    fn a_selection_is_its_generic_platform_type() {
+        let db = InMemoryDb::new();
+        let selection =
+            |parent, name| metadata_ref_id(&db, MetadataKind::Selection { parent }, name);
+        let goods = selection(bsl_metadata::MdoType::Catalog, "Товары");
+        for generic in ["СправочникВыборка", "CatalogSelection"] {
+            let generic = db.platform_object(generic.to_string());
+            assert!(is_assignable(&db, goods, generic));
+            assert!(!is_assignable(
+                &db,
+                selection(bsl_metadata::MdoType::Document, "Заказ"),
+                generic
+            ));
+        }
+        let goods_ref = metadata_ref_id(&db, MetadataKind::CatalogRef, "Товары");
+        assert!(!is_assignable(&db, goods, goods_ref), "a selection is not the reference");
     }
 
     #[test]

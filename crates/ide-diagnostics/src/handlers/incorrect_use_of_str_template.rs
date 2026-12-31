@@ -1,10 +1,8 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
 use crate::{BodyContext, Diagnostic, DiagnosticCode};
-use hir::LocalRange;
-use hir::{Expr, ExprId, IdConversion, Literal, Stmt, StmtId};
-use stdx::case::{contains_ignore_case, eq_ignore_case};
+use hir::{BodyEvents, Expr, ExprId, IdConversion, LocalRange, StaticStringValue};
+use stdx::case::eq_ignore_case;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -20,10 +18,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-fn has_str_template_calls(text: &str) -> bool {
-    contains_ignore_case(text, "стршаблон") || contains_ignore_case(text, "strtemplate")
-}
-
 fn is_str_template_call_name(name: &str) -> bool {
     eq_ignore_case(name, "стршаблон") || eq_ignore_case(name, "strtemplate")
 }
@@ -31,56 +25,47 @@ fn is_str_template_call_name(name: &str) -> bool {
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::IncorrectUseOfStrTemplate;
 
-    if ctx.is_disabled_with_metadata(code) || ctx.is_module_code() {
-        return;
-    }
-
-    if !has_str_template_calls(&ctx.root().text().to_string()) {
+    if ctx.is_disabled_with_metadata(code) {
         return;
     }
 
     let body = ctx.body();
-    let source_map = ctx.source_map();
-    let mut candidates: Vec<(StmtId, ExprId, usize)> = Vec::new();
-
-    for (stmt_id, stmt) in body.stmts_iter() {
-        let expr_id = match stmt {
-            Stmt::Expr(id) => Some(*id),
-            Stmt::Assign { value, .. } => Some(*value),
-            _ => None,
+    let has_candidate = body.exprs_iter().any(|(_, expr)| {
+        let Expr::Call { callee, .. } = expr else {
+            return false;
         };
+        matches!(body.expr(ExprId::from_idx(*callee)), Expr::Path(name) if is_str_template_call_name(name.as_str()))
+    });
+    if !has_candidate {
+        return;
+    }
 
-        if let Some(expr_id) = expr_id {
-            let expr = body.expr(ExprId::from_idx(expr_id));
+    let infer = ctx.infer();
+    let events = BodyEvents::collect(body);
+    let mut candidates: Vec<(ExprId, ExprId, usize)> = Vec::new();
 
-            let (method_name, args) = match expr {
-                Expr::Call { callee, args } => {
-                    if let Expr::Path(name) = body.expr(ExprId::from_idx(*callee)) {
-                        (name.as_str(), args)
-                    } else {
-                        continue;
-                    }
+    for stmt_events in events.stmts() {
+        for root in stmt_events.roots.iter() {
+            for call_site in root.calls.iter() {
+                if body.is_recovered(call_site.call) {
+                    continue;
                 }
-                Expr::MethodCall { method, args, .. } => (method.as_str(), args),
-                _ => continue,
-            };
-
-            if !is_str_template_call_name(method_name) {
-                continue;
+                let Expr::Call { callee, args } = body.expr(call_site.call) else {
+                    continue;
+                };
+                let callee_id = ExprId::from_idx(*callee);
+                let Expr::Path(name) = body.expr(callee_id) else {
+                    continue;
+                };
+                if !is_str_template_call_name(name.as_str()) || infer.is_user_call(callee_id) {
+                    continue;
+                }
+                let Some(&first_arg) = args.first() else {
+                    continue;
+                };
+                let template_expr_id = ExprId::from_idx(first_arg);
+                candidates.push((call_site.call, template_expr_id, args.len() - 1));
             }
-
-            if args.is_empty() {
-                continue;
-            }
-
-            let template_expr_id = ExprId::from_idx(args[0]);
-            let param_count = args.len() - 1;
-
-            if matches!(body.expr(template_expr_id), Expr::Literal(Literal::String(_))) {
-                continue;
-            }
-
-            candidates.push((stmt_id, template_expr_id, param_count));
         }
     }
 
@@ -88,106 +73,59 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
 
-    let Some(reaching_defs) = ctx.reaching_definitions() else { return };
+    let template_exprs: Vec<ExprId> = candidates.iter().map(|(_, expr, _)| *expr).collect();
+    let resolved_map = ctx.static_string_values(&template_exprs);
+    let source_map = ctx.source_map();
 
-    for (stmt_id, template_expr_id, param_count) in candidates {
-        if let Some(template_string) =
-            resolve_expr_to_string(template_expr_id, body, &reaching_defs, stmt_id)
-        {
-            if is_wrong_str_template(&template_string, param_count) {
-                if let Some(range) = source_map.expr_range(template_expr_id) {
-                    acc.push(Diagnostic {
-                        code,
-                        message: format!(
-                            "Template '{}' requires {} parameters but {} provided",
-                            template_string.chars().take(50).collect::<String>(),
-                            count_required_params(&template_string),
-                            param_count
-                        ),
-                        severity: ctx.severity(code),
-                        range,
-                        tags: ctx.tags(code),
-                        fixes: vec![],
-                    });
-                }
-            }
+    for (call_expr_id, template_expr_id, param_count) in candidates {
+        let Some(resolved) = resolved_map.get(&template_expr_id) else {
+            continue;
+        };
+        let is_var_ref = matches!(body.expr(template_expr_id), Expr::Path(_));
+        if !template_is_wrong(resolved, param_count, is_var_ref) {
+            continue;
+        }
+        let (range_expr, message) = match resolved {
+            StaticStringValue::Literal(template_string) if is_var_ref => (
+                template_expr_id,
+                format!(
+                    "Template '{}' requires {} parameters but {} provided",
+                    template_string.chars().take(50).collect::<String>(),
+                    count_required_params(template_string),
+                    param_count
+                ),
+            ),
+            _ => (call_expr_id, "Некорректное использование СтрШаблон".to_string()),
+        };
+
+        if let Some(range) = source_map.expr_range(range_expr) {
+            acc.push(Diagnostic {
+                code,
+                message,
+                severity: ctx.severity(code),
+                range,
+                tags: ctx.tags(code),
+                fixes: vec![],
+            });
         }
     }
 }
 
-fn resolve_expr_to_string(
-    expr_id: ExprId,
-    body: &hir::Body,
-    reaching_defs: &hir::dataflow::reaching_defs::ReachingDefsResult,
-    stmt_id: StmtId,
-) -> Option<String> {
-    resolve_expr_to_string_impl(expr_id, body, reaching_defs, stmt_id, 0)
-}
-
-fn resolve_expr_to_string_impl(
-    expr_id: ExprId,
-    body: &hir::Body,
-    reaching_defs: &hir::dataflow::reaching_defs::ReachingDefsResult,
-    stmt_id: StmtId,
-    depth: u32,
-) -> Option<String> {
-    const MAX_DEPTH: u32 = 10;
-
-    if depth > MAX_DEPTH {
-        return None;
-    }
-
-    match body.expr(expr_id) {
-        Expr::Literal(Literal::String(s)) => Some(s.to_string()),
-
-        Expr::Path(var_name) => {
-            let defs = reaching_defs.defs_for_var_at_stmt(var_name.as_str(), stmt_id)?;
-
-            let mut resolved_values = std::collections::HashSet::new();
-
-            for def in defs {
-                if let Some(value) =
-                    resolve_definition(&def, body, reaching_defs, stmt_id, depth + 1)
-                {
-                    resolved_values.insert(value);
-                }
-            }
-
-            if resolved_values.len() == 1 {
-                resolved_values.into_iter().next()
-            } else {
-                None
-            }
+fn template_is_wrong(template: &StaticStringValue, param_count: usize, is_var_ref: bool) -> bool {
+    match template {
+        StaticStringValue::Literal(text) => {
+            (is_var_ref || !text.is_empty()) && is_wrong_str_template(text, param_count)
         }
-
-        _ => None,
-    }
-}
-
-fn resolve_definition(
-    def: &hir::dataflow::reaching_defs::Definition,
-    body: &hir::Body,
-    reaching_defs: &hir::dataflow::reaching_defs::ReachingDefsResult,
-    _current_stmt: StmtId,
-    depth: u32,
-) -> Option<String> {
-    match def.def_site {
-        hir::dataflow::reaching_defs::DefSite::Assignment(assign_raw_idx) => {
-            let assign_stmt_id = StmtId::from_raw(assign_raw_idx);
-
-            if let Stmt::Assign { value, .. } = body.stmt(assign_stmt_id) {
-                resolve_expr_to_string_impl(
-                    ExprId::from_idx(*value),
-                    body,
-                    reaching_defs,
-                    assign_stmt_id,
-                    depth,
-                )
-            } else {
-                None
-            }
+        StaticStringValue::Multilingual(branches)
+        | StaticStringValue::PartialMultilingual(branches) => branches
+            .iter()
+            .any(|(_, text)| !text.is_empty() && is_wrong_str_template(text, param_count)),
+        StaticStringValue::MultilingualDynamicLang(branches) => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|(_, text)| !text.is_empty() && is_wrong_str_template(text, param_count))
         }
-        _ => None,
     }
 }
 
@@ -336,23 +274,6 @@ fn count_required_params(template_string: &str) -> usize {
     }
 
     max_param
-}
-
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
-    let code = DiagnosticCode::IncorrectUseOfStrTemplate;
-
-    if ctx.is_disabled_with_metadata(code) {
-        return None;
-    }
-
-    Some(Diagnostic {
-        code,
-        message: "Некорректное использование СтрШаблон".to_string(),
-        severity: ctx.severity(code),
-        range,
-        tags: ctx.tags(code),
-        fixes: vec![],
-    })
 }
 
 #[cfg(test)]
@@ -546,9 +467,6 @@ mod tests {
               message: Некорректное использование СтрШаблон
               severity: Blocker
             IncorrectUseOfStrTemplate @ 30:9..30:39
-              message: Некорректное использование СтрШаблон
-              severity: Blocker
-            IncorrectUseOfStrTemplate @ 46:9..46:60
               message: Некорректное использование СтрШаблон
               severity: Blocker"#]]
         .assert_eq(&format_diags(code, &filtered));
@@ -894,5 +812,245 @@ mod tests {
             .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
             .collect();
         expect![[r#""#]].assert_eq(&format_diags(code, &filtered));
+    }
+
+    #[test]
+    fn test_loop_element_with_early_continue_does_not_masquerade_as_single_template() {
+        let code = r#"
+Процедура Тест(Флаг)
+    Шаблон = "%1";
+    Шаблоны = Новый Массив;
+    Шаблоны.Добавить(Шаблон);
+    Для Каждого Шаблон Из Шаблоны Цикл
+        Если Флаг Тогда
+            Шаблон = "%1 %2";
+            А = СтрШаблон(Шаблон, 1, 2);
+            Продолжить;
+        КонецЕсли;
+        Б = СтрШаблон(Шаблон, 1);
+    КонецЦикла;
+КонецПроцедуры
+"#;
+        let diagnostics = crate::test_utils::check_ast_diagnostic_with_config(
+            code,
+            crate::DiagnosticsConfig::default(),
+            crate::diagnostics,
+        );
+        let filtered: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        expect![[r#""#]].assert_eq(&format_diags(code, &filtered));
+    }
+
+    fn reported(argument: &str) -> usize {
+        let code = format!("Процедура Тест(Х)\n\tА = СтрШаблон({argument});\nКонецПроцедуры\n");
+        check_hir_diagnostic(&code)
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .count()
+    }
+
+    #[test]
+    fn a_string_inside_another_expression_is_not_the_template() {
+        for argument in [
+            r#"Шаблоны["Приветствие"], Х"#,
+            r#"ПолучитьШаблон("Приветствие"), Х"#,
+            r#"Х + " из %1", Х, 2"#,
+            r#"?(Х, "без параметров", "с %1"), Х"#,
+            r#", "текст""#,
+            r#"НСтр(, "ru"), Х"#,
+            r#""текст" + , Х"#,
+            r#"-"123", Х"#,
+            r#"+"123", Х"#,
+            r#""Код %1" + (-"2"), Х"#,
+        ] {
+            assert_eq!(reported(argument), 0, "{argument}");
+        }
+    }
+
+    #[test]
+    fn a_template_glued_from_literals_is_read_whole() {
+        assert_eq!(reported(r#""Строка %1" + " из %2", Х, 2"#), 0);
+        assert_eq!(reported(r#"("Строка %1" + " из %2"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru = 'Строка %1'" + "; en = 'Row %1'"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru = 'Строка'"), Х"#), 1);
+        assert_eq!(reported("\"Строка %1\n|из %2\", Х"), 1);
+        assert_eq!(reported(r#""Ошибка %2" + Символы.ПС + "Детали: %1", Х"#), 1);
+        assert_eq!(reported(r#""Ошибка %1" + Chars.LF + "Детали: %2", Х, 2"#), 0);
+        assert_eq!(
+            reported(r#"НСтр("ru = 'Ошибка %1'") + Символы.ПС + НСтр("ru = 'Детали: %2'"), Х"#),
+            1
+        );
+        assert_eq!(
+            reported(r#"НСтр("ru = 'Ошибка %1'") + Символы.ПС + НСтр("ru = 'Детали: %2'"), Х, 2"#),
+            0
+        );
+    }
+
+    #[test]
+    fn nstr_language_selection_and_translations_are_checked_accurately() {
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "ru"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "RU"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'" + "; en='Order %2'", "en"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %2'"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %2'", КодЯзыка), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; en='Order %1'", КодЯзыка)"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Заказ %1'; uk=''"), Х"#), 0);
+        assert_eq!(reported(r#"НСтр("ru='Код %2'; en='Code %2'") + НСтр("ru='!'"), Х"#), 1);
+        assert_eq!(reported(r#"НСтр("ru='Код %1'; en='Code %2'") + НСтр("ru='!'"), Х"#), 0);
+        assert_eq!(reported(&format!("\"{}%2\", Х", "я".repeat(8192))), 1);
+    }
+
+    #[test]
+    fn shadowed_nstr_and_symbols_are_not_treated_as_platform_builtins() {
+        let user_nstr = r#"
+Функция НСтр(Текст)
+    Возврат "%1";
+КонецФункции
+
+Процедура Тест(Х)
+    А = СтрШаблон(НСтр("ru='Заказ %1'; en='Order'"), Х);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(user_nstr)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert!(diags.is_empty(), "user-defined НСтр must not trigger: {diags:?}");
+
+        let module_var_symbols = r#"
+Перем Символы;
+
+Процедура Тест(Х)
+    А = СтрШаблон("Ошибка %2" + Символы.ПС + "Детали: %1", Х);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(module_var_symbols)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert!(diags.is_empty(), "module variable Символы must not trigger: {diags:?}");
+
+        let module_code = r#"А = СтрШаблон(НСтр("ru='Заказ'"), Х);"#;
+        let diags: Vec<_> = check_hir_diagnostic(module_code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(diags.len(), 1, "module-level NStr call must be checked: {diags:?}");
+
+        let user_str_template = format!(
+            r#"
+Функция СтрШаблон(Текст, Х)
+    Возврат Текст;
+КонецФункции
+
+Процедура Тест(Х)
+    А = СтрШаблон("%1" + "{}%2", Х);
+КонецПроцедуры
+"#,
+            "я".repeat(8192)
+        );
+        let diags: Vec<_> = check_hir_diagnostic(&user_str_template)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert!(diags.is_empty(), "user-defined СтрШаблон must not trigger: {diags:?}");
+
+        let resolved_lang_var = r#"
+Процедура Тест(Х)
+    КодЯзыка = "en";
+    А = СтрШаблон(НСтр("ru='Заказ %1'; en='Order %2'", КодЯзыка), Х);
+    Б = СтрШаблон(НСтр("ru='Заказ %1'; en='Order %2'", "en"), Х);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(resolved_lang_var)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(
+            diags.len(),
+            2,
+            "statically resolved language selector variable must match literal: {diags:?}"
+        );
+
+        let empty_var = r#"
+Процедура Тест()
+    Шаблон = "";
+    А = СтрШаблон(Шаблон, 1);
+КонецПроцедуры
+"#;
+        let diags: Vec<_> = check_hir_diagnostic(empty_var)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(diags.len(), 1, "empty template in local variable must be checked: {diags:?}");
+
+        let large_literal_after_var_selector = format!(
+            r#"
+Процедура Тест()
+    КодЯзыка = "ru";
+    А = СтрШаблон(НСтр("ru='Код: '", КодЯзыка) + "{}%2", 1);
+КонецПроцедуры
+"#,
+            "я".repeat(8192)
+        );
+        let diags: Vec<_> = check_hir_diagnostic(&large_literal_after_var_selector)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate)
+            .collect();
+        assert_eq!(
+            diags.len(),
+            1,
+            "variable language selector must not cap adjacent large inline literal: {diags:?}"
+        );
+
+        let non_exhaustive_concat = r#"
+Процедура Тест(Флаг)
+    Доступ = IsInRole(NStr("ru='Full'; en='Manager'") + NStr("ru='Access'"));
+    Шаблон = "%1" + НСтр("ru=' %2'", ?(Флаг, "en", "de"));
+    А = СтрШаблон(Шаблон, 42);
+КонецПроцедуры
+"#;
+        let mut config = crate::DiagnosticsConfig::default();
+        config.enabled.push(DiagnosticCode::UsingIsInRole);
+        config.enabled.push(DiagnosticCode::IncorrectUseOfStrTemplate);
+        config.parameters.insert(
+            DiagnosticCode::UsingIsInRole,
+            serde_json::json!({ "exceptionRoles": ["FullAccess"] }),
+        );
+        let diags =
+            crate::test_utils::check_file_diagnostics_with_config(non_exhaustive_concat, config);
+        let role_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::UsingIsInRole).collect();
+        let tpl_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::IncorrectUseOfStrTemplate).collect();
+        assert_eq!(role_diags.len(), 1, "partial NStr concat must not exempt role: {role_diags:?}");
+        assert!(
+            tpl_diags.is_empty(),
+            "dynamic NStr concatenated with literal is not exhaustive: {tpl_diags:?}"
+        );
+
+        let literal_plus_nstr_role = r#"
+Procedure Test()
+    X = IsInRole("Full" + NStr("ru='Access'"));
+    Y = IsInRole("Full" + NStr("ru='Access'; en=''"));
+EndProcedure
+"#;
+        let mut config = crate::DiagnosticsConfig::default();
+        config.enabled.push(DiagnosticCode::UsingIsInRole);
+        config.parameters.insert(
+            DiagnosticCode::UsingIsInRole,
+            serde_json::json!({ "exceptionRoles": ["FullAccess"] }),
+        );
+        let diags =
+            crate::test_utils::check_file_diagnostics_with_config(literal_plus_nstr_role, config);
+        let role_diags: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::UsingIsInRole).collect();
+        assert_eq!(
+            role_diags.len(),
+            2,
+            "non-empty literal + NStr is not exhaustive for unlisted locales: {role_diags:?}"
+        );
     }
 }

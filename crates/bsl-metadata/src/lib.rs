@@ -16,12 +16,14 @@ pub mod http_service;
 pub mod inspection_sources;
 pub mod integration_service;
 pub mod loader;
+pub mod mdo_collections;
 pub mod metadata_object;
 pub mod metadata_resolver;
 pub mod module_path;
 pub mod read_object;
 pub mod read_properties;
 pub mod register;
+pub mod register_records_writing;
 pub mod rename_xml;
 pub mod role;
 pub mod scheduled_job;
@@ -99,13 +101,17 @@ pub use register::{
     AccumulationRegisterType, Register, RegisterAttribute, RegisterBuilder, RegisterPeriodicity,
     RegisterResource,
 };
+pub use register_records_writing::{DocumentPosting, RegisterRecordsWriting};
 pub use role::{Role, RoleData, RoleObjectRef};
 pub use roxmltree;
 pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};
 pub use scoped_fs::ScopedFs;
 pub use source_layout::{RootDescriptor, SourceFormat};
 pub use subsystem::{subsystem_address_from_path, Subsystem};
-pub use tabular_section::{TabularSection, TabularSectionAttribute};
+pub use tabular_section::{
+    is_calculation_type_dependency_section, TabularSection, TabularSectionAttribute,
+    CALCULATION_TYPE_DEPENDENCY_SECTIONS,
+};
 pub use traits::{MdObject, Module};
 pub use uuid::Uuid;
 pub use vendor_support::{SupportMode, VendorSupport, VendorSupportError};

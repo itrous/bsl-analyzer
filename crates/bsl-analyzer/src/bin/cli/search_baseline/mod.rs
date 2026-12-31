@@ -2,6 +2,8 @@ use std::{error::Error, path::PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 
+use super::source_set::SourceSetArgs;
+
 mod admin;
 mod documents;
 mod inspect;
@@ -99,6 +101,8 @@ pub struct SearchBaselinePublishArgs {
     #[arg(long = "allow-non-policy-branch")]
     pub(super) allow_non_policy_branch: bool,
 
+    #[command(flatten)]
+    pub(super) source_set: SourceSetArgs,
     /// Keep the branch's previous head serving rows (`serving_lexical`/`serving_semantic`)
     /// instead of clearing them after the new head is populated.
     #[arg(long = "keep-superseded-serving")]

@@ -96,8 +96,10 @@ impl PlatformVersion {
     /// platform's own behavior, nothing hidden. `None` is a value that is not a mode.
     pub fn parse_compatibility_mode(value: &str) -> Option<Option<Self>> {
         let value = value.trim();
-        if matches!(value.to_lowercase().as_str(), "dontuse" | "неиспользовать" | "none")
-        {
+        if matches!(
+            stdx::case::fold_lower_per_char(value).as_str(),
+            "dontuse" | "неиспользовать" | "none"
+        ) {
             return Some(None);
         }
         let digits = value

@@ -1,3 +1,5 @@
+pub mod raw;
+
 use std::{
     cell::RefCell,
     fs,

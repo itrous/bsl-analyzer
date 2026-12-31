@@ -40,50 +40,14 @@ fn live_plural_suggestion(meta_type: &str) -> Option<&'static str> {
     if MdoType::is_plural_form(trimmed) {
         return None;
     }
-    if let Ok(mdo) = trimmed.parse::<MdoType>() {
-        return mdo.russian_plural().or(match mdo {
-            MdoType::CommonModule => Some("ОбщиеМодули"),
-            MdoType::EventSubscription => Some("ПодпискиНаСобытия"),
-            MdoType::Subsystem => Some("Подсистемы"),
-            MdoType::Role => Some("Роли"),
-            MdoType::ScheduledJob => Some("РегламентныеЗадания"),
-            _ => None,
-        });
+    let info = bsl_metadata::mdo_collections::by_singular_name(trimmed)?;
+    if matches!(
+        info.mdo_type,
+        Some(MdoType::PaletteColor | MdoType::ExternalDataProcessor | MdoType::ExternalReport)
+    ) {
+        return None;
     }
-    match stdx::case::CaseExt::fold_lower(trimmed).as_str() {
-        "httpсервис" | "httpservice" => Some("HTTPСервисы"),
-        "webсервис" | "webservice" => Some("WebСервисы"),
-        "сервисинтеграции" | "integrationservice" => Some("СервисыИнтеграции"),
-        "определяемыйтип" | "definedtype" => Some("ОпределяемыеТипы"),
-        "функциональнаяопция" | "functionaloption" => {
-            Some("ФункциональныеОпции")
-        }
-        "параметрфункциональныхопций" | "functionaloptionsparameter" => {
-            Some("ПараметрыФункциональныхОпций")
-        }
-        "общаякоманда" | "commoncommand" => Some("ОбщиеКоманды"),
-        "общаякартинка" | "commonpicture" => Some("ОбщиеКартинки"),
-        "общаяформа" | "commonform" => Some("ОбщиеФормы"),
-        "общиймакет" | "commontemplate" => Some("ОбщиеМакеты"),
-        "общийреквизит" | "commonattribute" => Some("ОбщиеРеквизиты"),
-        "журналдокументов" | "documentjournal" => Some("ЖурналыДокументов"),
-        "параметрсеанса" | "sessionparameter" => Some("ПараметрыСеанса"),
-        "группакоманд" | "commandgroup" => Some("ГруппыКоманд"),
-        "критерийотбора" | "filtercriterion" => Some("КритерииОтбора"),
-        "хранилищенастроек" | "settingsstorage" => Some("ХранилищаНастроек"),
-        "элементстиля" | "styleitem" => Some("ЭлементыСтиля"),
-        "стиль" | "style" => Some("Стили"),
-        "язык" | "language" => Some("Языки"),
-        "пакетxdto" | "xdtopackage" => Some("ПакетыXDTO"),
-        "wsссылка" | "wsreference" => Some("WSСсылки"),
-        "нумератордокументов" | "documentnumerator" => {
-            Some("НумераторыДокументов")
-        }
-        "последовательность" | "sequence" => Some("Последовательности"),
-        "бот" | "bot" => Some("Боты"),
-        "интерфейс" | "interface" => Some("Интерфейсы"),
-        _ => None,
-    }
+    Some(info.ru_plural)
 }
 
 pub(super) fn normalize_filter_category(raw: &str) -> String {
@@ -94,20 +58,14 @@ pub(super) fn normalize_filter_category(raw: &str) -> String {
             return en.to_string();
         }
     }
-    match head.to_lowercase().as_str() {
-        "справочники" => "Справочник".to_string(),
-        "документы" => "Документ".to_string(),
-        "отчеты" | "отчёты" => "Отчет".to_string(),
-        "обработки" => "Обработка".to_string(),
-        "перечисления" => "Перечисление".to_string(),
-        "задачи" => "Задача".to_string(),
-        "константы" => "Константа".to_string(),
-        "бизнеспроцессы" => "БизнесПроцесс".to_string(),
-        "планыобмена" => "ПланОбмена".to_string(),
-        "подсистемы" => "Подсистема".to_string(),
-        "регламентныезадания" => "РегламентноеЗадание".to_string(),
-        _ => head.to_string(),
+    if let Some(info) = bsl_metadata::mdo_collections::by_plural_name(head) {
+        if matches!(info.mdo_type, Some(mdo) if mdo != MdoType::CommonModule)
+            && !info.xml_dir.eq_ignore_ascii_case(head)
+        {
+            return info.ru_singular.to_string();
+        }
     }
+    head.to_string()
 }
 
 /// Resolve a normalized category filter to an `MdoType`, accepting singular and plural forms.

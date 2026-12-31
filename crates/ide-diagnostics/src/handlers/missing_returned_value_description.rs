@@ -1,8 +1,7 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
-use hir::ModItem;
-use ide_db::TextRange;
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
+use hir::LocalRange;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::CodeSmell,
@@ -21,54 +20,41 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     ],
 };
 
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::MissingReturnedValueDescription;
 
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
     }
 
-    let mut diagnostics = Vec::new();
+    let Some(decl) = ctx.decl() else {
+        return;
+    };
+    let Some(name_range) = ctx.method_name_range() else {
+        return;
+    };
 
-    let module_data = ctx.module_data();
-
-    for method_id in &module_data.procedures {
-        if let Some(diag) = check_procedure_hir(ctx, *method_id, code) {
-            diagnostics.push(diag);
-        }
+    let diag = if decl.is_function {
+        check_function_body(ctx, decl, name_range, code)
+    } else {
+        check_procedure_body(ctx, decl, name_range, code)
+    };
+    if let Some(diag) = diag {
+        acc.push(diag);
     }
-
-    for method_id in &module_data.functions {
-        if let Some(diag) = check_function_hir(ctx, *method_id, code) {
-            diagnostics.push(diag);
-        }
-    }
-
-    diagnostics
 }
 
-fn check_function_hir(
-    ctx: &DiagnosticsContext,
-    method_id: hir::MethodId,
+fn check_function_body(
+    ctx: &BodyContext,
+    decl: &hir::MethodDecl,
+    name_range: LocalRange,
     code: DiagnosticCode,
-) -> Option<Diagnostic> {
-    let tree = ctx.item_tree();
-
-    let func_info = tree.item_of(method_id.local_id).and_then(|item| match item {
-        ModItem::Function(func_idx) => {
-            let func = tree.function(*func_idx);
-            Some((func.is_export, func.name_range))
-        }
-        _ => None,
-    });
-
-    let (is_export, name_range) = func_info?;
-
-    if !is_export {
+) -> Option<Diagnostic<LocalRange>> {
+    if !decl.is_export {
         return None;
     }
 
-    let docs = match ctx.method_docs(method_id) {
+    let docs = match decl.docs.as_deref() {
         Some(docs) => docs,
         None => {
             if !ctx.is_disabled_with_metadata(DiagnosticCode::PublicMethodsDescription) {
@@ -83,11 +69,33 @@ fn check_function_hir(
         }
     };
 
-    if docs.is_hyperlink() {
-        return None;
-    }
+    let has_local_returns = docs.has_returns_section || !docs.returned_value.is_empty();
+    let inherited_docs;
+    let effective_docs = if !has_local_returns {
+        if let Some(link) = docs.link.as_deref() {
+            match ctx.resolve_inherited_method_docs(decl.id, link) {
+                hir::InheritedMethodDocs::Resolved(target_docs) => {
+                    if !target_docs.has_returns_section
+                        && target_docs.returned_value.is_empty()
+                        && target_docs.link.is_some()
+                    {
+                        return None;
+                    }
+                    inherited_docs = target_docs;
+                    &*inherited_docs
+                }
+                hir::InheritedMethodDocs::Incomplete | hir::InheritedMethodDocs::Unresolved => {
+                    return None;
+                }
+            }
+        } else {
+            docs
+        }
+    } else {
+        docs
+    };
 
-    if docs.returned_value.is_empty() {
+    if effective_docs.returned_value.is_empty() {
         // bsl-ls suppresses this case when the doc contains any `см.` link
         // (`MethodDescription.getLinks()`), even one inside a parameter
         // description. We deliberately do not: an inline link elsewhere in
@@ -109,7 +117,7 @@ fn check_function_hir(
         .unwrap_or(true);
 
     if !allow_short {
-        let types_without_desc: Vec<&str> = docs
+        let types_without_desc: Vec<&str> = effective_docs
             .returned_value
             .iter()
             .filter_map(|type_doc| {
@@ -134,21 +142,15 @@ fn check_function_hir(
     None
 }
 
-fn check_procedure_hir(
-    ctx: &DiagnosticsContext,
-    method_id: hir::MethodId,
+fn check_procedure_body(
+    ctx: &BodyContext,
+    decl: &hir::MethodDecl,
+    name_range: LocalRange,
     code: DiagnosticCode,
-) -> Option<Diagnostic> {
-    let tree = ctx.item_tree();
+) -> Option<Diagnostic<LocalRange>> {
+    let docs = decl.docs.as_deref()?;
 
-    let name_range = tree.item_of(method_id.local_id).and_then(|item| match item {
-        ModItem::Procedure(proc_idx) => Some(tree.procedure(*proc_idx).name_range),
-        _ => None,
-    })?;
-
-    let docs = ctx.method_docs(method_id)?;
-
-    if !docs.returned_value.is_empty() {
+    if !docs.returned_value.is_empty() || docs.has_returns_section {
         return Some(create_diagnostic(
             name_range,
             "Удалите описание возвращаемого значения для процедуры",
@@ -161,11 +163,11 @@ fn check_procedure_hir(
 }
 
 fn create_diagnostic(
-    range: TextRange,
+    range: LocalRange,
     message: &str,
     code: DiagnosticCode,
-    ctx: &DiagnosticsContext,
-) -> Diagnostic {
+    ctx: &BodyContext,
+) -> Diagnostic<LocalRange> {
     Diagnostic {
         code,
         message: message.to_string(),
@@ -178,13 +180,16 @@ fn create_diagnostic(
 
 #[cfg(test)]
 mod tests {
-    use super::check;
     use crate::test_utils::{
         check_ast_diagnostic, check_ast_diagnostic_with_config, check_diagnostics_snapshot_for,
         format_diags,
     };
-    use crate::{DiagnosticCode, DiagnosticsConfig};
+    use crate::{Diagnostic, DiagnosticCode, DiagnosticsConfig, DiagnosticsContext};
     use expect_test::expect;
+
+    fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+        crate::body::for_each_body_context(ctx, super::check_body)
+    }
     #[test]
     fn test_function_without_comments() {
         let code = "Функция Example()\nКонецФункции";
@@ -611,6 +616,129 @@ mod tests {
     #[test]
     fn test_blank_line_before_result_parameter_keeps_it_a_parameter_bare_slashes() {
         let code = "// Записывает оценку.\n//\n// Параметры:\n//  ИмяЗадачи - Строка - имя задачи.\n//\n//  Результат - Структура - результат поиска.\n//  Оценка - Структура - оценка.\nПроцедура Записать(ИмяЗадачи, Результат, Оценка) Экспорт\nКонецПроцедуры";
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn reports_empty_return_section_on_procedure() {
+        let code = r#"// Описание.
+// Возвращаемое значение:
+Процедура Тест()
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#"
+                MissingReturnedValueDescription @ 3:11..3:15
+                  message: Удалите описание возвращаемого значения для процедуры
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn inherits_see_links_and_checks_return_section() {
+        let code = r#"// Базовая функция с возвратом.
+// Возвращаемое значение:
+//  Строка - значение.
+Функция СВозвратом()
+    Возврат "";
+КонецФункции
+
+// Базовая процедура без возврата.
+Процедура БезВозврата()
+КонецПроцедуры
+
+// См. СВозвратом
+Функция НаследникОк() Экспорт
+    Возврат "";
+КонецФункции
+
+// См. БезВозврата
+Функция НаследникБезВозврата() Экспорт
+    Возврат "";
+КонецФункции"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::MissingReturnedValueDescription,
+            expect![[r#"
+                MissingReturnedValueDescription @ 18:9..18:29
+                  message: Добавьте описание возвращаемого значения функции
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn inherits_missing_return_section_across_partial_override_and_lowercase_type() {
+        let code = r#"// Возвращаемое значение:
+//  Строка - код.
+Функция База(А)
+    Возврат "";
+КонецФункции
+
+// См. База
+// Параметры:
+//  А - Строка - код.
+Функция Обёртка(А) Экспорт
+    Возврат База(А);
+КонецФункции
+
+// См. Обёртка
+Функция Копия(А) Экспорт
+    Возврат Обёртка(А);
+КонецФункции
+
+// См. База - подробнее.
+Функция КопияСПояснением(А) Экспорт
+    Возврат База(А);
+КонецФункции
+
+// См. База
+// Возвращаемое значение:
+//  таблицазначений - строки.
+Функция КопияВНижнемРегистре() Экспорт
+    Возврат Новый ТаблицаЗначений;
+КонецФункции
+
+// См. База
+// Возвращаемое значение:
+//  справочникссылка - результат.
+Функция КопияМетаданныхВНижнемРегистре() Экспорт
+    Возврат База("");
+КонецФункции
+
+// Returns:
+//  See База, See КопияВНижнемРегистре
+Function CopyUnion() Export
+    Return База("");
+EndFunction
+
+// Возвращаемое значение:
+//  См. ОбщегоНазначения.ЗначениеВМассиве (см. также Модуль.Метод)
+Функция КопияСоВторойСсылкой() Экспорт
+    Возврат 1;
+КонецФункции
+
+// Возвращаемое значение:
+//  См. База -- пояснение
+Функция КопияСДвойнымДефисом() Экспорт
+    Возврат База("");
+КонецФункции
+
+// Returns:
+//  See База (см. также База)
+Function CopyMixedSee() Export
+    Return База("");
+EndFunction
+
+// Возвращаемое значение:
+//  наборзаписейрегистра - записи.
+Функция КопияВнеКорпусаВНижнемРегистре() Экспорт
+    Возврат Неопределено;
+КонецФункции"#;
         check_diagnostics_snapshot_for(
             code,
             DiagnosticCode::MissingReturnedValueDescription,

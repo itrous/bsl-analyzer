@@ -2,7 +2,7 @@
 
 mod startup;
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::UNIX_EPOCH};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
 use mcp_server::broker::{
@@ -26,20 +26,7 @@ pub(crate) const AUTO_DAEMON_ENV: &str = "BSL_SHARED_AUTO_DAEMON";
 /// and therefore never perform network or corpus I/O.
 pub(crate) fn prepare_platform_identity(source: &Path) -> Result<()> {
     let project = mcp_server::project::at(source)?;
-    // An invalid selection serves no help (see `platform_help::bootstrap`): nothing to prime.
-    let Ok(request) = platform_help::requested_source(Some(&project.config), source) else {
-        return Ok(());
-    };
-    if let bsl_platform::PlatformHelpRequest::ExternalUrl(url) = request {
-        let context = platform_help::LoadContext::from_environment();
-        if platform_help::external::snapshot_fingerprint(&url, &context).is_none() {
-            if let Err(error) = platform_help::external::load_url(&url, &context) {
-                // Match platform-help's normal cold-cache behavior: an unavailable
-                // source degrades to a missing help snapshot, not a failed server.
-                tracing::debug!(%error, "external platform help cache prime failed");
-            }
-        }
-    }
+    bsl_analyzer::help_bootstrap::prime_external_cache(&project.config, source);
     Ok(())
 }
 
@@ -91,13 +78,11 @@ fn identity_with_platform(
     config_hash.update(
         &mcp_server::broker::embedding_config_fingerprint_with_prefixes(&embedding).to_le_bytes(),
     );
-    let mut platform_hash = blake3::Hasher::new();
-    fingerprint_requested_platform_source(
-        &mut platform_hash,
-        platform_help::requested_source(Some(config), source),
+    let platform = bsl_analyzer::help_bootstrap::source_identity_fingerprint(
+        config,
+        source,
         include_bundled_version,
     );
-    let platform = platform_hash.finalize();
     let stamp = cache.scope_stamp();
     let scope =
         blake3::hash(stamp.split_once(':').context("cache scope stamp missing")?.1.as_bytes());
@@ -106,7 +91,7 @@ fn identity_with_platform(
         cache.root(),
         *scope.as_bytes(),
         *config_hash.finalize().as_bytes(),
-        *platform.as_bytes(),
+        platform,
         SharedBackendIdentity::current_exe_build_fingerprint()?,
     ))
 }
@@ -146,164 +131,6 @@ fn safe_config_fingerprint(config: &project_model::ProjectConfig) -> Vec<u8> {
         "analysis": format!("{:?}", config.analysis),
     });
     serde_json::to_vec(&safe).expect("safe config fingerprint serializes")
-}
-
-/// A selection the process cannot read is served as missing help rather than failing the
-/// server (see `platform_help::bootstrap`), so it is an identity of its own, named by why
-/// it was refused.
-fn fingerprint_requested_platform_source(
-    hasher: &mut blake3::Hasher,
-    request: Result<bsl_platform::PlatformHelpRequest, String>,
-    include_bundled_version: bool,
-) {
-    match request {
-        Ok(request) => fingerprint_platform_source(hasher, &request, include_bundled_version),
-        Err(reason) => {
-            hasher.update(b"invalid\0");
-            hasher.update(reason.as_bytes());
-        }
-    }
-}
-
-fn fingerprint_platform_source(
-    hasher: &mut blake3::Hasher,
-    request: &bsl_platform::PlatformHelpRequest,
-    include_bundled_version: bool,
-) {
-    use bsl_platform::PlatformHelpRequest as Request;
-    use platform_help::installed::{self, LoadContext};
-
-    match request {
-        Request::ExternalPath(path) => {
-            hasher.update(b"external-path\0");
-            stamp_path(hasher, path);
-            let manifest = if path.is_dir() {
-                path.join("manifest.json")
-            } else if path.file_name().is_some_and(|name| name == "manifest.json") {
-                path.to_path_buf()
-            } else {
-                path.parent().unwrap_or(Path::new(".")).join("manifest.json")
-            };
-            stamp_manifest(hasher, &manifest);
-        }
-        Request::Installed { path } => {
-            hasher.update(b"installed\0");
-            stamp_installed(hasher, path.as_deref(), &LoadContext::from_environment());
-        }
-        Request::Auto => {
-            hasher.update(b"auto\0");
-            let context = LoadContext::from_environment();
-            if let Ok(pair) = installed::locate(None, &context) {
-                stamp_installed_pair(hasher, &pair.dir, &pair.shcntx, &pair.shlang);
-            } else {
-                let snapshot = installed::AutoSnapshot::new(&context);
-                stamp_slot_snapshot(hasher, snapshot.location());
-                if include_bundled_version && !snapshot.location().exists() {
-                    hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
-                }
-            }
-        }
-        Request::ExternalUrl(url) => {
-            hasher.update(b"external-url\0");
-            hasher.update(bsl_platform::redact_url(url).as_bytes());
-            let context = LoadContext::from_environment();
-            match platform_help::external::snapshot_fingerprint(url, &context) {
-                Some(snapshot) => {
-                    hasher.update(&snapshot);
-                }
-                None => {
-                    hasher.update(b"external-snapshot-not-cached");
-                }
-            }
-        }
-        Request::Bundled => {
-            hasher.update(b"bundled\0");
-            if include_bundled_version {
-                hasher.update(bsl_platform::BUNDLED_PLATFORM_VERSION.as_bytes());
-            }
-        }
-        Request::None => {
-            hasher.update(b"none\0");
-        }
-        Request::Unselected => {
-            hasher.update(b"unselected\0");
-        }
-    }
-}
-
-fn stamp_installed(
-    hasher: &mut blake3::Hasher,
-    path: Option<&Path>,
-    context: &platform_help::LoadContext,
-) {
-    if let Ok(pair) = platform_help::installed::locate(path, context) {
-        stamp_installed_pair(hasher, &pair.dir, &pair.shcntx, &pair.shlang);
-    } else {
-        if let Some(path) = path {
-            hasher.update(path.as_os_str().as_encoded_bytes());
-        }
-        for root in &context.discovery_roots {
-            stamp_path(hasher, root);
-        }
-        if let Some(path) = &context.platform_path_env {
-            hasher.update(path.as_encoded_bytes());
-        }
-    }
-}
-
-fn stamp_installed_pair(hasher: &mut blake3::Hasher, dir: &Path, shcntx: &Path, shlang: &Path) {
-    hasher.update(dir.as_os_str().as_encoded_bytes());
-    if let Some(version) = dir.file_name().and_then(|value| value.to_str()) {
-        hasher.update(version.as_bytes());
-    }
-    stamp_path(hasher, shcntx);
-    stamp_path(hasher, shlang);
-}
-
-fn stamp_slot_snapshot(hasher: &mut blake3::Hasher, slot: &Path) {
-    let Ok(package_name) = fs::read_to_string(slot.join("current")) else {
-        stamp_file_metadata(hasher, &slot.join("current"));
-        return;
-    };
-    hasher.update(package_name.trim().as_bytes());
-    let package = slot.join(package_name.trim());
-    stamp_file_metadata(hasher, &package.join("manifest.json"));
-    stamp_file_contents(hasher, &package.join("manifest.json"));
-    stamp_file_metadata(hasher, &package.join("corpus.json"));
-    stamp_file_metadata(hasher, &slot.join("source.json"));
-    stamp_file_contents(hasher, &slot.join("source.json"));
-}
-
-fn stamp_manifest(hasher: &mut blake3::Hasher, path: &Path) {
-    stamp_path(hasher, path);
-    stamp_file_contents(hasher, path);
-}
-
-fn stamp_file_contents(hasher: &mut blake3::Hasher, path: &Path) {
-    if fs::metadata(path).is_ok_and(|metadata| metadata.len() <= 1024 * 1024) {
-        if let Ok(bytes) = fs::read(path) {
-            hasher.update(blake3::hash(&bytes).as_bytes());
-        }
-    }
-}
-
-fn stamp_path(hasher: &mut blake3::Hasher, path: &Path) {
-    hasher.update(path.as_os_str().as_encoded_bytes());
-    stamp_file_metadata(hasher, path);
-}
-
-fn stamp_file_metadata(hasher: &mut blake3::Hasher, path: &Path) {
-    if let Ok(metadata) = fs::metadata(path) {
-        hasher.update(&metadata.len().to_le_bytes());
-        if let Ok(modified) = metadata
-            .modified()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).map_err(std::io::Error::other))
-        {
-            hasher.update(&modified.as_nanos().to_le_bytes());
-        }
-    } else {
-        hasher.update(b"missing");
-    }
 }
 
 /// Worker admission semaphores shared by every session of one daemon, so that
@@ -642,6 +469,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                                     source,
                                     cache,
                                     Some(prefixes),
+                                    bsl_analyzer::help_bootstrap::active_platform_data(),
                                 )?;
                             anyhow::ensure!(
                                 state.set_backend_identity_check(move || {
@@ -1127,21 +955,6 @@ mod tests {
         );
     }
 
-    /// A server started without the broker serves an invalid help selection as missing
-    /// help; the broker path must not refuse to start over the same selection.
-    #[test]
-    fn an_invalid_help_selection_is_an_identity_not_a_failure() {
-        let fingerprint = |request| {
-            let mut hasher = blake3::Hasher::new();
-            fingerprint_requested_platform_source(&mut hasher, request, true);
-            hasher.finalize()
-        };
-        let invalid = fingerprint(Err("the value looks like a URL but was not parsed".to_owned()));
-
-        assert_ne!(invalid, fingerprint(Ok(bsl_platform::PlatformHelpRequest::None)));
-        assert_ne!(invalid, fingerprint(Err("another reason".to_owned())));
-    }
-
     #[test]
     fn safe_config_identity_excludes_credentials_and_embedding_url_userinfo() {
         let first_dir = stdx::test_temp::tempdir().unwrap();
@@ -1211,21 +1024,6 @@ mod tests {
         let second = project_model::ProjectConfig::load_from_file(&second).unwrap();
 
         assert_ne!(safe_config_fingerprint(&first), safe_config_fingerprint(&second));
-    }
-
-    #[test]
-    fn platform_identity_tracks_external_manifest_changes_at_the_same_path() {
-        let package = stdx::test_temp::tempdir().unwrap();
-        let manifest = package.path().join("manifest.json");
-        std::fs::write(&manifest, "{\"platform_version\":\"8.3.1\",\"sha256\":\"one\"}").unwrap();
-        let request = bsl_platform::PlatformHelpRequest::ExternalPath(package.path().to_path_buf());
-        let mut first = blake3::Hasher::new();
-        fingerprint_platform_source(&mut first, &request, true);
-        std::fs::write(&manifest, "{\"platform_version\":\"8.3.2\",\"sha256\":\"two\"}").unwrap();
-        let mut second = blake3::Hasher::new();
-        fingerprint_platform_source(&mut second, &request, true);
-
-        assert_ne!(first.finalize(), second.finalize());
     }
 
     #[tokio::test]

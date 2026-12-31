@@ -16,7 +16,11 @@ use intern::NormName;
 
 mod field_callee;
 
-pub use field_callee::shadowed_field_bases;
+pub(crate) use field_callee::merge_implicit_member_shadows;
+pub use field_callee::{
+    body_has_field_call, extract_body_qualified_module_calls, shadowed_field_bases,
+    ModuleMemberShadowScopes, QualifiedModuleCall,
+};
 use field_callee::{resolve_inline_common_module_calls, DeadExprFilter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

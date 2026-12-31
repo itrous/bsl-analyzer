@@ -2479,7 +2479,8 @@ pub(crate) fn lock_inner<T>(mutex: &ide::FairMutex<T>) -> impl DerefMut<Target =
 mod tests {
     use super::*;
     use crate::diagnostics_state::test_support::{
-        sample_workspace, state_with_hub, wait_ready, wait_until, write_common_module,
+        raw_generation, sample_workspace, state_with_hub, wait_ready, wait_until,
+        write_common_module,
     };
 
     #[test]
@@ -3376,6 +3377,55 @@ mod tests {
             DiagnosticsStatus::Failed(msg) if msg.contains("did not finish within") => Ok(()),
             other => Err(other),
         });
+        state.shutdown();
+    }
+
+    /// A rebuild that failed has consumed the events delivered before it, exactly as a declined
+    /// one has (`a_declined_rebuild_does_not_swallow_the_events_it_consumed`): its cursor was
+    /// re-subscribed at the start, for a baseline scan that never arrived. With a healthy hub
+    /// the drain has nothing left to hand over, so the next read has to walk the tree.
+    ///
+    /// The project stays valid here: an invalid one freezes the resident before any of this
+    /// matters, and a rebuild can fail without it.
+    #[test]
+    fn a_failed_rebuild_does_not_swallow_the_events_it_consumed() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = &dir.path().canonicalize().unwrap();
+        sample_workspace(root);
+        let (mut state, hub) = state_with_hub(root);
+        state.without_idle_sweeper();
+        state.drift_interval = Duration::from_secs(60);
+        state.ensure_loading();
+        wait_ready(&state);
+
+        // Warm the scan cache before the edit so only the failed reload's explicit cache
+        // invalidation and forced scan (not `hub_armed = false` alone) can walk the tree.
+        state.force_scan.store(true, Ordering::SeqCst);
+        let _ = state.read(|_, _| ());
+
+        let observer = hub.subscribe();
+        let module = root.join("CommonModules/Сервер/Ext/Module.bsl");
+        std::fs::write(&module, "&НаСервере\nФункция Считать() Экспорт Возврат 42; КонецФункции\n")
+            .unwrap();
+        hub.deliver_modified_for_test(&module);
+        let delivered = hub.drain(observer).entries;
+        assert!(delivered.iter().any(|entry| entry.canonical == module), "{delivered:?}");
+
+        BUILD_SCANNED_HOOK
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("the build fails"))));
+        state.run_reload();
+        let reload = lock_inner(&state.inner).reload.clone();
+        assert!(matches!(reload, ReloadState::Failed(_)), "{reload:?}");
+        let cursor = *lock_recover(&state.hub_cursor);
+        assert_eq!(hub.health_for(cursor), Health::Healthy, "the hub itself asks for no scan");
+
+        // The walk is what is asserted, beside the edit it finds: the watcher may report the
+        // same write once more after the re-subscription, and the drain would then apply it.
+        let walks = state.scan_count();
+        let generation = raw_generation(&state);
+        let _ = state.read(|_, _| ());
+        assert!(state.scan_count() > walks, "the first read after the failure walks the tree");
+        assert!(raw_generation(&state) > generation, "and applies the edit the rebuild consumed");
         state.shutdown();
     }
 

@@ -3,11 +3,10 @@ use stdx::case::CaseExt;
 
 use bsl_metadata::MdoType;
 use bsl_platform::{PlatformData, PlatformMethod};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{FormDataFacet, ProjectionSource, TableSource};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{Projection, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::body::Body;
 use hir_def::execution_env::EnvFlags;
 use hir_def::hir::Expr;
@@ -546,15 +545,7 @@ pub fn platform_type_key_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> O
         TypeKind::ValueList(_) => Some("ValueList".to_string()),
         TypeKind::TypeDescriptor => Some("Type".to_string()),
         TypeKind::PlatformObject(f) => Some(f.name.clone()),
-        TypeKind::FormData { kind, .. } => Some(
-            match kind {
-                FormDataFacet::Structure => "ДанныеФормыСтруктура",
-                FormDataFacet::Collection => "ДанныеФормыКоллекция",
-                FormDataFacet::StructureWithCollection => "ДанныеФормыСтруктураСКоллекцией",
-                FormDataFacet::Tree => "ДанныеФормыДерево",
-            }
-            .to_string(),
-        ),
+        TypeKind::FormData { kind, .. } => Some(kind.platform_type_name().to_string()),
         TypeKind::FormControl { kind, .. } => {
             hir_def::ty::form_control_platform_type_name(*kind).map(ToString::to_string)
         }
@@ -606,7 +597,7 @@ fn form_data_collection_row_ty(db: &dyn TypeKernelDb, receiver: TypeId) -> Optio
     Some(db.metadata_ref(
         MetadataKind::TabularSectionRow { parent: underlying.mdo_type },
         underlying.name.clone(),
-        &RootConfigCtx,
+        &FixedConfigCtx::ROOT,
     ))
 }
 
@@ -687,7 +678,7 @@ fn rewrite_row_generic(
         TypeKind::PlatformObject(f) if is_row_like_platform_type_name(&f.name) => db.metadata_ref(
             MetadataKind::TabularSectionRow { parent },
             section_name.as_str().to_string(),
-            &RootConfigCtx,
+            &FixedConfigCtx::ROOT,
         ),
         TypeKind::Union(members) => db.union(
             members.iter().map(|m| rewrite_row_generic(db, *m, parent, section_name)).collect(),
@@ -709,7 +700,7 @@ fn rewrite_row_array_for_method(
     let row = db.metadata_ref(
         MetadataKind::TabularSectionRow { parent },
         section_name.as_str().to_string(),
-        &RootConfigCtx,
+        &FixedConfigCtx::ROOT,
     );
     match db.lookup_type(id) {
         TypeKind::Array(f) if f.element.is_none() => db.array(Some(row)),

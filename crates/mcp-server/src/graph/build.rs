@@ -770,7 +770,7 @@ impl GraphState {
         let project =
             crate::graph::ProjectSnapshot::load_excluding(workspace_root, &self.cache_exclusions());
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        let Some(fp) = super::scan::fingerprint_of_project(&universe.stats, &project) else {
+        let Some(fp) = self.fingerprint_of(&universe.stats, &project) else {
             return PublishAttemptOutcome::FallBack;
         };
         let overlay = match crate::graph_pg_overlay::build_pg_graph_overlay(
@@ -912,16 +912,13 @@ impl GraphState {
         }
         // A topology change re-shapes visibility for ANY module even when only
         // `.bsl` bodies drifted on disk — never body-patch across it.
+        let platform_help_fp = self.platform_help_fingerprint();
         match self.store.read(Some(base), wait, |snapshot| snapshot.graph.freshness_token()) {
             Ok(Ok((_, stored_token, _)))
                 if stored_token.topology == project.portable_topology
-                    && stored_token.platform_help
-                        == bsl_platform::PlatformDataInner::instance().snapshot_fingerprint() => {}
+                    && stored_token.platform_help == platform_help_fp => {}
             Err(_) => return self.note_incremental("published_graph_moved"),
-            Ok(Ok((_, stored_token, _)))
-                if stored_token.platform_help
-                    != bsl_platform::PlatformDataInner::instance().snapshot_fingerprint() =>
-            {
+            Ok(Ok((_, stored_token, _))) if stored_token.platform_help != platform_help_fp => {
                 return self.note_incremental("platform_help_changed");
             }
             _ => return self.note_incremental("topology_moved"),
@@ -1177,7 +1174,7 @@ impl GraphState {
         // Bracket the patch with the shared pre-scan and a fresh post-scan,
         // mirroring the full build's straddle detection: a write landing after the
         // pre-scan marks the snapshot stale.
-        let Some(fp_pre) = super::scan::fingerprint_of_project(&pre.stats, &project) else {
+        let Some(fp_pre) = self.fingerprint_of(&pre.stats, &project) else {
             tracing::info!(
                 "incremental reload: portable file key or content hash unavailable; full rebuild"
             );
@@ -1239,10 +1236,9 @@ impl GraphState {
                 &self.cache_exclusions(),
             );
             let post = crate::graph::universe::ScannedUniverse::scan_project(&post_project);
-            let fp_post = super::scan::fingerprint_of_project(&post.stats, &post_project)
-                .ok_or_else(|| {
-                    LoadFailure::operation("incomplete post-scan portable fingerprint")
-                })?;
+            let fp_post = self.fingerprint_of(&post.stats, &post_project).ok_or_else(|| {
+                LoadFailure::operation("incomplete post-scan portable fingerprint")
+            })?;
             // `pre.clean()` is guaranteed above; it stays in the formula so the two decisions
             // cannot drift apart if the gate ever moves. A hub delivery after the analyzer
             // started is the ABA window: the changed bytes may have been observed and then
@@ -1594,7 +1590,7 @@ impl GraphState {
             }
         }
         let now = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        let Some(fp_now) = super::scan::fingerprint_of_project(&now.stats, &project) else {
+        let Some(fp_now) = self.fingerprint_of(&now.stats, &project) else {
             tracing::warn!(
                 "cached graph database cannot be checked: project roots are unavailable or a scanned file has no registered key; rebuilding"
             );
@@ -1730,7 +1726,10 @@ impl GraphState {
                 (
                     token,
                     super::scan::graph_matches_live_project(graph, &project),
-                    super::scan::graph_matches_platform_help(graph),
+                    super::scan::graph_matches_platform_help(
+                        graph,
+                        self.platform_help_fingerprint(),
+                    ),
                     graph.files(),
                 )
             })
@@ -2008,7 +2007,8 @@ fn build_and_publish_scanned_inner(
             "workspace cache scope changed before graph candidate preparation",
         ));
     }
-    let fp_pre = super::scan::fingerprint_of_project(&pre.stats, project)
+    let fp_pre = graph
+        .fingerprint_of(&pre.stats, project)
         .ok_or_else(|| LoadFailure::operation("incomplete portable pre-scan fingerprint"))?;
     let out_path = graph.graph_db_path().expect("workspace graph has cache layout");
     // Asked before the minutes of building, and asked again at the rename: a database of a
@@ -2438,7 +2438,8 @@ fn build_candidate(
     let post_project =
         crate::graph::ProjectSnapshot::load_excluding(workspace_root, &graph.cache_exclusions());
     let post = crate::graph::universe::ScannedUniverse::scan_project(&post_project);
-    let fp_post = super::scan::fingerprint_of_project(&post.stats, &post_project)
+    let fp_post = graph
+        .fingerprint_of(&post.stats, &post_project)
         .ok_or_else(|| LoadFailure::operation("incomplete portable post-scan fingerprint"))?;
     if !graph.validate_workspace_scope() {
         let _ = std::fs::remove_file(candidate);
@@ -2996,8 +2997,7 @@ fn catch_up_straddled_candidate(
             }
             return Ok(None);
         }
-        let Some(fingerprint) = super::scan::fingerprint_of_project(&universe.stats, &project)
-        else {
+        let Some(fingerprint) = graph.fingerprint_of(&universe.stats, &project) else {
             return Ok(None);
         };
         let db = match GraphDb::open(candidate) {
@@ -3553,7 +3553,8 @@ fn apply_patch_candidate_inner(
             &graph.cache_exclusions(),
         );
         let post = crate::graph::universe::ScannedUniverse::scan_project(&post_project);
-        let fp_post = super::scan::fingerprint_of_project(&post.stats, &post_project)
+        let fp_post = graph
+            .fingerprint_of(&post.stats, &post_project)
             .ok_or_else(|| LoadFailure::operation("incomplete candidate post-scan fingerprint"))?;
         if std::time::Instant::now() >= deadline {
             return Err(LoadFailure::refused(
@@ -3697,7 +3698,7 @@ fn apply_patch_candidate_inner(
             &graph.cache_exclusions(),
         );
         let post = crate::graph::universe::ScannedUniverse::scan_project(&post_project);
-        let Some(fp_post) = super::scan::fingerprint_of_project(&post.stats, &post_project) else {
+        let Some(fp_post) = graph.fingerprint_of(&post.stats, &post_project) else {
             return Err(LoadFailure::operation(
                 "incomplete fingerprint while validating the private graph candidate",
             ));
@@ -6172,8 +6173,12 @@ mod tests {
         let exclusions = crate::cache::WorkspaceCacheLayout::for_workspace(root).exclusions(root);
         let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        let fingerprint =
-            crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
+        let fingerprint = crate::graph::scan::fingerprint_of_project(
+            &universe.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
         let patch = crate::graph_db::compute_body_patch(
             &project,
             &universe,
@@ -6340,8 +6345,12 @@ mod tests {
         let current_project =
             crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
         let current = crate::graph::universe::ScannedUniverse::scan_project(&current_project);
-        let current_fp =
-            super::super::scan::fingerprint_of_project(&current.stats, &current_project).unwrap();
+        let current_fp = super::super::scan::fingerprint_of_project(
+            &current.stats,
+            &current_project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
         let published = graph.snapshot().expect("the caught-up graph is published");
         assert_eq!(published.fingerprint, current_fp);
         assert_eq!(published.generation, 2);
@@ -6432,8 +6441,12 @@ mod tests {
         let project =
             crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        let expected = super::super::scan::fingerprint_of_project(&universe.stats, &project)
-            .expect("the final source tree has a complete fingerprint");
+        let expected = super::super::scan::fingerprint_of_project(
+            &universe.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .expect("the final source tree has a complete fingerprint");
         let published = graph.snapshot().expect("the caught-up candidate is published");
         assert_eq!(published.fingerprint, expected);
         assert!(!published.force_stale);
@@ -6849,7 +6862,12 @@ mod tests {
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
         assert_eq!(
             resumed.0,
-            super::super::scan::fingerprint_of_project(&universe.stats, &project).unwrap()
+            super::super::scan::fingerprint_of_project(
+                &universe.stats,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            )
+            .unwrap()
         );
         assert_eq!(resumed.1, graph.catchup_stats_for_test().2);
         assert!(lock_recover(&graph.pending_candidate).is_none());
@@ -6866,6 +6884,7 @@ mod tests {
                 super::super::scan::fingerprint_of_project(
                     &crate::graph::universe::ScannedUniverse::scan_project(&project).stats,
                     &project,
+                    bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
                 )
                 .unwrap(),
                 true,
@@ -8024,7 +8043,12 @@ extensions = [
         sample_workspace(root);
         let project = crate::graph::ProjectSnapshot::load(root);
         let pre = crate::graph::universe::ScannedUniverse::scan(&project.scan_roots);
-        let fp_pre = crate::graph::scan::fingerprint_of_project(&pre.stats, &project).unwrap();
+        let fp_pre = crate::graph::scan::fingerprint_of_project(
+            &pre.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
 
         write_common_module(root, "Опоздавший", true, "Процедура П() Экспорт КонецПроцедуры");
 
@@ -8057,7 +8081,12 @@ extensions = [
 
         // The straddle bracket is what reports the late file instead.
         let post = crate::graph::universe::ScannedUniverse::scan(&project.scan_roots);
-        let fp_post = crate::graph::scan::fingerprint_of_project(&post.stats, &project).unwrap();
+        let fp_post = crate::graph::scan::fingerprint_of_project(
+            &post.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
         assert!(publish_force_stale(fp_pre, fp_post, pre.clean(), post.clean()));
     }
 
@@ -8144,7 +8173,11 @@ extensions = [
         let project = crate::graph::ProjectSnapshot::load_excluding(root, &excluded);
         let graph_db = crate::graph_query::GraphDb::open(&graph_path).expect("graph opens");
         assert!(
-            crate::graph::scan::graph_matches_live_project_strict(&graph_db, &project),
+            crate::graph::scan::graph_matches_live_project_strict(
+                &graph_db,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            ),
             "the provider accepts the complete, current graph"
         );
         drop(graph_db);
@@ -8157,7 +8190,11 @@ extensions = [
         let changed_project = crate::graph::ProjectSnapshot::load_excluding(root, &excluded);
         let graph_db = crate::graph_query::GraphDb::open(&graph_path).expect("graph opens");
         assert!(
-            !crate::graph::scan::graph_matches_live_project_strict(&graph_db, &changed_project),
+            !crate::graph::scan::graph_matches_live_project_strict(
+                &graph_db,
+                &changed_project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            ),
             "a BSL edit with unchanged topology is not accepted by the provider"
         );
         drop(graph_db);
@@ -8170,7 +8207,11 @@ extensions = [
         let restored_project = crate::graph::ProjectSnapshot::load_excluding(root, &excluded);
         let graph_db = crate::graph_query::GraphDb::open(&graph_path).expect("graph opens");
         assert!(
-            crate::graph::scan::graph_matches_live_project_strict(&graph_db, &restored_project),
+            crate::graph::scan::graph_matches_live_project_strict(
+                &graph_db,
+                &restored_project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            ),
             "restoring the original bytes makes the provider current again"
         );
         drop(graph_db);
@@ -8181,7 +8222,11 @@ extensions = [
             .expect("force-stale metadata is writable in the fixture");
         let graph_db = crate::graph_query::GraphDb::open(&graph_path).expect("graph opens");
         assert!(
-            !crate::graph::scan::graph_matches_live_project_strict(&graph_db, &restored_project),
+            !crate::graph::scan::graph_matches_live_project_strict(
+                &graph_db,
+                &restored_project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            ),
             "force-stale metadata blocks the provider independently of topology"
         );
     }
@@ -8351,6 +8396,7 @@ extensions = [
             &stats,
             project.search_roots.as_ref(),
             project.portable_topology,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
         )
         .unwrap();
         assert_eq!(via_map, walk, "map fold == walk fold");
@@ -12594,6 +12640,337 @@ extensions = [
             !inc_nodes.iter().any(|n| n.contains("method/common/Ядро/М")),
             "removed method node gone: {inc_nodes:?}"
         );
+    }
+
+    /// An idle handler resolves to the only global common module that exports its name, so the
+    /// module that attaches it is reprojected whichever global module gains or loses the export.
+    /// The handler declared beside the call is the control: that case never needed a reference.
+    #[test]
+    fn caller_delta_update_matches_full_rebuild_for_an_idle_handler_of_a_global_module() {
+        const WITH: &str =
+            "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры\nПроцедура Тик() Экспорт КонецПроцедуры";
+        const WITHOUT: &str = "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры";
+        const ATTACH: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры";
+        const ATTACH_OWN: &str =
+            "&НаКлиенте\nПроцедура Шаг() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры\n\
+             Процедура Тик() Экспорт КонецПроцедуры";
+        // (bodies of the two global modules before, module that changes, its new body, target)
+        type Case =
+            (&'static str, [&'static str; 2], &'static str, &'static str, Option<&'static str>);
+        let cases: [Case; 4] = [
+            ("the first exporter appears", [WITHOUT, WITHOUT], "Первый", WITH, Some("Первый")),
+            ("a second exporter appears", [WITH, WITHOUT], "Второй", WITH, None),
+            ("one of two exporters goes", [WITH, WITH], "Второй", WITHOUT, Some("Первый")),
+            ("the caller gets its own", [WITHOUT, WITHOUT], "Форма", ATTACH_OWN, Some("Форма")),
+        ];
+        for (what, [first, second], edited, body, target) in cases {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "Форма", false, ATTACH);
+            for (name, body) in [("Первый", first), ("Второй", second)] {
+                write_common_module(root, name, false, body);
+                let descriptor = format!("CommonModules/{name}.xml");
+                let xml = std::fs::read_to_string(root.join(&descriptor)).unwrap();
+                write(root, &descriptor, &xml.replace("<Global>false<", "<Global>true<"));
+            }
+            let meta = crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, &format!("CommonModules/{edited}/Ext/Module.bsl"), body);
+            let path =
+                root.join(format!("CommonModules/{edited}/Ext/Module.bsl")).canonicalize().unwrap();
+            let key = path.to_string_lossy().into_owned();
+            let profiles = recompute_profiles_for_test(root, std::slice::from_ref(&path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(key.as_str(), profiles.get(&key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("the caller is found by reference, without a full rebuild");
+            changed.push(path);
+
+            let db_inc = root.join(".build/inc.db");
+            update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta).unwrap();
+            let db_full = root.join(".build/full.db");
+            build_whole_graph(root, &db_full, 1, &meta).expect("full rebuild");
+            let incremental = dump_data(&db_inc);
+            assert_eq!(incremental, dump_data(&db_full), "{what}");
+
+            let handlers: Vec<&String> =
+                incremental.1.iter().filter(|edge| edge.contains("idle_handler")).collect();
+            match target {
+                Some(module) => assert!(
+                    handlers.len() == 1
+                        && handlers[0].contains(&format!("method/common/{module}/Тик")),
+                    "{what}: {handlers:?}"
+                ),
+                None => assert!(handlers.is_empty(), "{what}: {handlers:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn caller_delta_update_handles_idle_handler_extension_shadowing_casing_and_nul() {
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let make_global = |base: &Path, name: &str| {
+            let descriptor = format!("CommonModules/{name}.xml");
+            let xml = std::fs::read_to_string(base.join(&descriptor)).unwrap();
+            write(base, &descriptor, &xml.replace("<Global>false<", "<Global>true<"));
+        };
+
+        // 1. Extension overlay priority shadowing: base empty, ext exports Тик -> base adds
+        // non-export Тик (drops edge) -> base adds export Тик (switches to base) -> base removes
+        // Тик (restores ext).
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "Сервер", false, "");
+            make_global(root, "Сервер");
+
+            let ext = root.join("cfe/Расш");
+            std::fs::create_dir_all(&ext).unwrap();
+            std::fs::write(ext.join("Configuration.xml"), "<Configuration/>").unwrap();
+            declare_scoped_extension(root, "Расш", "cfe/Расш");
+            write_common_module(
+                &ext,
+                "Сервер",
+                false,
+                "&НаКлиенте\nПроцедура Тик() Экспорт КонецПроцедуры",
+            );
+            make_global(&ext, "Сервер");
+            write_common_module(
+                &ext,
+                "Вызов",
+                false,
+                "&НаКлиенте\nПроцедура Т() Экспорт\nПодключитьОбработчикОжидания(\"Тик\", 1);\nКонецПроцедуры",
+            );
+
+            let mut db_prev = root.join(".build/step0.db");
+            fs::create_dir_all(db_prev.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_prev, 1, &meta).expect("pre build");
+            let (_, edges0, _, _) = dump_data(&db_prev);
+            assert!(
+                edges0.iter().any(|e| e.contains("idle_handler")
+                    && e.contains("method/ext/Расш/common/Сервер/Тик")),
+                "initial edge points to extension body: {edges0:?}"
+            );
+
+            let base_path = root.join("CommonModules/Сервер/Ext/Module.bsl");
+            for (step, body, expected) in [
+                (1, "&НаКлиенте\nПроцедура Тик() КонецПроцедуры", None),
+                (
+                    2,
+                    "&НаКлиенте\nПроцедура Тик() Экспорт КонецПроцедуры",
+                    Some("method/common/Сервер/Тик"),
+                ),
+                (3, "", Some("method/ext/Расш/common/Сервер/Тик")),
+            ] {
+                write(root, "CommonModules/Сервер/Ext/Module.bsl", body);
+                let canonical = base_path.canonicalize().unwrap();
+                let key = canonical.to_string_lossy().into_owned();
+                let profiles =
+                    recompute_profiles_for_test(root, std::slice::from_ref(&canonical)).unwrap();
+                let project = crate::graph::ProjectSnapshot::load(root);
+                let mut changed = crate::graph_db::caller_delta_plan(
+                    &db_prev,
+                    &[(key.as_str(), profiles.get(&key).unwrap())],
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .expect("shadowing transition must plan incrementally");
+                changed.push(canonical);
+
+                let db_inc = root.join(format!(".build/inc{step}.db"));
+                update_bodies_for_test(root, &db_prev, &db_inc, &changed, 1, &meta).unwrap();
+                let db_full = root.join(format!(".build/full{step}.db"));
+                build_whole_graph(root, &db_full, 1, &meta).expect("full rebuild");
+                let inc = dump_data(&db_inc);
+                assert_eq!(inc, dump_data(&db_full), "shadowing step {step}");
+                let handlers: Vec<&String> =
+                    inc.1.iter().filter(|e| e.contains("idle_handler")).collect();
+                match expected {
+                    Some(target) => assert!(
+                        handlers.len() == 1 && handlers[0].contains(target),
+                        "step {step}: {handlers:?}"
+                    ),
+                    None => assert!(handlers.is_empty(), "step {step}: {handlers:?}"),
+                }
+                db_prev = db_inc;
+            }
+        }
+
+        // 2. Bodiless global module gaining a .bsl without the handler keeps unresolved_calls
+        // identical to a full rebuild; Greek final sigma ΟΣ/οσ resolves incrementally; NUL byte
+        // in handler literal never enters unresolved_calls.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(
+                root,
+                "Форма",
+                false,
+                "&НаКлиенте\nПроцедура Шаг() Экспорт\n\
+                 ПодключитьОбработчикОжидания(\"ΟΣ\", 1);\n\
+                 ПодключитьОбработчикОжидания(\"А\0Б\", 1);\n\
+                 Оп = Новый ОписаниеОповещения(\"А\0Б\", Первый);\n\
+                 КонецПроцедуры",
+            );
+            write_common_module(
+                root,
+                "Первый",
+                false,
+                "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры",
+            );
+            make_global(root, "Первый");
+            write_common_module(root, "С", false, "");
+            make_global(root, "С");
+            std::fs::remove_file(root.join("CommonModules/С/Ext/Module.bsl")).unwrap();
+
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+            {
+                let conn = rusqlite::Connection::open(&db_pre).unwrap();
+                let mut stmt = conn.prepare("SELECT method_lower FROM unresolved_calls").unwrap();
+                let methods: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert!(
+                    methods.iter().all(|m| !m.contains('\0')),
+                    "NUL handler must never enter raw unresolved_calls: {methods:?}"
+                );
+            }
+
+            // Creating body of bodiless global С without ΟΣ matches full rebuild.
+            write(
+                root,
+                "CommonModules/С/Ext/Module.bsl",
+                "&НаКлиенте\nПроцедура Другая() Экспорт КонецПроцедуры",
+            );
+            let c_path = root.join("CommonModules/С/Ext/Module.bsl").canonicalize().unwrap();
+            let c_key = c_path.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&c_path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(c_key.as_str(), profiles.get(&c_key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("bodiless global body creation plans cleanly");
+            changed.push(c_path);
+            let db_inc1 = root.join(".build/inc1.db");
+            update_bodies_for_test(root, &db_pre, &db_inc1, &changed, 1, &meta).unwrap();
+            let db_full1 = root.join(".build/full1.db");
+            build_whole_graph(root, &db_full1, 1, &meta).expect("full rebuild 1");
+            assert_eq!(dump_data(&db_inc1), dump_data(&db_full1), "bodiless global body added");
+
+            // Case-renaming Первый -> ПЕРВЫЙ and exporting οσ resolves ΟΣ via folded scope +
+            // per-char folding (matching NormName).
+            let old_first =
+                root.join("CommonModules/Первый/Ext/Module.bsl").canonicalize().unwrap();
+            let old_key = old_first.to_string_lossy().into_owned();
+            std::fs::rename(root.join("CommonModules/Первый"), root.join("CommonModules/ПЕРВЫЙ"))
+                .unwrap();
+            write(
+                root,
+                "CommonModules/ПЕРВЫЙ/Ext/Module.bsl",
+                "&НаКлиенте\nПроцедура М() Экспорт КонецПроцедуры\nПроцедура οσ() Экспорт КонецПроцедуры",
+            );
+            let new_first =
+                root.join("CommonModules/ПЕРВЫЙ/Ext/Module.bsl").canonicalize().unwrap();
+            let new_key = new_first.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&new_first)).unwrap();
+            let removed = crate::graph_db::ModuleProfile::removed();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let mut changed = crate::graph_db::caller_delta_plan(
+                &db_inc1,
+                &[
+                    (old_key.as_str(), &removed),
+                    (new_key.as_str(), profiles.get(&new_key).unwrap()),
+                ],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("case rename + Greek sigma export plans incrementally");
+            assert!(
+                changed.iter().any(|p| p.ends_with("CommonModules/Форма/Ext/Module.bsl")),
+                "Форма must be selected for reprojection: {changed:?}"
+            );
+            changed.push(old_first);
+            changed.push(new_first);
+            let db_inc2 = root.join(".build/inc2.db");
+            update_bodies_for_test(root, &db_inc1, &db_inc2, &changed, 1, &meta).unwrap();
+            let db_full2 = root.join(".build/full2.db");
+            build_whole_graph(root, &db_full2, 1, &meta).expect("full rebuild 2");
+            let inc2 = dump_data(&db_inc2);
+            assert_eq!(inc2, dump_data(&db_full2), "case rename + Greek sigma");
+            assert!(
+                inc2.1
+                    .iter()
+                    .any(|e| e.contains("idle_handler") && e.contains("method/common/ПЕРВЫЙ/οσ")),
+                "Greek sigma idle_handler resolved: {:?}",
+                inc2.1
+            );
+        }
+
+        // 3. Unresolved ScheduledJob handler with final Greek sigma ΟΣ uses the same per-char
+        // normalization as ModuleProfile, so exporting ΟΣ falls back to a full rebuild.
+        {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+            write_common_module(root, "М", true, "Процедура ΟΣ() КонецПроцедуры");
+            write(
+                root,
+                "ScheduledJobs/Регл.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ScheduledJob uuid="22222222-2222-4222-8222-222222222209"><Properties><Name>Регл</Name><MethodName>CommonModule.М.ΟΣ</MethodName><Predefined>true</Predefined><Use>true</Use></Properties></ScheduledJob></MetaDataObject>"#,
+            );
+            let db_pre = root.join(".build/pre.db");
+            fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &db_pre, 1, &meta).expect("pre build");
+
+            write(root, "CommonModules/М/Ext/Module.bsl", "Процедура ΟΣ() Экспорт КонецПроцедуры");
+            let m_path = root.join("CommonModules/М/Ext/Module.bsl").canonicalize().unwrap();
+            let m_key = m_path.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&m_path)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let plan = crate::graph_db::caller_delta_plan(
+                &db_pre,
+                &[(m_key.as_str(), profiles.get(&m_key).unwrap())],
+                project.search_roots.as_ref(),
+            )
+            .unwrap();
+            assert!(
+                plan.is_none(),
+                "unresolved XML ScheduledJob handler with ΟΣ must force full rebuild on export"
+            );
+        }
     }
 
     /// IB-3b: ADDING an exported method must reproject the callers whose previously-

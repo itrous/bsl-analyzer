@@ -60,6 +60,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         JsonReporter.report(&results, temp.path()).unwrap();

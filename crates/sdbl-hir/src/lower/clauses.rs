@@ -150,15 +150,15 @@ impl LoweringContext<'_> {
                 }
                 syntax::NodeOrToken::Token(token) => {
                     if token.kind() == syntax::SyntaxKind::IDENT {
-                        let text = token.text().to_uppercase();
-                        if matches!(text.as_str(), "ASC" | "ВОЗР") {
+                        let text = stdx::case::fold_lower_per_char(token.text());
+                        if matches!(text.as_str(), "asc" | "возр") {
                             if let Some(expr) = current_expr.take() {
                                 items.push(crate::hir::OrderByItem {
                                     expr,
                                     direction: crate::hir::SortDirection::Asc,
                                 });
                             }
-                        } else if matches!(text.as_str(), "DESC" | "УБЫВ") {
+                        } else if matches!(text.as_str(), "desc" | "убыв") {
                             if let Some(expr) = current_expr.take() {
                                 items.push(crate::hir::OrderByItem {
                                     expr,
@@ -303,8 +303,8 @@ impl LoweringContext<'_> {
                         self.record_token(&token, crate::source_map::TokenCategory::ClauseKeyword);
                         after_by = true;
                     } else if matches!(
-                        text.to_uppercase().as_str(),
-                        "ONLY" | "ТОЛЬКО" | "HIERARCHY" | "ИЕРАРХИЯ"
+                        stdx::case::fold_lower_per_char(text).as_str(),
+                        "only" | "только" | "hierarchy" | "иерархия"
                     ) {
                         self.record_token(&token, crate::source_map::TokenCategory::Modifier);
                     }

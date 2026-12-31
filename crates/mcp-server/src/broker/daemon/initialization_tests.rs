@@ -33,7 +33,8 @@ async fn loading_and_failed_graph_do_not_block_parallel_broker_initialize_and_to
     let graph = GraphState::for_workspace(root.path().to_path_buf());
     assert!(graph.try_begin_external_build());
     assert_eq!(graph.status(), GraphStatus::Loading);
-    let state = SharedState::shared().with_graph_for_test(graph.clone());
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance())
+        .with_graph_for_test(graph.clone());
     let server = McpServer::new(McpProfile::Workspace, state.clone());
     let stop = CancellationToken::new();
     let _stop_guard = stop.clone().drop_guard();
@@ -260,7 +261,10 @@ async fn a_parked_session_ending_before_the_first_poll_gets_its_full_idle_ttl() 
     yield_until("the parked connection reached its listener", || client.is_finished()).await;
     let stream = client.await.unwrap();
     let parked = listener.accept().await.unwrap();
-    let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    );
     let cleanup = server.clone();
     let ttl = Duration::from_secs(30);
     let started = Instant::now();

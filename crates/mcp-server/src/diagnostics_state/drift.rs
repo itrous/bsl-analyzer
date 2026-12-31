@@ -2871,7 +2871,7 @@ mod tests {
                 },
             )
             .unwrap();
-            ide::WorkspaceConfigsSnapshot::from_project(&project)
+            ide_host_core::workspace_configs_from_project(&project)
         };
         let config_files_fp = config_files_fingerprint(root);
         let before = config_identity(config_files_fp, &project_configs(false));

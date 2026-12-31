@@ -1,4 +1,3 @@
-use ide::config_finder;
 use std::path::PathBuf;
 
 #[test]
@@ -15,8 +14,9 @@ fn test_load_doc3_metadata() {
         return;
     }
 
-    let config_path = config_finder::find_configuration_path(&doc3_root)
-        .expect("Failed to find configuration in doc3");
+    let project = project_model::Project::new(&doc3_root).expect("Failed to open doc3 project");
+    let config_path =
+        project.configuration_path().expect("Failed to find configuration in doc3").to_path_buf();
 
     println!("Found configuration at: {:?}", config_path);
 

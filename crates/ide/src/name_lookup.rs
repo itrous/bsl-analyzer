@@ -268,7 +268,8 @@ pub fn resolve_file_range(
         };
     }
     let text = db.file_text(file_id);
-    let index = line_index::LineIndex::new(&text);
+    let index =
+        ide_db::RootDatabase::line_index(db, ide_db::base_db::FileIdInput::new(db, file_id));
     let to_line_col =
         |range: Option<TextRange>| range.and_then(|r| index.utf16_line_col_range(&text, r));
     ResolvedPlace {
@@ -1142,7 +1143,8 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
         out.push(candidate);
     };
 
-    for entry in hir::platform_name_entries() {
+    use hir::HirDatabase as _;
+    for entry in hir::platform_name_entries(db.platform_data()) {
         db.unwind_if_revision_cancelled();
         let Some(tier) = merge
             .best_tier(&[entry.name, entry.english_name])

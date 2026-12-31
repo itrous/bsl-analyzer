@@ -58,7 +58,7 @@ pub(super) fn at_property_name(p: &Parser) -> bool {
 }
 
 // =====================================================================
-// CLEAN-ROOM Slice 12 — expression-level recovery
+// CLEAN-ROOM — expression-level recovery
 //
 // None of this is the query language: the official grammar has no
 // opinion on malformed input. These helpers exist so that one bad

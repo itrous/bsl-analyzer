@@ -168,7 +168,7 @@ pub(crate) mod heap_estimate {
                         .map_or(0, |root| root.path.capacity() + root.canonical_path.capacity())
                 })
                 .sum::<usize>()
-            + stdx::heap::vec_bytes::<(usize, project_model::ExternalConfigurationOwner)>(
+            + stdx::heap::vec_bytes::<(usize, bsl_config::ExternalConfigurationOwner)>(
                 snapshot.external_owners.len(),
             )
             + snapshot.source_exclusions.heap_bytes()
@@ -472,8 +472,8 @@ pub enum RootKind {
 
 impl RootKind {
     /// The legacy reading of a label list: the unlabelled slot is the base and
-    /// every other one an extension. External objects only ever enter through
-    /// [`WorkspaceConfigsSnapshot::from_project`].
+    /// every other one an extension. External objects enter via the host
+    /// project-to-snapshot adapter (`ide_host_core::workspace_configs_from_project`).
     pub fn from_labels(paths: &[(Option<String>, PathBuf)]) -> Vec<RootKind> {
         paths
             .iter()
@@ -485,8 +485,8 @@ impl RootKind {
 /// Existing explicit settings tied to the project's main configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectCompilationOverrides {
-    pub(crate) compatibility_mode: Option<String>,
-    pub(crate) ordinary_app_support: Option<bool>,
+    pub compatibility_mode: Option<String>,
+    pub ordinary_app_support: Option<bool>,
 }
 
 /// Atomic roots and compilation choices. A single input prevents a reload from
@@ -498,7 +498,7 @@ pub struct WorkspaceConfigsSnapshot {
     /// an external object.
     pub paths: Vec<(Option<String>, PathBuf)>,
     /// Compilation choices for external root slots; their owner roots stay outside topology.
-    pub external_owners: Vec<(usize, project_model::ExternalConfigurationOwner)>,
+    pub external_owners: Vec<(usize, bsl_config::ExternalConfigurationOwner)>,
     /// Existing explicit main-project settings; never inherited by a different owner.
     pub compilation_overrides: ProjectCompilationOverrides,
     /// Per entry (same order as `paths`): what the root is.
@@ -531,7 +531,7 @@ pub struct WorkspaceConfigsSnapshot {
     /// The project's `[source].exclude`. Part of this one value so a reload that
     /// narrows the project never shows new roots with old exclusions or the reverse;
     /// no metadata loader reads anything inside these directories.
-    pub source_exclusions: project_model::ExcludedPaths,
+    pub source_exclusions: stdx::path_exclusion::ExcludedPaths,
 }
 
 impl WorkspaceConfigsSnapshot {
@@ -558,88 +558,8 @@ impl WorkspaceConfigsSnapshot {
             closures,
             topological_order,
             fingerprint: None,
-            source_exclusions: project_model::ExcludedPaths::default(),
+            source_exclusions: stdx::path_exclusion::ExcludedPaths::default(),
         }
-    }
-
-    /// The full shape from a validated project. A configured base occupies the
-    /// first slot; extension-only projects contain only extension slots. Each
-    /// extension carries its ordered transitive dependency chain and the topology
-    /// fingerprint.
-    pub fn from_project(project: &project_model::Project) -> Self {
-        let started = std::time::Instant::now();
-        let topology = project.extension_topology();
-        let mut paths: Vec<(Option<String>, PathBuf)> = Vec::new();
-        let mut kinds: Vec<RootKind> = Vec::new();
-        let mut extension_scopes = Vec::new();
-        let mut canonical_paths = Vec::new();
-        let mut closures: Vec<Vec<usize>> = Vec::new();
-        let base = project.semantic_base_path();
-        let offset = usize::from(base.is_some());
-        if let Some(base) = base {
-            let base = base.to_path_buf();
-            let canonical_base = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
-            paths.push((None, base));
-            kinds.push(RootKind::Base);
-            extension_scopes.push(None);
-            canonical_paths.push(canonical_base);
-            closures.push(Vec::new());
-        }
-        for node in topology.nodes() {
-            extension_scopes.push(node.scope());
-            paths.push((Some(node.name().to_string()), node.path().to_path_buf()));
-            canonical_paths.push(node.canonical_path().to_path_buf());
-            kinds.push(match node.kind() {
-                project_model::NodeKind::External(kind) => RootKind::External(kind),
-                project_model::NodeKind::Extension => RootKind::Extension,
-            });
-            closures.push(node.closure().iter().map(|id| id.index() + offset).collect());
-        }
-        let external_owners = paths
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, path))| {
-                project
-                    .external_configuration_owners()
-                    .iter()
-                    .find(|(root, _)| root == path)
-                    .map(|(_, owner)| (index, owner.clone()))
-            })
-            .collect();
-        let topological_order = base
-            .map(|_| 0)
-            .into_iter()
-            .chain(topology.topological_order().iter().map(|id| id.index() + offset))
-            .collect();
-        let walked_paths = paths.iter().map(|(_, path)| path.clone()).collect();
-        let snapshot = Self {
-            paths,
-            external_owners,
-            compilation_overrides: ProjectCompilationOverrides {
-                compatibility_mode: project.config.compatibility_mode.clone(),
-                ordinary_app_support: project
-                    .config
-                    .diagnostics
-                    .setting(project_model::ORDINARY_APP_SUPPORT_KEY)
-                    .and_then(|value| value.as_bool()),
-            },
-            kinds,
-            extension_scopes,
-            canonical_paths,
-            walked_paths,
-            closures,
-            topological_order,
-            fingerprint: Some(project.compilation_fingerprint()),
-            source_exclusions: project.source_exclusions().clone(),
-        };
-        tracing::info!(
-            roots = snapshot.paths.len(),
-            external_owners = snapshot.external_owners.len(),
-            explicit_ordinary_app = snapshot.compilation_overrides.ordinary_app_support.is_some(),
-            elapsed_us = started.elapsed().as_micros() as u64,
-            "prepared workspace compilation settings",
-        );
-        snapshot
     }
 
     /// Replace each configured root spelling with its canonical form. For hosts
@@ -653,11 +573,11 @@ impl WorkspaceConfigsSnapshot {
         }
         for (_, owner) in &mut self.external_owners {
             match owner {
-                project_model::ExternalConfigurationOwner::Selected(root)
-                | project_model::ExternalConfigurationOwner::LegacyProjectDefault(root) => {
+                bsl_config::ExternalConfigurationOwner::Selected(root)
+                | bsl_config::ExternalConfigurationOwner::LegacyProjectDefault(root) => {
                     root.path.clone_from(&root.canonical_path);
                 }
-                project_model::ExternalConfigurationOwner::Unknown => {}
+                bsl_config::ExternalConfigurationOwner::Unknown => {}
             }
         }
         for (idx, (_, path)) in self.paths.iter_mut().enumerate() {
@@ -667,10 +587,7 @@ impl WorkspaceConfigsSnapshot {
     }
 
     /// Resolve only a published declaration; old path-only registrations retain their legacy default.
-    pub fn external_owner(
-        &self,
-        index: usize,
-    ) -> Option<project_model::ExternalConfigurationOwner> {
+    pub fn external_owner(&self, index: usize) -> Option<bsl_config::ExternalConfigurationOwner> {
         if !self.is_external(index) {
             return None;
         }
@@ -678,10 +595,10 @@ impl WorkspaceConfigsSnapshot {
             return Some(owner.clone());
         }
         Some(self.paths.iter().enumerate().find(|(_, (label, _))| label.is_none()).map_or(
-            project_model::ExternalConfigurationOwner::Unknown,
+            bsl_config::ExternalConfigurationOwner::Unknown,
             |(index, (_, path))| {
-                project_model::ExternalConfigurationOwner::LegacyProjectDefault(
-                    project_model::OwnerConfigurationRoot {
+                bsl_config::ExternalConfigurationOwner::LegacyProjectDefault(
+                    bsl_config::OwnerConfigurationRoot {
                         path: path.clone(),
                         canonical_path: self.canonical_paths[index].clone(),
                     },
@@ -1228,7 +1145,7 @@ pub fn load_configuration_from_prepared_inputs<'db>(
 fn source_exclusions_for<'db>(
     db: &'db dyn salsa::Database,
     path_input: ConfigurationPathInput<'db>,
-) -> project_model::ExcludedPaths {
+) -> stdx::path_exclusion::ExcludedPaths {
     let _ = path_input;
     WorkspaceConfigsInput::try_get(db)
         .map(|input| input.snapshot(db).source_exclusions.clone())
@@ -3907,145 +3824,6 @@ pub(crate) fn load_command_from_path_in(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn project_snapshot_carries_toml_source_exclusions_into_the_metadata_loader() {
-        use super::MetadataDb as _;
-        use crate::RootDatabaseImpl;
-
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let write_module = |directory: &str, name: &str| {
-            let module = root.join("CommonModules").join(directory);
-            std::fs::create_dir_all(module.join("Ext")).unwrap();
-            std::fs::write(module.join("Ext/Module.bsl"), "").unwrap();
-            std::fs::write(
-                root.join("CommonModules").join(format!("{directory}.xml")),
-                format!(
-                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
-<CommonModule uuid="00000000-0000-0000-0000-000000000061">
-<Properties><Name>{name}</Name><Server>true</Server></Properties>
-</CommonModule></MetaDataObject>"#
-                ),
-            )
-            .unwrap();
-        };
-        write_module("Allowed", "Разрешенный");
-        write_module("Hidden", "Скрытый");
-        std::fs::write(
-            root.join("bsl-analyzer.toml"),
-            "[source]\nroot = \".\"\nexclude = [\"CommonModules/Hidden\"]\n",
-        )
-        .unwrap();
-
-        let project = project_model::Project::new(root).unwrap();
-        let snapshot = super::WorkspaceConfigsSnapshot::from_project(&project);
-        assert!(snapshot.source_exclusions.is_excluded(&root.join("CommonModules/Hidden")));
-
-        let mut db = RootDatabaseImpl::new();
-        db.set_workspace_configs_snapshot(snapshot);
-        let root_str = root.to_string_lossy().to_string();
-        let revision = db.config_root_revision_for_path(root);
-        let input = super::intern_configuration_path(&db, &root_str, revision);
-        let loaded = db.load_configuration(input);
-        assert!(loaded.find_common_module("Разрешенный").is_some());
-        assert!(loaded.find_common_module("Скрытый").is_none());
-    }
-
-    #[test]
-    fn extension_only_project_snapshot_has_no_synthetic_base_slot() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let extension = dir.path().join("Расширения/Feature");
-        std::fs::create_dir_all(&extension).unwrap();
-        std::fs::write(
-            extension.join("Configuration.xml"),
-            "<Properties><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose></Properties>",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("bsl-analyzer.toml"),
-            "[source]\nextensions = [{ name = \"Feature\", path = \"Расширения/Feature\", scope = \"InfoBase\" }]\n",
-        )
-        .unwrap();
-
-        let project = project_model::Project::new(dir.path()).unwrap();
-        assert!(project.configuration_path().is_none());
-        let snapshot = super::WorkspaceConfigsSnapshot::from_project(&project);
-
-        assert_eq!(snapshot.paths.len(), 1);
-        assert!(snapshot.paths.iter().all(|(label, _)| label.is_some()));
-        assert_eq!(snapshot.paths[0].0.as_deref(), Some("Feature"));
-        assert_eq!(snapshot.topological_order, vec![0]);
-        assert_eq!(snapshot.closures, vec![Vec::<usize>::new()]);
-        assert_eq!(snapshot.kinds, vec![super::RootKind::Extension]);
-        assert_eq!(snapshot.extension_scopes, vec![Some(bsl_metadata::ExtensionScope::InfoBase)]);
-    }
-
-    /// An external object declared first still lands after every extension, sees
-    /// all of them, and is absent from the designer's order — while the
-    /// extensions keep the closures the topology gave them.
-    #[test]
-    fn an_external_object_sees_every_extension_and_is_seen_by_none() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let cfe = "<Properties><ConfigurationExtensionPurpose>Customization\
-                   </ConfigurationExtensionPurpose></Properties>";
-        for name in ["A", "B"] {
-            let extension = dir.path().join("src/cfe").join(name);
-            std::fs::create_dir_all(&extension).unwrap();
-            std::fs::write(extension.join("Configuration.xml"), cfe).unwrap();
-        }
-        let base = dir.path().join("src/cf");
-        std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let epf = dir.path().join("src/epf/Обработка");
-        std::fs::create_dir_all(epf.join("Обработка")).unwrap();
-        std::fs::write(
-            epf.join("Обработка.xml"),
-            "<MetaDataObject><ExternalDataProcessor uuid=\"1\"/></MetaDataObject>",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("bsl-analyzer.toml"),
-            "[source]\nroot = \"src/cf\"\n\
-             externals = [{ name = \"EPF\", path = \"src/epf/Обработка\" }]\n\
-             extensions = [\n\
-               { name = \"A\", path = \"src/cfe/A\", scope = \"DataSeparation\", dependsOn = [\"B\"] },\n\
-               { name = \"B\", path = \"src/cfe/B\", scope = \"InfoBase\" },\n\
-             ]\n",
-        )
-        .unwrap();
-
-        let project = project_model::Project::new(dir.path()).unwrap();
-        let snapshot = super::WorkspaceConfigsSnapshot::from_project(&project);
-
-        let labels: Vec<Option<&str>> =
-            snapshot.paths.iter().map(|(label, _)| label.as_deref()).collect();
-        assert_eq!(labels, vec![None, Some("A"), Some("B"), Some("EPF")]);
-        assert_eq!(
-            snapshot.extension_scopes,
-            vec![
-                None,
-                Some(bsl_metadata::ExtensionScope::DataSeparation),
-                Some(bsl_metadata::ExtensionScope::InfoBase),
-                None
-            ]
-        );
-        assert_eq!(
-            snapshot.kinds,
-            vec![
-                super::RootKind::Base,
-                super::RootKind::Extension,
-                super::RootKind::Extension,
-                super::RootKind::External(bsl_metadata::ExternalObjectKind::DataProcessor)
-            ]
-        );
-        assert_eq!(snapshot.closures[1], vec![2], "A keeps its declared dependency on B");
-        assert_eq!(snapshot.closures[2], Vec::<usize>::new(), "B stays independent");
-        assert_eq!(snapshot.closures[3], vec![2, 1], "the external sees B then A");
-        assert_eq!(snapshot.topological_order, vec![0, 2, 1, 3], "and comes last");
-        assert_eq!(snapshot.designer_order().collect::<Vec<_>>(), vec![0, 2, 1]);
-    }
-
     /// Таблица по словарю: для каждого конвенционного имени файла модуля
     /// верхнерегистровый путь классифицируется как канонический близнец.
     /// Полнота пар сверяется с перечислением словаря, а не с памятью.

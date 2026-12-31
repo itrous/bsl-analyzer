@@ -7,14 +7,14 @@ use syntax::ast_utils::{
 use syntax::{SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 
 use crate::body::{
-    Body, BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
+    BodyDiagnostic, ExternalRef, MagicNumberContext, ManagerType, RedundantAccessKind,
 };
 use crate::hir::{BinaryOp, Expr, ExprIdx, Literal, UnaryOp};
 use crate::Name;
 
 use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
 use super::query_fragment::{self, ConcatRole};
-use super::utils::{extract_string_content, looks_like_sdbl};
+use super::utils::{canonical_exact_decimal, exprs_are_equal, looks_like_sdbl};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -69,6 +69,7 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .map(|n| lower_expr_node(ctx, &n))
                 .unwrap_or_else(|| ctx.missing_expr());
             ctx.await_exprs.push(inner);
+            *ctx.await_counts.entry(inner).or_default() += 1;
             return inner;
         }
         SyntaxKind::IDENT => {
@@ -104,6 +105,10 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
     };
 
     let expr_id = ctx.alloc_expr(expr, range);
+
+    if let Some(exact) = ctx.pending_exact_number.take() {
+        ctx.exact_number_literals.insert(expr_id, exact);
+    }
 
     if let Some(idx) =
         ctx.pending_sdbl.iter().position(|(literal_range, _)| *literal_range == range)
@@ -162,10 +167,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     let literal = match token.kind() {
         SyntaxKind::DECIMAL | SyntaxKind::FLOAT => {
             let text = token.text().replace(' ', "");
-            let value = text.parse::<f64>().unwrap_or(0.0) * unary_sign(node);
+            let sign = unary_sign(node);
+            let value = text.parse::<f64>().unwrap_or(0.0) * sign;
 
             let value = ordered_float::NotNan::new(value)
                 .unwrap_or_else(|_| ordered_float::NotNan::new(0.0).unwrap());
+
+            if let Some(exact) = canonical_exact_decimal(&text, sign < 0.0) {
+                ctx.pending_exact_number = Some(exact);
+            }
 
             let context = determine_magic_number_context(&token);
             ctx.emit(BodyDiagnostic::MagicNumber {
@@ -180,7 +190,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             let torn = syntax::sdbl_query::extract_torn_literal(node);
             let value = match &torn {
                 Some((text, _)) => text.clone(),
-                None => extract_string_content(node).unwrap_or_default(),
+                None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
             let role = query_fragment::concat_role(node);
@@ -194,11 +204,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     let dynamic = matches!(role, ConcatRole::Dynamic);
                     match torn {
                         Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None => {
-                            let (text, corrections) = syntax::extract_sdbl_with_corrections(node)
-                                .unwrap_or_else(|| (value.clone(), vec![]));
-                            (text, corrections, None, dynamic)
-                        }
+                        None => match syntax::sdbl_query::extract_sdbl_literal(node) {
+                            Some(extracted) => (
+                                extracted.text,
+                                extracted.quote_corrections,
+                                extracted.literal_map,
+                                dynamic,
+                            ),
+                            None => (value.clone(), vec![], None, dynamic),
+                        },
                     }
                 }),
             };
@@ -420,7 +434,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     };
 
     let mut is_safe_mode_query_call = false;
-    let mut is_str_template_call = false;
 
     if actual_callee.kind() == SyntaxKind::IDENT {
         let name = actual_callee.text().to_string();
@@ -506,7 +519,9 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         }
 
         let name_lower = name.fold_lower();
-        if (name_lower == "eval" || name_lower == "вычислить") && !ctx.is_client_only {
+        if (name_lower == "eval" || name_lower == "вычислить")
+            && !ctx.is_client_only_at(node.text_range())
+        {
             ctx.emit(BodyDiagnostic::ExecuteExternalCode { range: node.text_range() });
         }
 
@@ -538,10 +553,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             ctx.emit(BodyDiagnostic::WrongUseFunctionProceedWithCall {
                 range: actual_callee.text_range(),
             });
-        }
-
-        if is_str_template_method(&name) {
-            is_str_template_call = true;
         }
 
         if is_deprecated_method(&name) {
@@ -635,25 +646,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         ctx.emit(BodyDiagnostic::UnsafeSafeModeMethodCall { range: actual_callee.text_range() });
     }
 
-    if is_str_template_call {
-        if let Some(ref arg_list) = arg_list_node {
-            if let Some(first_arg) = active_children(arg_list).next() {
-                if let Some(template_string) = find_string_in_node(&first_arg) {
-                    let param_count = arg_list
-                        .children_with_tokens()
-                        .filter(|el| el.as_token().is_some_and(|t| t.kind() == SyntaxKind::COMMA))
-                        .count();
-
-                    if is_wrong_str_template(&template_string, param_count) {
-                        ctx.emit(BodyDiagnostic::IncorrectUseOfStrTemplate {
-                            range: node.text_range(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
         let object_name_opt = active_children(&actual_callee).next().and_then(|base_node| {
             if base_node.kind() == SyntaxKind::IDENT {
@@ -744,7 +736,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
                 if let Some(receiver_id) = receiver {
                     for &arg_id in args.iter() {
-                        if exprs_are_equal(&ctx.body, receiver_id, arg_id) {
+                        if exprs_are_equal(ctx, receiver_id, arg_id) {
                             ctx.emit(BodyDiagnostic::SelfInsertion { range: node.text_range() });
                             break;
                         }
@@ -1190,27 +1182,6 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     Expr::New { type_name, args: args.into_boxed_slice() }
 }
 
-pub(crate) fn exprs_are_equal(body: &Body, lhs: ExprIdx, rhs: ExprIdx) -> bool {
-    match (body.expr_idx(lhs), body.expr_idx(rhs)) {
-        (Expr::Missing, Expr::Missing) => true,
-        (Expr::Path(name1), Expr::Path(name2)) => name1.eq_ignore_case(name2),
-        (Expr::Field { base: b1, field: f1 }, Expr::Field { base: b2, field: f2 }) => {
-            f1.eq_ignore_case(f2) && exprs_are_equal(body, *b1, *b2)
-        }
-        (Expr::Index { base: b1, index: i1 }, Expr::Index { base: b2, index: i2 }) => {
-            exprs_are_equal(body, *b1, *b2) && exprs_are_equal(body, *i1, *i2)
-        }
-        (
-            Expr::MethodCall { receiver: r1, method: m1, .. },
-            Expr::MethodCall { receiver: r2, method: m2, .. },
-        ) => m1.eq_ignore_case(m2) && exprs_are_equal(body, *r1, *r2),
-        (Expr::Call { callee: c1, .. }, Expr::Call { callee: c2, .. }) => {
-            exprs_are_equal(body, *c1, *c2)
-        }
-        _ => false,
-    }
-}
-
 fn is_os_users_method(name: &str) -> bool {
     bsl_platform::security::registry()
         .lookup_global(name)
@@ -1223,9 +1194,14 @@ fn is_file_system_type(name: &str) -> bool {
         .is_some_and(|e| matches!(e.category, bsl_platform::security::Category::FileSystem))
 }
 
-fn is_style_element_type(name: &str) -> bool {
+pub fn is_style_element_type(name: &str) -> bool {
     let lower = name.fold_lower();
     matches!(lower.as_str(), "цвет" | "color" | "шрифт" | "font" | "рамка" | "border")
+}
+
+pub fn is_auto_style_element_type(name: &str) -> bool {
+    let lower = name.fold_lower();
+    matches!(lower.as_str(), "цвет" | "color" | "шрифт" | "font")
 }
 
 /// `Новый Цвет` и `Новый Шрифт` без параметров дают значения вида «Авто»
@@ -1234,7 +1210,7 @@ fn is_style_element_type(name: &str) -> bool {
 /// не нужен. У `Рамка` конструктора без параметров нет вовсе — платформа
 /// отвечает «Конструктор не найден», поэтому рамка сюда не входит.
 fn is_auto_style_constructor(node: &SyntaxNode, type_name: &str, type_is_ident: bool) -> bool {
-    if !matches!(type_name.fold_lower().as_str(), "цвет" | "color" | "шрифт" | "font") {
+    if !is_auto_style_element_type(type_name) {
         return false;
     }
     let Some(arg_list) = active_children(node).find(|n| n.kind() == SyntaxKind::ARG_LIST) else {
@@ -1707,36 +1683,6 @@ fn check_using_external_code_tools(
     }
 }
 
-fn is_str_template_method(name: &str) -> bool {
-    let lower = name.fold_lower();
-    matches!(lower.as_str(), "стршаблон" | "strtemplate")
-}
-
-fn is_wrong_str_template(template_string: &str, used_params_count: usize) -> bool {
-    let is_wrong_call = compare_template_and_params(template_string, used_params_count);
-    if !is_wrong_call {
-        return false;
-    }
-
-    let cleaned = remove_double_percent(template_string);
-    compare_template_and_params(&cleaned, used_params_count)
-}
-
-fn remove_double_percent(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'%' {
-            i += 2;
-        } else {
-            result.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    result
-}
-
 pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     if pos >= bytes.len() || bytes[pos] != b'%' {
         return None;
@@ -1771,75 +1717,6 @@ pub fn parse_placeholder(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
         return Some((num, num_end - pos));
     }
 
-    None
-}
-
-#[allow(clippy::nonminimal_bool)]
-fn compare_template_and_params(template_string: &str, used_params_count: usize) -> bool {
-    let bytes = template_string.as_bytes();
-    let have_params = used_params_count > 0;
-
-    let mut has_valid_placeholder = false;
-    let mut has_wrong_number = false;
-    let mut used_placeholders = [false; 11];
-
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                i += 2;
-                continue;
-            }
-
-            if let Some((num, len)) = parse_placeholder(bytes, i) {
-                if (1..=10).contains(&num) {
-                    has_valid_placeholder = true;
-                    used_placeholders[num] = true;
-                    if num > used_params_count {
-                        return true;
-                    }
-                } else {
-                    has_wrong_number = true;
-                }
-                i += len;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if has_wrong_number {
-        return true;
-    }
-    if has_valid_placeholder && !have_params {
-        return true;
-    }
-    if !has_valid_placeholder && have_params {
-        return true;
-    }
-
-    if has_valid_placeholder {
-        for &used in used_placeholders.iter().take(used_params_count + 1).skip(1) {
-            if !used {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn find_string_in_node(node: &SyntaxNode) -> Option<String> {
-    for token in node.descendants_with_tokens() {
-        if let syntax::NodeOrToken::Token(t) = token {
-            if t.kind() == SyntaxKind::STRING {
-                let text = t.text().to_string();
-                if text.len() > 2 {
-                    return Some(text[1..text.len() - 1].to_string());
-                }
-            }
-        }
-    }
     None
 }
 

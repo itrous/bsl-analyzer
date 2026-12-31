@@ -37,6 +37,7 @@ pub(super) const HYBRID_FETCH_MULTIPLIER: usize = 2;
 /// `10` — `search_code` only — adds `snippet_truncated` to a hit whose lines were cut.
 pub(super) const SEARCH_CODE_SCHEMA_VERSION: &str = "10";
 pub(super) const DOCS_SCHEMA_VERSION: &str = "6";
+const STATUS_SCHEMA_VERSION: &str = "4";
 
 // Schema-only mirrors keep the MCP dependency out of the native search crate.
 // The parity test below validates every native failure code against this schema.
@@ -77,7 +78,7 @@ pub(super) fn search_schema_version(action: &str) -> &'static str {
     if action == "search_code" {
         SEARCH_CODE_SCHEMA_VERSION
     } else if action == "status" {
-        "4"
+        STATUS_SCHEMA_VERSION
     } else {
         DOCS_SCHEMA_VERSION
     }
@@ -288,6 +289,17 @@ fn output_schema<T: JsonSchema + std::any::Any>() -> Arc<serde_json::Map<String,
     Arc::new(schema)
 }
 
+/// The root tables a fused list is rendered with, one per modality.
+///
+/// The two modalities take the engine lock separately, with the query embed between them, so a
+/// live root transition can land in that window and leave their answers to different generations.
+/// Every hit is therefore anchored with the table its own answer was read under.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HitRoots<'a> {
+    pub(super) lexical: Option<&'a bsl_search::WorkspaceRoots>,
+    pub(super) semantic: Option<&'a bsl_search::WorkspaceRoots>,
+}
+
 /// The outcome of producing one modality's code hits, separated from presentation so the
 /// hybrid path can fuse two modalities. Hard policy/terminal failures stay `Err(McpError)`;
 /// these soft states let `hybrid_code` reproduce today's lexical messages and degrade
@@ -486,6 +498,45 @@ mod tests {
     use super::*;
     use bsl_search::{EmbeddingFailure, EmbeddingFailureCode};
     use serde_json::json;
+
+    /// Each version is written twice, as the number an answer carries and as the constant its
+    /// schema admits, and nothing but this holds the two together.
+    #[test]
+    fn the_schema_of_an_action_admits_the_version_its_answer_carries() {
+        let listing = crate::tools::platform::list_platform(
+            bsl_platform::PlatformDataInner::instance(),
+            None,
+            Some("НетТакого"),
+            1000,
+        )
+        .unwrap();
+        let listing = listing.structured_content.unwrap()["schema_version"].clone();
+        let docs = ["find_docs", "list_platform", "search_docs", "status"];
+        let code = ["find_docs", "list_platform", "search_code", "search_docs", "status"];
+        for (schema, actions) in [
+            (search_output_schema(), code.as_slice()),
+            (reference_search_output_schema(), docs.as_slice()),
+            (lite_search_output_schema(), docs.as_slice()),
+        ] {
+            let mut published =
+                crate::contract::published_schema_versions(&Value::Object((*schema).clone()));
+            // The reference profile serves no `search_code`; its schema keeps the old branch.
+            published.retain(|(action, _)| {
+                action.as_deref().is_some_and(|action| actions.contains(&action))
+            });
+            let served: Vec<_> = actions
+                .iter()
+                .map(|&action| {
+                    let version = match action {
+                        "list_platform" => listing.as_str().unwrap(),
+                        action => search_schema_version(action),
+                    };
+                    (Some(action.to_owned()), version.to_owned())
+                })
+                .collect();
+            assert_eq!(published, served);
+        }
+    }
 
     #[test]
     fn payload_failure_schema_matches_native_serialization_and_rejects_unsafe_shapes() {

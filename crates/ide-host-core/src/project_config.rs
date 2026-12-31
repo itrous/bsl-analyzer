@@ -5,10 +5,95 @@
 //! resident must analyse a workspace under the same effective configuration, or
 //! the same file gets different verdicts depending on who asks.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use ide_db::metadata::{ProjectCompilationOverrides, RootKind, WorkspaceConfigsSnapshot};
 use ide_db::RootDatabaseImpl;
 use project_model::{FeaturesConfig, ProjectConfig};
+
+/// Builds a [`WorkspaceConfigsSnapshot`] from a validated [`project_model::Project`].
+///
+/// A configured base occupies the first slot; extension-only projects contain only
+/// extension slots. Each extension carries its ordered transitive dependency chain
+/// and the topology fingerprint.
+pub fn workspace_configs_from_project(
+    project: &project_model::Project,
+) -> WorkspaceConfigsSnapshot {
+    let started = std::time::Instant::now();
+    let topology = project.extension_topology();
+    let mut paths: Vec<(Option<String>, PathBuf)> = Vec::new();
+    let mut kinds: Vec<RootKind> = Vec::new();
+    let mut extension_scopes = Vec::new();
+    let mut canonical_paths = Vec::new();
+    let mut closures: Vec<Vec<usize>> = Vec::new();
+    let base = project.semantic_base_path();
+    let offset = usize::from(base.is_some());
+    if let Some(base) = base {
+        let base = base.to_path_buf();
+        let canonical_base = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+        paths.push((None, base));
+        kinds.push(RootKind::Base);
+        extension_scopes.push(None);
+        canonical_paths.push(canonical_base);
+        closures.push(Vec::new());
+    }
+    for node in topology.nodes() {
+        extension_scopes.push(node.scope());
+        paths.push((Some(node.name().to_string()), node.path().to_path_buf()));
+        canonical_paths.push(node.canonical_path().to_path_buf());
+        kinds.push(match node.kind() {
+            project_model::NodeKind::External(kind) => RootKind::External(kind),
+            project_model::NodeKind::Extension => RootKind::Extension,
+        });
+        closures.push(node.closure().iter().map(|id| id.index() + offset).collect());
+    }
+    let external_owners = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, path))| {
+            project
+                .external_configuration_owners()
+                .iter()
+                .find(|(root, _)| root == path)
+                .map(|(_, owner)| (index, owner.clone()))
+        })
+        .collect();
+    let topological_order = base
+        .map(|_| 0)
+        .into_iter()
+        .chain(topology.topological_order().iter().map(|id| id.index() + offset))
+        .collect();
+    let walked_paths = paths.iter().map(|(_, path)| path.clone()).collect();
+    let snapshot = WorkspaceConfigsSnapshot {
+        paths,
+        external_owners,
+        compilation_overrides: ProjectCompilationOverrides {
+            compatibility_mode: project.config.compatibility_mode.clone(),
+            ordinary_app_support: project
+                .config
+                .diagnostics
+                .setting(project_model::ORDINARY_APP_SUPPORT_KEY)
+                .and_then(|value| value.as_bool()),
+        },
+        kinds,
+        extension_scopes,
+        canonical_paths,
+        walked_paths,
+        closures,
+        topological_order,
+        fingerprint: Some(project.compilation_fingerprint()),
+        source_exclusions: project.source_exclusions().clone(),
+    };
+    tracing::info!(
+        roots = snapshot.paths.len(),
+        external_owners = snapshot.external_owners.len(),
+        explicit_ordinary_app = snapshot.compilation_overrides.ordinary_app_support.is_some(),
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "prepared workspace compilation settings",
+    );
+    snapshot
+}
 
 pub fn apply_features_to_db(db: &mut RootDatabaseImpl, features: &FeaturesConfig) {
     set_type_narrowing(db, features.type_narrowing);
@@ -738,5 +823,144 @@ checked_environments = ["ТонкийКлиент", "Server", "Неизвест�
         let mut db = RootDatabaseImpl::new();
         super::apply_vendor_support_to_db(&mut db, Some(&project));
         assert!(db.vendor_support().is_none());
+    }
+
+    #[test]
+    fn project_snapshot_carries_toml_source_exclusions_into_the_metadata_loader() {
+        use ide_db::metadata::{intern_configuration_path, MetadataDb as _};
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let write_module = |directory: &str, name: &str| {
+            let module = root.join("CommonModules").join(directory);
+            fs::create_dir_all(module.join("Ext")).unwrap();
+            fs::write(module.join("Ext/Module.bsl"), "").unwrap();
+            fs::write(
+                root.join("CommonModules").join(format!("{directory}.xml")),
+                format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+<CommonModule uuid="00000000-0000-0000-0000-000000000061">
+<Properties><Name>{name}</Name><Server>true</Server></Properties>
+</CommonModule></MetaDataObject>"#
+                ),
+            )
+            .unwrap();
+        };
+        write_module("Allowed", "Разрешенный");
+        write_module("Hidden", "Скрытый");
+        fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \".\"\nexclude = [\"CommonModules/Hidden\"]\n",
+        )
+        .unwrap();
+
+        let project = Project::new(root).unwrap();
+        let snapshot = super::workspace_configs_from_project(&project);
+        assert!(snapshot.source_exclusions.is_excluded(&root.join("CommonModules/Hidden")));
+
+        let mut db = RootDatabaseImpl::new();
+        db.set_workspace_configs_snapshot(snapshot);
+        let root_str = root.to_string_lossy().to_string();
+        let revision = db.config_root_revision_for_path(root);
+        let input = intern_configuration_path(&db, &root_str, revision);
+        let loaded = db.load_configuration(input);
+        assert!(loaded.find_common_module("Разрешенный").is_some());
+        assert!(loaded.find_common_module("Скрытый").is_none());
+    }
+
+    #[test]
+    fn extension_only_project_snapshot_has_no_synthetic_base_slot() {
+        use ide_db::metadata::RootKind;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let extension = dir.path().join("Расширения/Feature");
+        fs::create_dir_all(&extension).unwrap();
+        fs::write(
+            extension.join("Configuration.xml"),
+            "<Properties><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose></Properties>",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bsl-analyzer.toml"),
+            "[source]\nextensions = [{ name = \"Feature\", path = \"Расширения/Feature\", scope = \"InfoBase\" }]\n",
+        )
+        .unwrap();
+
+        let project = Project::new(dir.path()).unwrap();
+        assert!(project.configuration_path().is_none());
+        let snapshot = super::workspace_configs_from_project(&project);
+
+        assert_eq!(snapshot.paths.len(), 1);
+        assert!(snapshot.paths.iter().all(|(label, _)| label.is_some()));
+        assert_eq!(snapshot.paths[0].0.as_deref(), Some("Feature"));
+        assert_eq!(snapshot.topological_order, vec![0]);
+        assert_eq!(snapshot.closures, vec![Vec::<usize>::new()]);
+        assert_eq!(snapshot.kinds, vec![RootKind::Extension]);
+        assert_eq!(snapshot.extension_scopes, vec![Some(bsl_metadata::ExtensionScope::InfoBase)]);
+    }
+
+    #[test]
+    fn an_external_object_sees_every_extension_and_is_seen_by_none() {
+        use ide_db::metadata::RootKind;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cfe = "<Properties><ConfigurationExtensionPurpose>Customization\
+                   </ConfigurationExtensionPurpose></Properties>";
+        for name in ["A", "B"] {
+            let extension = dir.path().join("src/cfe").join(name);
+            fs::create_dir_all(&extension).unwrap();
+            fs::write(extension.join("Configuration.xml"), cfe).unwrap();
+        }
+        let base = dir.path().join("src/cf");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("Configuration.xml"), "<Configuration/>").unwrap();
+        let epf = dir.path().join("src/epf/Обработка");
+        fs::create_dir_all(epf.join("Обработка")).unwrap();
+        fs::write(
+            epf.join("Обработка.xml"),
+            "<MetaDataObject><ExternalDataProcessor uuid=\"1\"/></MetaDataObject>",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \"src/cf\"\n\
+             externals = [{ name = \"EPF\", path = \"src/epf/Обработка\" }]\n\
+             extensions = [\n\
+               { name = \"A\", path = \"src/cfe/A\", scope = \"DataSeparation\", dependsOn = [\"B\"] },\n\
+               { name = \"B\", path = \"src/cfe/B\", scope = \"InfoBase\" },\n\
+             ]\n",
+        )
+        .unwrap();
+
+        let project = Project::new(dir.path()).unwrap();
+        let snapshot = super::workspace_configs_from_project(&project);
+
+        let labels: Vec<Option<&str>> =
+            snapshot.paths.iter().map(|(label, _)| label.as_deref()).collect();
+        assert_eq!(labels, vec![None, Some("A"), Some("B"), Some("EPF")]);
+        assert_eq!(
+            snapshot.extension_scopes,
+            vec![
+                None,
+                Some(bsl_metadata::ExtensionScope::DataSeparation),
+                Some(bsl_metadata::ExtensionScope::InfoBase),
+                None
+            ]
+        );
+        assert_eq!(
+            snapshot.kinds,
+            vec![
+                RootKind::Base,
+                RootKind::Extension,
+                RootKind::Extension,
+                RootKind::External(bsl_metadata::ExternalObjectKind::DataProcessor)
+            ]
+        );
+        assert_eq!(snapshot.closures[1], vec![2], "A keeps its declared dependency on B");
+        assert_eq!(snapshot.closures[2], Vec::<usize>::new(), "B stays independent");
+        assert_eq!(snapshot.closures[3], vec![2, 1], "the external sees B then A");
+        assert_eq!(snapshot.topological_order, vec![0, 2, 1, 3], "and comes last");
+        assert_eq!(snapshot.designer_order().collect::<Vec<_>>(), vec![0, 2, 1]);
     }
 }

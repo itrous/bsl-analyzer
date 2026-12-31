@@ -64,6 +64,12 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::DuplicateStringLiteral,
     DiagnosticCode::GlobalContextMethodConflict,
     DiagnosticCode::PlatformMemberNewerThanMinVersion,
+    DiagnosticCode::MissingReturnedValueDescription,
+    DiagnosticCode::MissingParameterDescription,
+    DiagnosticCode::PrivilegedModuleMethodCall,
+    DiagnosticCode::QueryParameterSourceWithoutInto,
+    DiagnosticCode::QueryTotalsInValueTableInto,
+    DiagnosticCode::UnusedLocalVariable,
 ];
 
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
@@ -120,6 +126,12 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::duplicate_string_literal::check_body(ctx, &mut acc);
         handlers::global_context_method_conflict::check_body(ctx, &mut acc);
         handlers::platform_member_newer_than_min_version::check_body(ctx, &mut acc);
+        handlers::missing_returned_value_description::check_body(ctx, &mut acc);
+        handlers::missing_parameter_description::check_body(ctx, &mut acc);
+        handlers::privileged_module_method_call::check_body(ctx, &mut acc);
+        handlers::query_parameter_source_without_into::check_body(ctx, &mut acc);
+        handlers::query_totals_in_value_table_into::check_body(ctx, &mut acc);
+        handlers::unused_local_variable::check_body(ctx, &mut acc);
     }
     acc
 }
@@ -129,6 +141,16 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
 /// in-crate tests and the non-database providers use it.
 pub(crate) fn for_each_body_context(
     ctx: &DiagnosticsContext,
+    check: impl FnMut(&BodyContext, &mut Vec<Diagnostic<LocalRange>>),
+) -> Vec<Diagnostic> {
+    for_each_body_context_matching(ctx, |_| true, check)
+}
+
+/// Run `check` on every body of the file matching `include_owner` through the
+/// context's provider, lifting each body's findings into the file.
+pub(crate) fn for_each_body_context_matching(
+    ctx: &DiagnosticsContext,
+    mut include_owner: impl FnMut(DefWithBodyId) -> bool,
     mut check: impl FnMut(&BodyContext, &mut Vec<Diagnostic<LocalRange>>),
 ) -> Vec<Diagnostic> {
     let module_bodies = ctx.module_bodies();
@@ -137,23 +159,28 @@ pub(crate) fn for_each_body_context(
     let mut out = Vec::new();
 
     for (local_id, lower) in module_bodies.iter_lower_results() {
+        let owner = DefWithBodyId::Method(local_id);
+        if !include_owner(owner) {
+            continue;
+        }
         let Some(root) = analysis.provider().method_syntax(MethodId { module, local_id }) else {
             continue;
         };
-        let body_ctx =
-            BodyContext::new(analysis, DefWithBodyId::Method(local_id), root, lower.result);
+        let body_ctx = BodyContext::new(analysis, owner, root, lower.result);
         let mut local = Vec::new();
         check(&body_ctx, &mut local);
         out.extend(local.into_iter().map(|d| d.lift(lower.base)));
     }
 
-    if let Some(module_code) = module_bodies.module_code_result() {
-        let root = ctx.parse().syntax_node();
-        let body_ctx =
-            BodyContext::new(analysis, DefWithBodyId::ModuleCode, root, module_code.result);
-        let mut local = Vec::new();
-        check(&body_ctx, &mut local);
-        out.extend(local.into_iter().map(|d| d.lift(MethodOffset::ZERO)));
+    if include_owner(DefWithBodyId::ModuleCode) {
+        if let Some(module_code) = module_bodies.module_code_result() {
+            let root = ctx.parse().syntax_node();
+            let body_ctx =
+                BodyContext::new(analysis, DefWithBodyId::ModuleCode, root, module_code.result);
+            let mut local = Vec::new();
+            check(&body_ctx, &mut local);
+            out.extend(local.into_iter().map(|d| d.lift(MethodOffset::ZERO)));
+        }
     }
 
     out

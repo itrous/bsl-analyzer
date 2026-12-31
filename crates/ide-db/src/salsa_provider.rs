@@ -16,25 +16,8 @@ use crate::{
     RootDatabase,
 };
 
-/// Routes the seven local per-module queries (`parse` / `file_text` / `item_tree` /
-/// `symbol_tree` / `module_bodies` / `infer` / `line_index`) of the extension file to the
-/// spliced `&ИзменениеИКонтроль` effective module, so the diagnostics inference pass sees a
-/// coherent merged source map. Everything else stays on the base/extension context.
-#[derive(Clone, Copy)]
-struct EffectiveRoute<'db> {
-    eid: hir::EffectiveModuleId<'db>,
-    ext_file: FileId,
-}
-
-/// Routes the extension file's `infer` query to weaving inference (base module as
-/// same-module sibling fallback), so the diagnostics pass over a `&Вместо` / `&Перед` /
-/// `&После` module sees the base methods it targets. Unlike [`EffectiveRoute`] there is
-/// no text splice, so only `infer` is routed; parse / symbol-tree stay the ext file's.
-#[derive(Clone, Copy)]
-struct WeavingRoute<'db> {
-    wid: hir::WeavingModuleId<'db>,
-    ext_file: FileId,
-}
+mod routing;
+use routing::{EffectiveRoute, WeavingRoute};
 
 pub struct SalsaProvider<'db> {
     db: &'db dyn RootDatabase,
@@ -42,75 +25,6 @@ pub struct SalsaProvider<'db> {
     file_set: Option<&'db vfs::file_set::FileSet>,
     effective: Option<EffectiveRoute<'db>>,
     weaving: Option<WeavingRoute<'db>>,
-}
-
-impl<'db> SalsaProvider<'db> {
-    pub fn new(
-        db: &'db dyn RootDatabase,
-        configuration_path_input: Option<ConfigurationPathInput<'db>>,
-    ) -> Self {
-        Self { db, configuration_path_input, file_set: None, effective: None, weaving: None }
-    }
-
-    pub fn with_file_set(
-        db: &'db dyn RootDatabase,
-        configuration_path_input: Option<ConfigurationPathInput<'db>>,
-        file_set: Option<&'db vfs::file_set::FileSet>,
-    ) -> Self {
-        Self { db, configuration_path_input, file_set, effective: None, weaving: None }
-    }
-
-    /// Route the extension file's local queries to its effective `&ИзменениеИКонтроль`
-    /// module. Used only by the diagnostics inference pass; all other consumers keep the
-    /// default (no-op) provider so behaviour is byte-identical for ordinary modules.
-    pub fn with_effective(mut self, eid: hir::EffectiveModuleId<'db>, ext_file: FileId) -> Self {
-        self.effective = Some(EffectiveRoute { eid, ext_file });
-        self
-    }
-
-    /// Route the extension file's `infer` query to its weaving inference. Used only by the
-    /// diagnostics inference pass; all other consumers keep the default provider so
-    /// behaviour is byte-identical for ordinary modules.
-    pub fn with_weaving(mut self, wid: hir::WeavingModuleId<'db>, ext_file: FileId) -> Self {
-        self.weaving = Some(WeavingRoute { wid, ext_file });
-        self
-    }
-
-    pub fn db(&self) -> &'db dyn RootDatabase {
-        self.db
-    }
-
-    /// The effective id when `file_id` is the routed extension file.
-    fn effective_for(&self, file_id: FileId) -> Option<hir::EffectiveModuleId<'db>> {
-        self.effective.filter(|r| r.ext_file == file_id).map(|r| r.eid)
-    }
-
-    /// The weaving id when `file_id` is the routed extension file.
-    fn weaving_for(&self, file_id: FileId) -> Option<hir::WeavingModuleId<'db>> {
-        self.weaving.filter(|r| r.ext_file == file_id).map(|r| r.wid)
-    }
-
-    /// A routed body (effective splice or weaving interceptor) has ids of its own, so its
-    /// flow is built from the body in hand instead of the memoised method/module-code one.
-    fn body_flow_for(
-        &self,
-        file_id: FileId,
-        owner: DefWithBodyId,
-        body: &Arc<hir::Body>,
-    ) -> hir::BodyFlow {
-        if self.effective_for(file_id).is_some() || self.weaving_for(file_id).is_some() {
-            hir::BodyFlow::detached(Arc::clone(body), matches!(owner, DefWithBodyId::Method(_)))
-        } else {
-            match owner {
-                DefWithBodyId::Method(local_id) => {
-                    let method_id = MethodId { module: ModuleId::new(file_id), local_id };
-                    let input = hir::MethodIdInput::new(self.db, method_id);
-                    hir::BodyFlow::for_method(self.db, input, body)
-                }
-                DefWithBodyId::ModuleCode => hir::BodyFlow::for_module_code(self.db, file_id, body),
-            }
-        }
-    }
 }
 
 impl AnalysisProvider for SalsaProvider<'_> {
@@ -150,6 +64,32 @@ impl AnalysisProvider for SalsaProvider<'_> {
         })
     }
 
+    fn privileged_common_module_names_set(
+        &self,
+        file_id: FileId,
+    ) -> Arc<rustc_hash::FxHashSet<String>> {
+        crate::body_shared_sets::privileged_names_set_for_file(self.db, file_id, || {
+            crate::provider::privileged_common_module_names(&self.visible_configurations(file_id))
+        })
+    }
+
+    fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
+        crate::body_shared_sets::unused_local_skip_names_query(
+            self.db,
+            FileIdInput::new(self.db, file_id),
+        )
+    }
+
+    fn resolve_qualified_exported_method(
+        &self,
+        file_id: FileId,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        use crate::body_shared_sets::resolve_qualified_exported_in_db;
+        resolve_qualified_exported_in_db(self.db, file_id, module_name, method_name)
+    }
+
     fn metadata_object_roots(
         &self,
         file_id: FileId,
@@ -159,6 +99,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.metadata_object_roots_from_inputs(file_id, kind, name).unwrap_or_else(|| {
             crate::provider::metadata_object_roots(self.visible_configurations(file_id), kind, name)
         })
+    }
+
+    fn platform_help_available(&self) -> bool {
+        hir::platform_help_available(self.db.platform_data())
+    }
+
+    fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        hir::platform_facts::platform_type_english_name(self.db.platform_data(), type_name)
+    }
+
+    fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        hir::platform_facts::global_function_is_thick_client_only(self.db.platform_data(), name)
     }
 
     fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
@@ -377,9 +329,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
     fn kernel_type_is_fixed_structure(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_fixed_structure(self.db, id)
     }
-    fn kernel_type_is_form_data_structure(&self, id: bsl_types::kind::TypeId) -> bool {
-        hir::kernel_type_is_form_data_structure(self.db, id)
-    }
     fn kernel_type_is_boolean(&self, id: bsl_types::kind::TypeId) -> bool {
         hir::kernel_type_is_boolean(self.db, id)
     }
@@ -390,6 +339,10 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn min_platform_version(&self) -> Option<Arc<str>> {
         HirDatabase::min_platform_version(self.db)
+    }
+
+    fn target_platform_version(&self) -> Option<Arc<str>> {
+        HirDatabase::target_platform_version(self.db)
     }
 
     fn compatibility_mode(&self) -> Option<Arc<str>> {
@@ -515,17 +468,56 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
-    fn resolve_doc_see_target(
+    fn resolve_doc_see_reference(
         &self,
         file_id: FileId,
         target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
     ) -> hir::DocSeeTargetResolution {
-        hir::resolve_reference_value(
+        hir::resolve_reference(
             self.db,
             ModuleId::new(file_id),
             target,
+            kind,
             self.effective_for(file_id),
             self.weaving_for(file_id),
+        )
+    }
+
+    fn resolve_inherited_method_docs(
+        &self,
+        file_id: FileId,
+        method_id: MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        hir::resolve_inherited_method_docs(
+            self.db,
+            ModuleId::new(file_id),
+            method_id,
+            initial_link,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
+    fn resolve_doc_type_name(&self, file_id: FileId, raw_name: &str) -> hir::DocTypeNameResolution {
+        hir::resolve_doc_type_name(self.db, file_id, raw_name)
+    }
+
+    fn module_member_shadow_scopes(
+        &self,
+        module_id: ModuleId,
+    ) -> Arc<hir::call_graph::ModuleMemberShadowScopes> {
+        if self.effective_for(module_id.file_id).is_some() {
+            let vars = self.module_interface(module_id).variable_env_scopes();
+            return Arc::new(hir::call_graph::ModuleMemberShadowScopes::build(
+                &vars,
+                Some(&self.module_metadata(module_id)),
+            ));
+        }
+        crate::body_shared_sets::module_member_shadow_scopes_query(
+            self.db,
+            FileIdInput::new(self.db, module_id.file_id),
         )
     }
 
@@ -544,15 +536,11 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn method_syntax(&self, method_id: MethodId) -> Option<SyntaxNode> {
         if let Some(eid) = self.effective_for(method_id.module.file_id) {
-            // Effective method keys and source ranges belong to the spliced base.
-            let symbols = hir::symbol_tree_effective(self.db, eid);
-            let method = symbols.find_method_by_id(MethodId {
-                module: ModuleId::new(eid.base_file(self.db)),
-                ..method_id
-            })?;
-            return method
-                .syntax_node(&hir::parse_effective(self.db, eid))
-                .map(|n| hir::detach(&n));
+            return crate::body_shared_sets::effective_method_syntax(
+                self.db,
+                eid,
+                method_id.local_id,
+            );
         }
         let input = hir::MethodIdInput::new(self.db, method_id);
         hir::method_syntax_query(self.db, input).as_ref().map(|syntax| syntax.detached_root())
@@ -680,8 +668,25 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::deleted_by_wrapper_calls(self.db, body, &inference, known_vars, is_deletion_call)
     }
 
+    fn catch_handlers_project_log(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &hir::Body,
+        cfg: &hir::cfg::ControlFlowGraph,
+        try_stmts: &[hir::StmtId],
+    ) -> rustc_hash::FxHashMap<hir::StmtId, hir::ProjectCatchLog> {
+        let inference = self.infer_owner(file_id, owner);
+        hir::catch_handlers_project_log(self.db, file_id, owner, body, cfg, &inference, try_stmts)
+    }
+
     fn executed_query_texts(&self, method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
-        hir::executed_query_texts(self.db, method_id).into()
+        match self.effective_for(method_id.module.file_id) {
+            Some(eid) => {
+                hir::executed_query_texts_effective(self.db, eid, method_id.local_id).into()
+            }
+            None => hir::executed_query_texts(self.db, method_id).into(),
+        }
     }
 
     fn query_literal_flow_facts(
@@ -769,6 +774,20 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.line_index(input)
     }
 
+    fn method_line_index(&self, method_id: hir::MethodId) -> Arc<line_index::LineIndex> {
+        if self.effective_for(method_id.module.file_id).is_some() {
+            let text = self
+                .method_syntax(method_id)
+                .map(|root| root.text().to_string())
+                .unwrap_or_default();
+            return Arc::new(line_index::LineIndex::new(&text));
+        }
+        crate::queries::method_line_index_query(
+            self.db,
+            hir::MethodIdInput::new(self.db, method_id),
+        )
+    }
+
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId {
         self.db.file_source_root_input(file_id).source_root_id(self.db)
     }
@@ -793,6 +812,17 @@ impl AnalysisProvider for SalsaProvider<'_> {
             Some(eid) => hir::sdbl_hir_for_effective_file(self.db, eid),
             None => self.db.sdbl_hir_in_file(file_id),
         }
+    }
+
+    fn method_sdbl_hir(&self, method_id: hir::MethodId) -> hir::MethodSdblHir {
+        if self.effective_for(method_id.module.file_id).is_some() {
+            let entries = self.sdbl_hir_in_file(method_id.module.file_id);
+            return crate::body_shared_sets::filter_sdbl_hir_for_method(
+                &entries,
+                method_id.local_id,
+            );
+        }
+        hir::method_sdbl_hir_query(self.db, hir::MethodIdInput::new(self.db, method_id))
     }
 
     fn all_sdbl_in_file(
@@ -853,6 +883,15 @@ impl AnalysisProvider for SalsaProvider<'_> {
 
     fn has_metadata_source_root(&self) -> bool {
         self.db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
+    }
+
+    fn resolve_config_module_file(
+        &self,
+        source_root_id: base_db::SourceRootId,
+        config_root: &std::path::Path,
+        name: bsl_conventions::ConventionalName,
+    ) -> Option<FileId> {
+        crate::vfs_helpers::resolve_config_module_file(self.db, source_root_id, config_root, name)
     }
 
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId> {

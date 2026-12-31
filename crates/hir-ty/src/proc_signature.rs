@@ -120,6 +120,8 @@ mod tests {
     }
 
     fn docs(parameters: Vec<ParameterDoc>, returned_value: Vec<TypeDoc>) -> MethodDocs {
+        let has_parameters_section = !parameters.is_empty();
+        let has_returns_section = !returned_value.is_empty();
         MethodDocs {
             raw: String::new(),
             purpose: None,
@@ -129,6 +131,8 @@ mod tests {
             call_options: Vec::new(),
             deprecation: None,
             link: None,
+            has_parameters_section,
+            has_returns_section,
         }
     }
 

@@ -635,7 +635,7 @@ pub(crate) fn file_findings(
     let mut count_capped = false;
 
     for diag in &diagnostics {
-        let out = diag.to_output(&file_text);
+        let out = diag.to_output_with_index(&file_text, &line_index);
         if !filters.codes.is_empty() && !filters.codes.iter().any(|c| c == &out.code) {
             continue;
         }
@@ -918,7 +918,7 @@ fn classify_file_baseline(
         .into_iter()
         .enumerate()
         .map(|(index, diagnostic)| {
-            let output = diagnostic.to_output(file_text);
+            let output = diagnostic.to_output_with_index(file_text, &line_index);
             BaselineDiagnosticCandidate {
                 diagnostic: (index, diagnostic),
                 path: relative.clone(),

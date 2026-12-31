@@ -32,15 +32,12 @@ impl LoweringContext<'_> {
             if child.kind() == syntax::SyntaxKind::SDBL_LIMITATIONS {
                 for element in child.descendants_with_tokens() {
                     if let Some(token) = element.as_token() {
-                        if token.kind() == syntax::SyntaxKind::IDENT {
-                            let text_upper = token.text().to_uppercase();
-                            if text_upper == "DISTINCT" || text_upper == "РАЗЛИЧНЫЕ" {
-                                distinct = true;
-                                self.record_token(
-                                    token,
-                                    crate::source_map::TokenCategory::Modifier,
-                                );
-                            }
+                        if token.kind() == syntax::SyntaxKind::IDENT
+                            && (stdx::case::eq_ignore_case(token.text(), "distinct")
+                                || stdx::case::eq_ignore_case(token.text(), "различные"))
+                        {
+                            distinct = true;
+                            self.record_token(token, crate::source_map::TokenCategory::Modifier);
                         }
                     }
                 }
@@ -49,15 +46,15 @@ impl LoweringContext<'_> {
                     if top_child.kind() == syntax::SyntaxKind::SDBL_TOP_CLAUSE {
                         for element in top_child.descendants_with_tokens() {
                             if let Some(token) = element.as_token() {
-                                if token.kind() == syntax::SyntaxKind::IDENT {
-                                    let text_upper = token.text().to_uppercase();
-                                    if text_upper == "TOP" || text_upper == "ПЕРВЫЕ" {
-                                        self.record_token(
-                                            token,
-                                            crate::source_map::TokenCategory::Modifier,
-                                        );
-                                        top_range = Some(top_child.text_range());
-                                    }
+                                if token.kind() == syntax::SyntaxKind::IDENT
+                                    && (stdx::case::eq_ignore_case(token.text(), "top")
+                                        || stdx::case::eq_ignore_case(token.text(), "первые"))
+                                {
+                                    self.record_token(
+                                        token,
+                                        crate::source_map::TokenCategory::Modifier,
+                                    );
+                                    top_range = Some(top_child.text_range());
                                 }
                             }
                         }

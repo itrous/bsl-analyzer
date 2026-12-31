@@ -20,6 +20,13 @@ fn some_type_declares_pair(ru: &str, en: &str) -> bool {
     })
 }
 
+/// The platform type declares the method under both spellings.
+fn type_declares_pair(type_en: &str, ru: &str, en: &str) -> bool {
+    PlatformData::instance().all_methods().iter().any(|m| {
+        m.type_name.as_str() == type_en && m.name.as_str() == ru && m.english_name.as_str() == en
+    })
+}
+
 fn is_global_function(name: &str) -> bool {
     PlatformData::instance().get_global_function(name).is_some()
 }
@@ -53,16 +60,6 @@ fn type_pair_agrees(ru: &str, en: &str) -> bool {
     }
 }
 
-/// Entries the platform data contradicts and that are knowingly left alone.
-/// Each costs a wrong attribution, so the list must not grow silently.
-///
-/// `СообщитьПользователю` is a BSP library method — the deprecation registry
-/// itself recommends it as `ОбщегоНазначения.СообщитьПользователю` — yet it is
-/// registered as a platform global. Narrowing it to its owners changes how
-/// `catch_class` classifies recovery in `Попытка`, which is a separate decision
-/// with its own measure.
-const KNOWN_DEVIATIONS: &[&str] = &["СообщитьПользователю"];
-
 /// Both spellings of an entry are callable, so both are checked apart. A pair
 /// where only one half exists is the drift this gate is for: an English synonym
 /// that no longer resolves silently drops every English call from the registry
@@ -79,9 +76,6 @@ fn security_entries_match_platform_surface() {
     let mut wrong = Vec::new();
 
     for entry in security::registry().entries() {
-        if KNOWN_DEVIATIONS.contains(&entry.ru) {
-            continue;
-        }
         match entry.kind {
             security::EntryKind::GlobalMethod => {
                 for name in spellings(entry.ru, entry.en) {
@@ -113,8 +107,8 @@ fn security_entries_match_platform_surface() {
             // platform does not. A method name colliding with a platform one is
             // expected and is the very reason this kind carries owners:
             // `ОткрытьФайл` is also spelled by nine serializers.
-            security::EntryKind::ModuleMethod { owners } => {
-                for owner in owners {
+            security::EntryKind::ModuleMethod { ru_owners, en_owners } => {
+                for owner in ru_owners.iter().chain(en_owners.iter()) {
                     if is_known_type(owner) {
                         wrong.push(format!(
                             "{}: owner {owner} is a platform type, not a library module",
@@ -123,6 +117,31 @@ fn security_entries_match_platform_surface() {
                     }
                 }
             }
+            security::EntryKind::TypeMethod { owner_ru, owner_en } => {
+                if !type_pair_agrees(owner_ru, owner_en) {
+                    wrong.push(format!("{owner_ru} / {owner_en}: spellings name different types"));
+                }
+                if !type_declares_pair(owner_en, entry.ru, entry.en) {
+                    wrong.push(format!(
+                        "{owner_ru}: no method {} / {} in platform data",
+                        entry.ru, entry.en
+                    ));
+                }
+            }
+        }
+    }
+
+    // Every method of the type opens or creates a file, so one the platform adds must not stay
+    // unseen.
+    let streams: Vec<_> = PlatformData::instance()
+        .all_methods()
+        .iter()
+        .filter(|m| m.type_name.as_str() == "FileStreamsManager")
+        .collect();
+    assert!(!streams.is_empty(), "platform data lost FileStreamsManager");
+    for method in streams {
+        if security::registry().lookup_type_method("FileStreamsManager", &method.name).is_none() {
+            wrong.push(format!("{}: file stream method is not registered", method.name));
         }
     }
 
@@ -131,21 +150,6 @@ fn security_entries_match_platform_surface() {
         "security registry disagrees with platform data:\n{}",
         wrong.join("\n")
     );
-}
-
-/// A deviation that stopped deviating is a stale excuse: it would hide the next
-/// drift of the same name.
-#[test]
-fn known_deviations_are_still_deviating() {
-    for name in KNOWN_DEVIATIONS {
-        let entry = security::registry()
-            .lookup_global(name)
-            .unwrap_or_else(|| panic!("{name}: no longer a registry global, drop the deviation"));
-        assert!(
-            spellings(entry.ru, entry.en).all(|spelling| !is_global_function(spelling)),
-            "{name}: platform data now has it, drop the deviation"
-        );
-    }
 }
 
 #[test]

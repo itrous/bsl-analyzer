@@ -451,7 +451,7 @@ const PER_METHOD_DIAG_QUERIES: &[&str] = &[
     "query_literal_flow_facts",
     "arg_diagnostics_of",
     "infer_owner",
-    "for_each_executed_query",
+    "for_each_body_executed_query",
 ];
 
 const LOWER_FORBIDDEN_DB_IDENTS: &[&str] = &[
@@ -486,7 +486,7 @@ const WATCHER_TYPES: &[&str] = &[
 const WATCHER_CONSTRUCTORS: &[&str] = &["new", "with_config"];
 
 const PLATFORM_SINGLETON_TYPES: &[&str] =
-    &["PlatformDataInner", "PlatformData", "PlatformGlobalCatalog"];
+    &["PlatformDataInner", "PlatformData", "PlatformGlobalCatalog", "ProcessPlatform"];
 
 #[derive(Clone, PartialEq, Eq)]
 struct ResolvedPath {
@@ -1869,12 +1869,12 @@ impl<'ast> Visit<'ast> for ArchVisitor<'_> {
                 record(self.out, "g3_single_watcher", self.rel, 1);
             }
 
-            // G5: `for_each_executed_query(...)` free-function call in file-level handlers.
+            // G5: `for_each_body_executed_query(...)` free-function call in file-level handlers.
             if self.is_file_check_handler
                 && !self.in_check_body
                 && resolved_list
                     .iter()
-                    .any(|r| r.last().map(String::as_str) == Some("for_each_executed_query"))
+                    .any(|r| r.last().map(String::as_str) == Some("for_each_body_executed_query"))
             {
                 record(self.out, "g5_per_method_query_in_file_check", self.rel, 1);
             }
@@ -2574,6 +2574,13 @@ pub fn probe(_: &dyn Db, _: &dyn bsl_types::intern::TypeKernelDb, cat: u8) -> bo
         &empty_ctx,
         &mut findings,
     );
+    scan_snippet(
+        "mcp-server",
+        "crates/mcp-server/src/bad_process_platform.rs",
+        "fn f() { let _ = bsl_platform::ProcessPlatform::instance(); }\n",
+        &empty_ctx,
+        &mut findings,
+    );
     // Expression-only `include!` file (`ParsedSource::Expr`) must still be scanned for AST & G6.
     let expr_src = "\"ABC\".to_lowercase() /* PR #42 */";
     let expr_parsed = ParsedSource::Expr(Box::new(syn::parse_str::<syn::Expr>(expr_src).unwrap()));
@@ -2617,6 +2624,13 @@ pub fn probe(_: &dyn Db, _: &dyn bsl_types::intern::TypeKernelDb, cat: u8) -> bo
     );
     assert_eq!(
         findings.get(&("g3_no_platform_singleton".into(), "crates/ide/src/bad.rs".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.get(&(
+            "g3_no_platform_singleton".into(),
+            "crates/mcp-server/src/bad_process_platform.rs".into()
+        )),
         Some(&1)
     );
     assert_eq!(

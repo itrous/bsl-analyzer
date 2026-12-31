@@ -29,7 +29,7 @@ pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<L
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{check_hir_diagnostic, format_diags};
+    use crate::test_utils::{check_hir_diagnostic, format_diags, range_to_line_col};
     use crate::DiagnosticCode;
     use expect_test::expect;
     #[test]
@@ -243,5 +243,83 @@ mod tests {
               message: Ветки Если и Иначе содержат идентичный код
               severity: Information"#]]
         .assert_eq(&format_diags(code, &diags));
+    }
+
+    fn reported_lines(code: &str) -> Vec<u32> {
+        check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::IfElseDuplicatedCodeBlock)
+            .map(|d| range_to_line_col(code, d.range).0 + 1)
+            .collect()
+    }
+
+    fn branches(first: &str, second: &str) -> String {
+        format!(
+            "Процедура Тест(Х)\nЕсли Х Тогда\n    {first}\nИначе\n    {second}\nКонецЕсли;\nКонецПроцедуры\n"
+        )
+    }
+
+    #[test]
+    fn strings_are_compared_as_written() {
+        for (first, second) in [
+            (r#"Дата = Формат(Дата, "ДФ=dd.MM");"#, r#"Дата = Формат(Дата, "ДФ=DD.mm");"#),
+            (r#"Сообщить("Готово к отгрузке");"#, r#"Сообщить("Готовок отгрузке");"#),
+        ] {
+            assert_eq!(reported_lines(&branches(first, second)), Vec::<u32>::new(), "{first}");
+        }
+        assert_eq!(
+            reported_lines(&branches(r#"Сообщить("Готово");"#, r#"СООБЩИТЬ( "Готово" );"#)),
+            [3]
+        );
+    }
+
+    #[test]
+    fn a_comment_does_not_make_blocks_different() {
+        let commented = branches("А = 1; // первый\n    Б = 2;", "А = 1;\n    Б = 2;");
+        assert_eq!(reported_lines(&commented), [3]);
+    }
+
+    #[test]
+    fn a_block_of_any_statement_is_compared() {
+        for statement in
+            ["Выполнить(Х);", "ДобавитьОбработчик Х.Событие, ЭтотОбъект.Метод;", "Перейти ~Конец;"]
+        {
+            assert_eq!(reported_lines(&branches(statement, statement)), [3], "{statement}");
+        }
+        assert_eq!(reported_lines(&branches("// пусто", "// пусто")), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches(";", ";")), Vec::<u32>::new());
+        assert_eq!(reported_lines(&branches("А;", "А;")), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn multiline_strings_distinguish_pipe_lines_and_ignore_comments() {
+        let with_blank_line = "Сообщить(\"а\n     \n|б\");";
+        let with_comment_line = "Сообщить(\"а\n// пояснение\n|б\");";
+        let with_empty_pipe_line = "Сообщить(\"а\n|\n|б\");";
+        let compact = "Сообщить(\"а\n|б\");";
+
+        assert_eq!(reported_lines(&branches(with_blank_line, compact)), [3]);
+        assert_eq!(reported_lines(&branches(with_comment_line, compact)), [3]);
+        assert_eq!(reported_lines(&branches(with_empty_pipe_line, compact)), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn field_names_matching_keywords_keep_name_case_folding() {
+        assert_eq!(reported_lines(&branches("Р = Х.Falſe;", "Р = Х.False;")), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn whitespace_inside_dates_and_preprocessor_directives_is_ignored() {
+        assert_eq!(
+            reported_lines(&branches("Р = '20240101 120000';", "Р = '20240101120000';")),
+            [3]
+        );
+        assert_eq!(
+            reported_lines(&branches(
+                "# Если Клиент Тогда\n    А = 1;\n    # КонецЕсли",
+                "#Если Клиент Тогда\n    А = 1;\n    #КонецЕсли",
+            )),
+            [3]
+        );
     }
 }

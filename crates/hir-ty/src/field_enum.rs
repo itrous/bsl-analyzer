@@ -30,6 +30,10 @@ pub enum FieldOrigin {
     RegisterResource,
     RegisterAttribute,
     MetadataReference,
+    /// A predefined item or an enum value, a member of the object's manager.
+    PredefinedValue,
+    /// An exported variable of the object or manager module.
+    ModuleVariable,
     /// A property from the platform API, carrying its documented
     /// execution-environment availability.
     PlatformProperty {
@@ -47,14 +51,8 @@ pub struct FieldInfo {
     pub origin: FieldOrigin,
 }
 
-pub fn enumerate_fields(
-    db: &dyn TypeKernelDb,
-    resolver: &dyn MetadataResolution,
-    receiver: TypeId,
-) -> Vec<FieldInfo> {
-    enumerate_fields_inner(db, resolver, receiver)
-}
-
+/// The fields metadata and the platform declare on a receiver that is not a union. The whole
+/// member surface, unions and module variables included, is [`crate::member_enum`]'s.
 pub(crate) fn enumerate_fields_inner(
     db: &dyn TypeKernelDb,
     resolver: &dyn MetadataResolution,
@@ -91,14 +89,12 @@ fn enumerate_projected_fields(
     }
 
     enum Shape {
-        Union(Vec<TypeId>),
         MetadataRef { kind: MetadataKind, name: Name, config_id: ConfigId },
         MetadataReferenceCollection(MetadataReferenceKind),
         PlatformObject(Name),
         Other,
     }
     let shape = match db.lookup_type(ty) {
-        TypeKind::Union(arms) => Shape::Union(arms.to_vec()),
         TypeKind::MetadataRef(facet) => Shape::MetadataRef {
             kind: facet.kind,
             name: Name::new(facet.name.as_str()),
@@ -115,19 +111,6 @@ fn enumerate_projected_fields(
     };
 
     match shape {
-        Shape::Union(arms) => {
-            let mut out: Vec<FieldInfo> = Vec::new();
-            let mut seen: std::collections::HashSet<Name> = std::collections::HashSet::new();
-            for arm in arms {
-                if matches!(db.lookup_type(arm), TypeKind::Undefined | TypeKind::Null) {
-                    continue;
-                }
-                for info in enumerate_fields_inner(db, resolver, arm) {
-                    push_unique(&mut out, &mut seen, info);
-                }
-            }
-            out
-        }
         Shape::MetadataRef { kind, name, config_id } => {
             if let Some(mdo_type) = mdo_type_for_kind(kind) {
                 return enumerate_mdo_fields(db, resolver, kind, mdo_type, &name, &config_id);
@@ -264,7 +247,14 @@ fn push_platform_prefix_properties(
     for prop in properties {
         let en_tail =
             prop.english_name.as_str().rsplit('.').next().unwrap_or(prop.english_name.as_str());
-        if name_in_spec(&spec_names, prop.name.as_str(), en_tail) {
+        if name_in_spec(&spec_names, prop.name.as_str(), en_tail)
+            || bsl_platform::is_placeholder_property_name(prop.name.as_str(), en_tail)
+            || (mdo_type == MdoType::ChartOfCalculationTypes
+                && bsl_metadata::is_calculation_type_dependency_section(
+                    prop.name.as_str(),
+                    Some(en_tail),
+                ))
+        {
             continue;
         }
         let res = crate::platform_property_lookup::to_resolution(db, prop);
@@ -331,7 +321,7 @@ fn fold_yo(c: char) -> char {
 
 fn standard_attribute_names_for(mdo_type: MdoType) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
-    let Some(template) = mdo_template_kind_for(mdo_type) else {
+    let Some(template) = mdo_type.standard_template_kind() else {
         return names;
     };
     for view in [ObjectView::Object, ObjectView::Ref, ObjectView::RecordSet] {
@@ -370,7 +360,7 @@ fn enumerate_mdo_fields(
     let mut seen: std::collections::HashSet<Name> =
         std::collections::HashSet::with_capacity(out.capacity() * 2);
 
-    let template = mdo_template_kind_for(mdo_type);
+    let template = mdo_type.standard_template_kind();
 
     for attr in &mdo.attributes {
         let spec = classify_attr(template, &attr.name);
@@ -428,6 +418,12 @@ fn enumerate_mdo_fields(
         &mut seen,
         |_| None,
     );
+
+    if matches!(kind, MetadataKind::Selection { .. }) {
+        for field in &mut out {
+            field.is_readonly = true;
+        }
+    }
 
     out
 }
@@ -859,6 +855,7 @@ pub(crate) fn mdo_type_for_kind(kind: MetadataKind) -> Option<MdoType> {
         MetadataKind::ChartOfCalculationTypesRef | MetadataKind::ChartOfCalculationTypesObject => {
             Some(MdoType::ChartOfCalculationTypes)
         }
+        MetadataKind::Selection { parent } => Some(parent),
         MetadataKind::InformationRegisterRecordManager
         | MetadataKind::InformationRegisterRecordSet
         | MetadataKind::InformationRegisterRecord
@@ -996,24 +993,6 @@ pub(crate) fn register_part_typeid(
             format!("{}.{}", register_name.as_str(), part_name),
             &RootConfigCtx,
         ),
-    }
-}
-
-pub(crate) fn mdo_template_kind_for(mdo_type: MdoType) -> Option<MdoTemplateKind> {
-    match mdo_type {
-        MdoType::Catalog => Some(MdoTemplateKind::Catalog),
-        MdoType::Document => Some(MdoTemplateKind::Document),
-        MdoType::BusinessProcess => Some(MdoTemplateKind::BusinessProcess),
-        MdoType::Task => Some(MdoTemplateKind::Task),
-        MdoType::ChartOfAccounts => Some(MdoTemplateKind::ChartOfAccounts),
-        MdoType::ChartOfCharacteristicTypes => Some(MdoTemplateKind::ChartOfCharacteristicTypes),
-        MdoType::ChartOfCalculationTypes => Some(MdoTemplateKind::ChartOfCalculationTypes),
-        MdoType::ExchangePlan => Some(MdoTemplateKind::ExchangePlan),
-        MdoType::InformationRegister => Some(MdoTemplateKind::InformationRegister),
-        MdoType::AccumulationRegister => Some(MdoTemplateKind::AccumulationRegister),
-        MdoType::AccountingRegister => Some(MdoTemplateKind::AccountingRegister),
-        MdoType::CalculationRegister => Some(MdoTemplateKind::CalculationRegister),
-        _ => None,
     }
 }
 
@@ -1160,7 +1139,7 @@ mod tests {
     ) -> Vec<FieldInfoForTest> {
         let db = Rc::new(InMemoryDb::new());
         let receiver = receiver_ty.intern(&db);
-        super::enumerate_fields(db.as_ref(), &ConfigsObjectResolver(configs), receiver)
+        crate::member_enum::enumerate_fields(db.as_ref(), &ConfigsObjectResolver(configs), receiver)
             .into_iter()
             .map(|info| FieldInfoForTest {
                 name: info.name,
@@ -1381,11 +1360,11 @@ mod tests {
 
     #[test]
     fn field_origin_classifies_standard_vs_user_attribute() {
-        let template = mdo_template_kind_for(MdoType::Catalog);
+        let template = MdoType::Catalog.standard_template_kind();
         assert!(classify_attr(template, "Код").is_some());
         assert!(classify_attr(template, "Code").is_some());
         assert!(classify_attr(template, "МойРеквизит").is_none());
-        let no_template = mdo_template_kind_for(MdoType::Enum);
+        let no_template = MdoType::Enum.standard_template_kind();
         assert!(classify_attr(no_template, "Код").is_none());
     }
 
@@ -2011,7 +1990,7 @@ mod tests {
             Some(MdoRefFacet::new(MdoType::DataProcessor, "Товары".to_string())),
         );
         let resolver = ConfigsObjectResolver(&configs);
-        let fields = super::enumerate_fields(&db, &resolver, receiver);
+        let fields = crate::member_enum::enumerate_fields(&db, &resolver, receiver);
         for (name, expected) in [
             ("Таблица", Some(db.mk_form_data(FormDataFacet::Collection, None))),
             ("Дерево", Some(db.mk_form_data(FormDataFacet::Tree, None))),
@@ -2033,5 +2012,43 @@ mod tests {
                     .unwrap_or_else(|| panic!("{name} is looked up"));
             assert_eq!(field.ty, looked_up.ty, "enumeration and lookup agree on {name}");
         }
+    }
+
+    #[test]
+    fn union_field_merge_keeps_english_alias_separate_and_preserves_filter_value_ty() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(catalog(
+            "A",
+            vec![attr("Код", Some("Code"), AttributeType::String { length: None })],
+        ));
+        let mut doc = MetadataObject::new(MdoType::Document, "B");
+        doc.add_attribute(attr("Код", None, AttributeType::String { length: None }));
+        doc.add_attribute(attr("Code", None, AttributeType::Boolean));
+        config.add_metadata_object(doc);
+        let parent = MdoType::AccumulationRegister;
+        for name in ["A", "B"] {
+            config.add_register(register_with(name, parent, vec![], vec![], vec![]));
+        }
+        let configs = wrap(config);
+
+        let union_objects = union(vec![
+            metadata_ref(MetadataKind::CatalogRef, "A"),
+            metadata_ref(MetadataKind::DocumentRef, "B"),
+        ]);
+        let object_fields = enumerate_fields(&configs, &union_objects);
+        assert_eq!(
+            object_fields.iter().find(|f| f.name.as_str() == "Код").unwrap().ty,
+            string(),
+            "English alias on one arm must not absorb a separate attribute on another arm",
+        );
+
+        let filter_kind = MetadataKind::RegisterFilter { parent };
+        let union_filters =
+            union(vec![metadata_ref(filter_kind, "A"), metadata_ref(filter_kind, "B")]);
+        let filter_fields = enumerate_fields(&configs, &union_filters);
+        assert_value_ty(
+            filter_fields.iter().find(|f| f.name.as_str() == "Период").unwrap(),
+            date(),
+        );
     }
 }

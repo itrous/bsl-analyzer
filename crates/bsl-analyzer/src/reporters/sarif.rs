@@ -123,6 +123,9 @@ impl Serialize for RulesSeq<'_> {
             .diagnostics
             .iter()
             .flat_map(|file| file.diagnostics.iter())
+            .chain(
+                self.results.suppressed.iter().flatten().flat_map(|file| file.diagnostics.iter()),
+            )
             .map(|d| d.code.as_str())
             .collect();
 
@@ -174,7 +177,8 @@ impl Serialize for Rule<'_> {
 /// (position, ruleId, message) — so two runs over the same tree produce
 /// byte-identical documents even if an upstream producer yields files or
 /// findings in a run-dependent order. Only vectors of references are sorted;
-/// the streaming form (no materialized JSON tree) is preserved.
+/// the streaming form (no materialized JSON tree) is preserved. Findings hidden by
+/// in-code directives follow the active findings of their file.
 struct ResultsSeq<'a> {
     results: &'a AnalysisResults,
 }
@@ -185,13 +189,24 @@ impl Serialize for ResultsSeq<'_> {
             .results
             .diagnostics
             .iter()
-            .map(|file| (sarif_uri(&file.relative_path), file))
+            .map(|file| (sarif_uri(&file.relative_path), false, &file.diagnostics))
+            .chain(
+                self.results
+                    .suppressed
+                    .iter()
+                    .flatten()
+                    .map(|file| (sarif_uri(&file.relative_path), true, &file.diagnostics)),
+            )
             .collect();
-        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+        files.sort_by(|(a, a_suppressed, _), (b, b_suppressed, _)| {
+            (a, a_suppressed).cmp(&(b, b_suppressed))
+        });
+        // SARIF wants `suppressions` on every result of the run or on none.
+        let reports_suppressions = self.results.suppressed.is_some();
 
         let mut seq = serializer.serialize_seq(None)?;
-        for (uri, file) in &files {
-            let mut diagnostics: Vec<_> = file.diagnostics.iter().collect();
+        for (uri, suppressed, findings) in &files {
+            let mut diagnostics: Vec<_> = findings.iter().collect();
             diagnostics.sort_by(|a, b| {
                 (a.start_line, a.start_column, a.end_line, a.end_column, &a.code, &a.message).cmp(
                     &(b.start_line, b.start_column, b.end_line, b.end_column, &b.code, &b.message),
@@ -207,6 +222,7 @@ impl Serialize for ResultsSeq<'_> {
                     start_column: diagnostic.start_column + 1,
                     end_line: diagnostic.end_line + 1,
                     end_column: diagnostic.end_column + 1,
+                    suppressed: reports_suppressions.then_some(*suppressed),
                 })?;
             }
         }
@@ -223,13 +239,16 @@ struct ResultElem<'a> {
     start_column: usize,
     end_line: usize,
     end_column: usize,
+    /// `None` when the run says nothing about suppression.
+    suppressed: Option<bool>,
 }
 
 impl Serialize for ResultElem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut result = serializer.serialize_struct("result", 4)?;
+        let mut result =
+            serializer.serialize_struct("result", 4 + usize::from(self.suppressed.is_some()))?;
         result.serialize_field("ruleId", self.rule_id)?;
         result.serialize_field("level", self.level)?;
         result.serialize_field("message", &Text { text: self.message })?;
@@ -243,7 +262,26 @@ impl Serialize for ResultElem<'_> {
                 end_column: self.end_column,
             }],
         )?;
+        if let Some(suppressed) = self.suppressed {
+            const IN_SOURCE: [Suppression; 1] = [Suppression { kind: "inSource" }];
+            let suppressions: &[Suppression] = if suppressed { &IN_SOURCE } else { &[] };
+            result.serialize_field("suppressions", suppressions)?;
+        }
         result.end()
+    }
+}
+
+struct Suppression {
+    kind: &'static str,
+}
+
+impl Serialize for Suppression {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut suppression = serializer.serialize_struct("suppression", 1)?;
+        suppression.serialize_field("kind", self.kind)?;
+        suppression.end()
     }
 }
 
@@ -407,6 +445,41 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_findings_are_marked_and_the_rest_say_they_are_not() {
+        let temp = stdx::test_temp::tempdir().expect("tempdir");
+        let read = |results: &AnalysisResults| -> Value {
+            SarifReporter.report(results, temp.path()).expect("write sarif");
+            let text = std::fs::read_to_string(temp.path().join("bsl-analyzer.sarif")).unwrap();
+            serde_json::from_str(&text).expect("valid json")
+        };
+        let mut results = sample_results();
+        assert!(read(&results)["runs"][0]["results"][0].get("suppressions").is_none());
+
+        let hidden = |path: &str, code: &str| super::super::SuppressedFindings {
+            relative_path: PathBuf::from(path),
+            diagnostics: vec![diag_at(code, 0, 0)],
+        };
+        results.suppressed = Some(vec![
+            hidden("Z.bsl", "MagicNumber"),
+            hidden("CommonModules/Module/Ext/Module.bsl", "SelfAssign"),
+        ]);
+        let sarif = read(&results);
+        let found: Vec<(&str, usize)> = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| {
+                let suppressions = result["suppressions"].as_array().expect("on every result");
+                assert!(suppressions.iter().all(|s| s["kind"] == "inSource"), "{result}");
+                (result["ruleId"].as_str().unwrap(), suppressions.len())
+            })
+            .collect();
+        assert_eq!(found, [("LineLength", 0), ("SelfAssign", 1), ("MagicNumber", 1)]);
+        let rules = sarif["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 3, "a hidden finding brings its rule");
+    }
+
+    #[test]
     fn failed_files_are_sorted_and_use_uri_paths() {
         let temp = stdx::test_temp::tempdir().expect("tempdir");
         let mut results = sample_results();
@@ -499,6 +572,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -546,6 +620,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
 
@@ -691,6 +766,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         }
     }

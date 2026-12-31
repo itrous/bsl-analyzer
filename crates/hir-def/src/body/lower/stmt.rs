@@ -19,8 +19,9 @@ use super::diagnostics::{
     is_global_begin_transaction_call, is_global_commit_transaction_call,
     is_global_rollback_transaction_call, is_inside_try_body,
 };
-use super::expr::{exprs_are_equal, lower_expr_node};
+use super::expr::lower_expr_node;
 use super::preproc::lower_preproc_if;
+use super::utils::{comparable_tokens, exprs_are_equal};
 use super::LoweringCtx;
 
 fn find_if_then_range(if_stmt: &SyntaxNode) -> TextRange {
@@ -72,31 +73,6 @@ fn find_else_range(else_clause: &SyntaxNode) -> TextRange {
     else_clause.text_range()
 }
 
-fn normalize_condition(condition: &str) -> String {
-    let mut result = String::new();
-    let mut in_string = false;
-
-    for ch in condition.chars() {
-        if ch == '"' {
-            in_string = !in_string;
-            result.push(ch);
-            continue;
-        }
-
-        if ch.is_whitespace() && !in_string {
-            continue;
-        }
-
-        if in_string {
-            result.push(ch);
-        } else {
-            result.push(ch.to_lowercase().next().unwrap_or(ch));
-        }
-    }
-
-    result
-}
-
 fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxNode]) {
     if condition_nodes.len() < 2 {
         return;
@@ -104,15 +80,13 @@ fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxN
 
     use std::collections::HashMap;
 
-    let mut condition_map: HashMap<String, Vec<(usize, &SyntaxNode)>> = HashMap::new();
+    let mut condition_map: HashMap<Vec<String>, Vec<(usize, &SyntaxNode)>> = HashMap::new();
 
     for (i, node) in condition_nodes.iter().enumerate() {
-        let text = node.text().to_string();
-        let normalized = normalize_condition(&text);
-        condition_map.entry(normalized).or_default().push((i, node));
+        condition_map.entry(comparable_tokens(node)).or_default().push((i, node));
     }
 
-    for (_normalized_text, occurrences) in condition_map {
+    for (_tokens, occurrences) in condition_map {
         if occurrences.len() > 1 {
             for (_idx, node) in occurrences.iter().skip(1) {
                 let range = node.text_range();
@@ -548,7 +522,7 @@ fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let value_node = children.next()?;
     let value = lower_expr_node(ctx, &value_node);
 
-    if exprs_are_equal(&ctx.body, target, value) {
+    if exprs_are_equal(ctx, target, value) {
         ctx.emit(BodyDiagnostic::SelfAssign { range: node.text_range() });
     }
 
@@ -1042,7 +1016,7 @@ pub(super) fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken>
 }
 
 fn lower_execute_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
-    if !ctx.is_client_only {
+    if !ctx.is_client_only_at(node.text_range()) {
         let range = node.text_range();
         ctx.emit(BodyDiagnostic::ExecuteExternalCode { range });
     }

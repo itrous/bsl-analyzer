@@ -7,10 +7,9 @@ use stdx::case::CaseExt;
 
 use bsl_metadata::{resolve_defined_type_terminal, MdoType, MetadataResolver};
 use bsl_platform::PlatformData;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, MetadataReferenceKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::path::QualifiedName;
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
@@ -159,7 +158,9 @@ impl<'a> TyLoweringContext<'a> {
         }
 
         match metadata_kind_from_prefix(prefix) {
-            Some(kind) => db.metadata_ref(kind, qname.last().as_str().to_string(), &RootConfigCtx),
+            Some(kind) => {
+                db.metadata_ref(kind, qname.last().as_str().to_string(), &FixedConfigCtx::ROOT)
+            }
             None => db.unknown(),
         }
     }
@@ -184,7 +185,7 @@ fn degrade_unrecognised_annotation(db: &dyn TypeKernelDb, id: TypeId) -> TypeId 
     id
 }
 
-fn is_defined_type_prefix(prefix: &str) -> bool {
+pub(crate) fn is_defined_type_prefix(prefix: &str) -> bool {
     let lower = prefix.fold_lower();
     lower == "определяемыйтип" || lower == "definedtype"
 }
@@ -835,7 +836,11 @@ mod tests {
             (name("Запрос"), db.platform_object("Запрос".to_string())),
             (
                 qual("СправочникСсылка", "Товары"),
-                db.metadata_ref(MetadataKind::CatalogRef, "Товары".to_string(), &RootConfigCtx),
+                db.metadata_ref(
+                    MetadataKind::CatalogRef,
+                    "Товары".to_string(),
+                    &FixedConfigCtx::ROOT,
+                ),
             ),
             (qual("ОбщийМодуль", "Х"), db.unknown()),
             (qual("ОпределяемыйТип", "ДенежнаяСумма"), db.unknown()),

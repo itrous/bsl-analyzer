@@ -2365,6 +2365,7 @@ fn convert_completion_kind(kind: ide::CompletionItemKind) -> CompletionItemKind 
     match kind {
         ide::CompletionItemKind::MdoType => CompletionItemKind::CLASS,
         ide::CompletionItemKind::MdoObject => CompletionItemKind::MODULE,
+        ide::CompletionItemKind::Variable => CompletionItemKind::VARIABLE,
         ide::CompletionItemKind::Field => CompletionItemKind::FIELD,
         ide::CompletionItemKind::Property => CompletionItemKind::PROPERTY,
         ide::CompletionItemKind::Function => CompletionItemKind::FUNCTION,
@@ -5361,15 +5362,32 @@ mod tests {
         /// of `test_utils::walk_probe`.
         static WALK_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+        /// The held [`WALK_GATE`]. It opens after this check, so an attribution still active
+        /// here is one that the next test would meet.
+        struct Exclusivity {
+            _gate: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Drop for Exclusivity {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    assert!(
+                        !walk_probe::is_attributed(),
+                        "the gate opens while the preceding walk attribution is active"
+                    );
+                }
+            }
+        }
+
         /// Attribution drops before exclusivity: an unlocked gate must not let another test
         /// claim the probe while the preceding attribution is still active. The gate guards
         /// no data, so a test that failed while holding it does not block the next one.
-        fn serialised() -> (walk_probe::Attribution, std::sync::MutexGuard<'static, ()>) {
+        fn serialised() -> (walk_probe::Attribution, Exclusivity) {
             let gate = WALK_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             walk_probe::install();
             let attributed = walk_probe::attribute_to(ROOT);
             walk_probe::reset();
-            (attributed, gate)
+            (attributed, Exclusivity { _gate: gate })
         }
 
         /// Callers of one exported procedure. Enough that an uncancelled walk takes
@@ -5472,34 +5490,14 @@ mod tests {
             }
         }
 
-        /// A contender can wake between tuple-field destructors; an open exclusion gate
-        /// must mean that the preceding attribution is already gone.
+        /// [`Exclusivity`] judges the order on every release, so a wrong one fails here and in
+        /// every test below instead of racing a contender for the gap between two destructors.
         #[test]
         fn attribution_is_cleared_before_the_serialisation_gate_opens() {
-            let (first, second) = serialised();
-            drop(first);
-            let unlocked = match WALK_GATE.try_lock() {
-                Ok(gate) => {
-                    drop(gate);
-                    true
-                }
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    drop(poisoned.into_inner());
-                    true
-                }
-                Err(std::sync::TryLockError::WouldBlock) => false,
-            };
-            if unlocked {
-                let contender = std::thread::spawn(|| {
-                    let _claimed = serialised();
-                });
-                let result = contender.join();
-                drop(second);
-                assert!(result.is_ok(), "an open gate exposed the preceding walk attribution");
-            } else {
-                drop(second);
-                let _claimed = serialised();
-            }
+            let held = serialised();
+            assert!(walk_probe::is_attributed(), "the guard claims the walks while it is held");
+            drop(held);
+            let _claimed = serialised();
         }
 
         /// The uncancelled walk enters every caller: what the counter can reach, so a

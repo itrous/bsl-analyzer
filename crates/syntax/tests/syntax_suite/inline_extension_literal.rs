@@ -76,6 +76,11 @@ fn projection_drops_deleted_field_and_deleted_string_tail() {
     let active = literal_text.find("Активное").expect("active field") as u32;
     let query_active = query.find("Активное").expect("projected active field") as u32;
     assert_eq!(map.map_offset_to_text(active.into()), Some(query_active.into()));
+
+    let pipe = literal_text.find("|Активное").expect("active pipe") as u32;
+    let first_nl = range_of(&query, "\n");
+    assert_eq!(map.map_offset_to_text(pipe.into()), Some(first_nl.start()));
+    assert_eq!(&literal_text[map.map_range_to_literal(first_nl)], "\n    |");
 }
 
 #[test]
@@ -185,4 +190,38 @@ fn malformed_query_errors_map_to_active_source_not_directives() {
         assert!(!mapped_text.contains('#'), "error mapped onto directive: {mapped_text:?}");
         assert!(!mapped_text.contains("Старое"), "error mapped into deleted text: {mapped_text:?}");
     }
+}
+
+#[test]
+fn concatenated_literal_newline_map_includes_indent_and_pipe() {
+    use syntax::sdbl_query::{extract_concatenated_text, ConcatPiece};
+
+    let root = parser::parse("Q = \"SELECT\n  |1 AS X\" + \" FROM T\";").syntax_node();
+    let pieces: Vec<_> = root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::LITERAL)
+        .map(ConcatPiece::Literal)
+        .collect();
+    let (text, map) = extract_concatenated_text(&pieces).expect("concatenated text");
+    assert_eq!(text, "SELECT\n1 AS X FROM T");
+    assert_eq!(
+        map.map_range_to_literal(TextRange::new(6.into(), 7.into())),
+        TextRange::new(7.into(), 11.into())
+    );
+    assert_eq!(map.map_offset_to_text(10.into()), Some(6.into()));
+}
+
+#[test]
+fn unterminated_torn_literal_keeps_trailing_newline_before_directives() {
+    let source = "Функция Т()\n    Текст = \"ВЫБРАТЬ\n#Вставка\n#КонецВставки";
+    let parsed = parser::parse(source);
+    let literal = parsed
+        .syntax_node()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::LITERAL)
+        .expect("torn literal");
+    let (text, map) = extract_torn_literal(&literal).expect("torn text");
+    assert_eq!(text, "ВЫБРАТЬ\n");
+    let marker = literal.text().to_string().find("#КонецВставки").expect("marker") as u32;
+    assert_eq!(map.map_offset_to_text(marker.into()), None);
 }
