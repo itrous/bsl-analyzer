@@ -1,5 +1,5 @@
 use hir_def::body::Body;
-use hir_def::hir::{Expr, ExprIdx, Literal};
+use hir_def::hir::{Expr, ExprIdx, Literal, Stmt};
 use hir_def::{BindingId, MethodKey};
 use rustc_hash::FxHashMap;
 use stdx::case::{eq_ignore_case, fold_lower_per_char};
@@ -42,16 +42,97 @@ impl Facts {
         self.changed |= other.changed;
         self.escaped |= other.escaped;
     }
+
+    /// Joins only safety-weakening facts (`written`, `changed`, `escaped`) without promoting
+    /// `calculated`, so an exception path never inherits a resource calculation that may not
+    /// have executed before the failure.
+    pub(super) fn join_safety_in_place(&mut self, other: &Self) {
+        self.written &= other.written;
+        self.changed |= other.changed;
+        self.escaped |= other.escaped;
+    }
 }
 
-pub(super) fn join_sets_opt(target: &mut Option<Vec<Facts>>, other: &[Facts]) {
-    match target {
-        Some(existing) => {
-            for (dst, src) in existing.iter_mut().zip(other) {
-                dst.join_in_place(src);
+/// Exception-path effects accumulated in the current method's frame: safety-weakening record-set
+/// facts plus any variable bindings written before a failure (including callee by-ref parameters).
+#[derive(Debug, Clone, Default)]
+pub(super) struct ExcSummary {
+    pub(super) sets: Option<Vec<Facts>>,
+    pub(super) names: FxHashMap<String, Option<Value>>,
+}
+
+impl ExcSummary {
+    pub(super) fn join_safety_sets(&mut self, other: &[Facts]) {
+        match &mut self.sets {
+            Some(existing) => {
+                for (dst, src) in existing.iter_mut().zip(other) {
+                    dst.join_safety_in_place(src);
+                }
+            }
+            None => {
+                self.sets = Some(
+                    other
+                        .iter()
+                        .map(|f| Facts {
+                            written: f.written,
+                            calculated: false,
+                            changed: f.changed,
+                            escaped: f.escaped,
+                        })
+                        .collect(),
+                );
             }
         }
-        None => *target = Some(other.to_vec()),
+    }
+
+    pub(super) fn escape_value(&mut self, value: Value, set_count: usize) {
+        let sets = self
+            .sets
+            .get_or_insert_with(|| vec![Facts { written: true, ..Facts::default() }; set_count]);
+        match value {
+            Value::ThisObject | Value::AllSets => {
+                for f in sets.iter_mut() {
+                    f.escaped = true;
+                }
+            }
+            Value::Set(set) | Value::MaybeSet(set) | Value::Record(set) => {
+                if let Some(f) = sets.get_mut(set) {
+                    f.escaped = true;
+                }
+            }
+            Value::Conflict => {}
+        }
+    }
+
+    pub(super) fn join_name(&mut self, name: String, value: Option<Value>, set_count: usize) {
+        let Some(&left) = self.names.get(&name) else {
+            self.names.insert(name, value);
+            return;
+        };
+        let (joined, escaped) = join_value_pair(left, value);
+        for v in escaped.into_iter().flatten() {
+            self.escape_value(v, set_count);
+        }
+        self.names.insert(name, joined);
+    }
+}
+
+fn join_value_pair(
+    left: Option<Value>,
+    right: Option<Value>,
+) -> (Option<Value>, [Option<Value>; 2]) {
+    use Value::{Conflict, MaybeSet, Record, Set};
+    match (left, right) {
+        (a, b) if a == b => (a, [None, None]),
+        (Some(Conflict), other) | (other, Some(Conflict)) => (Some(Conflict), [other, None]),
+        (Some(Set(a) | MaybeSet(a)), Some(Set(b) | MaybeSet(b))) if a == b => {
+            (Some(MaybeSet(a)), [None, None])
+        }
+        (Some(Set(set) | MaybeSet(set)), None) | (None, Some(Set(set) | MaybeSet(set))) => {
+            (Some(MaybeSet(set)), [None, None])
+        }
+        (Some(Record(set)), None) | (None, Some(Record(set))) => (Some(Record(set)), [None, None]),
+        (left, right) => (Some(Conflict), [left, right]),
     }
 }
 
@@ -79,6 +160,35 @@ impl State {
     pub(super) fn join_sets(&mut self, other: &[Facts]) {
         for (dst, src) in self.sets.iter_mut().zip(other) {
             dst.join_in_place(src);
+        }
+    }
+
+    pub(super) fn join_safety_sets(&mut self, other: &[Facts]) {
+        for (dst, src) in self.sets.iter_mut().zip(other) {
+            dst.join_safety_in_place(src);
+        }
+    }
+
+    pub(super) fn join_names_from(&mut self, other: &FxHashMap<String, Value>) {
+        let mut names = std::mem::take(&mut self.names);
+        self.join_map(&mut names, other);
+        self.names = names;
+    }
+
+    pub(super) fn join_exc_summary(&mut self, summary: &ExcSummary) {
+        if let Some(sets) = &summary.sets {
+            self.join_safety_sets(sets);
+        }
+        for (name, &val) in &summary.names {
+            let left = self.names.get(name).copied();
+            match self.join_values(left, val) {
+                Some(joined) => {
+                    self.names.insert(name.clone(), joined);
+                }
+                None => {
+                    self.names.remove(name);
+                }
+            }
         }
     }
 
@@ -141,27 +251,11 @@ impl State {
         left: Option<Value>,
         right: Option<Value>,
     ) -> Option<Value> {
-        use Value::{Conflict, MaybeSet, Record, Set};
-        match (left, right) {
-            (a, b) if a == b => a,
-            (Some(Conflict), other) | (other, Some(Conflict)) => {
-                if let Some(value) = other {
-                    self.escaped(value);
-                }
-                Some(Conflict)
-            }
-            (Some(Set(a) | MaybeSet(a)), Some(Set(b) | MaybeSet(b))) if a == b => Some(MaybeSet(a)),
-            (Some(Set(set) | MaybeSet(set)), None) | (None, Some(Set(set) | MaybeSet(set))) => {
-                Some(MaybeSet(set))
-            }
-            (Some(Record(set)), None) | (None, Some(Record(set))) => Some(Record(set)),
-            (left, right) => {
-                for value in [left, right].into_iter().flatten() {
-                    self.escaped(value);
-                }
-                Some(Conflict)
-            }
+        let (joined, escaped) = join_value_pair(left, right);
+        for value in escaped.into_iter().flatten() {
+            self.escaped(value);
         }
+        joined
     }
 
     fn join_map<K: Eq + std::hash::Hash + Clone>(
@@ -362,8 +456,18 @@ pub(super) fn is_eval(name: &str) -> bool {
     is_one_of(name, &["Вычислить", "Eval"])
 }
 
+/// True when `name` is explicitly declared as a method parameter or local `Перем` (not merely
+/// referenced as a `For`/`ForEach` loop variable, which still binds to a module variable in 1C).
 pub(super) fn is_declared(body: &Body, name: &str) -> bool {
-    body.bindings_iter().any(|(_, binding)| eq_ignore_case(binding.name.as_str(), name))
+    if body.params().any(|param| eq_ignore_case(body.binding(param).name.as_str(), name)) {
+        return true;
+    }
+    body.stmts_iter().any(|(_, stmt)| match stmt {
+        Stmt::VarDecl { bindings } => {
+            bindings.iter().any(|&b| eq_ignore_case(body.binding_idx(b).name.as_str(), name))
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn folded(name: &str) -> String {

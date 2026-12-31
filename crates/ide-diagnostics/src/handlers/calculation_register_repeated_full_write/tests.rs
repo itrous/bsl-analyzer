@@ -211,6 +211,58 @@ fn stays_silent_when_the_period_may_have_to_be_recalculated() {
         ))
     );
     silent(&raising_helper);
+
+    // Mid-block failure inside a single-block helper carries the period change before the inner write.
+    let single_block_helper = format!(
+        "{}Процедура Пересчитать(Набор)\nНабор[0].ПериодДействияКонец = Дата;\nХ = 1 / 0;\n\
+         Набор.Записать();\nКонецПроцедуры\n",
+        posting(&format!(
+            "{FULL}Попытка\nПересчитать(Движения.Начисления);\nИсключение\nКонецПопытки;\n{CALCULATE}{FULL}"
+        ))
+    );
+    silent(&single_block_helper);
+
+    // By-ref parameter bound before a raise inside a callee stays tracked in `Исключение`.
+    let by_ref_exc = format!(
+        "{}Процедура ПолучитьНабор(Н, Флаг)\nЕсли Флаг Тогда\nН = Движения.Начисления;\n\
+         ВызватьИсключение \"Стоп\";\nКонецЕсли;\nКонецПроцедуры\n",
+        posting(&format!(
+            "Н = Неопределено;\n{FULL}Попытка\nПолучитьНабор(Н, Отказ);\n\
+             Исключение\nН[0].ПериодДействияКонец = Дата;\nКонецПопытки;\n{CALCULATE}{FULL}"
+        ))
+    );
+    silent(&by_ref_exc);
+
+    // A callee that always raises terminates the normal path in its caller.
+    let always_raises = format!(
+        "{}Процедура ЗавершитьСОшибкой(Набор)\nВызватьИсключение \"Стоп\";\nКонецПроцедуры\n",
+        posting(&format!("{FULL}{CALCULATE}ЗавершитьСОшибкой(Движения.Начисления);\n{FULL}"))
+    );
+    silent(&always_raises);
+
+    // Normal resource calculation in a callee must not leak into the `Исключение` path.
+    let calc_only_on_normal = format!(
+        "{}Процедура Дополнить()\nЕсли Условие Тогда\nВызватьИсключение \"Стоп\";\nКонецЕсли;\n\
+         Движения.Начисления[0].Результат = 1;\nКонецПроцедуры\n",
+        posting(&format!(
+            "{FULL}Попытка\nДополнить();\nВозврат;\nИсключение\nКонецПопытки;\n{FULL}"
+        ))
+    );
+    silent(&calc_only_on_normal);
+
+    // Passing a set to an unreadable local helper escapes it across a subsequent full write.
+    let unreadable_escape = format!(
+        "{}Процедура СохранитьСсылку(Контейнер, Набор)\nКонтейнер.Вставить(\"Н\", Набор);\n\
+         #Вставка\nСообщить(1);\n#КонецВставки\nКонецПроцедуры\n",
+        posting(&format!(
+            "К = Новый Структура;\nСохранитьСсылку(К, Движения.Начисления);\n\
+             {FULL}К.Н[0].ПериодДействияКонец = Дата;\n{CALCULATE}{FULL}"
+        ))
+    );
+    silent(&unreadable_escape);
+
+    // A thin-client preprocessor branch never compiles in a document object module.
+    silent(&posting(&format!("{FULL}#Если ТонкийКлиент Тогда\n{CALCULATE}#КонецЕсли\n{FULL}")));
 }
 
 #[test]
@@ -250,6 +302,31 @@ fn a_shared_write_is_reported_only_when_every_caller_repeats_the_period() {
         posting(&format!("{FULL}{CALCULATE}Сохранить(Движения.Начисления);"))
     );
     silent(&exported_param);
+
+    // A helper also called from an unreadable method may perform a first write there.
+    let called_from_unreadable = format!(
+        "{}Процедура ПервичнаяЗапись() Экспорт\nСохранить(Движения.Начисления);\n\
+         #Вставка\nСообщить(1);\n#КонецВставки\nКонецПроцедуры\n\
+         Процедура Сохранить(Набор)\nНабор.Записать();\nКонецПроцедуры\n",
+        posting(&format!("{FULL}{CALCULATE}Сохранить(Движения.Начисления);"))
+    );
+    silent(&called_from_unreadable);
+
+    // A helper also called from module body code may run without a preceding write.
+    let called_from_module_code = format!(
+        "{}Процедура Сохранить(Набор)\nНабор.Записать();\nКонецПроцедуры\n\
+         Сохранить(Движения.Начисления);\n",
+        posting(&format!("{FULL}{CALCULATE}Сохранить(Движения.Начисления);"))
+    );
+    silent(&called_from_module_code);
+
+    // A shared write site also called with `ЭтотОбъект` writes the document itself.
+    let called_with_this_object = format!(
+        "{}Процедура СохранитьДокумент() Экспорт\nСохранить(ЭтотОбъект);\nКонецПроцедуры\n\
+         Процедура Сохранить(ОбъектЗаписи)\nОбъектЗаписи.Записать();\nКонецПроцедуры\n",
+        posting(&format!("{FULL}{CALCULATE}Сохранить(Движения.Начисления);"))
+    );
+    silent(&called_with_this_object);
 }
 
 #[test]

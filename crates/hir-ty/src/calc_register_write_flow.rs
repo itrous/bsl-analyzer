@@ -3,8 +3,9 @@
 //!
 //! For each method of a document's object module, solves forward flow over the method's
 //! [`BodyFlow::cfg`] using [`DataflowSolver`] and [`FlowState`] (handling branches, loops,
-//! `Try`/`Except`/`Raise`, and `#Если` preprocessor branches), following `Движения.<Регистр>`
-//! across local variables, by-ref parameters, return values, and intra-module calls.
+//! `Try`/`Except`/`Raise`, and `#Если` preprocessor branches pruned to the module's possible
+//! execution environments), following `Движения.<Регистр>` across local variables, by-ref
+//! parameters, return values, and intra-module calls.
 
 mod state;
 mod transfer;
@@ -17,15 +18,19 @@ use cfg::{CfgEdgeType, CfgVertex};
 use dataflow::{DataflowSolver, Direction};
 use hir_def::body::Body;
 use hir_def::call_graph::{CallTarget, CallerId};
+use hir_def::execution_env::{module_base_env, EnvFlags, EnvOptions};
 use hir_def::hir::{Expr, ExprIdx, Literal, Stmt};
 use hir_def::module_interface::ModuleInterface;
-use hir_def::{BindingId, ExprId, IdConversion, MethodId, MethodIdInput, MethodKey, ModuleId};
+use hir_def::preproc_condition::PreprocCondition;
+use hir_def::{
+    BindingId, ExprId, IdConversion, LocalRange, MethodId, MethodIdInput, MethodKey, ModuleId,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::eq_ignore_case;
 use vfs::FileId;
 
 use self::state::{
-    folded, is_declared, is_records, is_this_object, join_sets_opt, Facts, Observations,
+    folded, is_declared, is_records, is_this_object, pass_args_external, ExcSummary, Observations,
     RecordFlowState, State, Value,
 };
 use self::transfer::{MethodFlowCtx, RecordFlowTransfer, StepSink};
@@ -53,27 +58,47 @@ pub fn calculation_register_repeated_full_writes(
     file_id: FileId,
 ) -> Vec<RepeatedCalculationRegisterWrite> {
     let module = ModuleId::new(file_id);
-    let registers = registers_with_action_period(db, file_id, module);
+    let metadata = db.module_metadata(module);
+    let registers = registers_with_action_period(db, file_id, &metadata);
     if registers.is_empty() {
         return Vec::new();
     }
+    let module_envs = module_base_env(&metadata, &EnvOptions::all_runtimes());
 
     let bodies = db.module_bodies_ref(module);
     let interface = db.module_interface(module);
     let summary = db.module_call_summary(module);
 
+    let unreadable_methods: FxHashSet<MethodKey> = bodies
+        .iter_bodies()
+        .filter(|(_, body)| is_unreadable_body(body))
+        .map(|(key, _)| key)
+        .collect();
+
     let mut called: FxHashSet<MethodKey> = FxHashSet::default();
+    let mut called_from_unanalyzed: FxHashSet<MethodKey> = FxHashSet::default();
     let mut call_edges: Vec<(MethodKey, MethodKey)> = Vec::new();
     for edge in &summary.call_edges {
-        let (CallerId::Method(caller), CallTarget::Local { callee_local_id }) =
-            (edge.caller, &edge.target)
-        else {
-            continue;
+        let callee = match &edge.target {
+            CallTarget::Local { callee_local_id } => *callee_local_id,
+            CallTarget::ThisObjectMethod { method_name } => MethodKey::first(method_name.as_str()),
+            _ => continue,
         };
-        let callee = *callee_local_id;
-        if bodies.body(callee).is_some() {
-            called.insert(callee);
-            call_edges.push((caller, callee));
+        if bodies.body(callee).is_none() {
+            continue;
+        }
+        match edge.caller {
+            CallerId::Method(caller) => {
+                call_edges.push((caller, callee));
+                if unreadable_methods.contains(&caller) {
+                    called_from_unanalyzed.insert(callee);
+                } else {
+                    called.insert(callee);
+                }
+            }
+            CallerId::ModuleCode => {
+                called_from_unanalyzed.insert(callee);
+            }
         }
     }
 
@@ -105,6 +130,7 @@ pub fn calculation_register_repeated_full_writes(
     let analyzer = ModuleAnalyzer {
         db,
         module,
+        module_envs,
         bodies,
         interface: &interface,
         registers: &registers,
@@ -116,13 +142,18 @@ pub fn calculation_register_repeated_full_writes(
     let mut observations = Observations::default();
 
     for (key, _) in bodies.iter_bodies() {
+        let ambiguous = interface
+            .find_method_by_key(key)
+            .is_some_and(|method| bodies.body(MethodKey::nth(method.name.as_str(), 1)).is_some());
         let called_from_outside = !called.contains(&key)
+            || called_from_unanalyzed.contains(&key)
+            || ambiguous
             || interface.find_method_by_key(key).is_none_or(|method| method.is_export);
         if !called_from_outside || !analyzer.relevant.contains(&key) {
             continue;
         }
         let mut entry = State::new(registers.len());
-        let mut sink = StepSink { obs: Some(&mut observations), exc_sets: None };
+        let mut sink = StepSink { obs: Some(&mut observations), exc: None, aborted: false };
         let _ = analyzer.run_method(key, &mut entry, &[], &mut sink);
         if analyzer.budget_exhausted.get() {
             return Vec::new();
@@ -144,21 +175,44 @@ pub fn calculation_register_repeated_full_writes(
         .collect()
 }
 
+fn is_unreadable_body(body: &Body) -> bool {
+    body.is_lowering_incomplete()
+        || body.has_torn_conditionals()
+        || body.has_extension_insert()
+        || body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::Goto(_)))
+}
+
+fn fold_preproc_condition(cond: &PreprocCondition, envs: EnvFlags) -> Option<bool> {
+    if envs.is_empty() || cond.mentions_mobile_app() {
+        return None;
+    }
+    let mut verdict: Option<bool> = None;
+    for env in envs.iter() {
+        let val = cond.eval(env)?;
+        match verdict {
+            None => verdict = Some(val),
+            Some(prev) if prev != val => return None,
+            Some(_) => {}
+        }
+    }
+    verdict
+}
+
 /// The calculation registers with an action period among those the document of this object module
 /// writes. A name shared with a register of another kind does not say which one is meant.
 fn registers_with_action_period(
     db: &dyn HirDatabase,
     file_id: FileId,
-    module: ModuleId,
+    metadata: &hir_def::ModuleMetadata,
 ) -> Vec<Arc<Register>> {
-    let metadata = db.module_metadata(module);
     if metadata.module_type != ModuleType::ObjectModule {
         return Vec::new();
     }
     let Some(document) = metadata.mdo.as_ref().filter(|it| it.mdo_type == MdoType::Document) else {
         return Vec::new();
     };
-    let records = document.register_records();
+    let effective_doc = db.resolve_metadata_object(file_id, MdoType::Document, &document.name);
+    let records = effective_doc.as_deref().unwrap_or(document.as_ref()).register_records();
     records
         .iter()
         .filter(|(kind, name)| {
@@ -173,6 +227,7 @@ fn registers_with_action_period(
 struct ModuleAnalyzer<'a> {
     db: &'a dyn HirDatabase,
     module: ModuleId,
+    module_envs: EnvFlags,
     bodies: &'a hir_def::ModuleBodies,
     interface: &'a ModuleInterface,
     registers: &'a [Arc<Register>],
@@ -205,12 +260,13 @@ impl ModuleAnalyzer<'_> {
         let body_arc = self.bodies.body_arc(key)?;
         let body = body_arc.as_ref();
 
-        let unreadable = body.is_lowering_incomplete()
-            || body.has_torn_conditionals()
-            || body.has_extension_insert()
-            || body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::Goto(_)));
-        if unreadable {
+        if is_unreadable_body(body) {
+            pass_args_external(args, state);
             state.unknown(Value::AllSets);
+            state.escaped(Value::AllSets);
+            if let Some(exc) = sink.exc.as_deref_mut() {
+                exc.join_safety_sets(&state.sets);
+            }
             return None;
         }
 
@@ -233,6 +289,7 @@ impl ModuleAnalyzer<'_> {
         let mut for_each_vars = FxHashSet::default();
         let mut for_each_collection_of = FxHashMap::default();
         let mut empty_for_vars = FxHashSet::default();
+        let mut preproc_choices: FxHashMap<LocalRange, bool> = FxHashMap::default();
         for (_, stmt) in body.stmts_iter() {
             match stmt {
                 Stmt::ForEach { var, collection, .. } => {
@@ -251,12 +308,33 @@ impl ModuleAnalyzer<'_> {
                         }
                     }
                 }
+                Stmt::PreprocIf(preproc) => {
+                    if let Some(val) = fold_preproc_condition(&preproc.condition, self.module_envs)
+                    {
+                        preproc_choices.insert(preproc.condition_range, val);
+                    }
+                    for ((cond_range, _, _), cond) in
+                        preproc.elsif_branches.iter().zip(preproc.elsif_conditions.iter())
+                    {
+                        if let Some(val) = fold_preproc_condition(cond, self.module_envs) {
+                            preproc_choices.insert(*cond_range, val);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
-        let track_nested_exc = sink.exc_sets.is_some();
-        let nested_exc_cell = RefCell::new(None);
+        let by_ref_param_names: Vec<String> = body
+            .params()
+            .filter_map(|param| {
+                let binding = body.binding(param);
+                (!binding.is_val).then(|| folded(binding.name.as_str()))
+            })
+            .collect();
+
+        let track_callee_exc = sink.exc.is_some();
+        let callee_exc_cell = RefCell::new(ExcSummary::default());
         let method_ctx = MethodFlowCtx {
             analyzer: self,
             method_key: key,
@@ -264,7 +342,9 @@ impl ModuleAnalyzer<'_> {
             for_each_vars: &for_each_vars,
             for_each_collection_of: &for_each_collection_of,
             empty_for_vars: &empty_for_vars,
-            nested_exc_sets: track_nested_exc.then_some(&nested_exc_cell),
+            preproc_choices: &preproc_choices,
+            by_ref_param_names: &by_ref_param_names,
+            callee_exc: track_callee_exc.then_some(&callee_exc_cell),
         };
 
         let max_iterations = cfg.vertex_count().saturating_mul(16).max(4096);
@@ -290,12 +370,16 @@ impl ModuleAnalyzer<'_> {
             state.names = caller_names;
             state.loop_collections = caller_loops;
             state.return_value = caller_return;
+            pass_args_external(args, state);
             state.unknown(Value::AllSets);
+            state.escaped(Value::AllSets);
+            if let Some(exc) = sink.exc.as_deref_mut() {
+                exc.join_safety_sets(&state.sets);
+            }
             return None;
         };
 
         if let Some(obs) = sink.obs.as_deref_mut() {
-            let mut replay_sink = StepSink { obs: Some(obs), exc_sets: None };
             for block_idx in cfg.reverse_postorder() {
                 let Some(FlowState { normal: Reach::Reached(entry_state), .. }) =
                     result.block_in(block_idx)
@@ -306,6 +390,7 @@ impl ModuleAnalyzer<'_> {
                     continue;
                 };
                 let mut replay = (**entry_state).clone();
+                let mut replay_sink = StepSink { obs: Some(obs), exc: None, aborted: false };
                 match vertex {
                     CfgVertex::BasicBlock(block) => {
                         for &stmt_id in block.statements() {
@@ -315,6 +400,9 @@ impl ModuleAnalyzer<'_> {
                                 body,
                                 &mut replay_sink,
                             );
+                            if replay_sink.aborted {
+                                break;
+                            }
                         }
                     }
                     CfgVertex::Conditional(cond) => {
@@ -341,6 +429,9 @@ impl ModuleAnalyzer<'_> {
                                 body,
                                 &mut replay_sink,
                             );
+                            if replay_sink.aborted {
+                                break;
+                            }
                             if let Some(&loop_var) = method_ctx.for_each_collection_of.get(&root) {
                                 match out.value {
                                     Some(val) => {
@@ -363,6 +454,44 @@ impl ModuleAnalyzer<'_> {
         }
 
         self.stack.borrow_mut().pop();
+        let caller_key = self.stack.borrow().last().copied();
+        let caller_body = caller_key.and_then(|k| self.bodies.body(k));
+
+        if let Some(parent_exc) = sink.exc.as_deref_mut() {
+            let mut callee_exc = callee_exc_cell.into_inner();
+            for (pred, edge_kind) in cfg.incoming_edges(cfg.exit()) {
+                if *edge_kind != CfgEdgeType::Exception {
+                    continue;
+                }
+                if let Some(pred_out) = result.block_out(pred) {
+                    if let Reach::Reached(s) = &pred_out.exceptional {
+                        callee_exc.join_safety_sets(&s.sets);
+                        for name in &by_ref_param_names {
+                            let val = s.names.get(name).copied();
+                            callee_exc.join_name(name.clone(), val, s.sets.len());
+                        }
+                    }
+                }
+            }
+            if let Some(sets) = &callee_exc.sets {
+                parent_exc.join_safety_sets(sets);
+            }
+            if let Some(caller_body) = caller_body {
+                let set_count = self.registers.len();
+                for (param, (arg, before)) in body.params().zip(args) {
+                    let binding = body.binding(param);
+                    let Some(&after) = callee_exc.names.get(&folded(binding.name.as_str())) else {
+                        continue;
+                    };
+                    if !binding.is_val
+                        && after != *before
+                        && matches!(caller_body.expr_idx(*arg), Expr::Path(_))
+                    {
+                        self.store_path_exc(caller_body, *arg, after, parent_exc, set_count);
+                    }
+                }
+            }
+        }
 
         let mut normal_exit = Reach::Unreached;
         for (pred, edge_kind) in cfg.incoming_edges(cfg.exit()) {
@@ -375,41 +504,17 @@ impl ModuleAnalyzer<'_> {
             }
         }
 
-        let need_callee_exc_sets = sink.exc_sets.is_some() || normal_exit == Reach::Unreached;
-        let callee_exc_sets = if need_callee_exc_sets {
-            let mut acc: Option<Vec<Facts>> = nested_exc_cell.into_inner();
-            for block_idx in cfg.graph().node_indices() {
-                let Some(flow_state) = result.block_out(block_idx) else {
-                    continue;
-                };
-                for reach in [&flow_state.normal, &flow_state.exceptional] {
-                    if let Reach::Reached(s) = reach {
-                        join_sets_opt(&mut acc, &s.sets);
-                    }
-                }
-            }
-            acc
-        } else {
-            None
-        };
-        if let (Some(parent_exc), Some(sets)) = (sink.exc_sets.as_deref_mut(), &callee_exc_sets) {
-            join_sets_opt(parent_exc, sets);
-        }
-
         let exit_state = match normal_exit {
             Reach::Reached(s) => Some((*s).clone()),
             Reach::Unreached => None,
         };
 
         let Some(mut exit_state) = exit_state else {
-            // Method never returns normally (e.g. always raises); carry any record-set changes
-            // observed before the raise while restoring the caller frame.
-            if let Some(sets) = callee_exc_sets {
-                state.join_sets(&sets);
-            }
+            // Method never returns normally (e.g. always raises); stop the caller's normal path.
             state.names = caller_names;
             state.loop_collections = caller_loops;
             state.return_value = caller_return;
+            sink.aborted = true;
             return None;
         };
 
@@ -420,8 +525,7 @@ impl ModuleAnalyzer<'_> {
         *state = exit_state;
 
         // A parameter without `Знач` writes back into the caller's variable.
-        let caller_key = self.stack.borrow().last().copied();
-        if let Some(caller_body) = caller_key.and_then(|k| self.bodies.body(k)) {
+        if let Some(caller_body) = caller_body {
             for (param, (arg, before)) in body.params().zip(args) {
                 let binding = body.binding(param);
                 let after = callee_names.get(&folded(binding.name.as_str())).copied();
@@ -441,14 +545,43 @@ impl ModuleAnalyzer<'_> {
         self.interface.find_variable(name).is_some()
     }
 
+    fn store_binding_name(
+        &self,
+        body: &Body,
+        name: &hir_def::Name,
+        value: Option<Value>,
+        state: &mut State,
+    ) {
+        if self.is_module_variable(name) && !is_declared(body, name.as_str()) {
+            if let Some(value) = value {
+                state.escaped(value);
+            }
+        } else {
+            state.set_name(folded(name.as_str()), value);
+        }
+    }
+
     fn store_path(&self, body: &Body, target: ExprIdx, value: Option<Value>, state: &mut State) {
+        if let Expr::Path(name) = body.expr_idx(target) {
+            self.store_binding_name(body, name, value, state);
+        }
+    }
+
+    fn store_path_exc(
+        &self,
+        body: &Body,
+        target: ExprIdx,
+        value: Option<Value>,
+        exc: &mut ExcSummary,
+        set_count: usize,
+    ) {
         if let Expr::Path(name) = body.expr_idx(target) {
             if self.is_module_variable(name) && !is_declared(body, name.as_str()) {
                 if let Some(value) = value {
-                    state.escaped(value);
+                    exc.escape_value(value, set_count);
                 }
             } else {
-                state.set_name(folded(name.as_str()), value);
+                exc.join_name(folded(name.as_str()), value, set_count);
             }
         }
     }
