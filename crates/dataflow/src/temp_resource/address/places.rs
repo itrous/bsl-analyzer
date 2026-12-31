@@ -402,6 +402,42 @@ impl Places {
         None
     }
 
+    /// Places whose alias relations can affect container/index resolution, kept ownership, or
+    /// temp-storage operations (kept places, all sub-parts of field/index accesses, and direct
+    /// arguments of temp-storage calls and return statements).
+    pub(super) fn relevant_places(
+        &self,
+        body: &Body,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
+    ) -> BTreeSet<Place> {
+        let mut relevant = self.kept.clone();
+        for shape in &self.shapes {
+            if shape.head.starts_with('.') || shape.head == "[]" {
+                relevant.extend(shape.parts.iter().copied());
+            }
+        }
+        for call in calls.values() {
+            let expr = match *call {
+                AddressCall::Read(e)
+                | AddressCall::Release(e)
+                | AddressCall::Put(e)
+                | AddressCall::Check { address: e, .. } => e,
+                AddressCall::Allocate => continue,
+            };
+            if let Some(Some(place)) = self.by_expr.get(&expr) {
+                relevant.insert(*place);
+            }
+        }
+        for (_, stmt) in body.stmts_iter() {
+            if let Stmt::Return { value: Some(value) } = stmt {
+                if let Some(Some(place)) = self.by_expr.get(value) {
+                    relevant.insert(*place);
+                }
+            }
+        }
+        relevant
+    }
+
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {
         let mut through = vec![Vec::new(); self.shapes.len()];
         for place in 0..self.shapes.len() as Place {

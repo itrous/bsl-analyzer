@@ -722,6 +722,91 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         1
     );
+
+    // Proof of address for a key on a conditional read's path survives merging with the non-read
+    // branch when Put(value, key) is later used to index the container.
+    assert_eq!(
+        reported(
+            "Ключ",
+            "Если ЭтоАдресВременногоХранилища(Ключ) Тогда\n\
+             Д = ПолучитьИзВременногоХранилища(Кэш[Ключ]);\n\
+             КонецЕсли;\n\
+             Копия = ПоместитьВоВременноеХранилище(1, Ключ);\n\
+             Кэш[Копия] = Неопределено;"
+        ),
+        1
+    );
+
+    // Repeated read of an address kept under different state owners per branch stays protected
+    // even after unrelated local alias branches trigger environment compaction.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!("{both_kept}\n{alias_choices}Е = ПолучитьИзВременногоХранилища(Адрес);")
+        ),
+        0
+    );
+
+    // Copying an index key before advancing it still invalidates the correlated slot after
+    // unrelated branches trigger environment compaction.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4, Резерв, ИндексА, ИндексБ",
+            &format!(
+                "Если Флаг Тогда\nРабочий = Кэш;\nНомер = ИндексБ;\n\
+                 Иначе\nРабочий = Резерв;\nНомер = ИндексА;\nКонецЕсли;\n\
+                 {alias_choices}\
+                 Старый = Номер;\nНомер = Номер + 1;\n\
+                 Д = ПолучитьИзВременногоХранилища(Кэш[ИндексБ]);\n\
+                 Рабочий[Старый] = Неопределено;"
+            )
+        ),
+        1
+    );
+
+    // Replacing a shared array field on one parent keeps correlated container+index choices
+    // separated across unrelated local branches.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Левый = Новый Структура(\"Данные\");\n\
+                 Правый = Новый Структура(\"Данные\");\n\
+                 ИндексА = 0;\nИндексБ = 1;\n\
+                 Левый.Данные = Новый Массив(2);\n\
+                 Левый.Данные[ИндексБ] = Новый Структура(\"Адрес\");\n\
+                 Правый.Данные = Левый.Данные;\n\
+                 Если Флаг Тогда\nРабочий = Правый;\nНомер = ИндексБ;\n\
+                 Иначе\nРабочий = Левый;\nНомер = ИндексА;\nКонецЕсли;\n\
+                 {alias_choices}\
+                 Левый.Данные = Новый Массив(2);\n\
+                 Левый.Данные[ИндексА] = Новый Структура(\"Адрес\");\n\
+                 Кэш = Новый Структура(\"Адрес\", Адрес);\n\
+                 Левый.Данные[ИндексБ] = Кэш;\n\
+                 Копия = Рабочий.Данные[Номер];\n\
+                 Д = ПолучитьИзВременногоХранилища(Кэш.Адрес);\n\
+                 Копия.Адрес = Неопределено;"
+            )
+        ),
+        0
+    );
+
+    // Deep shared index DAGs complete quickly even when container aliases are compacted.
+    let slot = |name: String| (0..4).fold(name, |s, _| format!("{s}[{s}]"));
+    let deep_copies: String =
+        (0..8).map(|i| format!("П{i} = {};\n", slot(format!("П{}", i + 1)))).collect();
+    assert_eq!(
+        reported(
+            "П0, Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Д = ПолучитьИзВременногоХранилища(Кэш[П0]);\n\
+                 Если Флаг Тогда\nРабочий = Кэш;\nКонецЕсли;\n\
+                 {alias_choices}П8 = Новый Соответствие;\n\
+                 Рабочий[П0] = Неопределено;\n{deep_copies}"
+            )
+        ),
+        1
+    );
 }
 
 #[test]
