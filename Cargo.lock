@@ -446,6 +446,8 @@ name = "bsl-config"
 version = "0.4.11"
 dependencies = [
  "bsl-metadata",
+ "serde",
+ "stdx",
 ]
 
 [[package]]
@@ -2108,7 +2110,6 @@ dependencies = [
  "ordered-float",
  "parser",
  "parser-error",
- "rayon",
  "rustc-hash 2.1.2",
  "salsa",
  "sdbl-hir",
@@ -2414,6 +2415,7 @@ name = "ide"
 version = "0.4.11"
 dependencies = [
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "bsl-platform",
@@ -2483,7 +2485,6 @@ dependencies = [
  "line-index",
  "parking_lot 0.12.5",
  "parser",
- "project-model",
  "rayon",
  "rustc-hash 2.1.2",
  "salsa",
@@ -3900,6 +3901,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 name = "platform-help"
 version = "0.4.11"
 dependencies = [
+ "blake3",
  "bsl-platform",
  "dirs",
  "html-parser",
@@ -4066,6 +4068,7 @@ version = "0.4.11"
 dependencies = [
  "base-db",
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "cap-fs-ext",

@@ -9,6 +9,13 @@ use serde_json::{json, Value};
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 
+mod constructor;
+
+use constructor::{
+    callable_from_constructor, constructor_card, constructor_name, constructor_signature,
+    constructor_title, format_constructor,
+};
+
 pub const REFERENCE_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 
 /// A large platform type unfolds its constructors, methods and properties in full, so the
@@ -270,52 +277,47 @@ pub(crate) fn platform_reference_for_document(
     kind: &str,
     title: &str,
 ) -> Option<PlatformReference> {
+    fn unique_match<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+        let item = matches.next()?;
+        matches.next().is_none().then_some(item)
+    }
+
     let platform = PlatformDataInner::instance();
     match kind {
-        "type" => platform
-            .all_types()
-            .iter()
-            .find(|item| title == format!("{} / {}", item.name, item.english_name))
-            .map(reference_for_type),
-        "method" => platform
-            .all_methods()
-            .iter()
-            .find(|item| {
-                title
-                    == format!(
-                        "{}.{} / {}.{}",
-                        item.type_name, item.name, item.type_name, item.english_name
-                    )
-            })
-            .map(|item| reference_for_method(platform, item)),
-        "property" => platform
-            .all_properties()
-            .iter()
-            .find(|item| {
-                title
-                    == format!(
-                        "{}.{} / {}.{}",
-                        item.type_name, item.name, item.type_name, item.english_name
-                    )
-            })
-            .map(|item| reference_for_property(platform, item)),
-        "constructor" => platform
-            .all_constructors()
-            .iter()
-            .find(|item| {
-                title
-                    == format!(
-                        "Новый {} ({})",
-                        item.type_name,
-                        item.variant_name.as_deref().unwrap_or("Новый")
-                    )
-            })
-            .map(|item| reference_for_constructor(platform, item)),
-        "global_function" => platform
-            .all_global_functions()
-            .iter()
-            .find(|item| title == format!("{} / {}", item.name, item.english_name))
-            .map(|item| reference_for_global_function(platform, item)),
+        "type" => unique_match(
+            platform
+                .all_types()
+                .iter()
+                .filter(|item| title == format!("{} / {}", item.name, item.english_name)),
+        )
+        .map(reference_for_type),
+        "method" => unique_match(platform.all_methods().iter().filter(|item| {
+            title
+                == format!(
+                    "{}.{} / {}.{}",
+                    item.type_name, item.name, item.type_name, item.english_name
+                )
+        }))
+        .map(|item| reference_for_method(platform, item)),
+        "property" => unique_match(platform.all_properties().iter().filter(|item| {
+            title
+                == format!(
+                    "{}.{} / {}.{}",
+                    item.type_name, item.name, item.type_name, item.english_name
+                )
+        }))
+        .map(|item| reference_for_property(platform, item)),
+        "constructor" => unique_match(
+            platform.all_constructors().iter().filter(|item| title == constructor_title(item)),
+        )
+        .map(|item| reference_for_constructor(platform, item)),
+        "global_function" => unique_match(
+            platform
+                .all_global_functions()
+                .iter()
+                .filter(|item| title == format!("{} / {}", item.name, item.english_name)),
+        )
+        .map(|item| reference_for_global_function(platform, item)),
         _ => None,
     }
 }
@@ -358,9 +360,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
                     platform
                         .get_constructors(lookup)
                         .iter()
-                        .map(|value| {
-                            value.variant_name.as_deref().unwrap_or("Новый").to_owned()
-                        })
+                        .map(|value| constructor_name(value))
                         .collect(),
                 ),
             ),
@@ -402,8 +402,8 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
     }
     for item in platform.all_constructors() {
         let docs = platform.get_constructor_docs(item.id);
-        let name = item.variant_name.as_deref().unwrap_or("Новый");
-        let mut body = format!("Тип: {}\nКонструктор: {name}\n", item.type_name);
+        let mut body =
+            format!("Тип: {}\nКонструктор: {}\n", item.type_name, constructor_name(item));
         if let Some(docs) = docs {
             append_documentation(
                 &mut body,
@@ -414,7 +414,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
             );
         }
         documents.push(bsl_search::Document {
-            title: format!("Новый {} ({name})", item.type_name),
+            title: constructor_title(item),
             body,
             kind: "constructor".to_owned(),
         });
@@ -559,16 +559,11 @@ fn reference_for_constructor(
     item: &bsl_platform::PlatformConstructor,
 ) -> PlatformReference {
     let (owner, owner_identity) = owner_identity(platform, item.type_name.as_str());
-    let signature = callable_identity(
-        None,
-        &item.parameters,
-        std::iter::empty::<(Option<&str>, &[bsl_platform::MethodParam])>(),
-    );
-    let name = item.variant_name.as_deref().unwrap_or(&signature);
+    let (name, signature) = (constructor_name(item), constructor_signature(item));
     reference(
         PlatformReferenceKind::Constructor,
         owner,
-        name,
+        &name,
         None,
         platform.get_constructor_docs(item.id).and_then(|docs| non_empty(&docs.description)),
         json!(["constructor", owner_identity, name, signature]),
@@ -739,6 +734,7 @@ enum SyntaxHelpResponse {
     NotFound {
         schema_version: SyntaxHelpSchemaVersion,
         status: SyntaxHelpNotFoundStatus,
+        unresolved: SyntaxHelpUnresolved,
         reference_id: Option<String>,
         name: Option<String>,
         type_name: Option<String>,
@@ -754,8 +750,17 @@ enum SyntaxHelpResponse {
 
 #[derive(JsonSchema, Serialize)]
 enum SyntaxHelpSchemaVersion {
-    #[serde(rename = "2")]
-    V2,
+    #[serde(rename = "3")]
+    V3,
+}
+
+/// The request parameter that names nothing: `name` means that `type_name`, if given, is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SyntaxHelpUnresolved {
+    ReferenceId,
+    Name,
+    TypeName,
 }
 
 #[derive(JsonSchema, Serialize)]
@@ -932,10 +937,12 @@ pub fn bsl_syntax_help(
     type_name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let Ok((text, item)) = syntax_help_card(name, type_name) else {
-        return syntax_help_not_found(None, Some(name), type_name);
-    };
-    syntax_help_result(text, item, max_output_tokens)
+    match syntax_help_card(name, type_name) {
+        Ok((text, item)) => syntax_help_result(text, item, max_output_tokens),
+        Err(unresolved) => {
+            syntax_help_not_found(unresolved, None, Some(name), type_name, max_output_tokens)
+        }
+    }
 }
 
 pub(crate) fn bsl_syntax_help_by_reference_id(
@@ -964,7 +971,13 @@ pub(crate) fn bsl_syntax_help_by_reference_id(
     });
     match card {
         Some((text, item)) => syntax_help_result(text, item, max_output_tokens),
-        None => syntax_help_not_found(Some(reference_id), None, None),
+        None => syntax_help_not_found(
+            SyntaxHelpUnresolved::ReferenceId,
+            Some(reference_id),
+            None,
+            None,
+            max_output_tokens,
+        ),
     }
 }
 
@@ -975,7 +988,7 @@ fn syntax_help_result(
 ) -> Result<CallToolResult, McpError> {
     let refusal = CardRefusal::new(&item);
     let mut body = serde_json::to_value(SyntaxHelpResponse::Card {
-        schema_version: SyntaxHelpSchemaVersion::V2,
+        schema_version: SyntaxHelpSchemaVersion::V3,
         item,
         text_truncated: false,
         budget_exhausted: false,
@@ -993,7 +1006,7 @@ fn syntax_help_result(
     let ceiling = max_output_tokens.saturating_mul(4);
     if text.len() + serialized_bytes(&body) > ceiling {
         body = serde_json::to_value(SyntaxHelpResponse::BudgetExhausted {
-            schema_version: SyntaxHelpSchemaVersion::V2,
+            schema_version: SyntaxHelpSchemaVersion::V3,
             status: SyntaxHelpBudgetStatus::BudgetExhausted,
             budget_exhausted: true,
             budget_hint: "increase max_output_tokens or request one exact reference_id".to_owned(),
@@ -1169,21 +1182,43 @@ fn owner_lookup_name(method: &SyntaxCallable, lookup_method: &str) -> Option<Str
 }
 
 fn syntax_help_not_found(
+    unresolved: SyntaxHelpUnresolved,
     reference_id: Option<&str>,
     name: Option<&str>,
     type_name: Option<&str>,
+    max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
     let target = reference_id.or(name).unwrap_or_default();
-    let body = serde_json::to_value(SyntaxHelpResponse::NotFound {
-        schema_version: SyntaxHelpSchemaVersion::V2,
+    let short_text = format!("Сущность платформы не найдена: {target}");
+    let full_text = match type_name {
+        Some(tn) if tn.trim().is_empty() => format!("{short_text}. Тип не указан"),
+        Some(tn) => match unresolved {
+            SyntaxHelpUnresolved::TypeName => format!("{short_text}. Тип {tn} неизвестен"),
+            _ => format!("{short_text}. У типа {tn} нет такого метода или свойства"),
+        },
+        None => short_text.clone(),
+    };
+    let mut body = serde_json::to_value(SyntaxHelpResponse::NotFound {
+        schema_version: SyntaxHelpSchemaVersion::V3,
         status: SyntaxHelpNotFoundStatus::NotFound,
+        unresolved,
         reference_id: reference_id.map(str::to_owned),
         name: name.map(str::to_owned),
         type_name: type_name.map(str::to_owned),
         budget_exhausted: false,
     })
     .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-    Ok(structured_with_text(format!("Сущность платформы не найдена: {target}"), body))
+    let ceiling = max_output_tokens.saturating_mul(4);
+    let body_bytes = serialized_bytes(&body);
+    let text = if full_text.len() + body_bytes <= ceiling {
+        full_text
+    } else if short_text.len() + body_bytes <= ceiling {
+        short_text
+    } else {
+        body["budget_exhausted"] = json!(true);
+        short_text
+    };
+    Ok(structured_with_text(text, body))
 }
 
 /// The card's own size with every listing emptied — the kind, the names, the flags, which no
@@ -1260,7 +1295,7 @@ fn fit_listing(items: &mut Vec<Value>, budget_bytes: usize, keep_one: bool) -> (
 fn syntax_help_card(
     name: &str,
     type_name: Option<&str>,
-) -> Result<(String, SyntaxHelpItem), McpError> {
+) -> Result<(String, SyntaxHelpItem), SyntaxHelpUnresolved> {
     let platform = PlatformDataInner::instance();
 
     if let Some(tn) = type_name {
@@ -1356,13 +1391,7 @@ fn syntax_help_card(
         }
     }
 
-    Err(McpError::invalid_params(
-        format!(
-            "'{name}' не найдено среди типов, методов, свойств, глобальных функций и ключевых \
-             слов платформы"
-        ),
-        None,
-    ))
+    Err(SyntaxHelpUnresolved::Name)
 }
 
 /// The name that leads back to this very type when `ru` is shared, unless `en` points elsewhere.
@@ -1420,29 +1449,74 @@ fn type_card(
 /// Both are members and both are addressed the same way — `(type, name)` — so
 /// one of them answering and the other not made every property of every type a
 /// name the dictionary could find and this tool could not open.
-fn search_member_of_type(
+fn lookup_direct_member(
     platform: &PlatformDataInner,
     type_name: &str,
     member_name: &str,
-) -> Result<(String, SyntaxHelpItem), McpError> {
-    if platform.get_method(type_name, member_name).is_some() {
-        return search_method(platform, type_name, member_name);
+) -> Option<(String, SyntaxHelpItem)> {
+    if let Some(method) = platform.get_method(type_name, member_name) {
+        return Some(method_card(platform, method));
     }
     // The property table is keyed by the owner the platform records, and for a
     // member of the global context that owner is `Global context` — the very
     // string the dictionary publishes. There is no second lookup to fall back
     // to: searching the global properties by bare name would answer a WRONG
     // `type_name` with a card about something else instead of refusing it.
-    if let Some(property) = platform.get_property(type_name, member_name) {
-        return Ok(property_card(platform, property));
-    }
-    if let Some(card) = search_member_of_template(platform, type_name, member_name) {
+    platform.get_property(type_name, member_name).map(|property| property_card(platform, property))
+}
+
+fn search_member_of_type(
+    platform: &PlatformDataInner,
+    type_name: &str,
+    member_name: &str,
+) -> Result<(String, SyntaxHelpItem), SyntaxHelpUnresolved> {
+    if let Some(card) = lookup_direct_member(platform, type_name, member_name) {
         return Ok(card);
     }
-    Err(McpError::invalid_params(
-        format!("'{member_name}' не найдено среди методов и свойств типа '{type_name}'"),
-        None,
-    ))
+    if let Some(owner) = platform.get_type(type_name) {
+        if is_name_pattern(&owner.name) {
+            if let Some(card) = lookup_template_member(platform, owner, member_name) {
+                return Ok(card);
+            }
+        } else if !platform.is_ambiguous_type_name(type_name) {
+            // Legacy English aliases (e.g. `NotifyDescription`) and unique XDTO aliases
+            // resolve through `get_type` to a canonical type whose members are keyed under
+            // its canonical names rather than the alias itself. Only unambiguous canonical
+            // names may be consulted so a unique name like `FormItems` never falls through
+            // a shared Russian name (`ЭлементыФормы`) onto another type's member.
+            for candidate in [&owner.english_name, &owner.name] {
+                if !candidate.is_empty()
+                    && !stdx::case::eq_ignore_case(candidate, type_name)
+                    && !platform.is_ambiguous_type_name(candidate)
+                {
+                    if let Some(card) = lookup_direct_member(platform, candidate, member_name) {
+                        return Ok(card);
+                    }
+                }
+            }
+        }
+        return Err(SyntaxHelpUnresolved::Name);
+    }
+    match match_template_owner(platform, type_name) {
+        TemplateMatch::Unique(owner) => {
+            if let Some(card) = lookup_template_member(platform, owner, member_name) {
+                return Ok(card);
+            }
+            return Err(SyntaxHelpUnresolved::Name);
+        }
+        TemplateMatch::Ambiguous => return Err(SyntaxHelpUnresolved::Name),
+        TemplateMatch::None => {}
+    }
+    // Member tables also record owners with no `PlatformType` entry (such as `Global context`).
+    let known_owner = !platform.get_type_methods(type_name).is_empty()
+        || !platform.get_type_properties(type_name).is_empty();
+    Err(if known_owner { SyntaxHelpUnresolved::Name } else { SyntaxHelpUnresolved::TypeName })
+}
+
+enum TemplateMatch<'a> {
+    None,
+    Unique(&'a bsl_platform::PlatformType),
+    Ambiguous,
 }
 
 /// A member of a type the catalog records only as a pattern over an application
@@ -1458,16 +1532,11 @@ fn search_member_of_type(
 /// of its own: that type's members were already asked for and are the answer. The one
 /// exception is the pattern's XDTO name (`AccountingRegisterRecordSet`), which the type
 /// index already maps to the pattern itself.
-fn search_member_of_template(
+fn lookup_template_member(
     platform: &PlatformDataInner,
-    type_name: &str,
+    owner: &bsl_platform::PlatformType,
     member_name: &str,
 ) -> Option<(String, SyntaxHelpItem)> {
-    let owner = match platform.get_type(type_name) {
-        Some(named) if is_name_pattern(&named.name) => named,
-        Some(_) => return None,
-        None => template_owner(platform, type_name)?,
-    };
     let prefix = name_head(&owner.english_name);
     if let Some(method) =
         bsl_platform::find_prefixed_methods(&prefix, member_name).into_iter().next()
@@ -1484,21 +1553,21 @@ fn search_member_of_template(
         .map(|property| property_card(platform, property))
 }
 
-/// The one pattern type whose head (in either language) is the head of `type_name`.
-fn template_owner<'a>(
-    platform: &'a PlatformDataInner,
-    type_name: &str,
-) -> Option<&'a bsl_platform::PlatformType> {
+/// Pattern types whose head (in either language) is the head of `type_name`.
+fn match_template_owner<'a>(platform: &'a PlatformDataInner, type_name: &str) -> TemplateMatch<'a> {
     let head = name_head(type_name);
     if head.is_empty() {
-        return None;
+        return TemplateMatch::None;
     }
     let mut owners = platform.all_types().iter().filter(|candidate| {
         is_name_pattern(&candidate.name)
             && (name_head(&candidate.name) == head || name_head(&candidate.english_name) == head)
     });
-    let owner = owners.next()?;
-    owners.next().is_none().then_some(owner)
+    match (owners.next(), owners.next()) {
+        (None, _) => TemplateMatch::None,
+        (Some(owner), None) => TemplateMatch::Unique(owner),
+        (Some(_), Some(_)) => TemplateMatch::Ambiguous,
+    }
 }
 
 /// The catalog writes a pattern's placeholder HTML-escaped (`&lt;Имя ...&gt;`).
@@ -1555,21 +1624,6 @@ fn property_card(
     )
 }
 
-fn search_method(
-    platform: &PlatformDataInner,
-    type_name: &str,
-    method_name: &str,
-) -> Result<(String, SyntaxHelpItem), McpError> {
-    if let Some(method) = platform.get_method(type_name, method_name) {
-        Ok(method_card(platform, method))
-    } else {
-        Err(McpError::invalid_params(
-            format!("Метод '{method_name}' не найден у типа '{type_name}'"),
-            None,
-        ))
-    }
-}
-
 fn method_card(
     platform: &PlatformDataInner,
     method: &bsl_platform::PlatformMethod,
@@ -1588,26 +1642,6 @@ fn method_card(
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 fn display_type_name(type_name: &str) -> String {
     type_name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-}
-
-fn constructor_card(
-    platform: &PlatformDataInner,
-    constructor: &bsl_platform::PlatformConstructor,
-) -> (String, SyntaxHelpItem) {
-    let callable = callable_from_constructor(platform, constructor);
-    let owner = display_type_name(&constructor.type_name);
-    let mut out = format!("# Конструктор: Новый {owner}\n\n");
-    format_constructor_signature(&mut out, &owner, &constructor.parameters);
-    if let Some(docs) = platform.get_constructor_docs(constructor.id) {
-        format_doc_body(
-            &mut out,
-            &docs.description,
-            &docs.params,
-            &docs.examples,
-            docs.notes.as_deref(),
-        );
-    }
-    (out, SyntaxHelpItem::Constructor { constructor: callable })
 }
 
 fn callable_from_method(
@@ -1658,34 +1692,6 @@ fn callable_from_global_function(
         min_version: function.min_version.as_ref().map(ToString::to_string),
         contexts: context_names(function.context),
         documentation: platform.get_global_function_docs(function.id).as_ref().map(documentation),
-    }
-}
-
-fn callable_from_constructor(
-    platform: &PlatformDataInner,
-    constructor: &bsl_platform::PlatformConstructor,
-) -> SyntaxCallable {
-    let owner = display_type_name(&constructor.type_name);
-    SyntaxCallable {
-        name: "Новый".to_owned(),
-        english_name: Some("New".to_owned()),
-        owner_type: Some(owner.clone()),
-        variant_name: constructor.variant_name.as_ref().map(ToString::to_string),
-        return_type: Some(owner),
-        parameters: constructor.parameters.iter().map(parameter).collect(),
-        variants: Vec::new(),
-        min_version: constructor.min_version.as_ref().map(ToString::to_string),
-        contexts: context_names(constructor.context),
-        documentation: platform.get_constructor_docs(constructor.id).as_ref().map(|docs| {
-            SyntaxDocumentation {
-                syntax: docs.syntax.clone(),
-                description: docs.description.clone(),
-                parameters: docs.params.iter().map(doc_parameter).collect(),
-                examples: docs.examples.iter().map(example).collect(),
-                notes: docs.notes.clone(),
-                see_also: docs.see_also.clone(),
-            }
-        }),
     }
 }
 
@@ -1899,47 +1905,10 @@ fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &st
     let many = constructors.len() > 1;
     for ctor in &constructors {
         if many {
-            if let Some(ref variant) = ctor.variant_name {
-                let _ = writeln!(out, "### {variant}\n");
-            }
+            let _ = writeln!(out, "### {}\n", constructor_name(ctor));
         }
-        let docs = platform.get_constructor_docs(ctor.id);
-        match docs.as_ref().filter(|d| !d.syntax.is_empty()) {
-            Some(d) => {
-                let _ = writeln!(out, "```bsl\n{}\n```\n", d.syntax);
-            }
-            None => format_constructor_signature(out, name, &ctor.parameters),
-        }
-        if let Some(d) = docs.as_ref() {
-            format_doc_body(out, &d.description, &d.params, &d.examples, d.notes.as_deref());
-        }
+        format_constructor(out, platform, name, ctor);
     }
-}
-
-/// Fallback constructor signature built from parameter metadata when prose docs carry
-/// no ready-made `syntax` string.
-fn format_constructor_signature(
-    out: &mut String,
-    type_name: &str,
-    params: &[bsl_platform::MethodParam],
-) {
-    let _ = write!(out, "```bsl\nНовый {type_name}(");
-    for (i, p) in params.iter().enumerate() {
-        if i > 0 {
-            let _ = write!(out, ", ");
-        }
-        if p.is_optional {
-            let _ = write!(out, "[");
-        }
-        let _ = write!(out, "{}", p.name);
-        if let Some(ref pt) = p.param_type {
-            let _ = write!(out, ": {pt}");
-        }
-        if p.is_optional {
-            let _ = write!(out, "]");
-        }
-    }
-    let _ = writeln!(out, ")\n```\n");
 }
 
 #[cfg(test)]
@@ -2134,7 +2103,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {expected} reference"));
             let result = bsl_syntax_help_by_reference_id(&reference.reference_id, 50_000).unwrap();
             assert_eq!(structured(&result)["kind"], expected, "{}", reference.reference_id);
-            assert_eq!(structured(&result)["schema_version"], "2");
+            assert_eq!(structured(&result)["schema_version"], "3");
         }
 
         let missing = bsl_syntax_help_by_reference_id("type::missing~deadbeef", 6000).unwrap();
@@ -2272,7 +2241,7 @@ mod tests {
                     .unwrap_or_else(|error| {
                         panic!(
                             "`{}` (type {:?}) is published as a syntax_help address and this tool \
-                             refuses it: {error}",
+                             refuses it: {error:?}",
                             reference.name, reference.type_name,
                         )
                     });
@@ -2324,7 +2293,7 @@ mod tests {
         assert!(text.contains("Массив"), "should find Array type");
         assert!(text.contains("Array"), "should show english name");
         let body = structured(&result);
-        assert_eq!(body["schema_version"], "2");
+        assert_eq!(body["schema_version"], "3");
         assert_eq!(body["kind"], "type");
         assert_eq!(body["name"], "Массив");
         assert!(body["constructors"].is_array());
@@ -2469,7 +2438,7 @@ mod tests {
 
     fn budget_exhausted_envelope() -> Value {
         json!({
-            "schema_version": "2",
+            "schema_version": "3",
             "status": "budget_exhausted",
             "budget_exhausted": true,
             "budget_hint": "increase max_output_tokens or request one exact reference_id",
@@ -2508,7 +2477,7 @@ mod tests {
                 .into_iter()
                 .map(|listed| {
                     let (_, item) = syntax_help_card(suggested, Some(listed))
-                        .unwrap_or_else(|error| panic!("{listed}.{suggested}: {}", error.message));
+                        .unwrap_or_else(|error| panic!("{listed}.{suggested}: {error:?}"));
                     let SyntaxHelpItem::Method { matches } = item else {
                         panic!("{listed}.{suggested} is not a method");
                     };
@@ -2924,7 +2893,7 @@ mod tests {
     fn test_syntax_help_not_found() {
         let result = bsl_syntax_help("НесуществующийТипМетодФункция", None, 6000).unwrap();
         assert_eq!(structured(&result)["status"], "not_found");
-        assert_eq!(structured(&result)["schema_version"], "2");
+        assert_eq!(structured(&result)["schema_version"], "3");
     }
 
     #[test]
@@ -2936,6 +2905,84 @@ mod tests {
 
         let result = bsl_syntax_help("НесуществующийМетод", Some("Массив"), 6000).unwrap();
         assert_eq!(structured(&result)["status"], "not_found");
+    }
+
+    #[test]
+    fn a_miss_names_the_parameter_that_leads_nowhere() {
+        for (name, type_name, unresolved, reason) in [
+            ("НетТакого", None, "name", ""),
+            ("НетТакого", Some("Массив"), "name", ". У типа Массив нет такого"),
+            ("НетТакого", Some("Array"), "name", ". У типа Array нет такого"),
+            ("НетТакого", Some("Global context"), "name", ". У типа Global context нет такого"),
+            ("НетТакого", Some("СправочникОбъект.Валюты"), "name", ". У типа Справочник"),
+            ("Добавить", Some("НетТакогоТипа"), "type_name", ". Тип НетТакогоТипа неизвестен"),
+            ("Добавить", Some("НетТакогоТипа.Имя"), "type_name", ". Тип НетТакогоТипа.Имя"),
+            ("Добавить", Some(""), "type_name", ". Тип не указан"),
+            ("Добавить", Some("   "), "type_name", ". Тип не указан"),
+        ] {
+            let result = bsl_syntax_help(name, type_name, 6000).unwrap();
+            let body = structured(&result);
+            assert_eq!(body["status"], "not_found", "{name} on {type_name:?}");
+            assert_eq!(body["unresolved"], unresolved, "{name} on {type_name:?}");
+            let text = extract_text(&result);
+            let expected = format!("Сущность платформы не найдена: {name}{reason}");
+            assert!(text.starts_with(&expected), "{text}");
+        }
+        let missing = bsl_syntax_help_by_reference_id("type::missing~deadbeef", 6000).unwrap();
+        assert_eq!(structured(&missing)["unresolved"], "reference_id");
+    }
+
+    /// A member lookup on a legacy or XDTO alias opens the same card as on the canonical type
+    /// instead of claiming the member does not exist.
+    #[test]
+    fn a_member_lookup_resolves_type_aliases_consistently() {
+        let alias = bsl_syntax_help("Module", Some("NotifyDescription"), 6000).unwrap();
+        let canonical = bsl_syntax_help("Module", Some("CallbackDescription"), 6000).unwrap();
+        assert_eq!(structured(&alias)["kind"], "property");
+        assert_eq!(structured(&alias), structured(&canonical));
+
+        let xdto = bsl_syntax_help("Print", Some("FlowchartContextType"), 6000).unwrap();
+        let schema = bsl_syntax_help("Print", Some("GraphicalSchema"), 6000).unwrap();
+        assert_eq!(structured(&xdto)["kind"], "method");
+        assert_eq!(structured(&xdto), structured(&schema));
+
+        // `FormItems` shares its Russian name `ЭлементыФормы` with `Controls`; a member that
+        // belongs only to `Controls` must not leak onto `FormItems`.
+        for method in ["Add", "Добавить"] {
+            let missing = bsl_syntax_help(method, Some("FormItems"), 6000).unwrap();
+            assert_eq!(structured(&missing)["status"], "not_found", "{method}");
+            assert_eq!(structured(&missing)["unresolved"], "name", "{method}");
+        }
+
+        // Surrounding spaces in `type_name` must not be silently stripped from the error text.
+        let padded = bsl_syntax_help("Add", Some(" Array "), 6000).unwrap();
+        assert_eq!(structured(&padded)["status"], "not_found");
+        assert_eq!(structured(&padded)["unresolved"], "type_name");
+        assert_ne!(
+            extract_text(&padded),
+            "Сущность платформы не найдена: Add. Тип Array неизвестен"
+        );
+    }
+
+    /// A `not_found` response drops its optional reason suffix to stay inside `max_output_tokens`,
+    /// and sets `budget_exhausted` when even the minimal response exceeds the ceiling.
+    #[test]
+    fn a_not_found_answer_respects_max_output_tokens() {
+        let tight = bsl_syntax_help("X", Some("Array"), 60).unwrap();
+        assert!(
+            pair_bytes(&tight) <= 240,
+            "{} bytes: {:?}",
+            pair_bytes(&tight),
+            structured(&tight)
+        );
+        assert_eq!(structured(&tight)["status"], "not_found");
+        assert_eq!(structured(&tight)["unresolved"], "name");
+        assert_eq!(structured(&tight)["budget_exhausted"], false);
+
+        let tiny = bsl_syntax_help("X", Some("Array"), 10).unwrap();
+        assert_eq!(structured(&tiny)["status"], "not_found");
+        assert_eq!(structured(&tiny)["unresolved"], "name");
+        assert_eq!(structured(&tiny)["budget_exhausted"], true);
     }
 
     /// A record set, an object, a manager of an application object: the catalog keeps such
@@ -2956,7 +3003,7 @@ mod tests {
         ] {
             for member in ["Прочитать", "Read"] {
                 let (text, item) = syntax_help_card(member, Some(owner))
-                    .unwrap_or_else(|error| panic!("{member} on {owner}: {error}"));
+                    .unwrap_or_else(|error| panic!("{member} on {owner}: {error:?}"));
                 let SyntaxHelpItem::Method { matches } = item else {
                     panic!("{member} on {owner} must be a method card")
                 };
@@ -2991,8 +3038,8 @@ mod tests {
     #[test]
     fn a_method_without_a_type_is_found_by_either_name() {
         let ask = |name: &str| {
-            let (text, item) = syntax_help_card(name, None)
-                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            let (text, item) =
+                syntax_help_card(name, None).unwrap_or_else(|error| panic!("{name}: {error:?}"));
             let SyntaxHelpItem::Method { matches } = item else {
                 panic!("{name} is not a method card")
             };
@@ -3352,7 +3399,13 @@ mod catalog_equivalence {
             });
         match card {
             Some((text, item)) => syntax_help_result(text, item, max_output_tokens),
-            None => syntax_help_not_found(Some(reference_id), None, None),
+            None => syntax_help_not_found(
+                SyntaxHelpUnresolved::ReferenceId,
+                Some(reference_id),
+                None,
+                None,
+                max_output_tokens,
+            ),
         }
     }
 
@@ -3761,7 +3814,7 @@ mod catalog_equivalence {
                 .unwrap_or_else(|| panic!("missing {expected} reference"));
             let result = card_of(reference);
             assert_eq!(structured_field(&result, "kind"), expected, "{}", reference.reference_id);
-            assert_eq!(structured_field(&result, "schema_version"), "2");
+            assert_eq!(structured_field(&result, "schema_version"), "3");
         }
 
         let missing = bsl_syntax_help_by_reference_id("type::missing~deadbeef", 6000).unwrap();

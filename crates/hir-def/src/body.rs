@@ -833,10 +833,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    IncorrectUseOfStrTemplate {
-        range: R,
-    },
-
     OneStatementPerLine {
         range: R,
     },
@@ -1119,9 +1115,6 @@ impl<R> BodyDiagnostic<R> {
             }
             BodyDiagnostic::IfElseIfEndsWithElse { range } => {
                 BodyDiagnostic::IfElseIfEndsWithElse { range: f(range) }
-            }
-            BodyDiagnostic::IncorrectUseOfStrTemplate { range } => {
-                BodyDiagnostic::IncorrectUseOfStrTemplate { range: f(range) }
             }
             BodyDiagnostic::OneStatementPerLine { range } => {
                 BodyDiagnostic::OneStatementPerLine { range: f(range) }
@@ -1443,7 +1436,6 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::MissingSemicolon { range } => *range,
             BodyDiagnostic::IfElseDuplicatedCondition { range, .. } => *range,
             BodyDiagnostic::IfElseIfEndsWithElse { range } => *range,
-            BodyDiagnostic::IncorrectUseOfStrTemplate { range } => *range,
             BodyDiagnostic::OneStatementPerLine { range } => *range,
             BodyDiagnostic::OSUsersMethod { range } => *range,
             BodyDiagnostic::ProcedureReturnsValue { range } => *range,

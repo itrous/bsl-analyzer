@@ -291,6 +291,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         }
     }
@@ -318,6 +319,7 @@ mod tests {
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
                 failed_files: Vec::new(),
+                suppressed: None,
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             serde_json::to_value(CodeQualitySeq { results: &results }).unwrap()
@@ -358,6 +360,7 @@ mod tests {
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
                 failed_files: Vec::new(),
+                suppressed: None,
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             serde_json::to_value(CodeQualitySeq { results: &results }).unwrap()
@@ -468,6 +471,7 @@ mod tests {
                 source_dir: PathBuf::from("."),
                 workspace_dir: PathBuf::from("."),
                 failed_files: Vec::new(),
+                suppressed: None,
                 baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
             };
             CodeQualityReporter.report(&results, temp.path()).unwrap();
@@ -523,6 +527,7 @@ mod tests {
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
             failed_files: Vec::new(),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         CodeQualityReporter.report(&results, temp.path()).unwrap();
@@ -564,6 +569,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         let report_for = |results: &AnalysisResults| {
@@ -609,6 +615,7 @@ mod tests {
             }],
             source_dir: PathBuf::from("."),
             workspace_dir: PathBuf::from("."),
+            suppressed: None,
             baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary::disabled(),
         };
         CodeQualityReporter.report(&results, temp.path()).unwrap();

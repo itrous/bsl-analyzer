@@ -12,6 +12,10 @@
 | `codequality` | `gl-code-quality-report.json`   | GitLab Code Quality (виджет в MR)           |
 | `junit`       | `bsl-analyzer.junit.xml`        | JUnit XML (вкладка «tests» в CI)            |
 
+С флагом `--sarif-suppressed` отчёт `sarif` содержит и находки, скрытые директивами в
+коде, с пометкой `suppressions`: см.
+[подавление в коде](configuration/DIAGNOSTICS.md#подавление-в-коде-директивы-комментарии).
+
 ## Проверка исходников EPF и ERF
 
 Чтобы проверять только внешнюю обработку/отчёт в контексте метаданных основной
@@ -50,6 +54,9 @@ bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
 | `json`, `console` | не выводятся (только число находок по файлам) | не выводятся | — |
 | инструменты MCP, `location.range` | 0-based | 0-based, в кодовых единицах UTF-16 | не включается |
 | инструменты MCP, устаревший `range` у `diagnostics` и находки `query` | 0-based | 0-based, в символах | не включается |
+
+`--format json` — синоним `--format jsonl`: тот же поток, по одному JSON-событию в строке, а не
+один документ. Это не репортер `json` из таблицы репортеров.
 
 Полный диапазон находки (строки и колонки начала и конца) отдают `--format jsonl` и
 `sarif`; `junit` и `codequality` дают только строку начала (`junit` — ещё колонку начала

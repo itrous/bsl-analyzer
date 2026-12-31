@@ -18,7 +18,16 @@ pub struct AnalysisResults {
     pub failed_files: Vec<FailedFile>,
     pub source_dir: PathBuf,
     pub workspace_dir: PathBuf,
+    /// Findings hidden by in-code directives, for the report that marks them instead of
+    /// dropping them. `None` unless the run asked to keep them.
+    pub suppressed: Option<Vec<SuppressedFindings>>,
     pub baseline: ide::diagnostics_baseline::DiagnosticsBaselineSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuppressedFindings {
+    pub relative_path: PathBuf,
+    pub diagnostics: Vec<DiagnosticOutput>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,8 +3,7 @@ use std::sync::Arc;
 use crate::define_metadata;
 use crate::metadata::*;
 use crate::utils::platform_event_handlers::{
-    is_platform_event_handler, is_report_object_module_event_handler,
-    is_settings_storage_manager_module_event_handler, ModuleOwner,
+    is_event_handler_of_owner, is_platform_event_handler, ModuleOwner,
 };
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::traits::MdObject;
@@ -289,10 +288,7 @@ fn check_method(
         return diagnostics;
     }
 
-    if method_name.is_some_and(|name| {
-        is_report_object_module_event_handler(name, exemptions.owner)
-            || is_settings_storage_manager_module_event_handler(name, exemptions.owner)
-    }) {
+    if method_name.is_some_and(|name| is_event_handler_of_owner(name, exemptions.owner)) {
         return diagnostics;
     }
 
@@ -536,6 +532,66 @@ mod tests {
         check_object_module_snapshot(
             object_module_of(bsl_metadata::MdoType::ExternalReport, "ВнешнийОтчет"),
             code,
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn exchange_plan_event_keeps_its_parameters_in_its_own_module_only() {
+        let code = r#"Процедура ПриОтправкеДанныхГлавному(ЭлементДанных, ОтправкаЭлемента)
+    Проверить(ЭлементДанных);
+КонецПроцедуры"#;
+
+        check_object_module_snapshot(
+            object_module_of(bsl_metadata::MdoType::ExchangePlan, "Обмен"),
+            code,
+            expect![[r#""#]],
+        );
+        check_object_module_snapshot(
+            object_module_of(bsl_metadata::MdoType::Catalog, "Товары"),
+            code,
+            expect![[r#"
+                UnusedParameters @ 1:52..1:68
+                  message: Уберите неиспользуемый параметр "ОтправкаЭлемента"
+                  severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn information_register_data_history_events_keep_parameters_via_register_metadata() {
+        use bsl_metadata::{MdoType, ModuleType};
+
+        let register_module = |module_type, mdo_type| {
+            let mut metadata = crate::test_utils::make_non_common_module_metadata(module_type);
+            metadata.register = Some(std::sync::Arc::new(
+                bsl_metadata::Register::builder().name("КурсыВалют").mdo_type(mdo_type).build(),
+            ));
+            metadata
+        };
+
+        let rs_code = r#"Процедура ОбработкаФормированияПоВерсииИсторииДанных(Данные, СтандартнаяОбработка)
+    Проверить(Данные);
+КонецПроцедуры"#;
+        check_object_module_snapshot(
+            register_module(ModuleType::RecordSetModule, MdoType::InformationRegister),
+            rs_code,
+            expect![[r#""#]],
+        );
+        check_object_module_snapshot(
+            register_module(ModuleType::RecordSetModule, MdoType::AccumulationRegister),
+            rs_code,
+            expect![[r#"
+                UnusedParameters @ 1:62..1:82
+                  message: Уберите неиспользуемый параметр "СтандартнаяОбработка"
+                  severity: Warning"#]],
+        );
+
+        let mgr_code = r#"Процедура ОбработкаПослеЗаписиВерсийИсторииДанных(Версии, Отказ)
+    Проверить(Версии);
+КонецПроцедуры"#;
+        check_object_module_snapshot(
+            register_module(ModuleType::ManagerModule, MdoType::InformationRegister),
+            mgr_code,
             expect![[r#""#]],
         );
     }

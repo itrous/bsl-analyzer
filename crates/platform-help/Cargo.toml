@@ -10,6 +10,7 @@ description = "Selects, loads and publishes the platform help corpus at applicat
 doctest = false
 
 [dependencies]
+blake3 = "1.8"
 bsl-platform.workspace = true
 dirs = "6"
 html-parser.workspace = true

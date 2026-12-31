@@ -2079,7 +2079,7 @@ mod tests {
         assert_eq!(project.external_paths().len(), 1);
         assert_eq!(project.external_configuration_owners().len(), 1);
         assert!(project.external_configuration_owners()[0].1.proven_root().is_some());
-        let configurations = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+        let configurations = ide_host_core::workspace_configs_from_project(&project);
         assert!(configurations.is_external(configurations.owner_of_path(&consumer).unwrap()));
         fixture
             .state

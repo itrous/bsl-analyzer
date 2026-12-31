@@ -25,11 +25,15 @@ fn fixture(root: &Path, module: &str) {
 }
 
 fn analyze(root: &Path) -> Vec<serde_json::Value> {
+    analyze_as(root, "jsonl")
+}
+
+fn analyze_as(root: &Path, format: &str) -> Vec<serde_json::Value> {
     let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
         .arg("analyze")
         .arg("-s")
         .arg(root)
-        .args(["--format", "jsonl", "--only-diagnostic", "QueryParseError"])
+        .args(["--format", format, "--only-diagnostic", "QueryParseError"])
         .env_remove("ONEC_CONFIGURATIONS_ROOT")
         .output()
         .expect("failed to run the analyzer");
@@ -88,4 +92,17 @@ fn crlf_only_file_carries_no_platform_line() {
     let finding = finding(&events);
     assert_eq!(finding["start_line"], 2, "{finding}");
     assert!(finding.get("start_line_platform").is_none(), "{finding}");
+}
+
+#[test]
+fn json_names_the_same_event_stream_as_jsonl() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    fixture(dir.path(), &module("\r\n"));
+    let types = |events: &[serde_json::Value]| -> Vec<String> {
+        events.iter().map(|event| event["type"].as_str().unwrap().to_string()).collect()
+    };
+    let jsonl = analyze(dir.path());
+    let json = analyze_as(dir.path(), "json");
+    assert_eq!(types(&json), types(&jsonl));
+    assert_eq!(finding(&json), finding(&jsonl));
 }

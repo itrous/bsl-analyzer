@@ -23,8 +23,9 @@ use line_index::LineIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use stdx::case::CaseExt;
+use syntax::ast::{self, AstNode};
 use syntax::{SyntaxKind, SyntaxNode};
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
@@ -54,7 +55,7 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) foreach_collections: Vec<(ExprIdx, String)>,
 
-    pub(crate) is_client_only: bool,
+    pub(crate) client_only_until: Option<TextSize>,
 
     pub(crate) has_no_context_annotation: bool,
 
@@ -106,7 +107,7 @@ impl LoweringCtx {
             pending_sdbl: Vec::new(),
             loop_depth: 0,
             foreach_collections: Vec::new(),
-            is_client_only: false,
+            client_only_until: None,
             has_no_context_annotation: false,
             external_refs: Vec::new(),
             line_index: None,
@@ -258,6 +259,10 @@ impl LoweringCtx {
         None
     }
 
+    pub(crate) fn is_client_only_at(&self, range: TextRange) -> bool {
+        self.client_only_until.is_some_and(|end| range.start() < end)
+    }
+
     pub(crate) fn emit(&mut self, diagnostic: BodyDiagnostic) {
         self.diagnostics.push(diagnostic.map_range(LocalRange::of_detached_node));
     }
@@ -297,22 +302,41 @@ fn collect_child_exprs(expr: &Expr) -> Vec<ExprIdx> {
     }
 }
 
-fn is_client_only_method(method_node: &SyntaxNode) -> bool {
-    let annotations: Vec<_> = method_node
+/// Аннотация расширения (`&После("…")`, `&Вместо("…")`) место выполнения не
+/// меняет: его задаёт директива, поэтому считается только она. Если заголовок
+/// разорван `#Если`, строго клиентской остаётся лишь выбранная ветка до конца
+/// разорванной группы, а общее тело после неё проверяется как серверное.
+fn client_only_until(method_node: &SyntaxNode, has_torn_conditionals: bool) -> Option<TextSize> {
+    let mut directives = method_node
         .children()
-        .filter(|child| {
-            matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
-        })
-        .collect();
+        .filter_map(ast::Annotation::cast)
+        .filter_map(|ann| ann.kind_token())
+        .filter(|token| token.kind().is_compilation_directive());
 
-    if annotations.len() != 1 {
-        return false;
+    let directive = directives.next()?;
+    if directive.kind() != SyntaxKind::ANN_AT_CLIENT || directives.next().is_some() {
+        return None;
     }
 
-    annotations[0]
-        .descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .any(|token| token.kind() == SyntaxKind::ANN_AT_CLIENT)
+    if has_torn_conditionals {
+        let header_end = method_node
+            .children_with_tokens()
+            .filter_map(|el| el.into_token())
+            .find(|tok| matches!(tok.kind(), SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION))
+            .map_or_else(|| method_node.text_range().end(), |tok| tok.text_range().end());
+        let header_range = TextRange::new(method_node.text_range().start(), header_end);
+        // shortcut: `TornGroups::overlap_end` merges enclosing torn groups clipped
+        // at the detached method start; two nested torn `#Если` groups both
+        // splitting the same method header extend the client-only prefix to the
+        // outer `#КонецЕсли` rather than the inner one.
+        if let Some(torn_end) =
+            crate::conditional_tree::TornGroups::new(method_node).overlap_end(header_range)
+        {
+            return Some(torn_end);
+        }
+    }
+
+    Some(method_node.text_range().end())
 }
 
 fn is_global_context_collision_8312(name: &str) -> bool {
@@ -459,7 +483,7 @@ pub fn lower_method_with_externals(
 
     record_omissions(&mut ctx, method_node);
 
-    ctx.is_client_only = is_client_only_method(method_node);
+    ctx.client_only_until = client_only_until(method_node, ctx.has_torn_conditionals);
     ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
     ctx.is_instead_method = is_around_annotation_method(method_node);
 

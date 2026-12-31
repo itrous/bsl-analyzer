@@ -170,7 +170,7 @@ async fn lite_wire_surface_contract_and_refusals() {
         panic!("expected one contract text");
     };
     let doc: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(doc["contract_version"], "3.15");
+    assert_eq!(doc["contract_version"], "3.18");
     let lite = &doc["mcp"]["profiles"]["lite"];
     let lite_diag = lite["tools"]
         .as_array()
@@ -305,7 +305,7 @@ async fn lite_wire_surface_contract_and_refusals() {
     assert_eq!(list.structured_content.as_ref().unwrap()["action"], "list_platform");
     let help_card =
         call(&client, "syntax_help", json!({"name": "Массив"})).await.expect("syntax_help");
-    assert_eq!(help_card.structured_content.as_ref().unwrap()["schema_version"], "2");
+    assert_eq!(help_card.structured_content.as_ref().unwrap()["schema_version"], "3");
 
     // Every published lite search/diagnostics result validates against its output schema.
     let search_schema = Value::Object(
