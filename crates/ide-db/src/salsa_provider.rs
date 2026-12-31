@@ -885,6 +885,15 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
     }
 
+    fn resolve_config_module_file(
+        &self,
+        source_root_id: base_db::SourceRootId,
+        config_root: &std::path::Path,
+        name: bsl_conventions::ConventionalName,
+    ) -> Option<FileId> {
+        crate::vfs_helpers::resolve_config_module_file(self.db, source_root_id, config_root, name)
+    }
+
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId> {
         let config_path_input = self.configuration_path_input?;
         let config_root = config_path_input.path(self.db);

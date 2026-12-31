@@ -57,13 +57,11 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         return Vec::new();
     }
     // The session module of `own.root` in its active storage format carries the finding; without
-    // one, its managed application module does. Anchor both lookups to `own.root` (falling back
-    // to its canonical path when configured through a symlink) so nested copies and stale files
-    // from another layout stay silent, and defer to `OrdinaryAppSupport` only on the session
-    // module where that rule actually runs.
-    let format = active_root_format(ctx, &own.root);
+    // one, its managed application module does. Anchoring through `resolve_config_module_file`
+    // keeps nested copies and stale files from another layout silent, and `OrdinaryAppSupport`
+    // only suppresses this rule on the session module where that rule actually runs.
     if let Some(session_id) =
-        resolve_config_module(ctx, &own.root, format, ConventionalName::SessionModule)
+        ctx.resolve_config_module_file(&own.root, ConventionalName::SessionModule)
     {
         if session_id != ctx.file_id {
             return Vec::new();
@@ -73,12 +71,8 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         {
             return Vec::new();
         }
-    } else if resolve_config_module(
-        ctx,
-        &own.root,
-        format,
-        ConventionalName::ManagedApplicationModule,
-    ) != Some(ctx.file_id)
+    } else if ctx.resolve_config_module_file(&own.root, ConventionalName::ManagedApplicationModule)
+        != Some(ctx.file_id)
     {
         return Vec::new();
     }
@@ -95,45 +89,6 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         tags: ctx.tags(code),
         fixes: vec![],
     }]
-}
-
-fn active_root_format(
-    ctx: &DiagnosticsContext,
-    root: &std::path::Path,
-) -> bsl_metadata::SourceFormat {
-    if ctx.has_metadata_source_root() {
-        let probe = |base: &std::path::Path| {
-            bsl_metadata::source_layout::active_root_format_with_probe(base, |cand, modes| {
-                ctx.resolve_vfs_path_ci(base_db::METADATA_SOURCE_ROOT, cand, modes).is_some()
-            })
-        };
-        if let Some(format) = probe(root).or_else(|| {
-            std::fs::canonicalize(root).ok().filter(|canon| canon != root).and_then(|c| probe(&c))
-        }) {
-            return format;
-        }
-    }
-    bsl_metadata::source_layout::detect_root_format_in(root, &bsl_conventions::RealFs)
-}
-
-fn resolve_config_module(
-    ctx: &DiagnosticsContext,
-    root: &std::path::Path,
-    format: bsl_metadata::SourceFormat,
-    name: ConventionalName,
-) -> Option<vfs::FileId> {
-    let source_root_id = ctx.source_root_id();
-    let resolve_in = |base: &std::path::Path| {
-        let (candidate, modes) = bsl_metadata::source_layout::application_module_candidate(
-            base,
-            format,
-            name.canonical(),
-        );
-        ctx.resolve_vfs_path_ci(source_root_id, &candidate, modes)
-    };
-    resolve_in(root).or_else(|| {
-        std::fs::canonicalize(root).ok().filter(|canon| canon != root).and_then(|c| resolve_in(&c))
-    })
 }
 
 #[cfg(test)]
@@ -342,15 +297,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resolves_carrier_when_configured_root_is_a_symlink() {
+    fn resolves_carrier_from_snapshot_when_configured_root_is_a_symlink() {
         use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
         use ide_db::metadata::intern_configuration_path;
         use ide_db::RootDatabaseImpl;
         use vfs::{FileId, FileSet, VfsPath};
 
-        let real_dir = tempfile::tempdir().expect("create real config dir");
-        let alias_dir = tempfile::tempdir().expect("create alias dir");
-        let real_root = real_dir.path().to_path_buf();
+        let real_dir = stdx::test_temp::tempdir().expect("create real config dir");
+        let alias_dir = stdx::test_temp::tempdir().expect("create alias dir");
+        let real_root = std::fs::canonicalize(real_dir.path()).expect("canonicalize real root");
         let link_root = alias_dir.path().join("link");
         std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink config root");
 
@@ -362,6 +317,10 @@ mod tests {
         std::fs::create_dir_all(real_root.join("Ext")).expect("create Ext");
         std::fs::write(real_root.join(SESSION), CODE).expect("write session module");
 
+        let nested = real_root.join("Tests");
+        std::fs::create_dir_all(nested.join("Ext")).expect("create nested Ext");
+        std::fs::write(nested.join(SESSION), CODE).expect("write nested session module");
+
         let mut db = RootDatabaseImpl::new();
         db.set_all_config_paths(vec![(None, link_root.clone())], None);
         let mut file_set = FileSet::default();
@@ -369,9 +328,13 @@ mod tests {
             FileId(0),
             VfsPath::new(real_root.join(SESSION).to_string_lossy().into_owned()),
         );
+        file_set
+            .insert(FileId(1), VfsPath::new(nested.join(SESSION).to_string_lossy().into_owned()));
         db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-        db.set_file_source_root(FileId(0), SourceRootId(0));
-        db.set_file_text(FileId(0), CODE);
+        for fid in [FileId(0), FileId(1)] {
+            db.set_file_source_root(fid, SourceRootId(0));
+            db.set_file_text(fid, CODE);
+        }
 
         let config_path_input = intern_configuration_path(
             &db,
@@ -380,11 +343,16 @@ mod tests {
         );
         let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
         let config = DiagnosticsConfig::all_enabled();
-        let ctx = crate::DiagnosticsContext::new(&config, FileId(0), &provider);
-        let found: Vec<_> = crate::diagnostics(&ctx)
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::OrdinaryFormsInManagedApplication)
-            .collect();
-        assert_eq!(found.len(), 1, "{found:#?}");
+        let counts = || {
+            [FileId(0), FileId(1)].map(|fid| {
+                super::check(&crate::DiagnosticsContext::new(&config, fid, &provider)).len()
+            })
+        };
+        assert_eq!(counts(), [1, 0]);
+
+        // Retargeting the symlink on disk after snapshot registration must not move the carrier.
+        std::fs::remove_file(&link_root).expect("remove symlink");
+        std::os::unix::fs::symlink(&nested, &link_root).expect("retarget symlink");
+        assert_eq!(counts(), [1, 0]);
     }
 }

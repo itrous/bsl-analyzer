@@ -881,6 +881,19 @@ pub trait AnalysisProvider {
         false
     }
 
+    /// Resolve a configuration-level module (`SessionModule.bsl`, `ManagedApplicationModule.bsl`,
+    /// …) under `config_root` in its active storage format (`Designer` or `Edt`), matching
+    /// conventional segments case-insensitively and using the snapshot's precomputed root
+    /// spellings.
+    fn resolve_config_module_file(
+        &self,
+        _source_root_id: SourceRootId,
+        _config_root: &std::path::Path,
+        _name: bsl_conventions::ConventionalName,
+    ) -> Option<FileId> {
+        None
+    }
+
     fn resolve_module_file(&self, relative_uri: &str) -> Option<FileId>;
 
     fn method_effect_summary(&self, _method: MethodId) -> Arc<EffectSummary> {
