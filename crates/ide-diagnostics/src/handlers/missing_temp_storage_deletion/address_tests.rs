@@ -976,6 +976,104 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Pre-existing expressions naming an owner index field stay in relevant compaction keys.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Кэш = Новый Массив(2);\n\
+                 Левый = Новый Структура(\"Номер\", 0);\n\
+                 Правый = Новый Структура(\"Номер\", 1);\n\
+                 Сообщить(Левый.Номер);\n\
+                 Сообщить(Правый.Номер);\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Флаг Тогда\nРабочий = Левый;\nИначе\nРабочий = Правый;\nКонецЕсли;\n\
+                 Кэш[Рабочий.Номер] = Адрес;\n\
+                 Рабочий = Неопределено;\n\
+                 {alias_choices}"
+            )
+        ),
+        0
+    );
+
+    // Reusing one temporary variable for state and an independent local container (even when a
+    // shared sub-field is read through that temporary) does not pull unobserved writes on the
+    // local container into compaction keys.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Пакет = Новый Структура(\"Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Рабочий = Настройки;\n\
+                 Сообщить(Рабочий);\n\
+                 Рабочий = Пакет;\n\
+                 Сообщить(Рабочий);\n\
+                 {both_kept}\n\
+                 {field_copies}\
+                 Е = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+    let nested_field_copies = alias_choices.replace("Вариант", "Пакет.Узел.Вариант");
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Настройки = Новый Структура(\"Узел\");\n\
+                 Пакет = Новый Структура(\"Узел\");\n\
+                 Пакет.Узел = Новый Структура(\"Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Рабочий = Настройки;\n\
+                 Сообщить(Рабочий.Узел);\n\
+                 Рабочий = Пакет;\n\
+                 Сообщить(Рабочий.Узел);\n\
+                 {both_kept}\n\
+                 {nested_field_copies}\
+                 Е = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Identically named fields accessed on an unrelated state object do not make unobserved
+    // sibling fields on a local structure split compaction keys.
+    let state_field_logs: String =
+        (1..=4).map(|i| format!("Сообщить(Настройки.Вариант{i});\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Настройки = Новый Структура(\"Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 {state_field_logs}\
+                 Пакет = Новый Структура(\"Основной,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Пакет.Основной = Адрес;\n\
+                 {both_kept}\n\
+                 {field_copies}\
+                 Е = ПолучитьИзВременногоХранилища(Пакет.Основной);"
+            )
+        ),
+        0
+    );
+
+    // Unrelated local copy chains do not exhaust the copy-field synthesis budget before an
+    // owner's alias field is synthesized.
+    let unrelated_fields: String =
+        (1..=10).map(|i| format!("Таб[Ряд][Кол].Поле{i} = 0;\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес, Таб, Ряд, Кол",
+            &format!(
+                "Т1 = Таб;\nТ2 = Таб;\nР1 = Ряд;\nР2 = Ряд;\nК1 = Кол;\nК2 = Кол;\n\
+                 {unrelated_fields}\
+                 Кэш = Новый Структура(\"Адрес\");\n\
+                 Копия = Кэш;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Копия.Адрес = Адрес;"
+            )
+        ),
+        0
+    );
 }
 
 #[test]
