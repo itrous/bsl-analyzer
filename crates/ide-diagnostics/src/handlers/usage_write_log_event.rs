@@ -945,5 +945,15 @@ EndProcedure
         let removed_raise =
             format!("{write}\t\t#Удаление\n\t\tВызватьИсключение;\n\t\t#КонецУдаления\n");
         assert_eq!(reported(&removed_raise), 1);
+
+        // A `ВызватьИсключение` inside a standalone `#Вставка` still suppresses the outer handler,
+        // while a non-raising `#Вставка` does not.
+        let inserted_raise =
+            format!("{nested}{write}\t\t#Вставка\n\t\tВызватьИсключение;\n\t\t#КонецВставки\n");
+        assert_eq!(reported(&inserted_raise), 0);
+
+        let inserted_plain =
+            format!("{nested}{write}\t\t#Вставка\n\t\tА = 1;\n\t\t#КонецВставки\n");
+        assert_eq!(reported(&inserted_plain), 1);
     }
 }
