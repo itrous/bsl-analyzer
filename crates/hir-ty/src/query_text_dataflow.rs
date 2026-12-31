@@ -19,10 +19,11 @@ use crate::infer::{
 use crate::possible_writes::{argument_rebinding, Rebinding};
 use crate::query_text_dataflow_state::{
     bounded_str_replace, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
-    query_constructor_args, slice_has_str_template_placeholder, str_replace_touches_span,
-    transfer_flow_edge, transfer_flow_preproc_edge, AbsVal, BitSet, EvalUse, FlowObservations,
-    FlowState, LitOrigin, OriginState, Reach,
+    query_constructor_args, retire_rewritten_key_siblings, slice_has_str_template_placeholder,
+    str_replace_touches_span, transfer_flow_edge, transfer_flow_preproc_edge, AbsVal, BitSet,
+    EvalUse, FlowObservations, FlowState, LitOrigin, OriginState, Reach,
 };
+pub(crate) use crate::query_text_dataflow_state::{collect_exc_edges, ExcEdges};
 use crate::query_text_executed::{as_method_call, is_any_of};
 
 pub(crate) use crate::query_text_executed::refine_query_at_use_site;
@@ -693,6 +694,18 @@ impl Transfer<FlowState> for QueryOriginTransfer<'_> {
 }
 
 impl QueryFlowCtx<'_> {
+    fn retire_siblings(
+        &self,
+        passthrough: &mut BitSet,
+        templated: &mut BitSet,
+        touched: &[(usize, (u32, u32))],
+        obs: Option<&mut FlowObservations>,
+    ) {
+        let key_of =
+            |i: usize| (self.tracked_items[i].lit_idx, self.tracked_items[i].span.key_range);
+        retire_rewritten_key_siblings(passthrough, templated, touched, key_of, obs);
+    }
+
     fn charge_scan(&self, bytes: usize) -> bool {
         let left = self.remaining_scan_bytes.get();
         if bytes >= left {
@@ -2265,6 +2278,7 @@ impl QueryFlowCtx<'_> {
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
         if let Some(needle_str) = needle {
+            let mut touched_keys = Vec::new();
             for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
@@ -2289,6 +2303,7 @@ impl QueryFlowCtx<'_> {
                         needle_str,
                     )
                 {
+                    touched_keys.push((item.lit_idx, item.span.key_range));
                     if let Some(obs) = obs.as_deref_mut() {
                         obs.mark_substituted_one(item_idx);
                     }
@@ -2299,6 +2314,12 @@ impl QueryFlowCtx<'_> {
                     }
                 }
             }
+            self.retire_siblings(
+                &mut passthrough_spans,
+                &mut templated,
+                &touched_keys,
+                obs.as_deref_mut(),
+            );
         } else {
             passthrough_spans = src.text.spans;
             templated = src.text.templated;
@@ -2397,6 +2418,7 @@ impl QueryFlowCtx<'_> {
         let value_count = val_args.len();
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
+        let mut touched_keys = Vec::new();
         for item_idx in src.text.spans.iter() {
             let item = self.tracked_items[item_idx];
             let query_text = self.lit_query_texts[item.lit_idx];
@@ -2408,6 +2430,7 @@ impl QueryFlowCtx<'_> {
                     .get(m_s..m_e)
                     .is_some_and(|slice| slice_has_str_template_placeholder(slice, value_count));
             if substituted {
+                touched_keys.push((item.lit_idx, item.span.key_range));
                 if let Some(obs) = obs.as_deref_mut() {
                     obs.mark_substituted_one(item_idx);
                 }
@@ -2416,6 +2439,7 @@ impl QueryFlowCtx<'_> {
                 templated.insert(item_idx);
             }
         }
+        self.retire_siblings(&mut passthrough_spans, &mut templated, &touched_keys, obs);
         let mut out_whole_lits = BitSet::default();
         let mut non_target_whole_lits = BitSet::default();
         let mut out_modified_lits = src.text.modified_lits;
@@ -2495,44 +2519,6 @@ impl AssignRewriteCtx<'_> {
     fn without_flow(self) -> Self {
         Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
     }
-}
-
-#[derive(Default)]
-pub(crate) struct ExcEdges {
-    pub(crate) stmts: FxHashSet<StmtId>,
-    pub(crate) exprs: FxHashSet<ExprId>,
-    pub(crate) loop_vars: FxHashSet<BindingId>,
-}
-
-pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
-    let mut out = ExcEdges::default();
-    for node_idx in cfg.reverse_postorder() {
-        let has_exc = cfg.outgoing_edges(node_idx).any(|(_, edge)| *edge == CfgEdgeType::Exception);
-        if has_exc {
-            match cfg.vertex(node_idx) {
-                Some(CfgVertex::BasicBlock(block)) => {
-                    out.stmts.extend(block.statements().iter().copied());
-                }
-                Some(CfgVertex::Conditional(cond)) => {
-                    out.exprs.insert(cond.condition);
-                }
-                Some(CfgVertex::WhileHeader(header)) => {
-                    out.exprs.insert(header.condition);
-                }
-                Some(CfgVertex::LoopEntry(entry)) => {
-                    out.exprs.extend(entry.roots().iter().copied());
-                }
-                Some(CfgVertex::ForHeader(header)) => {
-                    out.loop_vars.insert(header.loop_var);
-                }
-                Some(CfgVertex::ForEachHeader(header)) => {
-                    out.loop_vars.insert(header.loop_var);
-                }
-                _ => {}
-            }
-        }
-    }
-    out
 }
 
 fn collect_query_text_read_bases(body: &Body, base: ExprIdx, out: &mut FxHashSet<String>) {

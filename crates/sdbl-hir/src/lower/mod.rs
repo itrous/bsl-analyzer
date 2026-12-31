@@ -263,11 +263,11 @@ fn lower_sdbl_to_hir_impl(
 
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
-            for (index, diagnostic) in ctx.for_update_under_managed_locks_diagnostics(&member_asts)
-            {
-                sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
-            }
             if let Some(first) = sdbl_queries.get_mut(first_member) {
+                first
+                    .hir
+                    .diagnostics
+                    .extend(ctx.for_update_under_managed_locks_in_node(select_query.syntax()));
                 for range in chained_in::chained_in_predicate_ranges_in_node(
                     select_query.syntax(),
                     &parse_errors,

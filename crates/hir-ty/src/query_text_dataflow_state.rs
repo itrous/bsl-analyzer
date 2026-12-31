@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use bsl_types::kind::{TypeId, TypeKind};
+use cfg::{CfgEdgeType, CfgVertex};
 use dataflow::Lattice;
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt, StmtIdx};
-use hir_def::{ExprId, IdConversion};
+use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::HirDatabase;
@@ -465,6 +466,75 @@ impl FlowObservations {
         self.escape_whole_origin(&val.text);
         self.escape_whole_origin(&val.query_text);
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ExcEdges {
+    pub(crate) stmts: FxHashSet<StmtId>,
+    pub(crate) exprs: FxHashSet<ExprId>,
+    pub(crate) loop_vars: FxHashSet<BindingId>,
+}
+
+pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
+    let mut out = ExcEdges::default();
+    for node_idx in cfg.reverse_postorder() {
+        let has_exc = cfg.outgoing_edges(node_idx).any(|(_, edge)| *edge == CfgEdgeType::Exception);
+        if has_exc {
+            match cfg.vertex(node_idx) {
+                Some(CfgVertex::BasicBlock(block)) => {
+                    out.stmts.extend(block.statements().iter().copied());
+                }
+                Some(CfgVertex::Conditional(cond)) => {
+                    out.exprs.insert(cond.condition);
+                }
+                Some(CfgVertex::WhileHeader(header)) => {
+                    out.exprs.insert(header.condition);
+                }
+                Some(CfgVertex::LoopEntry(entry)) => {
+                    out.exprs.extend(entry.roots().iter().copied());
+                }
+                Some(CfgVertex::ForHeader(header)) => {
+                    out.loop_vars.insert(header.loop_var);
+                }
+                Some(CfgVertex::ForEachHeader(header)) => {
+                    out.loop_vars.insert(header.loop_var);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Retires any surviving `passthrough` / `templated` span whose `(lit_idx, key_range)` was
+/// already rewritten through a sibling span on the same diagnostic key, marking those siblings
+/// substituted as well so different branches rewriting different spans of one key converge.
+pub(crate) fn retire_rewritten_key_siblings(
+    passthrough: &mut BitSet,
+    templated: &mut BitSet,
+    touched_keys: &[(usize, (u32, u32))],
+    mut key_of: impl FnMut(usize) -> (usize, (u32, u32)),
+    mut obs: Option<&mut FlowObservations>,
+) {
+    if touched_keys.is_empty() {
+        return;
+    }
+    let mut kept_passthrough = BitSet::default();
+    let mut kept_templated = BitSet::default();
+    for item_idx in passthrough.iter() {
+        if touched_keys.contains(&key_of(item_idx)) {
+            if let Some(obs) = obs.as_deref_mut() {
+                obs.mark_substituted_one(item_idx);
+            }
+        } else {
+            kept_passthrough.insert(item_idx);
+            if templated.contains(item_idx) {
+                kept_templated.insert(item_idx);
+            }
+        }
+    }
+    *passthrough = kept_passthrough;
+    *templated = kept_templated;
 }
 
 /// Checks whether replacing `needle` in a query containing `span` matches `span.match_range`

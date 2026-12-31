@@ -32,10 +32,7 @@ pub(crate) fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQ
                 });
             }
             syntax::SyntaxKind::SDBL_TABLE_REF => {
-                let mut name_tokens = node
-                    .children_with_tokens()
-                    .filter_map(|el| el.into_token())
-                    .filter(|tok| tok.kind().is_name_token());
+                let mut name_tokens = syntax::ast_utils::direct_name_tokens(&node);
                 let (Some(first), Some(last)) = (name_tokens.next(), name_tokens.last()) else {
                     continue;
                 };
@@ -72,31 +69,21 @@ pub(crate) fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQ
                             .descendants()
                             .filter(|n| n.kind() == syntax::SyntaxKind::SDBL_TABLE_REF)
                         {
-                            let mut name_tokens = table_ref
-                                .children_with_tokens()
-                                .filter_map(|el| el.into_token())
-                                .filter(|tok| tok.kind().is_name_token());
-                            let (match_range, match_kind) = if let Some(first) = name_tokens.next()
-                            {
+                            let mut name_tokens = syntax::ast_utils::direct_name_tokens(&table_ref);
+                            let match_range = if let Some(first) = name_tokens.next() {
                                 let last = name_tokens.last().unwrap_or_else(|| first.clone());
                                 (
-                                    (
-                                        u32::from(first.text_range().start()),
-                                        u32::from(last.text_range().end()),
-                                    ),
-                                    hir::SpanMatchKind::WholeSegment,
+                                    u32::from(first.text_range().start()),
+                                    u32::from(last.text_range().end()),
                                 )
                             } else {
                                 let tight = syntax::ast_utils::tight_text_range(&table_ref);
-                                (
-                                    (u32::from(tight.start()), u32::from(tight.end())),
-                                    hir::SpanMatchKind::Overlap,
-                                )
+                                (u32::from(tight.start()), u32::from(tight.end()))
                             };
                             spans.push(hir::TrackedQuerySpan {
                                 key_range,
                                 match_range,
-                                match_kind,
+                                match_kind: hir::SpanMatchKind::Overlap,
                             });
                         }
                     }
