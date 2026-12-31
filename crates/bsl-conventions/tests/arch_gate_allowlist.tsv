@@ -28,9 +28,3 @@ g3_no_platform_singleton	crates/mcp-server/src/tools/platform.rs	9
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/diagnostics.rs	48
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/expr.rs	17
 g4_lower_platform_ratchet	crates/hir-def/src/body/lower/platform_helpers.rs	1
-g4_no_to_lowercase_in_domain	crates/bsl-platform/build.rs	1
-g4_no_to_lowercase_in_domain	crates/bsl-platform/src/overlay_schema.rs	6
-g4_no_to_lowercase_in_domain	crates/bsl-platform/src/overlays.rs	5
-g4_no_to_lowercase_in_domain	crates/hir-ty/src/infer.rs	2
-g4_no_to_lowercase_in_domain	crates/hir-ty/src/query_text_dataflow.rs	2
-g4_no_to_lowercase_in_domain	crates/hir-ty/src/query_text_dataflow_state.rs	2

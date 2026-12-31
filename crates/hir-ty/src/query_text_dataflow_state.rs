@@ -495,9 +495,10 @@ fn find_span_in_before(
         }
         None
     };
+    use stdx::case::CaseExt as _;
     find_pat(span_slice)
-        .or_else(|| find_pat(&span_slice.to_lowercase()))
-        .or_else(|| find_pat(&span_slice.to_uppercase()))
+        .or_else(|| find_pat(&span_slice.fold_lower()))
+        .or_else(|| find_pat(&span_slice.fold_upper()))
 }
 
 pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {

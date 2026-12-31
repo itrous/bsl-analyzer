@@ -1561,6 +1561,19 @@ fn test_ref_overuse_with_metadata_ref_at_end() {
 }
 
 #[test]
+fn ref_overuse_knows_the_english_name_of_the_field() {
+    let count = |code: &str| {
+        let config = std::sync::Arc::new(create_config_with_ref_attribute());
+        lower_sdbl_to_hir(&parser::parse_sdbl(code), Some(config))
+            .all_diagnostics()
+            .filter(|d| matches!(d, crate::diagnostics::SdblDiagnostic::RefOveruse { .. }))
+            .count()
+    };
+    assert_eq!(count("SELECT T.Файл.Ref AS Ref FROM Catalog.СлужебныеФайлы AS T"), 1);
+    assert_eq!(count("SELECT T.Ref AS Ref FROM Catalog.СлужебныеФайлы AS T"), 0);
+}
+
+#[test]
 fn test_ref_overuse_with_metadata_non_ref_field() {
     use bsl_metadata::{Attribute, AttributeType, MdoType, MetadataObject};
 

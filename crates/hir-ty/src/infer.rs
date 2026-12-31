@@ -917,7 +917,7 @@ const UNDOCUMENTED_PLATFORM_GLOBALS: &[&str] = &[
 ];
 
 fn is_undocumented_platform_global(name: &str) -> bool {
-    UNDOCUMENTED_PLATFORM_GLOBALS.iter().any(|global| global.to_lowercase() == name.to_lowercase())
+    UNDOCUMENTED_PLATFORM_GLOBALS.iter().any(|global| stdx::case::eq_ignore_case(global, name))
 }
 
 fn object_platform_type_name(mdo_type: bsl_metadata::MdoType) -> Option<&'static str> {
