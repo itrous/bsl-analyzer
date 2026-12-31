@@ -275,6 +275,44 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                Кэш[0] = Адрес;\n\
                                Лок.Поле = Другой;";
     assert_eq!(reported("Адрес, Лок, Другой", local_field_rebound), 0);
+
+    // Rebinding a local copy of a nested state container does not mutate the container.
+    let nested_copy_rebound = "Копия = Кэш.Влож;\n\
+                               Д = ПолучитьИзВременногоХранилища(Кэш.Влож.Адрес);\n\
+                               Копия = Другой;";
+    assert_eq!(reported("Другой", nested_copy_rebound), 0);
+
+    // Writing through a branch alias invalidates holders too, so returning the original path
+    // cannot close the overwritten read.
+    let branch_alias_kills_holder = "Д = ПолучитьИзВременногоХранилища(Кэш[0]);\n\
+                                     Если Флаг Тогда\nКопия = Кэш;\n\
+                                     Иначе\nКопия = Резерв;\nКонецЕсли;\n\
+                                     Копия[0] = Другой;\n\
+                                     Возврат Кэш[0];";
+    assert_eq!(reported("Флаг, Резерв, Другой", branch_alias_kills_holder), 1);
+
+    // Copying the key after a conditional container alias still invalidates on alias write.
+    let key_copy_with_branch_alias = "Д = ПолучитьИзВременногоХранилища(Кэш[Номер]);\n\
+                                      Если Флаг Тогда\nКопия = Кэш;\n\
+                                      Иначе\nКопия = Резерв;\nКонецЕсли;\n\
+                                      Старый = Номер;\n\
+                                      Копия[Старый] = Другой;";
+    assert_eq!(reported("Номер, Флаг, Резерв, Другой", key_copy_with_branch_alias), 1);
+
+    // Replacing a nested container field on an aliased root keeps the root alias alive for deeper writes.
+    let nested_reinitialized = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                Копия = Кэш;\n\
+                                Кэш.Влож = Новый Структура(\"Адрес\", Адрес);\n\
+                                Кэш.Влож.Адрес = Адрес;\n\
+                                Копия.Влож.Адрес = Другой;";
+    assert_eq!(reported("Адрес, Другой", nested_reinitialized), 1);
+
+    // Many independent conditional local aliases do not blow up or drop the shared kept owner.
+    let mut many_branch_aliases = String::from("Д = ПолучитьИзВременногоХранилища(Кэш[0]);\n");
+    for i in 1..=5 {
+        many_branch_aliases.push_str(&format!("Если Ф{i} Тогда\nКопия{i} = Кэш;\nКонецЕсли;\n"));
+    }
+    assert_eq!(reported("Ф1, Ф2, Ф3, Ф4, Ф5", &many_branch_aliases), 0);
 }
 
 #[test]
@@ -361,6 +399,25 @@ fn put_to_existing_address_returns_that_address() {
                              Д = ПолучитьИзВременногоХранилища(Копия);\n\
                              УдалитьИзВременногоХранилища(ИдФормы);";
     assert_eq!(reported("ИдФормы", copied_uuid_param), 1);
+
+    // Subsequent read via Put's result stays aliased to the already-proven temp-storage address.
+    let reread_via_put_result = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                 Адрес2 = ПоместитьВоВременноеХранилище(Д, Адрес);\n\
+                                 Е = ПолучитьИзВременногоХранилища(Адрес2);\n\
+                                 УдалитьИзВременногоХранилища(Адрес);";
+    assert_eq!(reported("Адрес", reread_via_put_result), 0);
+
+    // Repeated inline Put with an owner UUID allocates two distinct addresses.
+    let inline_put_same_uuid = "ИдФормы = Новый УникальныйИдентификатор;\n\
+                                Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(1, ИдФормы));\n\
+                                Возврат ПоместитьВоВременноеХранилище(1, ИдФормы);";
+    assert_eq!(reported("", inline_put_same_uuid), 1);
+
+    // Repeated 1-argument Put allocates two distinct addresses.
+    let inline_put_no_addr =
+        "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(1));\n\
+                              Возврат ПоместитьВоВременноеХранилище(1);";
+    assert_eq!(reported("", inline_put_no_addr), 1);
 
     // Identical inline Put expressions in Read and Release refer to the same address.
     let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\

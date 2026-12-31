@@ -55,12 +55,13 @@ impl Places {
         &mut self,
         body: &Body,
         provider: &dyn AddressProvider,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
         expr: ExprIdx,
     ) -> Option<Place> {
         if let Some(&known) = self.by_expr.get(&expr) {
             return known;
         }
-        let place = self.build(body, provider, expr);
+        let place = self.build(body, provider, calls, expr);
         self.by_expr.insert(expr, place);
         place
     }
@@ -69,8 +70,12 @@ impl Places {
         &mut self,
         body: &Body,
         provider: &dyn AddressProvider,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
         expr: ExprIdx,
     ) -> Option<Place> {
+        if matches!(calls.get(&expr), Some(AddressCall::Allocate)) {
+            return None;
+        }
         match body.expr_idx(expr) {
             Expr::Path(name) if provider.is_state(expr) => Some(self.state(name.as_str())),
             Expr::Path(name) => Some(self.number(local_name(name.as_str()), Vec::new())),
@@ -78,7 +83,7 @@ impl Places {
                 Some(self.state(field.as_str()))
             }
             Expr::Field { base, field } => {
-                let object = self.of_expr(body, provider, *base)?;
+                let object = self.of_expr(body, provider, calls, *base)?;
                 let place = self.number(format!(".{}", field.as_str().fold_lower()), vec![object]);
                 if self.kept.contains(&object) {
                     self.kept.insert(place);
@@ -86,8 +91,8 @@ impl Places {
                 Some(place)
             }
             Expr::Index { base, index } => {
-                let object = self.of_expr(body, provider, *base)?;
-                let index = self.of_expr(body, provider, *index)?;
+                let object = self.of_expr(body, provider, calls, *base)?;
+                let index = self.of_expr(body, provider, calls, *index)?;
                 let place = self.number("[]".to_owned(), vec![object, index]);
                 if self.kept.contains(&object) {
                     self.kept.insert(place);
@@ -96,16 +101,16 @@ impl Places {
             }
             // A repeated call with the same arguments is taken for the same address.
             Expr::Call { callee, args } => {
-                let mut parts = vec![self.of_expr(body, provider, *callee)?];
+                let mut parts = vec![self.of_expr(body, provider, calls, *callee)?];
                 for &arg in args.iter() {
-                    parts.push(self.of_expr(body, provider, arg)?);
+                    parts.push(self.of_expr(body, provider, calls, arg)?);
                 }
                 Some(self.number("()".to_owned(), parts))
             }
             Expr::MethodCall { receiver, method, args } => {
-                let mut parts = vec![self.of_expr(body, provider, *receiver)?];
+                let mut parts = vec![self.of_expr(body, provider, calls, *receiver)?];
                 for &arg in args.iter() {
-                    parts.push(self.of_expr(body, provider, arg)?);
+                    parts.push(self.of_expr(body, provider, calls, arg)?);
                 }
                 Some(self.number(format!(".{}()", method.as_str().fold_lower()), parts))
             }
@@ -139,11 +144,12 @@ impl Places {
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
     ) {
-        let addresses = calls.values().map(|call| match *call {
+        let addresses = calls.values().filter_map(|call| match *call {
             AddressCall::Read(address)
             | AddressCall::Release(address)
             | AddressCall::Put(address)
-            | AddressCall::Check(address) => address,
+            | AddressCall::Check(address) => Some(address),
+            AddressCall::Allocate => None,
         });
         let assigned = body
             .stmts_iter()
@@ -333,43 +339,6 @@ impl Places {
         false
     }
 
-    /// Number of field/index steps from the root variable to `place` (`Кэш` -> 0, `Кэш[0]` -> 1,
-    /// `Кэш.Влож.Адрес` -> 2).
-    pub(super) fn container_depth(&self, mut place: Place) -> usize {
-        let mut depth = 0;
-        loop {
-            let shape = self.shape(place);
-            if matches!(shape.head.as_str(), "[]" | "[*]") || shape.head.starts_with('.') {
-                if let Some(&container) = shape.parts.first() {
-                    depth += 1;
-                    place = container;
-                    continue;
-                }
-            }
-            return depth;
-        }
-    }
-
-    /// Number of container steps (`parts[0]`) from `place` up to `target`, or `None` if `target`
-    /// is not on `place`'s owner chain (ignoring index expressions `parts[1]`).
-    pub(super) fn container_steps_up(&self, mut place: Place, target: Place) -> Option<usize> {
-        let mut steps = 0;
-        loop {
-            if place == target {
-                return Some(steps);
-            }
-            let shape = self.shape(place);
-            if matches!(shape.head.as_str(), "[]" | "[*]") || shape.head.starts_with('.') {
-                if let Some(&container) = shape.parts.first() {
-                    steps += 1;
-                    place = container;
-                    continue;
-                }
-            }
-            return None;
-        }
-    }
-
     /// When a kept place mentions `targets` only inside an index expression (not its own
     /// container chain), degrades it to the enclosing container's wildcard element `container[*]`.
     pub(super) fn degrade_for_index_change(
@@ -377,6 +346,9 @@ impl Places {
         place: Place,
         targets: &[Place],
     ) -> Option<Place> {
+        if targets.contains(&place) {
+            return None;
+        }
         let shape = self.shape(place);
         if shape.head == "[]" {
             let container = shape.parts[0];

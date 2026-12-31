@@ -125,8 +125,14 @@ impl AddressProvider for Names<'_, '_> {
         }
         let is = |names: &[&str]| names.iter().any(|name| eq_ignore_case(function.as_str(), name));
         if is(&PUT) {
-            let arg = *args.get(1)?;
-            return (!self.is_uuid(arg)).then_some(AddressCall::Put(arg));
+            let Some(&arg) = args.get(1) else {
+                return Some(AddressCall::Allocate);
+            };
+            return Some(if self.is_uuid(arg) {
+                AddressCall::Allocate
+            } else {
+                AddressCall::Put(arg)
+            });
         }
         let address = *args.first()?;
         if is(&READ) {
