@@ -2,7 +2,6 @@ pub mod batch_fixes;
 mod call_hierarchy;
 mod call_hierarchy_index;
 mod completion;
-pub mod config_finder;
 mod convert_method;
 mod declarations;
 pub mod diagnostics_baseline;

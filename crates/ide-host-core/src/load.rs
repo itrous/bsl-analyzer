@@ -747,9 +747,7 @@ mod tests {
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
         let proj = project_model::Project::new(root).unwrap();
         let mut db = RootDatabaseImpl::default();
-        db.set_workspace_configs_snapshot(
-            ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&proj),
-        );
+        db.set_workspace_configs_snapshot(crate::workspace_configs_from_project(&proj));
         db.set_source_root(base_db::BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::new()));
         let before = db.config_root_revision_for_path(root);
 

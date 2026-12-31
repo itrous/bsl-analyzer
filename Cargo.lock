@@ -446,6 +446,8 @@ name = "bsl-config"
 version = "0.4.11"
 dependencies = [
  "bsl-metadata",
+ "serde",
+ "stdx",
 ]
 
 [[package]]
@@ -2414,6 +2416,7 @@ name = "ide"
 version = "0.4.11"
 dependencies = [
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "bsl-platform",
@@ -2483,7 +2486,6 @@ dependencies = [
  "line-index",
  "parking_lot 0.12.5",
  "parser",
- "project-model",
  "rayon",
  "rustc-hash 2.1.2",
  "salsa",
@@ -4067,6 +4069,7 @@ version = "0.4.11"
 dependencies = [
  "base-db",
  "blake3",
+ "bsl-config",
  "bsl-conventions",
  "bsl-metadata",
  "cap-fs-ext",

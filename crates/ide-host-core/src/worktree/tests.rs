@@ -41,7 +41,7 @@ exclude = ["old/private"]
     let view = base.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut backend = WorkspaceBackend::new(AnalysisHost::default());
     backend.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base).canonicalized(),
+        crate::workspace_configs_from_project(&base).canonicalized(),
     );
     let mut batch = Vec::new();
     for (name, contents) in
@@ -121,7 +121,7 @@ exclude = ["old/private", "old/CommonModules/M"]
     let view = base.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut backend = WorkspaceBackend::new(AnalysisHost::default());
     backend.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base).canonicalized(),
+        crate::workspace_configs_from_project(&base).canonicalized(),
     );
     let catalog = backend.catalog();
     backend.apply_source_batch(Vec::new(), |db, _| {
@@ -685,7 +685,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     let view3 = base3.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut owner3 = WorkspaceBackend::new(AnalysisHost::default());
     owner3.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base3).canonicalized(),
+        crate::workspace_configs_from_project(&base3).canonicalized(),
     );
     let cmd_id = owner3.catalog().intern_path(cmd_bsl.clone());
     let cat3 = owner3.catalog();
@@ -753,7 +753,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     let view4 = base4.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut owner4 = WorkspaceBackend::new(AnalysisHost::default());
     owner4.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base4).canonicalized(),
+        crate::workspace_configs_from_project(&base4).canonicalized(),
     );
     let b4_id = owner4.catalog().intern_path(b4_bsl.clone());
     let cat4 = owner4.catalog();
@@ -814,7 +814,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     let view5 = base5.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut owner5 = WorkspaceBackend::new(AnalysisHost::default());
     owner5.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base5).canonicalized(),
+        crate::workspace_configs_from_project(&base5).canonicalized(),
     );
     let j_id = owner5.catalog().intern_path(j_bsl.clone());
     let cat5 = owner5.catalog();
@@ -953,7 +953,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     let view8 = base8.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut owner8 = WorkspaceBackend::new(AnalysisHost::default());
     owner8.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base8).canonicalized(),
+        crate::workspace_configs_from_project(&base8).canonicalized(),
     );
     let ru_id = owner8.catalog().intern_path(ru_bsl.clone());
     let cat8 = owner8.catalog();
@@ -1006,7 +1006,7 @@ fn worktree_edt_form_oform_refresh_invalidates_ordinary_sidecar_and_keeps_snapsh
     let view9 = base9.with_worktree_extensions(&[("Extra".into(), "new".into())]).unwrap();
     let mut owner9 = WorkspaceBackend::new(AnalysisHost::default());
     owner9.database_mut().set_workspace_configs_snapshot(
-        WorkspaceConfigsSnapshot::from_project(&base9).canonicalized(),
+        crate::workspace_configs_from_project(&base9).canonicalized(),
     );
     let ru_cmd_id = owner9.catalog().intern_path(ru_cmd_bsl.clone());
     let cat9 = owner9.catalog();

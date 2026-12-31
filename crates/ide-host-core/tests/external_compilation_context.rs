@@ -6,7 +6,7 @@ use std::{
 
 use base_db::{SourceDatabase, SourceRoot, BSL_SOURCE_ROOT};
 use ide::{DiagnosticCode, DiagnosticsConfig};
-use ide_db::{metadata::WorkspaceConfigsSnapshot, RootDatabaseImpl};
+use ide_db::RootDatabaseImpl;
 use ide_host_core::{AnalysisHost, VfsWrite};
 use project_model::Project;
 use vfs::{FileId, FileSet, Vfs, VfsPath};
@@ -87,7 +87,7 @@ fn host(project: &Project, files: &[(PathBuf, &str)]) -> (AnalysisHost, TestVfs,
         ids.push(id);
     }
     let mut db = RootDatabaseImpl::new();
-    db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot::from_project(project));
+    db.set_workspace_configs_snapshot(ide_host_core::workspace_configs_from_project(project));
     db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(file_set));
     for (id, (_, text)) in ids.iter().zip(files) {
         db.set_file_source_root(*id, BSL_SOURCE_ROOT);
@@ -833,8 +833,9 @@ fn edt_external_data_processor_resolves_object_module_and_form_context() {
     // EDT `ObjectModule.bsl`, never leftover Designer `Ext/ObjectModule.bsl`.
     {
         let mut unboot_db = RootDatabaseImpl::new();
-        unboot_db
-            .set_workspace_configs_snapshot(WorkspaceConfigsSnapshot::from_project(&ru_project));
+        unboot_db.set_workspace_configs_snapshot(ide_host_core::workspace_configs_from_project(
+            &ru_project,
+        ));
         let mut unboot_vfs = Vfs::default();
         let mut unboot_files = Vec::new();
         let mut unboot_ids = Vec::new();
@@ -995,7 +996,7 @@ fn edt_protected_common_module_updates_when_body_becomes_readable() {
     let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(VfsPath::from(body_path.clone())));
 
     let mut db = RootDatabaseImpl::new();
-    db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot::from_project(&project));
+    db.set_workspace_configs_snapshot(ide_host_core::workspace_configs_from_project(&project));
     db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::default()));
     ide_host_core::register_files_disk_backed(
         &mut db,
@@ -1312,7 +1313,9 @@ fn edt_protected_common_module_updates_when_body_becomes_readable() {
         let sl_vfs = TestVfs(RefCell::new(Vfs::default()));
         let sl_fid = sl_vfs.with_write(|vfs| vfs.alloc_file_id(VfsPath::from(canon_body.clone())));
         let mut sl_db = RootDatabaseImpl::new();
-        sl_db.set_workspace_configs_snapshot(WorkspaceConfigsSnapshot::from_project(&sl_proj));
+        sl_db.set_workspace_configs_snapshot(ide_host_core::workspace_configs_from_project(
+            &sl_proj,
+        ));
         sl_db.set_source_root(BSL_SOURCE_ROOT, SourceRoot::new_local(FileSet::default()));
         ide_host_core::register_files_disk_backed(
             &mut sl_db,

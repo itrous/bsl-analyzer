@@ -8,6 +8,8 @@ description = "Layer 0.5 — visible configurations and ConfigId for the bsl-ana
 
 [dependencies]
 bsl-metadata.workspace = true
+serde.workspace = true
+stdx.workspace = true
 
 [dev-dependencies]
 

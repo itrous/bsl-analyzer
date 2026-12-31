@@ -3918,7 +3918,7 @@ mod tests {
         ));
         // Duplicate legacy extension basenames are disambiguated deterministically and avoid
         // colliding with an explicit extension named `Fix~1` (case-insensitively).
-        let quals = project_model::extension_graph_qualifiers(&[
+        let quals = bsl_config::extension_graph_qualifiers(&[
             ("Fix".into(), std::path::PathBuf::from("/ws/vendor/B/Fix")),
             ("Fix".into(), std::path::PathBuf::from("/ws/vendor/A/Fix")),
             ("fix~1".into(), std::path::PathBuf::from("/ws/vendor/C/Fix~1")),

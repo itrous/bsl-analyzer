@@ -62,64 +62,14 @@ impl fmt::Display for ConfigLoadError {
 
 impl std::error::Error for ConfigLoadError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiagnosticsBaselineProjectScope {
-    /// The base configuration root, relative to the project. `None` for an
-    /// extension-only project, which has no base at all — as opposed to a base
-    /// that happens to sit at the project root. Serialization is unchanged for a
-    /// project that has one, so published baselines keep their fingerprints.
-    pub source_root: Option<String>,
-    pub extensions: Vec<DiagnosticsBaselineProjectExtension>,
-    /// External data processors and reports. Absent from the serialized form when
-    /// empty, so every baseline published before externals existed keeps its
-    /// scope fingerprint.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub externals: Vec<DiagnosticsBaselineProjectExternal>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiagnosticsBaselineProjectExtension {
-    pub name: String,
-    pub path: String,
-    /// Missing in old baselines and set to `None` in a fresh legacy identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<bsl_metadata::ExtensionScope>,
-    /// Marks a newly written legacy identity; absence distinguishes old baselines.
-    #[serde(rename = "legacyScope", default, skip_serializing_if = "Option::is_none")]
-    pub legacy_scope: Option<bool>,
-    /// Effective scopes of every transitive extension dependency. A name-only
-    /// `depends_on` edge is not enough to identify the analysis composition.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dependency_scopes: Vec<DiagnosticsBaselineDependencyScope>,
-    pub depends_on: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiagnosticsBaselineDependencyScope {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<bsl_metadata::ExtensionScope>,
-    /// Marks a newly written legacy dependency; absence distinguishes old baselines.
-    #[serde(rename = "legacyScope", default, skip_serializing_if = "Option::is_none")]
-    pub legacy_scope: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiagnosticsBaselineProjectExternal {
-    pub name: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_root: Option<String>,
-    /// The extensions the object narrowed its view to; `None` when it sees
-    /// every extension. Absent from the serialized form then, so a baseline
-    /// published before the key existed keeps its scope fingerprint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depends_on: Option<Vec<String>>,
-}
+pub use bsl_config::{
+    DiagnosticsBaselineDependencyScope, DiagnosticsBaselinePartition,
+    DiagnosticsBaselinePartitionIdentity, DiagnosticsBaselinePartitionPlan,
+    DiagnosticsBaselinePartitionPolicy, DiagnosticsBaselineProjectExtension,
+    DiagnosticsBaselineProjectExternal, DiagnosticsBaselineProjectScope,
+    DiagnosticsBaselineRootOwner, DiagnosticsBaselineSelection, FeaturesConfig,
+    WorkspaceDiagnosticsScope, ORDINARY_APP_SUPPORT_KEY,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDiagnosticsBaseline {
@@ -133,124 +83,6 @@ pub struct ResolvedDiagnosticsBaseline {
 pub enum DiagnosticsBaselineProjectMode {
     Legacy,
     Partitioned { groups: Vec<DiagnosticsBaselineGroupConfig>, include: Option<Vec<String>> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum DiagnosticsBaselinePartitionIdentity {
-    Main {
-        path: String,
-    },
-    Extension {
-        name: String,
-        path: String,
-        /// Missing in old baselines; fresh legacy identities add `legacyScope`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        scope: Option<bsl_metadata::ExtensionScope>,
-        #[serde(rename = "legacyScope", default, skip_serializing_if = "Option::is_none")]
-        legacy_scope: Option<bool>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        dependency_scopes: Vec<DiagnosticsBaselineDependencyScope>,
-        depends_on: Vec<String>,
-    },
-    Group {
-        name: String,
-        members: Vec<DiagnosticsBaselineProjectExtension>,
-    },
-    External {
-        name: String,
-        path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        configuration_root: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        depends_on: Option<Vec<String>>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticsBaselinePartition {
-    pub id: String,
-    pub key: String,
-    pub identity: DiagnosticsBaselinePartitionIdentity,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticsBaselineRootOwner {
-    pub root: String,
-    pub partition_id: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticsBaselinePartitionPolicy {
-    Baseline,
-    Unsuppressed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagnosticsBaselineSelection {
-    All,
-    Selective,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticsBaselinePartitionPlan {
-    pub project_scope: DiagnosticsBaselineProjectScope,
-    pub project_scope_fingerprint: String,
-    pub selection_fingerprint: String,
-    pub partitions: Vec<DiagnosticsBaselinePartition>,
-    pub enabled_partition_ids: Vec<String>,
-    pub selection: DiagnosticsBaselineSelection,
-    pub roots: Vec<DiagnosticsBaselineRootOwner>,
-}
-
-impl DiagnosticsBaselinePartitionPlan {
-    pub fn owner_for_project_path(&self, path: &str) -> Option<&str> {
-        self.roots
-            .iter()
-            .find(|owner| {
-                owner.root.is_empty()
-                    || path == owner.root
-                    || path.strip_prefix(&owner.root).is_some_and(|suffix| suffix.starts_with('/'))
-            })
-            .map(|owner| owner.partition_id.as_str())
-    }
-
-    pub fn policy_for_partition(&self, id: &str) -> Option<DiagnosticsBaselinePartitionPolicy> {
-        self.partitions.iter().any(|partition| partition.id == id).then(|| {
-            if self.enabled_partition_ids.iter().any(|enabled| enabled == id) {
-                DiagnosticsBaselinePartitionPolicy::Baseline
-            } else {
-                DiagnosticsBaselinePartitionPolicy::Unsuppressed
-            }
-        })
-    }
-}
-
-impl DiagnosticsBaselinePartitionIdentity {
-    /// Marker false is invalid, and true cannot accompany a platform scope.
-    pub fn legacy_scope_marker_is_valid(&self) -> bool {
-        let valid = |scope: Option<bsl_metadata::ExtensionScope>, marker: Option<bool>| {
-            marker != Some(false) && !(scope.is_some() && marker == Some(true))
-        };
-        match self {
-            Self::Extension { scope, legacy_scope, dependency_scopes, .. } => {
-                valid(*scope, *legacy_scope)
-                    && dependency_scopes
-                        .iter()
-                        .all(|dependency| valid(dependency.scope, dependency.legacy_scope))
-            }
-            Self::Group { members, .. } => members.iter().all(|member| {
-                valid(member.scope, member.legacy_scope)
-                    && member
-                        .dependency_scopes
-                        .iter()
-                        .all(|dependency| valid(dependency.scope, dependency.legacy_scope))
-            }),
-            Self::Main { .. } | Self::External { .. } => true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,9 +184,6 @@ pub enum OrdinaryAppSupportSource {
     /// `<DefaultRunMode>` of the main configuration's `Configuration.xml`.
     ConfigurationXml,
 }
-
-/// The `[diagnostics]` key that says whether the ordinary application is supported.
-pub const ORDINARY_APP_SUPPORT_KEY: &str = "ordinaryAppSupport";
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -5276,76 +5105,6 @@ fn default_indent_size() -> u32 {
     4
 }
 
-/// Scope of the LSP pull `workspace/diagnostic` feature.
-///
-/// `Off` (the default) keeps the server on push-only diagnostics for open buffers:
-/// no pull diagnostic provider is advertised, so there is zero behavior change.
-/// `Extensions` reports diagnostics only for files under configuration-extension
-/// roots — the base configuration stays loaded so cross-references resolve, but is
-/// not itself reported. `All` reports the whole configuration, which is expensive on
-/// large configs and therefore strictly opt-in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkspaceDiagnosticsScope {
-    #[default]
-    Off,
-    Extensions,
-    All,
-}
-
-impl WorkspaceDiagnosticsScope {
-    /// Whether any pull diagnostic provider should be advertised at all.
-    pub fn is_enabled(self) -> bool {
-        !matches!(self, WorkspaceDiagnosticsScope::Off)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct FeaturesConfig {
-    /// Unique BSL/XML files checked by one LSP metadata references request.
-    #[serde(
-        default = "default_metadata_references_max_files",
-        alias = "metadata_references_max_files"
-    )]
-    pub metadata_references_max_files: std::num::NonZeroUsize,
-    #[serde(default = "default_true", alias = "type_narrowing")]
-    pub type_narrowing: bool,
-
-    #[serde(default, alias = "workspace_diagnostics")]
-    pub workspace_diagnostics: WorkspaceDiagnosticsScope,
-
-    /// Infer the value type of `Соответствие.Получить("key")` from a local
-    /// constructor with literal `Вставить` writes and from quoted BSLDoc key items.
-    #[serde(default = "default_true", alias = "map_key_types")]
-    pub map_key_types: bool,
-
-    /// Execution environments the availability diagnostics
-    /// (`UnavailableInEnvironment`, `ModuleAccessibility`) report violations
-    /// for, named like preprocessor symbols (`ВебКлиент`/`WebClient`,
-    /// `ТонкийКлиент`, `Сервер`, …). A configuration that never runs in the
-    /// web client lists everything except `ВебКлиент`. `None` keeps the
-    /// default set (thin client, web client, managed thick client, server).
-    #[serde(default, alias = "checked_environments")]
-    pub checked_environments: Option<Vec<String>>,
-}
-
-impl Default for FeaturesConfig {
-    fn default() -> Self {
-        Self {
-            metadata_references_max_files: default_metadata_references_max_files(),
-            type_narrowing: true,
-            workspace_diagnostics: WorkspaceDiagnosticsScope::default(),
-            map_key_types: true,
-            checked_environments: None,
-        }
-    }
-}
-
-fn default_metadata_references_max_files() -> std::num::NonZeroUsize {
-    std::num::NonZeroUsize::new(10_000).unwrap()
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputConfig {
@@ -5367,10 +5126,6 @@ impl OutputConfig {
             }
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

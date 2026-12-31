@@ -569,7 +569,7 @@ impl RootDatabaseImpl {
             .new(&db);
         let _ = GlobalConfigRevisionInput::builder(0).durability(Durability::MEDIUM).new(&db);
         let _ = FileRootLookupEpoch::builder(0).durability(Durability::LOW).new(&db);
-        let defaults = project_model::FeaturesConfig::default();
+        let defaults = bsl_config::FeaturesConfig::default();
         let _ = FeaturesInput::builder(
             defaults.type_narrowing,
             defaults.map_key_types,
@@ -1497,7 +1497,7 @@ impl RootDatabaseImpl {
 
     /// Owning extension qualifier for `path`, or `None` for the base configuration, external
     /// objects, or paths outside registered roots. Legacy extensions sharing a basename are
-    /// disambiguated via [`project_model::extension_graph_qualifiers`].
+    /// disambiguated via [`bsl_config::extension_graph_qualifiers`].
     pub fn extension_name_for_path(&self, file_path: &Path) -> Option<String> {
         let snapshot = RootDatabaseImpl::workspace_configs_snapshot(self);
         let mut best: Option<(usize, usize)> = None;
@@ -1522,7 +1522,7 @@ impl RootDatabaseImpl {
             .collect();
         let pos = ext_entries.iter().position(|(i, _)| *i == index)?;
         let pairs: Vec<(String, PathBuf)> = ext_entries.into_iter().map(|(_, pair)| pair).collect();
-        project_model::extension_graph_qualifiers(&pairs).into_iter().nth(pos)
+        bsl_config::extension_graph_qualifiers(&pairs).into_iter().nth(pos)
     }
 
     /// For `file_id`: the structure listing of the main config root and the

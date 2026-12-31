@@ -101,7 +101,7 @@ fn changing_only_source_exclusions_invalidates_the_whole_configuration_loader() 
 
     let mut scoped = WorkspaceConfigsSnapshot::from_paths(vec![(None, root.clone())]);
     scoped.source_exclusions =
-        project_model::ExcludedPaths::new([root.join("CommonModules/Hidden")]);
+        stdx::path_exclusion::ExcludedPaths::new([root.join("CommonModules/Hidden")]);
     db.set_workspace_configs_snapshot(scoped);
     {
         let path_input = intern_configuration_path(&db, &root_str, revision);
@@ -8740,7 +8740,7 @@ fn prepared_external_module_keeps_source_owner_with_unknown_runtime_context() {
         paths: vec![(Some("АРМ".into()), root.clone())],
         canonical_paths: vec![root.clone()],
         kinds: vec![RootKind::External(ExternalObjectKind::DataProcessor)],
-        external_owners: vec![(0, project_model::ExternalConfigurationOwner::Unknown)],
+        external_owners: vec![(0, bsl_config::ExternalConfigurationOwner::Unknown)],
         compilation_overrides: Default::default(),
         extension_scopes: vec![None],
         closures: vec![vec![]],
