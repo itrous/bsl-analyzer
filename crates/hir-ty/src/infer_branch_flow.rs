@@ -718,13 +718,15 @@ impl<'db> InferenceContext<'db> {
         let Some(own_defs) = self.executable_reaching_defs() else {
             return false;
         };
+        self.global_export_map();
+        let reject_by_ref_params = self.by_ref_param_aliasing_possible(receiver_expr);
         let mut walk = PathWalk {
             inferred_leaves: true,
             own_defs: Some(own_defs),
             weigh_possible_writes: true,
             require_known_on_every_path: true,
             reject_shared_vars: true,
-            reject_by_ref_params: true,
+            reject_by_ref_params,
             ..PathWalk::default()
         };
         let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
@@ -738,6 +740,91 @@ impl<'db> InferenceContext<'db> {
             && live
                 .iter()
                 .all(|ty| self.value_field_is_certainly_readonly(&obj_resolver, *ty, field))
+    }
+
+    /// Whether the body can overwrite a non-`Val` parameter through an alias (another non-`Val`
+    /// parameter, a module variable, `Выполнить`, or a non-builtin call). When false, a non-`Val`
+    /// parameter cannot be mutated behind reaching definitions, keeping diagnostics on ordinary
+    /// single-parameter procedures intact.
+    fn by_ref_param_aliasing_possible(&self, receiver_expr: ExprId) -> bool {
+        let non_val_params: Vec<NormName> = self
+            .body
+            .params()
+            .filter_map(|id| {
+                let binding = self.body.binding(id);
+                (!binding.is_val).then(|| NormName::intern(binding.name.as_str()))
+            })
+            .collect();
+        if non_val_params.is_empty() {
+            return false;
+        }
+        if !self.user_call_targets.is_empty() {
+            return true;
+        }
+        let receiver_root = match self.body.expr(receiver_expr) {
+            Expr::Path(name) => Some(NormName::intern(name.as_str())),
+            _ => None,
+        };
+        let is_module_var = |name: &hir_def::Name, norm: NormName| {
+            self.get_resolver().resolve_module_variable(self.db, name).is_some()
+                || self.global_read_exports.as_ref().is_some_and(|e| e.contains_key(&norm))
+        };
+        let write_aliases_param = |name: &hir_def::Name| {
+            let written = NormName::intern(name.as_str());
+            (non_val_params.len() >= 2
+                && non_val_params.contains(&written)
+                && receiver_root != Some(written))
+                || is_module_var(name, written)
+        };
+        for (_, stmt) in self.body.stmts_iter() {
+            match stmt {
+                hir_def::hir::Stmt::Execute { .. } => return true,
+                hir_def::hir::Stmt::Assign { target, .. } => {
+                    if let Expr::Path(name) = self.body.expr_idx(*target) {
+                        if write_aliases_param(name) {
+                            return true;
+                        }
+                    }
+                }
+                hir_def::hir::Stmt::For { var, .. } | hir_def::hir::Stmt::ForEach { var, .. } => {
+                    if write_aliases_param(&self.body.binding_idx(*var).name) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let platform = bsl_platform::PlatformData::instance();
+        let arg_aliases_param = |args: &[hir_def::hir::ExprIdx]| {
+            args.iter().any(|arg| {
+                let Expr::Path(name) = self.body.expr_idx(*arg) else {
+                    return false;
+                };
+                let norm = NormName::intern(name.as_str());
+                non_val_params.contains(&norm) || is_module_var(name, norm)
+            })
+        };
+        for (_, expr) in self.body.exprs_iter() {
+            match expr {
+                Expr::Call { callee, args } => {
+                    if let Expr::Path(fn_name) = self.body.expr_idx(*callee) {
+                        let s = fn_name.as_str();
+                        if platform.get_global_function(s).is_none()
+                            || stdx::case::eq_ignore_case(s, "вычислить")
+                            || s.eq_ignore_ascii_case("eval")
+                        {
+                            return true;
+                        }
+                    }
+                    if arg_aliases_param(args) {
+                        return true;
+                    }
+                }
+                Expr::MethodCall { args, .. } if arg_aliases_param(args) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn value_field_is_certainly_readonly(

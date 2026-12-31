@@ -387,6 +387,54 @@ fn ternary_over_readonly_receivers_keeps_readonly_assignment_diagnostic() {
             .count(),
         1
     );
+
+    let (db_out_param, file_out_param) = setup(
+        "Процедура Тест(Элемент)\n\
+         \tЭлемент = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tЭлемент.Ссылка = Неопределено;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_out_param
+            .infer(file_out_param)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_sel_param, file_sel_param) = setup(
+        "Процедура Тест(Выборка)\n\
+         \tВыборка = Справочники.Справочник1.Выбрать();\n\
+         \tВыборка.Реквизит2 = 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_sel_param
+            .infer(file_sel_param)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_two_param_no_alias, file_two_param_no_alias) = setup(
+        "Процедура Тест(Элемент, Ссылка)\n\
+         \tЭлемент = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tЭлемент.Ссылка = Ссылка;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_two_param_no_alias
+            .infer(file_two_param_no_alias)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
