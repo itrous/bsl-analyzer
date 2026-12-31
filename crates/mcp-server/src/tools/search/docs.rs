@@ -49,7 +49,7 @@ fn engine_guard<'a>(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "independent runtime handles and request values")]
 pub fn find_docs(
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
@@ -80,7 +80,7 @@ fn runtime_embedding_failure(
     runtime.and_then(|runtime| runtime.lock().ok().and_then(|status| status.embedding_failure()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "independent runtime handles and request values")]
 pub(crate) fn find_docs_with_runtime(
     platform: &'static bsl_platform::PlatformDataInner,
     engine: &crate::state::SharedSearchEngine,
@@ -206,7 +206,7 @@ fn semantic_not_available() -> McpError {
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "independent runtime handles and request values")]
 pub fn search_docs(
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
@@ -231,7 +231,7 @@ pub fn search_docs(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "independent runtime handles and request values")]
 pub(crate) fn search_docs_with_runtime(
     platform: &'static bsl_platform::PlatformDataInner,
     engine: &crate::state::SharedSearchEngine,

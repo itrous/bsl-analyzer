@@ -140,7 +140,10 @@ fn attested(entry: &XmlDumpInfoEntry, source: &SourceIdentity) -> bool {
         && (uuid == source.uuid || source.internal_object_ids.contains(&uuid))
 }
 
-#[allow(clippy::too_many_arguments)] // UUID attestation and raw byte edits use the same immutable snapshot.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "UUID attestation and raw byte edits use the same snapshot"
+)]
 pub(super) fn dump_info(
     db: &RootDatabaseImpl,
     file_id: FileId,

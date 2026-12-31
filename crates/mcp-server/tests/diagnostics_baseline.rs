@@ -66,8 +66,7 @@ async fn diagnostic_rules_resident_preserves_occurrence_ranges_and_reloads_param
     client.cancel().await.unwrap();
 }
 
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 mod common;
 
 type Client = RunningService<RoleClient, ()>;

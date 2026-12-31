@@ -16,7 +16,7 @@ mod types;
 
 mod overlays;
 
-#[allow(warnings)]
+#[allow(warnings, reason = "generated tables are not written to be linted")]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 

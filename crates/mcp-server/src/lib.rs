@@ -703,7 +703,7 @@ struct SyntaxHelpByReferenceIdParams {
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = syntax_help_xor_schema)]
-#[allow(dead_code)] // schema-only mirror; runtime deserialization enforces the same XOR below
+#[allow(dead_code, reason = "schema-only mirror; deserialization enforces the same XOR below")]
 enum SyntaxHelpParamsSchema {
     ByName(SyntaxHelpByNameParams),
     ByReferenceId(SyntaxHelpByReferenceIdParams),
@@ -4177,8 +4177,10 @@ impl ServerHandler for McpServer {
         info
     }
 
-    // logging/setLevel deprecated in SEP-2577, but logging capability is declared for the quiet-exit notice.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "SEP-2577 deprecates the method; the declared logging capability needs it"
+    )]
     async fn set_level(
         &self,
         _request: rmcp::model::SetLevelRequestParams,

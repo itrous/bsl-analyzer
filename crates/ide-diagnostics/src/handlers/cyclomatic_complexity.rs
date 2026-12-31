@@ -210,9 +210,6 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        // Rationale: the test-only database is used from one thread; `RootDatabase`
-        // is consumed as `Rc<dyn …>` like the production provider.
-        #[allow(clippy::arc_with_non_send_sync)]
         let db = Rc::new(db) as Rc<dyn RootDatabase>;
         let module_id = ModuleId::new(file_id);
         let module_bodies = db.module_bodies(module_id);

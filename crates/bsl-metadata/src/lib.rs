@@ -1,5 +1,3 @@
-#![allow(missing_docs)]
-
 pub mod command;
 pub mod common_attribute;
 pub mod common_module;

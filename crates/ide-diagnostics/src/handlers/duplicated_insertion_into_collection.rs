@@ -612,7 +612,7 @@ fn is_bsl_keyword_or_literal(word: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "recursive walk state is passed down explicitly")]
 fn check_stmt_list(
     body: &Body,
     source_map: &BodySourceMap,
@@ -639,7 +639,7 @@ fn check_stmt_list(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "recursive walk state is passed down explicitly")]
 fn check_stmt(
     body: &Body,
     source_map: &BodySourceMap,

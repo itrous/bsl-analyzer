@@ -224,7 +224,7 @@ fn is_record_kind(kind: MetadataKind) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "lookup inputs plus the shared output accumulators")]
 fn push_platform_prefix_properties(
     db: &dyn TypeKernelDb,
     kind: MetadataKind,

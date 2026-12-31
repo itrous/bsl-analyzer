@@ -25,7 +25,10 @@ impl<S> SpanTree<S>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    #[allow(clippy::new_ret_no_self)]
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "builds the layer; its concrete type cannot be named"
+    )]
     pub fn new(spec: &str) -> impl Layer<S> {
         Self::try_new(spec).expect("invalid profile spec")
     }

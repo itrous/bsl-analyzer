@@ -208,7 +208,7 @@ fn check_body_exprs(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the call's inputs plus the diagnostic context")]
 fn check_insert_call(
     body: &Body,
     source_map: &BodySourceMap,

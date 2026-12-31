@@ -550,7 +550,6 @@ pub fn render_full(
     let mut out = String::new();
     let mut edits = Vec::new();
 
-    #[allow(clippy::needless_range_loop)]
     for i in 0..n_gaps {
         let has_prev_atom_same_line = i > 0;
         let has_next_atom_same_line = i < n_atoms;

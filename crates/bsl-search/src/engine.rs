@@ -677,7 +677,7 @@ impl SearchEngine {
         }))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, reason = "the store's checkpointed apply signature")]
     fn permit_checkpointed_apply(
         operation: &mut dyn FnMut(
             &mut dyn FnMut() -> ControlFlow<()>,
@@ -1920,7 +1920,7 @@ impl SearchEngine {
         observed.emit(kind == "live_index_evicted" && lifecycle::Context::current().is_some());
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "independent controls and the publish fence")]
     fn run_fenced_embedding_pass(
         store: &Store,
         embedder: &Embedder,
@@ -2090,7 +2090,7 @@ impl SearchEngine {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "independent controls and the publish fence")]
     fn run_embedding_pass_owned(
         store: &Store,
         embedder: &Embedder,
@@ -2194,7 +2194,6 @@ impl SearchEngine {
             // one batch is held per worker, so peak RAM stays bounded by the batch size.
             let (task_tx, task_rx) =
                 crossbeam_channel::bounded::<Vec<(i64, String, String)>>(concurrency * 2);
-            #[allow(clippy::type_complexity)]
             let (result_tx, result_rx) = crossbeam_channel::bounded::<
                 Result<Vec<(i64, String, Vec<f32>)>, SearchError>,
             >(concurrency * 2);
@@ -7765,7 +7764,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn checkpointed_atomic_transaction_rolls_back_at_batch_boundary() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute("CREATE TABLE applied (value INTEGER NOT NULL)", []).unwrap();
@@ -7962,7 +7964,10 @@ mod tests {
                 .collect()
         }
 
-        #[allow(clippy::type_complexity)]
+        #[allow(
+            clippy::type_complexity,
+            reason = "the closure spells the checkpointed apply signature"
+        )]
         fn run_apply(
             apply: &mut dyn FnMut(
                 &mut dyn FnMut() -> ControlFlow<()>,
@@ -8084,7 +8089,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn embedding_publish_fence() {
         use crate::{
             Chunk, ChunkKind, EmbedderConfig, EmbeddingExecutionPolicy, SearchConfig, Store,
@@ -10577,7 +10585,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn fenced_context_refresh_preserves_completed_batch_and_clears_mark_only_after_retry() {
         use crate::{Chunk, ChunkKind, Store};
 

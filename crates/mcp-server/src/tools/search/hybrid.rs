@@ -38,12 +38,13 @@ fn hits_budget(max_output_tokens: usize, note: Option<&str>, facts: &WorkspaceFa
 
 /// The unified code search: run lexical and semantic, fuse by `fuse_smart` (exact-symbol tier
 /// then semantic tail), and degrade to lexical (with a trailing note) when semantic cannot serve.
-/// This is what the `search_code` action dispatches to.
-// This is the tool-dispatch boundary: each argument is an independent runtime handle or
-// per-request value pulled straight from `SharedState`, with no natural sub-grouping that a
-// context struct would not make more obscure than the flat list.
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // unmanaged, uncancellable compatibility wrapper for tests
+/// The `search_code` action dispatches to [`hybrid_code_cancellable`]; this spelling has no
+/// request to cancel and no workspace facts to report.
+#[cfg(test)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "independent runtime handles and request values of one tool call"
+)]
 pub fn hybrid_code(
     engine: &crate::state::SharedSearchEngine,
     semantic_runtime: &Arc<Mutex<SemanticRuntimeStatus>>,
@@ -76,7 +77,10 @@ pub fn hybrid_code(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "independent runtime handles and request values of one tool call"
+)]
 pub fn hybrid_code_cancellable(
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
@@ -298,7 +302,7 @@ fn promote_dotted_method_definitions(
 /// The served response: the legend, the hits sized against what the wrapping will spend, the
 /// degradation note, the envelope.
 ///
-/// Split out from [`hybrid_code`] so a test can choose the note's LENGTH: in production the
+/// Split out from [`hybrid_code_cancellable`] so a test can choose the note's LENGTH: in production the
 /// note is picked by whichever subsystem was down, and the longest of them — the
 /// embedding-identity mismatch, some 230 characters — needs a live baseline with a
 /// conflicting model to provoke. Since the note is charged to the budget by its length, a

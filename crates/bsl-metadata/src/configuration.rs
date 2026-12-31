@@ -495,7 +495,6 @@ impl Configuration {
             header.use_ordinary_form_in_managed_application;
     }
 
-    #[allow(dead_code)]
     fn build_caches(&mut self) {
         // Preserve the effective same-name MDO choices made by overlay merging.
         // Raw configurations have first-wins entries here; an overlay may have
