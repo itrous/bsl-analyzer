@@ -462,6 +462,25 @@ fn declared_dependency_is_visible_without_merging_independent_same_named_objects
     snapshot.extension_scopes =
         vec![None, Some(ExtensionScope::InfoBase), Some(ExtensionScope::InfoBase)];
     fixture.db.set_workspace_configs_snapshot(snapshot);
+    let unrelated_object = FileId(5);
+    let path = fixture.directory.path().join("unrelated/Catalogs/Свой/Ext/ObjectModule.bsl");
+    let mut files =
+        fixture.db.source_root_input(SourceRootId(0)).root(&fixture.db).file_set().clone();
+    files.insert(unrelated_object, VfsPath::new(path.to_string_lossy().as_ref()));
+    fixture.db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    fixture.db.set_file_source_root(unrelated_object, SourceRootId(0));
+    fixture.db.set_file_text(unrelated_object, "Перем ЧужойФлаг Экспорт;");
+    let own_catalog = hir::root_metadata_object_type(&fixture.db, MdoType::Catalog, "Свой")
+        .expect("Catalog.Свой has an object type");
+    let own_ty = hir::Type::from_id(&fixture.db, fixture.extension, own_catalog);
+    assert!(
+        !own_ty.fields().iter().any(|f| f.name.as_str() == "ЧужойФлаг"),
+        "independent same-named catalog in dependency must not leak exported variables into fields()"
+    );
+    assert!(
+        !own_ty.has_field(&hir::Name::new("ЧужойФлаг")),
+        "independent same-named catalog in dependency must not leak exported variables into has_field()"
+    );
     let result = effective(&fixture);
     assert_eq!(ty(&result, "нетполучателя"), fixture.db.number(None, None));
     let fields = messages(&fixture, fixture.extension, DiagnosticCode::UnresolvedField);

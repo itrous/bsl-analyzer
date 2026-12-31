@@ -267,6 +267,22 @@ pub fn effective_module_exports_query(
         db.config_root_rank_and_label(file).map(|(rank, _)| rank).unwrap_or(usize::MAX)
     });
 
+    // When a later root declares its own independent metadata object of the same name
+    // (replacing rather than adopting an earlier one), exports from the replaced owner must
+    // not leak into the winning object's surface.
+    let winning_mdo = match (visibility_file, owner) {
+        (Some(vis_file), Some((mdo_type, object_name))) => {
+            db.resolve_metadata_object(vis_file, mdo_type, object_name.as_str())
+        }
+        _ => None,
+    };
+    let winning_register = match (visibility_file, owner) {
+        (Some(vis_file), Some((mdo_type, object_name))) if winning_mdo.is_none() => {
+            db.resolve_register(vis_file, mdo_type, object_name.as_str())
+        }
+        _ => None,
+    };
+
     let mut result = EffectiveModuleExports::default();
     let mut added: FxHashMap<NormName, Vec<(usize, MethodSymbol, CompilationModes)>> =
         FxHashMap::default();
@@ -281,6 +297,13 @@ pub fn effective_module_exports_query(
         let module_id = ModuleId::new(file);
         let tree = db.symbol_tree(module_id);
         let meta = db.module_metadata(module_id);
+        if !candidate_matches_winning_owner(
+            winning_mdo.as_deref(),
+            winning_register.as_deref(),
+            &meta,
+        ) {
+            continue;
+        }
 
         if source_extension.is_none() {
             result.methods.extend(tree.exported_methods().cloned().map(|method| {
@@ -467,4 +490,31 @@ pub fn effective_module_exports_query(
 
     result.variables = variables.finish();
     Arc::new(result)
+}
+
+fn candidate_matches_winning_owner(
+    winning_mdo: Option<&bsl_metadata::MetadataObject>,
+    winning_register: Option<&bsl_metadata::Register>,
+    meta: &ModuleMetadata,
+) -> bool {
+    if let (Some(winning), Some(candidate)) = (winning_mdo, meta.mdo.as_deref()) {
+        let origin = |obj: &bsl_metadata::MetadataObject| {
+            match obj.object_belonging() {
+                bsl_metadata::ObjectBelonging::Adopted => obj.extends_uuid().or_else(|| obj.uuid()),
+                _ => obj.uuid(),
+            }
+            .copied()
+        };
+        if let (Some(w), Some(c)) = (origin(winning), origin(candidate)) {
+            return w == c;
+        }
+    }
+    if let (Some(winning), Some(candidate)) = (winning_register, meta.register.as_deref()) {
+        if !winning.uuid().is_nil() && !candidate.uuid().is_nil() {
+            return candidate.uuid() == winning.uuid()
+                || candidate.adopts(winning)
+                || winning.adopts(candidate);
+        }
+    }
+    true
 }

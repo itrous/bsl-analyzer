@@ -1036,7 +1036,7 @@ fn classify_attr(
     standard_attr_object_index().get(&tmpl)?.get(&needle).copied()
 }
 
-pub(crate) fn push_unique(
+fn push_unique(
     out: &mut Vec<FieldInfo>,
     seen: &mut std::collections::HashSet<Name>,
     info: FieldInfo,

@@ -11,7 +11,8 @@ use hir_ty::lower::type_string::lower_return_type_string_typeid;
 use hir_ty::method_lookup::platform_type_key_id;
 use hir_ty::{
     enumerate_fields, is_assignable, is_ref_ty, lookup_field, lookup_manager_field, lookup_method,
-    platform_methods_for_manager, platform_methods_for_metadata_kind, FieldInfo, FieldOrigin,
+    lower_platform_metadata_return_type, platform_methods_for_manager,
+    platform_methods_for_metadata_kind, FieldInfo, FieldOrigin,
 };
 use std::sync::{Arc, OnceLock};
 use stdx::case::CaseExt;
@@ -257,21 +258,23 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             return methods;
         }
 
-        let metadata_kind = match self.kind() {
-            TypeKind::MetadataRef(facet) => Some(facet.kind),
-            TypeKind::MetadataObject(facet) => Some(facet.kind),
+        let metadata_owner = match self.kind() {
+            TypeKind::MetadataRef(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
+            TypeKind::MetadataObject(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
             _ => None,
         };
-        if let Some(kind) = metadata_kind {
+        if let Some((kind, owner_name)) = metadata_owner {
+            let mdo_type = kind.owner_mdo_type();
             return platform_methods_for_metadata_kind(kind)
                 .iter()
-                .map(|method| self.method_dto(method))
+                .map(|method| self.metadata_method_dto(method, mdo_type, &owner_name))
                 .collect();
         }
         if let TypeKind::ObjectManager(facet) = self.kind() {
+            let owner_name = Name::new(facet.name.as_str());
             return platform_methods_for_manager(facet.mdo)
                 .iter()
-                .map(|method| self.method_dto(method))
+                .map(|method| self.metadata_method_dto(method, facet.mdo, &owner_name))
                 .collect();
         }
 
@@ -283,6 +286,22 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             .into_iter()
             .map(|m| self.method_dto(m))
             .collect()
+    }
+
+    /// Lowers a metadata/manager method directly against its owner without re-scanning the
+    /// prefixed platform catalog for every method on the receiver.
+    fn metadata_method_dto(
+        &self,
+        method: &PlatformMethod,
+        mdo_type: MdoType,
+        owner_name: &Name,
+    ) -> Method {
+        let mut dto = method_dto_from_platform(self.db, method);
+        if let Some(raw) = method.return_type.as_deref() {
+            dto.return_ty =
+                Some(lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
+        }
+        dto
     }
 
     /// The result type comes from the lookup [`Self::method_return_type`] uses: the catalog
@@ -553,7 +572,8 @@ mod tests {
     use super::*;
     use bsl_config::ConfigId;
     use bsl_types::facet::{
-        ArgArity, FunctionFacet, FunctionOrigin, MdoRefFacet, ParamPassing, ParamSpec,
+        ArgArity, FormDataFacet, FunctionFacet, FunctionOrigin, MdoRefFacet, ParamPassing,
+        ParamSpec,
     };
     use bsl_types::testing::RootConfigCtx;
     use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
@@ -957,6 +977,17 @@ mod tests {
             .find(|method| method.name.as_str() == "СоздатьЭлемент")
             .expect("the built-in catalog lists СоздатьЭлемент");
         assert_eq!(create.return_ty, Some(metadata_ref(&db, MetadataKind::CatalogObject, "X")));
+
+        let record_set =
+            t(&db, file_id, metadata_ref(&db, MetadataKind::InformationRegisterRecordSet, "X"));
+        let total = record_set
+            .methods()
+            .into_iter()
+            .find(|method| method.name.as_str() == "Итог")
+            .expect("the built-in record set lists Итог");
+        let expected_total = db.union(vec![db.number(None, None), db.undefined()]);
+        assert_eq!(total.return_ty, Some(expected_total));
+        assert_eq!(record_set.method_return_type(&total.name).id(), expected_total);
     }
 
     #[test]

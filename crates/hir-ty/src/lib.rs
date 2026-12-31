@@ -121,9 +121,9 @@ pub use platform_global_lookup::{
     BodyShadowScope,
 };
 pub use platform_manager_lookup::{
-    platform_methods_for_manager, platform_methods_for_metadata_kind,
-    resolve_platform_manager_method, resolve_platform_metadata_ref_method,
-    PlatformMethodResolution,
+    lower_platform_metadata_return_type, platform_methods_for_manager,
+    platform_methods_for_metadata_kind, resolve_platform_manager_method,
+    resolve_platform_metadata_ref_method, PlatformMethodResolution,
 };
 pub use platform_property_lookup::{lookup_platform_property, PlatformPropertyResolution};
 pub use platform_resolution::{

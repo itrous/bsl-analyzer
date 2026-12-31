@@ -38,6 +38,26 @@ fn lookup_manager_field_inner(
         Other,
     }
     let receiver = crate::this_object::coerce_to_metadata_ref_id(db, receiver).unwrap_or(receiver);
+    if let TypeKind::Union(arms) = db.lookup_type(receiver) {
+        let live: Vec<TypeId> = arms
+            .iter()
+            .copied()
+            .filter(|t| !matches!(db.lookup_type(*t), TypeKind::Undefined | TypeKind::Null))
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let mut tys = Vec::with_capacity(live.len());
+        for arm in live {
+            tys.push(lookup_manager_field_inner(db, resolver, arm, member)?.ty);
+        }
+        let ty = if tys.iter().any(|t| matches!(db.lookup_type(*t), TypeKind::Unknown)) {
+            db.unknown()
+        } else {
+            db.union(tys)
+        };
+        return Some(ManagerMemberInfo { ty });
+    }
     let shape = match db.lookup_type(receiver) {
         TypeKind::ManagerCollection(kind) => Shape::Collection(*kind),
         TypeKind::ObjectManager(facet) => Shape::Manager {
@@ -421,6 +441,45 @@ mod tests {
                 assert_eq!(found.map(|info| info.ty), Some(field.ty));
             }
         }
+
+        // A nullable union with one live manager arm lists and resolves the same member.
+        let enum_manager =
+            db.object_manager(MdoType::Enum, "Состояния".to_string(), &RootConfigCtx);
+        let nullable = db.union(vec![enum_manager, db.undefined()]);
+        let active = Name::new("Активен");
+        assert!(crate::enumerate_fields(&db, &resolver, nullable)
+            .iter()
+            .any(|field| field.name == active));
+        assert_eq!(
+            lookup_manager_field(&db, &configs, nullable, &active).map(|info| info.ty),
+            Some(db.metadata_ref(MetadataKind::EnumRef, "Состояния".to_string(), &RootConfigCtx)),
+        );
+    }
+
+    #[test]
+    fn union_of_managers_merges_same_name_predefined_fields_case_insensitively() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(enum_mdo("A", vec!["Активен"]));
+        config.add_metadata_object(enum_mdo("B", vec!["АКТИВЕН"]));
+        let configs = wrap(config);
+        let resolver = ConfigsObjectResolver(&configs);
+        let db = InMemoryDb::new();
+        let union = db.union(vec![
+            db.object_manager(MdoType::Enum, "A".to_string(), &RootConfigCtx),
+            db.object_manager(MdoType::Enum, "B".to_string(), &RootConfigCtx),
+        ]);
+        let expected_ty = db.union(vec![
+            db.metadata_ref(MetadataKind::EnumRef, "A".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::EnumRef, "B".to_string(), &RootConfigCtx),
+        ]);
+
+        let fields = crate::enumerate_fields(&db, &resolver, union);
+        assert_eq!(fields.len(), 1, "case-insensitive duplicate must collapse: {fields:?}");
+        assert_eq!(fields[0].ty, expected_ty);
+        assert_eq!(
+            lookup_manager_field(&db, &configs, union, &Name::new("Активен")).map(|info| info.ty),
+            Some(expected_ty),
+        );
     }
 
     #[test]
