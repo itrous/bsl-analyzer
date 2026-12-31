@@ -126,10 +126,11 @@ impl Server {
         assert!(ready, "the graph never became ready");
     }
 
-    /// End the session the way a client does and wait for the process.
+    /// End the session the way a client does and wait for a clean exit.
     fn finish(mut self) {
         drop(self.stdin.take());
-        wait_for_exit(&mut self.child);
+        let status = wait_for_exit(&mut self.child);
+        assert!(status.success(), "mcp serve did not exit cleanly: {status}");
     }
 }
 
@@ -190,11 +191,56 @@ fn a_full_stderr_stops_neither_the_graph_build_nor_the_exit() {
 
 #[cfg(unix)]
 #[test]
+fn json_profile_does_not_block_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut command = serve(temp.path(), Some("info"));
+    command.env("BSL_PROFILE_JSON", "*");
+    let mut server = Server::start(command, stderr.into());
+    server.wait_for_graph();
+    server.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_refused_start_ends_with_a_full_stderr() {
     let temp = workspace();
     let (_unread, stderr) = full_pipe();
     let mut child = serve(temp.path(), None)
         .args(["--port", "10001"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_flag_refusal_ends_with_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .args(["--stdio", "mcp", "serve", "--profile", "workspace", "--mode", "stdio", "-s"])
+        .arg(temp.path().join("src"))
+        .env("BSL_MCP_BROKER", "0")
+        .env_remove("BSL_LOG_FILE")
+        .env_remove("BSL_LOG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_log_filter_ends_with_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut child = serve(temp.path(), Some("bsl_graph=["))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)

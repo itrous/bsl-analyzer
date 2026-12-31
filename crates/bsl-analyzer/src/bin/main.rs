@@ -379,7 +379,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let client_stderr = matches!(&cli.command, Some(Commands::Mcp { command }) if command.is_serve())
         && !std::io::stderr().is_terminal();
-    let logging = start_logging(
+    let logging = match start_logging(
         log_file.clone(),
         default_log,
         daemon,
@@ -387,7 +387,14 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         pid_log_pattern,
         profile_filter.clone(),
         json_profile_filter.clone(),
-    )?;
+    ) {
+        Ok(logging) => logging,
+        Err(error) if client_stderr => {
+            cli::logging::write_stderr_bounded(&format!("Error: {error:?}\n"));
+            std::process::exit(1);
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     // A panic inside a Salsa query leaves no useful trace of *which* query blew
     // up once `catch_unwind` has unwound past the query stack: Salsa attaches the
@@ -429,7 +436,14 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     if cli.stdio && cli.command.is_some() {
         tracing::error!("Cannot use --stdio with other commands");
-        eprintln!("Error: --stdio flag cannot be used with other subcommands");
+        let message = "Error: --stdio flag cannot be used with other subcommands\n";
+        match logging.stderr_queue() {
+            Some(queue) => {
+                queue.push(message.as_bytes());
+                drop(logging);
+            }
+            None => eprint!("{message}"),
+        }
         std::process::exit(1);
     }
 
@@ -548,14 +562,19 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     result
 }
 
+/// Matches Rust's standard panic hook, which checks `RUST_BACKTRACE` (not `RUST_LIB_BACKTRACE`).
+fn panic_backtrace_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The text the standard panic hook prints.
 fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
-    let backtrace = std::backtrace::Backtrace::capture();
-    let backtrace = match backtrace.status() {
-        std::backtrace::BacktraceStatus::Captured => format!("stack backtrace:\n{backtrace}"),
-        _ => String::new(),
+    let backtrace = if panic_backtrace_enabled_from(env::var_os("RUST_BACKTRACE").as_deref()) {
+        format!("stack backtrace:\n{}", std::backtrace::Backtrace::force_capture())
+    } else {
+        String::new()
     };
     format!("\nthread '{name}' {info}\n{backtrace}")
 }
@@ -563,6 +582,17 @@ fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
 #[cfg(test)]
 mod contract_surface {
     use super::*;
+
+    #[test]
+    fn panic_backtrace_follows_rust_backtrace_setting() {
+        use std::ffi::OsStr;
+
+        assert!(!panic_backtrace_enabled_from(None));
+        assert!(!panic_backtrace_enabled_from(Some(OsStr::new(""))));
+        assert!(!panic_backtrace_enabled_from(Some(OsStr::new("0"))));
+        assert!(panic_backtrace_enabled_from(Some(OsStr::new("1"))));
+        assert!(panic_backtrace_enabled_from(Some(OsStr::new("full"))));
+    }
     use expect_test::expect;
     use serde_json::Value;
     use std::fmt::Write;

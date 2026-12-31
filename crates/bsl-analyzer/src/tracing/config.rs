@@ -10,16 +10,18 @@ use tracing_subscriber::{
 use crate::tracing::{hprof, json};
 
 #[derive(Debug)]
-pub struct Config<T> {
+pub struct Config<T, J = fn() -> std::io::Stderr> {
     pub writer: T,
+    pub json_writer: J,
     pub filter: String,
     pub profile_filter: Option<String>,
     pub json_profile_filter: Option<String>,
 }
 
-impl<T> Config<T>
+impl<T, J> Config<T, J>
 where
     T: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+    J: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
     pub fn init(self) -> anyhow::Result<()> {
         self.init_with_layer(tracing_subscriber::layer::Identity::new())
@@ -48,7 +50,7 @@ where
         let json_layer = self
             .json_profile_filter
             .as_ref()
-            .map(|spec| json::TimingLayer::new(spec, std::io::stderr));
+            .map(|spec| json::TimingLayer::new(spec, self.json_writer));
 
         Registry::default().with(layer).with(fmt_layer).with(hprof_layer).with(json_layer).init();
 

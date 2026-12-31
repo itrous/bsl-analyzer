@@ -12,6 +12,11 @@ pub(crate) use journal::workspace_target as vector_journal_target;
 use journal::JournalGuard;
 pub use stderr_queue::StderrQueue;
 
+/// Writes a single diagnostic message to stderr without blocking on an unread client pipe.
+pub fn write_stderr_bounded(message: &str) {
+    StderrQueue::write_once(message);
+}
+
 pub fn activate_vector_journal(source: Option<&std::path::Path>) {
     journal::activate(source);
 }
@@ -108,15 +113,24 @@ pub fn start_logging(
             Ok(guard)
         }
         Err(error) => {
-            eprintln!("Failed to setup logging: {error}");
+            let notice = format!("Failed to setup logging: {error}\n");
             if default_log {
-                return setup_logging(
-                    None,
-                    false,
-                    client_stderr,
-                    profile_filter,
-                    json_profile_filter,
-                );
+                let fallback =
+                    setup_logging(None, false, client_stderr, profile_filter, json_profile_filter);
+                match &fallback {
+                    Ok(guard) => match guard.stderr_queue() {
+                        Some(queue) => queue.push(notice.as_bytes()),
+                        None => eprint!("{notice}"),
+                    },
+                    Err(_) if client_stderr => write_stderr_bounded(&notice),
+                    Err(_) => eprint!("{notice}"),
+                }
+                return fallback;
+            }
+            if client_stderr {
+                write_stderr_bounded(&notice);
+            } else {
+                eprint!("{notice}");
             }
             if let Some(path) = &log_file {
                 let _ = bounded::BoundedLog::with_limit(path, true, limit)
@@ -293,13 +307,19 @@ fn setup_logging(
     // A file log is appended to and bounded in place (keeping the inode): a restart keeps
     // the previous run's trail, concurrent processes sharing `BSL_LOG_FILE` follow the same
     // live file, and losing broker spawn candidates do not truncate or rename the winner's log.
-    let stderr = match &log_file {
-        None if client_stderr => Some(StderrQueue::start()?),
-        _ => None,
+    // A non-daemon `mcp serve` with non-terminal stderr also routes JSON profiling through the
+    // queue even when `BSL_LOG_FILE` redirects text logs.
+    let stderr = if client_stderr
+        && !bounded_file
+        && (log_file.is_none() || json_profile_filter.is_some())
+    {
+        Some(StderrQueue::start()?)
+    } else {
+        None
     };
-    let writer: BoxMakeWriter = match log_file {
+    let writer: BoxMakeWriter = match &log_file {
         Some(file) => BoxMakeWriter::new(Mutex::new(bounded::BoundedLog::with_limit(
-            &file,
+            file,
             true,
             log_file_limit(bounded_file),
         )?)),
@@ -308,15 +328,25 @@ fn setup_logging(
             None => BoxMakeWriter::new(io::stderr),
         },
     };
+    let json_writer: BoxMakeWriter = match stderr.clone() {
+        Some(queue) => BoxMakeWriter::new(move || queue.clone()),
+        None => BoxMakeWriter::new(io::stderr),
+    };
 
     let user_filter = non_empty_env("BSL_LOG").unwrap_or_else(|| "warn".to_owned());
-    let filter = text_filter(&user_filter, stderr.is_none());
+    let filter = text_filter(&user_filter, log_file.is_some() || !client_stderr);
 
     use tracing_subscriber::Layer;
     bsl_search::lifecycle::set_process_id(uuid::Uuid::new_v4().to_string());
     let (layer, guard) = journal::layer();
-    bsl_analyzer::tracing::Config { writer, filter, profile_filter, json_profile_filter }
-        .init_with_layer(layer.with_filter(journal::filter(&user_filter)))?;
+    bsl_analyzer::tracing::Config {
+        writer,
+        json_writer,
+        filter,
+        profile_filter,
+        json_profile_filter,
+    }
+    .init_with_layer(layer.with_filter(journal::filter(&user_filter)))?;
 
     Ok(LoggingGuard { _journal: guard, stderr: stderr.map(FlushOnDrop) })
 }
