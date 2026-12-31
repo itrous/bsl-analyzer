@@ -762,6 +762,20 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.line_index(input)
     }
 
+    fn method_line_index(&self, method_id: hir::MethodId) -> Arc<line_index::LineIndex> {
+        if self.effective_for(method_id.module.file_id).is_some() {
+            let text = self
+                .method_syntax(method_id)
+                .map(|root| root.text().to_string())
+                .unwrap_or_default();
+            return Arc::new(line_index::LineIndex::new(&text));
+        }
+        crate::queries::method_line_index_query(
+            self.db,
+            hir::MethodIdInput::new(self.db, method_id),
+        )
+    }
+
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId {
         self.db.file_source_root_input(file_id).source_root_id(self.db)
     }

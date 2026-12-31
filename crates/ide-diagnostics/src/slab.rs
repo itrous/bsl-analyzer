@@ -65,8 +65,8 @@ pub(crate) struct OwnedBlock<'t> {
 }
 
 impl<'t> OwnedBlock<'t> {
-    pub fn new(text: &'t str) -> OwnedBlock<'t> {
-        OwnedBlock { tokens: parser::line_tokens(text), line_index: LineIndex::new(text), text }
+    pub fn new(text: &'t str, line_index: LineIndex) -> OwnedBlock<'t> {
+        OwnedBlock { tokens: parser::line_tokens(text), line_index, text }
     }
 
     pub fn block<'a>(
@@ -159,7 +159,10 @@ pub(crate) fn check_file_by_blocks_with(
 
     let mut result = Vec::new();
     let mut run = |first: u32, last: u32, leading: Option<LeadingContext>| {
-        let owned = OwnedBlock::new(lines_text(text, line_index, first, last));
+        let owned = OwnedBlock::new(
+            lines_text(text, line_index, first, last),
+            line_index.slice_lines(first, last),
+        );
         let described = if fidelity.has(Fidelity::DESCRIPTIONS) {
             project_lines(&descriptions, first, last)
         } else {
@@ -200,8 +203,10 @@ pub(crate) fn collect_remainder(ctx: &DiagnosticsContext, layout: &SlabLayout) -
     let descriptions = description_lines(ctx, &root, line_index);
     let mut result = Vec::new();
     for block in layout.remainder() {
-        let owned =
-            OwnedBlock::new(lines_text(text, line_index, block.first_line, block.last_line));
+        let owned = OwnedBlock::new(
+            lines_text(text, line_index, block.first_line, block.last_line),
+            line_index.slice_lines(block.first_line, block.last_line),
+        );
         let described = project_lines(&descriptions, block.first_line, block.last_line);
         let base = MethodOffset::new(line_index.line_start(block.first_line));
         result.extend(
@@ -277,9 +282,16 @@ pub(crate) fn check_file_as_one_block(
     let parse = ctx.parse();
     let root = parse.syntax_node();
     let file_text = ctx.file_text();
-    let owned = OwnedBlock::new(&file_text);
-    let descriptions = description_lines(ctx, &root, &owned.line_index);
-    let block = owned.block(&descriptions, None);
+    let line_index = ctx.line_index();
+    let tokens = parser::line_tokens(&file_text);
+    let descriptions = description_lines(ctx, &root, &line_index);
+    let block = Block {
+        text: &file_text,
+        tokens: &tokens,
+        line_index: &line_index,
+        description_lines: &descriptions,
+        leading: None,
+    };
     let base = MethodOffset::new(TextSize::new(0));
     check(ctx, &block).into_iter().map(|d| d.lift(base)).collect()
 }

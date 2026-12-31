@@ -77,6 +77,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         );
     }
 
+    let item_tree = ctx.item_tree();
     candidates
         .into_iter()
         .filter_map(|candidate| {
@@ -86,7 +87,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     (site, code, REGISTER_READ_MESSAGE.to_string())
                 }
                 QueryInLoopCandidate::LocalCall { site, target } => {
-                    let name = ctx.interface_method(target)?.name.clone();
+                    let name = item_tree.method(target.local_id)?.name().clone();
                     (
                         site,
                         local_call_code,

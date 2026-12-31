@@ -246,7 +246,8 @@ fn parse_only(config: &ide::DiagnosticsConfig, query: &str) -> Vec<ide::Diagnost
 }
 
 fn to_output(query: &str, diagnostics: Vec<ide::Diagnostic>) -> Vec<ide::DiagnosticOutput> {
-    diagnostics.iter().map(|d| d.to_output(query)).collect()
+    let line_index = line_index::LineIndex::new(query);
+    diagnostics.iter().map(|d| d.to_output_with_index(query, &line_index)).collect()
 }
 
 /// The project's effective diagnostics settings, read independently of the resident.
