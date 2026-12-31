@@ -483,4 +483,15 @@ fn many_table_refs_in_large_sibling_query_do_not_exhaust_scan_budget() {
         "\tШаблон = СтрЗаменить(Шаблон, \"0\", \"00\");\n".repeat(16),
     );
     assert_eq!(unknown_field_count(&method(&format!("{extra}{REPLACE}"))), 0);
+
+    let fields = (0..12).map(|i| format!("&П{i:02} КАК Ф{i}")).collect::<Vec<_>>().join(", ");
+    let steps: String =
+        (0..12).map(|i| format!("\tШ = СтрЗаменить(Ш, \"&П{i:02}\", \"1\");\n")).collect();
+    for pad_len in [12_000usize, 32_768] {
+        let code = method(&format!(
+            "{REPLACE}\tШ = \"ВЫБРАТЬ {fields} // {}\n|ИЗ {tables} ДЛЯ ИЗМЕНЕНИЯ\";\n{steps}\tВторой = Новый Запрос(Ш);\n",
+            "a".repeat(pad_len),
+        ));
+        assert_eq!(unknown_field_count(&code), 0, "pad_len={pad_len}");
+    }
 }

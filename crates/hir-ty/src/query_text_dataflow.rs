@@ -17,13 +17,16 @@ use crate::infer::{
     InferOwnerResult, SelfWriteTarget,
 };
 use crate::possible_writes::{argument_rebinding, Rebinding};
-use crate::query_text_dataflow_state::{
-    bounded_str_replace, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
-    query_constructor_args, retire_rewritten_key_siblings, slice_has_str_template_placeholder,
-    str_replace_touches_span, transfer_flow_edge, transfer_flow_preproc_edge, AbsVal, BitSet,
-    EvalUse, FlowObservations, FlowState, LitOrigin, OriginState, Reach,
+use crate::query_text_dataflow_scan::{
+    bounded_str_replace, slice_has_str_template_placeholder, StrReplaceScanCache,
 };
 pub(crate) use crate::query_text_dataflow_state::{collect_exc_edges, ExcEdges};
+use crate::query_text_dataflow_state::{
+    collect_shared_key_items, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
+    query_constructor_args, retire_rewritten_key_siblings, transfer_flow_edge,
+    transfer_flow_preproc_edge, AbsVal, BitSet, EvalUse, FlowObservations, FlowState, LitOrigin,
+    OriginState, Reach,
+};
 use crate::query_text_executed::{as_method_call, is_any_of};
 
 pub(crate) use crate::query_text_executed::refine_query_at_use_site;
@@ -135,6 +138,9 @@ pub fn query_literal_flow_facts(
         }
         lit_meta.insert(expr_id, (lit_idx, start..tracked_items.len()));
     }
+    let shared_key_items = collect_shared_key_items(tracked_items.len(), |i| {
+        (tracked_items[i].lit_idx, tracked_items[i].span.key_range)
+    });
 
     let torn_methods = infer.text_flow().torn_methods(db);
     let mut builtin_calls: FxHashSet<ExprId> = FxHashSet::default();
@@ -410,6 +416,7 @@ pub fn query_literal_flow_facts(
             for_each_vars: &for_each_vars,
             lit_meta: &lit_meta,
             tracked_items: &tracked_items,
+            shared_key_items: &shared_key_items,
             lit_query_texts: &lit_query_texts,
             dead_after_assign_stmts: &dead_after_assign_stmts,
             escaping_module_vars: &escaping_module_vars,
@@ -575,6 +582,7 @@ struct QueryFlowCtx<'a> {
     for_each_vars: &'a FxHashSet<BindingId>,
     lit_meta: &'a FxHashMap<ExprId, (usize, std::ops::Range<usize>)>,
     tracked_items: &'a [TrackedSpanItem],
+    shared_key_items: &'a BitSet,
     lit_query_texts: &'a [&'a str],
     dead_after_assign_stmts: &'a FxHashSet<StmtId>,
     escaping_module_vars: &'a FxHashSet<String>,
@@ -698,7 +706,7 @@ impl QueryFlowCtx<'_> {
         &self,
         passthrough: &mut BitSet,
         templated: &mut BitSet,
-        touched: &[(usize, (u32, u32))],
+        touched: &FxHashSet<(usize, (u32, u32))>,
         obs: Option<&mut FlowObservations>,
     ) {
         let key_of =
@@ -2278,32 +2286,18 @@ impl QueryFlowCtx<'_> {
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
         if let Some(needle_str) = needle {
-            let mut touched_keys = Vec::new();
+            let mut touched_keys: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
+            let mut scan_cache =
+                StrReplaceScanCache::new(src.text.const_str.as_deref(), needle_str);
             for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
-                let scan_cost = match item.span.match_kind {
-                    SpanMatchKind::Overlap => query_text
-                        .len()
-                        .saturating_add(src.text.const_str.as_ref().map_or(0, |s| s.len())),
-                    SpanMatchKind::WholeSegment => match src.text.const_str.as_deref() {
-                        Some(before) if before != query_text => {
-                            (item.span.match_range.0 as usize).saturating_add(before.len()).max(1)
-                        }
-                        _ => (item.span.match_range.1.saturating_sub(item.span.match_range.0)
-                            as usize)
-                            .max(1),
-                    },
-                };
-                if self.charge_scan(scan_cost)
-                    && str_replace_touches_span(
-                        query_text,
-                        item.span,
-                        src.text.const_str.as_deref(),
-                        needle_str,
-                    )
-                {
-                    touched_keys.push((item.lit_idx, item.span.key_range));
+                if scan_cache.touches_span(item.lit_idx, query_text, item.span, |bytes| {
+                    self.charge_scan(bytes)
+                }) {
+                    if self.shared_key_items.contains(item_idx) {
+                        touched_keys.insert((item.lit_idx, item.span.key_range));
+                    }
                     if let Some(obs) = obs.as_deref_mut() {
                         obs.mark_substituted_one(item_idx);
                     }
@@ -2314,12 +2308,7 @@ impl QueryFlowCtx<'_> {
                     }
                 }
             }
-            self.retire_siblings(
-                &mut passthrough_spans,
-                &mut templated,
-                &touched_keys,
-                obs.as_deref_mut(),
-            );
+            self.retire_siblings(&mut passthrough_spans, &mut templated, &touched_keys, obs);
         } else {
             passthrough_spans = src.text.spans;
             templated = src.text.templated;
@@ -2418,7 +2407,7 @@ impl QueryFlowCtx<'_> {
         let value_count = val_args.len();
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
-        let mut touched_keys = Vec::new();
+        let mut touched_keys: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
         for item_idx in src.text.spans.iter() {
             let item = self.tracked_items[item_idx];
             let query_text = self.lit_query_texts[item.lit_idx];
@@ -2430,7 +2419,9 @@ impl QueryFlowCtx<'_> {
                     .get(m_s..m_e)
                     .is_some_and(|slice| slice_has_str_template_placeholder(slice, value_count));
             if substituted {
-                touched_keys.push((item.lit_idx, item.span.key_range));
+                if self.shared_key_items.contains(item_idx) {
+                    touched_keys.insert((item.lit_idx, item.span.key_range));
+                }
                 if let Some(obs) = obs.as_deref_mut() {
                     obs.mark_substituted_one(item_idx);
                 }
@@ -2621,9 +2612,14 @@ fn collect_loop_stmts(body: &Body, stmts: &[StmtIdx], in_loop: bool, out: &mut F
 
 #[cfg(test)]
 mod tests {
+    use rustc_hash::FxHashSet;
+
     use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
+    use crate::query_text_dataflow_scan::{
+        slice_has_str_template_placeholder, str_replace_touches_span, StrReplaceScanCache,
+    };
     use crate::query_text_dataflow_state::{
-        slice_has_str_template_placeholder, str_replace_touches_span, BitSet,
+        collect_shared_key_items, retire_rewritten_key_siblings, BitSet,
     };
 
     #[test]
@@ -2683,5 +2679,80 @@ mod tests {
         assert!(!facts.is_range_attested(20, 30));
         assert!(facts.is_range_rewritten(30, 40));
         assert!(!facts.is_range_rewritten(10, 20));
+    }
+
+    #[test]
+    fn overlap_scan_cache_charges_local_window_and_respects_utf8_boundaries() {
+        let q = format!(
+            "ВЫБРАТЬ &П00 // {}\nИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ",
+            "a".repeat(32_768)
+        );
+        let tbl_s = q.find("Справочник.Товары").unwrap() as u32;
+        let tbl_e = tbl_s + "Справочник.Товары".len() as u32;
+        let span = TrackedQuerySpan {
+            key_range: (tbl_s, tbl_e),
+            match_range: (tbl_s, tbl_e),
+            match_kind: SpanMatchKind::Overlap,
+        };
+        let mut charged = 0usize;
+        let mut cache = StrReplaceScanCache::new(None, "&П00");
+        for _ in 0..25 {
+            assert!(!cache.touches_span(0, &q, span, |b| {
+                charged += b;
+                true
+            }));
+        }
+        assert!(charged < 4_096, "expected local window scan, charged={charged}");
+
+        // Cyrillic boundary precision: adjacent prefix/suffix must not falsely overlap,
+        // while a needle straddling the span start or end must match.
+        assert!(!str_replace_touches_span(&q, span, None, "ИЗ "));
+        assert!(!str_replace_touches_span(&q, span, None, " КАК"));
+        assert!(str_replace_touches_span(&q, span, None, "ИЗ Справочник"));
+        assert!(str_replace_touches_span(&q, span, None, "Товары КАК"));
+
+        // Large needle (>256 bytes) scans query_text once across many Overlap spans.
+        let big_needle = "a".repeat(512);
+        let mut big_charged = 0usize;
+        let mut big_cache = StrReplaceScanCache::new(None, &big_needle);
+        for _ in 0..25 {
+            assert!(!big_cache.touches_span(0, &q, span, |b| {
+                big_charged += b;
+                true
+            }));
+        }
+        assert!(big_charged < q.len() + 64, "big needle rescanned query_text: {big_charged}");
+    }
+
+    #[test]
+    fn shared_key_items_and_sibling_retirement_scale_linearly() {
+        let keys = [(0, (10, 20)), (0, (30, 40)), (0, (10, 20)), (1, (10, 20))];
+        let shared = collect_shared_key_items(keys.len(), |i| keys[i]);
+        assert!(shared.contains(0));
+        assert!(shared.contains(2));
+        assert!(!shared.contains(1));
+        assert!(!shared.contains(3));
+
+        let mut passthrough = BitSet::default();
+        let mut templated = BitSet::default();
+        for i in 0..8192 {
+            passthrough.insert(i);
+            templated.insert(i);
+        }
+        let mut touched: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
+        for i in 0..4096 {
+            touched.insert((0, (i as u32, i as u32 + 1)));
+        }
+        retire_rewritten_key_siblings(
+            &mut passthrough,
+            &mut templated,
+            &touched,
+            |i| (0, (i as u32, i as u32 + 1)),
+            None,
+        );
+        assert_eq!(passthrough.iter().count(), 4096);
+        assert_eq!(templated.iter().count(), 4096);
+        assert!(!passthrough.contains(0) && !passthrough.contains(4095));
+        assert!(passthrough.contains(4096) && passthrough.contains(8191));
     }
 }

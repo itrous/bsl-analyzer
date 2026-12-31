@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::db::HirDatabase;
 use crate::infer::InferOwnerResult;
 use crate::method_lookup::projection_of_query_receiver_id;
-use crate::query_text_dataflow::{SpanMatchKind, TrackedQuerySpan, MAX_CONST_STR_BYTES};
+use crate::query_text_dataflow::MAX_CONST_STR_BYTES;
 use crate::query_text_executed::is_any_of;
 
 /// Sparse sorted bitset of tracked item or literal indices so singletons stay O(1).
@@ -40,6 +40,34 @@ impl BitSet {
         let word = (idx / 64) as u32;
         let bit = 1u64 << (idx % 64);
         self.0.binary_search_by_key(&word, |&(w, _)| w).is_ok_and(|pos| (self.0[pos].1 & bit) != 0)
+    }
+
+    pub(crate) fn remove(&mut self, idx: usize) {
+        let word = (idx / 64) as u32;
+        let bit = 1u64 << (idx % 64);
+        if let Ok(pos) = self.0.binary_search_by_key(&word, |&(w, _)| w) {
+            self.0[pos].1 &= !bit;
+            if self.0[pos].1 == 0 {
+                self.0.remove(pos);
+            }
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        self.0.retain_mut(|&mut (word, ref mut bits)| {
+            let mut rem = *bits;
+            let mut kept = 0u64;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                let mask = 1u64 << tz;
+                rem &= rem - 1;
+                if keep((word as usize) * 64 + tz) {
+                    kept |= mask;
+                }
+            }
+            *bits = kept;
+            kept != 0
+        });
     }
 
     pub(crate) fn union_in_place(&mut self, other: &Self) {
@@ -506,124 +534,49 @@ pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
     out
 }
 
+/// Marks every index whose `(lit_idx, key_range)` appears more than once in `items`.
+pub(crate) fn collect_shared_key_items(
+    len: usize,
+    mut key_of: impl FnMut(usize) -> (usize, (u32, u32)),
+) -> BitSet {
+    let mut first_seen: FxHashMap<(usize, (u32, u32)), usize> = FxHashMap::default();
+    let mut shared = BitSet::default();
+    for idx in 0..len {
+        let key = key_of(idx);
+        if let Some(&first_idx) = first_seen.get(&key) {
+            shared.insert(first_idx);
+            shared.insert(idx);
+        } else {
+            first_seen.insert(key, idx);
+        }
+    }
+    shared
+}
+
 /// Retires any surviving `passthrough` / `templated` span whose `(lit_idx, key_range)` was
 /// already rewritten through a sibling span on the same diagnostic key, marking those siblings
 /// substituted as well so different branches rewriting different spans of one key converge.
 pub(crate) fn retire_rewritten_key_siblings(
     passthrough: &mut BitSet,
     templated: &mut BitSet,
-    touched_keys: &[(usize, (u32, u32))],
+    touched_keys: &FxHashSet<(usize, (u32, u32))>,
     mut key_of: impl FnMut(usize) -> (usize, (u32, u32)),
     mut obs: Option<&mut FlowObservations>,
 ) {
     if touched_keys.is_empty() {
         return;
     }
-    let mut kept_passthrough = BitSet::default();
-    let mut kept_templated = BitSet::default();
-    for item_idx in passthrough.iter() {
+    passthrough.retain(|item_idx| {
         if touched_keys.contains(&key_of(item_idx)) {
+            templated.remove(item_idx);
             if let Some(obs) = obs.as_deref_mut() {
                 obs.mark_substituted_one(item_idx);
             }
+            false
         } else {
-            kept_passthrough.insert(item_idx);
-            if templated.contains(item_idx) {
-                kept_templated.insert(item_idx);
-            }
+            true
         }
-    }
-    *passthrough = kept_passthrough;
-    *templated = kept_templated;
-}
-
-/// Checks whether replacing `needle` in a query containing `span` matches `span.match_range`
-/// according to `span.match_kind` (either directly in `query_text`, or in the evolved `const_str`
-/// after an earlier edit, concatenation, or `ВРег`/`НРег`).
-pub(crate) fn str_replace_touches_span(
-    query_text: &str,
-    span: TrackedQuerySpan,
-    src_const: Option<&str>,
-    needle: &str,
-) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let (m_s, m_e) = (span.match_range.0 as usize, span.match_range.1 as usize);
-    let Some(span_slice) = query_text.get(m_s..m_e) else {
-        return false;
-    };
-    match span.match_kind {
-        SpanMatchKind::Overlap => {
-            let overlaps = |hay: &str, range_s: usize, range_e: usize| {
-                hay.match_indices(needle)
-                    .any(|(pos, _)| pos < range_e && pos + needle.len() > range_s)
-            };
-            if let Some(before) = src_const {
-                if before == query_text {
-                    return overlaps(query_text, m_s, m_e);
-                }
-                if let Some(base) = before.find(query_text) {
-                    return overlaps(before, base + m_s, base + m_e);
-                }
-                if let Some((s, e)) = find_span_in_before(before, query_text, m_s, span_slice) {
-                    return overlaps(before, s, e);
-                }
-            }
-            overlaps(query_text, m_s, m_e)
-        }
-        SpanMatchKind::WholeSegment => {
-            if let Some(before) = src_const {
-                if before != query_text {
-                    if let Some((s, e)) = find_span_in_before(before, query_text, m_s, span_slice) {
-                        if let Some(evolved) = before.get(s..e) {
-                            return matches_whole_segment(evolved, needle);
-                        }
-                    }
-                }
-            }
-            matches_whole_segment(span_slice, needle)
-        }
-    }
-}
-
-fn matches_whole_segment(slice: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > slice.len() {
-        return false;
-    }
-    slice.match_indices(needle).any(|(pos, _)| {
-        let left = slice[..pos].trim_end();
-        let right = slice[pos + needle.len()..].trim_start();
-        (left.is_empty() || left.ends_with('.')) && (right.is_empty() || right.starts_with('.'))
-    })
-}
-
-fn find_span_in_before(
-    before: &str,
-    query_text: &str,
-    m_s: usize,
-    span_slice: &str,
-) -> Option<(usize, usize)> {
-    let occ_idx = query_text[..m_s].matches(span_slice).count();
-    let find_pat = |pat: &str| {
-        let mut matches = before.match_indices(pat);
-        let first = matches.next()?;
-        if occ_idx == 0 {
-            return Some((first.0, first.0 + pat.len()));
-        }
-        if let Some((pos, _)) = matches.nth(occ_idx - 1) {
-            return Some((pos, pos + pat.len()));
-        }
-        // Earlier `СтрЗаменить` may have removed preceding occurrences, leaving only this one.
-        if before.match_indices(pat).nth(1).is_none() {
-            return Some((first.0, first.0 + pat.len()));
-        }
-        None
-    };
-    use stdx::case::CaseExt as _;
-    find_pat(span_slice)
-        .or_else(|| find_pat(&span_slice.fold_lower()))
-        .or_else(|| find_pat(&span_slice.fold_upper()))
+    });
 }
 
 pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {
@@ -644,59 +597,6 @@ pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {
         },
         _ => None,
     }
-}
-
-pub(crate) fn slice_has_str_template_placeholder(slice: &str, value_args: usize) -> bool {
-    if value_args == 0 {
-        return false;
-    }
-    let bytes = slice.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if bytes.get(i + 1) == Some(&b'%') {
-                i += 2;
-                continue;
-            }
-            if let Some((num, len)) = hir_def::parse_str_template_placeholder(bytes, i) {
-                if (1..=value_args).contains(&num) {
-                    return true;
-                }
-                i += len;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn bounded_str_replace(
-    hay: &str,
-    from: &str,
-    to: &str,
-    max_bytes: usize,
-) -> Option<String> {
-    if from.is_empty() {
-        return (hay.len() <= max_bytes).then(|| hay.to_owned());
-    }
-    let mut out = String::new();
-    let mut last = 0;
-    for (start, matched) in hay.match_indices(from) {
-        let prefix_len = start - last;
-        if out.len().saturating_add(prefix_len).saturating_add(to.len()) > max_bytes {
-            return None;
-        }
-        out.push_str(&hay[last..start]);
-        out.push_str(to);
-        last = start + matched.len();
-    }
-    let tail_len = hay.len() - last;
-    if out.len().saturating_add(tail_len) > max_bytes {
-        return None;
-    }
-    out.push_str(&hay[last..]);
-    Some(out)
 }
 
 fn join_origin_map(dst: &mut FxHashMap<String, LitOrigin>, src: &FxHashMap<String, LitOrigin>) {
