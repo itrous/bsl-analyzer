@@ -616,6 +616,44 @@ impl InferenceContext<'_> {
         OpenArgSuppressions { calls, args }
     }
 
+    /// Whether `expr` is proven to evaluate to a `Строка` on every path reaching it.
+    pub(super) fn is_string_on_every_path(&self, expr: ExprId) -> bool {
+        let mut current = expr;
+        while let Expr::BinaryOp { lhs, op: hir_def::hir::BinaryOp::Add, .. } =
+            self.body.expr(current)
+        {
+            current = ExprId::from_idx(*lhs);
+        }
+        if matches!(self.body.expr(current), Expr::Literal(hir_def::hir::Literal::String(_))) {
+            return true;
+        }
+        if !self
+            .expr_types
+            .get(&current)
+            .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
+            || self.reaching_defs_deferred
+        {
+            return false;
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            reject_by_ref_params: true,
+            reject_open_calls: true,
+            ..PathWalk::default()
+        };
+        self.types_on_every_path(current, &mut walk).is_some_and(|types| {
+            !types.is_empty()
+                && types.iter().all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
+        })
+    }
+
     fn runtime_type_is_checked(&self, name: &Name, read: ExprId) -> bool {
         use crate::narrow::{branch_guards_for_stmt, Guard};
         let Some(stmt) = self.enclosing_stmt_of(read) else {

@@ -6264,8 +6264,7 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::BinaryOp { lhs, rhs, op: hir_def::hir::BinaryOp::Add } => {
                 let lhs_id = ExprId::from_idx(lhs);
-                if matches!(self.body.expr(lhs_id), Expr::Literal(hir_def::hir::Literal::String(_)))
-                {
+                if self.is_string_on_every_path(lhs_id) {
                     return false;
                 }
                 (untyped && self.is_expr_unknown(expr))
@@ -6875,6 +6874,14 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
+            }
+            Expr::BinaryOp { lhs, op: hir_def::hir::BinaryOp::Add, .. } if walk.inferred_leaves => {
+                let types = self.types_on_every_path(ExprId::from_idx(*lhs), walk)?;
+                (!types.is_empty()
+                    && types
+                        .iter()
+                        .all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_))))
+                .then(|| vec![self.db.string(None, false)])
             }
             Expr::Path(name) => {
                 let cache_key = (expr, walk.follow_in_place_writes);
