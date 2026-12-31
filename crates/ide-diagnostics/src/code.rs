@@ -227,6 +227,7 @@ pub enum DiagnosticCode {
     AmbiguousFieldInQuery,
     AssignAliasFieldsInQuery,
     CalculationRegisterVirtualTableWithoutRecorder,
+    ChainedInPredicateInQuery,
     DuplicateAliasInQuery,
     UnavailableAliasInQuery,
     FieldsFromJoinsWithoutIsNull,

@@ -20,7 +20,7 @@ pub use diagnostics::{
     register_totals_from_main_table_message, temp_table_without_index_message,
     union_field_count_mismatch_message, unknown_predefined_value_message, ComplexSubqueryReason,
     ForbiddenParameterSourceClause, LikeUsageKind, SdblDiagnostic, VirtualTableParameterProblem,
-    SCHEDULE_DATA_NULL_MESSAGE,
+    CHAINED_IN_PREDICATE_MESSAGE, SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{
     ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir, JoinType, Name,
