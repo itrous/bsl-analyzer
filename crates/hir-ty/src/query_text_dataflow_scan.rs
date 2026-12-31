@@ -12,6 +12,27 @@ fn matches_overlap_range(matches: &[(usize, usize)], range_s: usize, range_e: us
     idx < matches.len() && matches[idx].0 < range_e
 }
 
+fn overlap_window_bounds(
+    hay: &str,
+    range_s: usize,
+    range_e: usize,
+    needle_len: usize,
+) -> Option<(usize, usize)> {
+    if needle_len == 0 || range_s >= range_e || range_e > hay.len() {
+        return None;
+    }
+    let pad = needle_len.saturating_sub(1);
+    let mut win_s = range_s.saturating_sub(pad);
+    while win_s < hay.len() && !hay.is_char_boundary(win_s) {
+        win_s += 1;
+    }
+    let mut win_e = range_e.saturating_add(pad).min(hay.len());
+    while win_e > 0 && !hay.is_char_boundary(win_e) {
+        win_e -= 1;
+    }
+    (win_s.saturating_add(needle_len) <= win_e).then_some((win_s, win_e))
+}
+
 fn check_merged_window(
     before: &str,
     raw_s: usize,
@@ -67,12 +88,16 @@ fn pat_overlaps_any_match(
     }
 }
 
-/// Per-`СтрЗаменить` scan cache that computes exact left-to-right non-overlapping match
-/// positions once per literal / constant string and reuses them across all tracked spans.
+/// Per-`СтрЗаменить` scan cache shared across tracked spans and whole-literal checks.
+///
+/// When `src_const` is known, match positions are computed once with exact left-to-right
+/// non-overlapping `match_indices`. When `src_const` is `None` (unknown prior edit or literal
+/// exceeding `MAX_CONST_STR_BYTES`), `Overlap` checks the local overlap window around the span
+/// because an unknown prefix edit may have shifted earlier non-overlapping matches.
 pub(crate) struct StrReplaceScanCache<'a> {
     src_const: Option<&'a str>,
     needle: &'a str,
-    lit_matches: FxHashMap<usize, Vec<(usize, usize)>>,
+    lit_contains: FxHashMap<usize, bool>,
     before_offsets: FxHashMap<usize, Option<usize>>,
     before_matches: Option<Vec<(usize, usize)>>,
     span_in_before: FxHashMap<(usize, usize, usize), Option<(usize, usize)>>,
@@ -84,12 +109,32 @@ impl<'a> StrReplaceScanCache<'a> {
         Self {
             src_const,
             needle,
-            lit_matches: FxHashMap::default(),
+            lit_contains: FxHashMap::default(),
             before_offsets: FxHashMap::default(),
             before_matches: None,
             span_in_before: FxHashMap::default(),
             pat_near_before: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn lit_contains_needle(
+        &mut self,
+        lit_idx: usize,
+        query_text: &str,
+        mut charge_scan: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if let Some(before) = self.src_const {
+            if !self.ensure_before_matches(before, &mut charge_scan) {
+                return false;
+            }
+            return self.before_matches.as_deref().is_some_and(|m| !m.is_empty());
+        }
+        if let Some(&cached) = self.lit_contains.get(&lit_idx) {
+            return cached;
+        }
+        let found = charge_scan(query_text.len()) && query_text.contains(self.needle);
+        self.lit_contains.insert(lit_idx, found);
+        found
     }
 
     pub(crate) fn touches_span(
@@ -140,9 +185,22 @@ impl<'a> StrReplaceScanCache<'a> {
                 fallback_matches
             }
             SpanMatchKind::Overlap => {
-                let Some(before) = self.src_const.filter(|&b| b != query_text) else {
-                    return self.overlap_in_query_text(lit_idx, query_text, m_s, m_e, charge_scan);
+                let Some(before) = self.src_const else {
+                    return self.overlap_with_unknown_prefix(
+                        lit_idx,
+                        query_text,
+                        m_s,
+                        m_e,
+                        &mut charge_scan,
+                    );
                 };
+                if !self.ensure_before_matches(before, &mut charge_scan) {
+                    return false;
+                }
+                if before == query_text {
+                    let matches = self.before_matches.as_deref().unwrap_or(&[]);
+                    return charge_scan(1) && matches_overlap_range(matches, m_s, m_e);
+                }
                 let base_offset = match self.before_offsets.get(&lit_idx) {
                     Some(&cached) => cached,
                     None => {
@@ -154,16 +212,18 @@ impl<'a> StrReplaceScanCache<'a> {
                         found
                     }
                 };
-                if !self.ensure_before_matches(before, &mut charge_scan) {
-                    return false;
-                }
                 if let Some(base) = base_offset {
                     let matches = self.before_matches.as_deref().unwrap_or(&[]);
                     return charge_scan(1)
                         && matches_overlap_range(matches, base + m_s, base + m_e);
                 }
-                let query_may_overlap =
-                    self.overlap_in_query_text(lit_idx, query_text, m_s, m_e, &mut charge_scan);
+                let query_may_overlap = self.overlap_with_unknown_prefix(
+                    lit_idx,
+                    query_text,
+                    m_s,
+                    m_e,
+                    &mut charge_scan,
+                );
                 if !query_may_overlap {
                     match self.span_pat_overlaps_before(before, span_slice, &mut charge_scan) {
                         Some(false) | None => return false,
@@ -267,30 +327,25 @@ impl<'a> StrReplaceScanCache<'a> {
         Some(found)
     }
 
-    fn overlap_in_query_text(
+    fn overlap_with_unknown_prefix(
         &mut self,
         lit_idx: usize,
         query_text: &str,
         m_s: usize,
         m_e: usize,
-        mut charge_scan: impl FnMut(usize) -> bool,
+        charge_scan: &mut impl FnMut(usize) -> bool,
     ) -> bool {
-        let matches = match self.lit_matches.entry(lit_idx) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                if !charge_scan(query_text.len().max(1)) {
-                    return false;
-                }
-                let needle_len = self.needle.len();
-                entry.insert(
-                    query_text
-                        .match_indices(self.needle)
-                        .map(|(pos, _)| (pos, pos + needle_len))
-                        .collect(),
-                )
-            }
+        const LARGE_NEEDLE_BYTES: usize = 256;
+        let Some((win_s, win_e)) = overlap_window_bounds(query_text, m_s, m_e, self.needle.len())
+        else {
+            return false;
         };
-        charge_scan(1) && matches_overlap_range(matches, m_s, m_e)
+        if self.needle.len() > LARGE_NEEDLE_BYTES
+            && !self.lit_contains_needle(lit_idx, query_text, &mut *charge_scan)
+        {
+            return false;
+        }
+        charge_scan((win_e - win_s).max(1)) && query_text[win_s..win_e].contains(self.needle)
     }
 }
 

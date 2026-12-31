@@ -500,4 +500,12 @@ fn many_table_refs_in_large_sibling_query_do_not_exhaust_scan_budget() {
         ));
         assert_eq!(unknown_field_count(&code), 0, "case={label}");
     }
+
+    let absent_steps: String =
+        (0..64).map(|i| format!("\tШ = СтрЗаменить(Ш, \"&П{i}\", \"1\");\n")).collect();
+    let long_comment = format!("// {}\n|", "a".repeat(2_000)).repeat(36);
+    let long_absent = method(&format!(
+        "{REPLACE}\tШ = \"ВЫБРАТЬ 1 {long_comment}ИЗ Справочник.Справочник1 ДЛЯ ИЗМЕНЕНИЯ\";\n{absent_steps}\tВторой = Новый Запрос(Ш);\n",
+    ));
+    assert_eq!(unknown_field_count(&long_absent), 0);
 }

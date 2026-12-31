@@ -2285,14 +2285,14 @@ impl QueryFlowCtx<'_> {
 
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
-        if let Some(needle_str) = needle {
+        let mut scan_cache = needle
+            .map(|needle_str| StrReplaceScanCache::new(src.text.const_str.as_deref(), needle_str));
+        if let Some(cache) = scan_cache.as_mut() {
             let mut touched_keys: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
-            let mut scan_cache =
-                StrReplaceScanCache::new(src.text.const_str.as_deref(), needle_str);
             for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
-                if scan_cache.touches_span(item.lit_idx, query_text, item.span, |bytes| {
+                if cache.touches_span(item.lit_idx, query_text, item.span, |bytes| {
                     self.charge_scan(bytes)
                 }) {
                     if self.shared_key_items.contains(item_idx) {
@@ -2319,11 +2319,11 @@ impl QueryFlowCtx<'_> {
         let mut out_modified_lits = src.text.modified_lits;
         let mut out_rewritten_branch = src.text.rewritten_branch_lits;
         for lit_idx in src.text.whole_lits.iter() {
-            let modified = match needle {
-                Some(needle_str) => {
-                    let hay =
-                        src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
-                    self.charge_scan(hay.len()) && hay.contains(needle_str)
+            let modified = match scan_cache.as_mut() {
+                Some(cache) => {
+                    cache.lit_contains_needle(lit_idx, self.lit_query_texts[lit_idx], |b| {
+                        self.charge_scan(b)
+                    })
                 }
                 None => true,
             };
@@ -2731,6 +2731,26 @@ mod tests {
         assert!(!touches_span(pdf_q, for_span, Some(pdf_q), "F F"));
         let prefixed = format!("// header\n{pdf_q}");
         assert!(!touches_span(pdf_q, for_span, Some(&prefixed), "F F"));
+        // When `src_const` is unknown (earlier dynamic edit), prefix alignment is unknown so
+        // an overlapping `F F` straddling `FOR UPDATE` must be treated as touching the span.
+        assert!(touches_span(pdf_q, for_span, None, "F F"));
+
+        // Sharing `StrReplaceScanCache` between Overlap spans and `lit_contains_needle` scans
+        // a large literal at most once per `СтрЗаменить`.
+        let mut combined_charged = 0usize;
+        let mut shared_cache = StrReplaceScanCache::new(None, "&П00");
+        assert!(!shared_cache.touches_span(0, &q, span, |b| {
+            combined_charged += b;
+            true
+        }));
+        assert!(shared_cache.lit_contains_needle(0, &q, |b| {
+            combined_charged += b;
+            true
+        }));
+        assert!(
+            combined_charged < q.len() + 256,
+            "expected single full scan across overlap + whole_lits, charged={combined_charged}"
+        );
     }
 
     #[test]

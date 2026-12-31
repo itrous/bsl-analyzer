@@ -193,6 +193,14 @@ mod tests {
              З.Выполнить();\n\
              КонецПроцедуры\n";
         assert_eq!(module_findings("Managed", non_overlapping_replace), 1);
+
+        let prefix_edit_then_overlap = "Процедура Остатки(Флаг) Экспорт\n\
+             З = Новый Запрос(\"SELECT * FROM Catalog.PDF F FOR UPDATE Catalog.PDF\");\n\
+             З.Текст = СтрЗаменить(З.Текст, \"PDF F\", ?(Флаг, \"PDF AS F\", \"PDF AS RefF\"));\n\
+             З.Текст = СтрЗаменить(З.Текст, \"F F\", \"F //\");\n\
+             З.Выполнить();\n\
+             КонецПроцедуры\n";
+        assert_eq!(module_findings("Managed", prefix_edit_then_overlap), 0);
     }
 
     #[test]
