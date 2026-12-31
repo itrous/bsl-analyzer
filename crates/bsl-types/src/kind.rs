@@ -223,22 +223,37 @@ impl MetadataKind {
         Self::selection_type_names(mdo_type).map(|_| MetadataKind::Selection { parent: mdo_type })
     }
 
+    const SELECTION_TYPE_NAMES: &'static [(MdoType, &'static str, &'static str)] = &[
+        (MdoType::Catalog, "СправочникВыборка", "CatalogSelection"),
+        (MdoType::Document, "ДокументВыборка", "DocumentSelection"),
+        (MdoType::Task, "ЗадачаВыборка", "TaskSelection"),
+        (MdoType::BusinessProcess, "БизнесПроцессВыборка", "BusinessProcessSelection"),
+        (MdoType::ExchangePlan, "ПланОбменаВыборка", "ExchangePlanSelection"),
+        (MdoType::ChartOfAccounts, "ПланСчетовВыборка", "ChartOfAccountsSelection"),
+        (
+            MdoType::ChartOfCharacteristicTypes,
+            "ПланВидовХарактеристикВыборка",
+            "ChartOfCharacteristicTypesSelection",
+        ),
+        (
+            MdoType::ChartOfCalculationTypes,
+            "ПланВидовРасчетаВыборка",
+            "ChartOfCalculationTypesSelection",
+        ),
+    ];
+
     /// Both spellings of the platform type behind [`Self::Selection`].
     pub fn selection_type_names(mdo_type: MdoType) -> Option<(&'static str, &'static str)> {
-        Some(match mdo_type {
-            MdoType::Catalog => ("СправочникВыборка", "CatalogSelection"),
-            MdoType::Document => ("ДокументВыборка", "DocumentSelection"),
-            MdoType::Task => ("ЗадачаВыборка", "TaskSelection"),
-            MdoType::BusinessProcess => ("БизнесПроцессВыборка", "BusinessProcessSelection"),
-            MdoType::ExchangePlan => ("ПланОбменаВыборка", "ExchangePlanSelection"),
-            MdoType::ChartOfAccounts => ("ПланСчетовВыборка", "ChartOfAccountsSelection"),
-            MdoType::ChartOfCharacteristicTypes => {
-                ("ПланВидовХарактеристикВыборка", "ChartOfCharacteristicTypesSelection")
-            }
-            MdoType::ChartOfCalculationTypes => {
-                ("ПланВидовРасчетаВыборка", "ChartOfCalculationTypesSelection")
-            }
-            _ => return None,
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|(kind, _, _)| *kind == mdo_type)
+            .map(|&(_, ru, en)| (ru, en))
+    }
+
+    /// Whether `name` is one of the generic platform selection type names (RU or EN, case-folded).
+    pub fn is_selection_type_name(name: &str) -> bool {
+        Self::SELECTION_TYPE_NAMES.iter().any(|&(_, ru, en)| {
+            stdx::case::eq_ignore_case(name, ru) || name.eq_ignore_ascii_case(en)
         })
     }
 

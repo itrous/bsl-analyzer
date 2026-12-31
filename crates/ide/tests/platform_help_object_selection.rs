@@ -126,7 +126,7 @@ fn a_selection_gives_the_object_and_the_reference_it_stands_on() {
 #[test]
 fn a_selection_is_read_only_and_has_no_foreign_fields() {
     let (db, file_id) = setup(
-        "// Параметры:\n//  Выборка - СправочникВыборка - выборка\nПроцедура Разобрать(Выборка)\nКонецПроцедуры\n\nПроцедура Тест()\n\tВыборка = Справочники.Справочник1.Выбрать();\n\tА = Выборка.Реквизит1;\n\tБ = Выборка.НетТакогоРеквизита;\n\tВыборка.Реквизит2 = А;\n\tВыборка.Код = А;\n\tВыборка.НетТакогоМетода();\n\tРазобрать(Выборка);\nКонецПроцедуры\n",
+        "// Параметры:\n//  Выборка - СправочникВыборка - выборка\nПроцедура Разобрать(Выборка)\nКонецПроцедуры\n\n// Параметры:\n//  Флаг - Булево - флаг\nПроцедура Несовместимо(Флаг)\nКонецПроцедуры\n\n// Параметры:\n//  Выборка - ДокументВыборка - выборка\nПроцедура ЧужаяВыборка(Выборка)\nКонецПроцедуры\n\nПроцедура Тест()\n\tВыборка = Справочники.Справочник1.Выбрать();\n\tА = Выборка.Реквизит1;\n\tБ = Выборка.НетТакогоРеквизита;\n\tВ = Выборка.ИмяТабличнойЧасти;\n\tВыборка.Реквизит2 = А;\n\tВыборка.Код = А;\n\tВыборка.НетТакогоМетода();\n\tРазобрать(Выборка);\n\tНесовместимо(Выборка);\n\tЧужаяВыборка(Выборка);\nКонецПроцедуры\n",
     );
     let inferred = db.infer(file_id);
     let mut unresolved = Vec::new();
@@ -139,14 +139,132 @@ fn a_selection_is_read_only_and_has_no_foreign_fields() {
             InferenceDiagnostic::ReadOnlyPropertyAssignment { field_name, .. } => {
                 read_only.push(field_name.as_str().to_owned())
             }
-            InferenceDiagnostic::TypeMismatch { .. }
-            | InferenceDiagnostic::UnresolvedMethodCall { .. } => panic!("{diagnostic:?}"),
+            InferenceDiagnostic::UnresolvedMethodCall { .. } => panic!("{diagnostic:?}"),
             _ => {}
         }
     }
-    assert_eq!(unresolved, ["НетТакогоРеквизита"]);
+    unresolved.sort();
+    assert_eq!(unresolved, ["ИмяТабличнойЧасти", "НетТакогоРеквизита"]);
     read_only.sort();
     assert_eq!(read_only, ["Код", "Реквизит2"]);
+
+    let arg_diags = db.arg_diagnostics(file_id);
+    let mismatches: Vec<TypeKind> = arg_diags
+        .iter()
+        .filter_map(|(_, d)| match d {
+            InferenceDiagnostic::TypeMismatch { expected, .. } => {
+                Some(db.lookup_type(*expected).clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mismatches.len(),
+        2,
+        "compatible СправочникВыборка must pass while Булево and ДокументВыборка mismatch: {mismatches:?}"
+    );
+    assert!(mismatches.iter().any(|k| matches!(k, TypeKind::Boolean)), "{mismatches:?}");
+    assert!(
+        mismatches.iter().any(
+            |k| matches!(k, TypeKind::PlatformObject(f) if f.name.as_str() == "ДокументВыборка")
+        ),
+        "{mismatches:?}"
+    );
+}
+
+#[test]
+fn selection_completion_omits_documentation_placeholders() {
+    let offered = labels("Выборка = Справочники.Справочник1.Выбрать();\nВыборка.$0\n");
+    for placeholder in ["ИмяРеквизита", "ИмяОбщегоРеквизита", "ИмяТабличнойЧасти"]
+    {
+        assert!(
+            !offered.iter().any(|l| l == placeholder),
+            "placeholder `{placeholder}` must not appear in completion: {offered:?}"
+        );
+    }
+}
+
+#[test]
+fn unreachable_selection_write_does_not_mark_writable_object_readonly() {
+    let (db, file_id) = setup(
+        "Процедура Тест(Флаг)\n\
+         \tДанные = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tЕсли Флаг Тогда\n\
+         \t\tДанные = Справочники.Справочник1.Выбрать();\n\
+         \t\tВозврат;\n\
+         \tКонецЕсли;\n\
+         \tДанные.Реквизит1 = \"А\";\n\
+         КонецПроцедуры\n",
+    );
+    let inferred = db.infer(file_id);
+    assert!(
+        inferred
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
+        "dead early-return selection write must not cause ReadOnlyPropertyAssignment: {:?}",
+        inferred.diagnostics
+    );
+
+    let (db_branch, file_branch) = setup(
+        "Процедура Тест(Флаг)\n\
+         \tЕсли Флаг Тогда\n\
+         \t\tДанные = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tИначе\n\
+         \t\tДанные = Справочники.Справочник1.Выбрать();\n\
+         \tКонецЕсли;\n\
+         \tДанные.Реквизит1 = \"А\";\n\
+         КонецПроцедуры\n",
+    );
+    let inferred_branch = db_branch.infer(file_branch);
+    assert!(
+        inferred_branch
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
+        "sibling writable branch must not trigger ReadOnlyPropertyAssignment: {:?}",
+        inferred_branch.diagnostics
+    );
+}
+
+#[test]
+fn selection_identity_is_case_insensitive_on_object_name() {
+    let (db, file_id) = setup(
+        "Процедура Тест()\n\
+         \tА = Справочники.Справочник1.Выбрать();\n\
+         \tБ = Справочники.справочник1.Выбрать();\n\
+         \tОбА = А.ПолучитьОбъект();\n\
+         \tОбБ = Б.ПолучитьОбъект();\n\
+         КонецПроцедуры\n",
+    );
+    assert!(hir::type_assignable(&db, local_ty(&db, file_id, "а"), local_ty(&db, file_id, "б")));
+    assert!(hir::type_assignable(
+        &db,
+        local_ty(&db, file_id, "оба"),
+        local_ty(&db, file_id, "обб")
+    ));
+}
+
+#[test]
+fn calculation_chart_selection_recognizes_alternate_english_standard_field_name() {
+    let (db, file_id) = setup(
+        "Процедура Тест()\n\
+         \tВ = ПланыВидовРасчета.ПланВидовРасчета1.Выбрать();\n\
+         \tА = В.ActionPeriodIsBasic;\n\
+         \tБ = В.EffectivePeriodIsBase;\n\
+         КонецПроцедуры\n",
+    );
+    let inferred = db.infer(file_id);
+    assert!(
+        inferred
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::UnresolvedField { .. })),
+        "unexpected UnresolvedField: {:?}",
+        inferred.diagnostics
+    );
+    assert_eq!(local_ty(&db, file_id, "а"), local_ty(&db, file_id, "б"));
+    assert!(matches!(db.lookup_type(local_ty(&db, file_id, "б")), TypeKind::Boolean));
 }
 
 #[test]

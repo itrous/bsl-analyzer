@@ -244,10 +244,18 @@ fn push_platform_prefix_properties(
         (None, None) => return,
     };
     let spec_names = standard_attribute_names_for(mdo_type);
+    let is_selection = matches!(kind, MetadataKind::Selection { .. });
     for prop in properties {
         let en_tail =
             prop.english_name.as_str().rsplit('.').next().unwrap_or(prop.english_name.as_str());
-        if name_in_spec(&spec_names, prop.name.as_str(), en_tail) {
+        if name_in_spec(&spec_names, prop.name.as_str(), en_tail)
+            || (is_selection
+                && is_selection_placeholder_or_conditional_section(
+                    mdo_type,
+                    prop.name.as_str(),
+                    en_tail,
+                ))
+        {
             continue;
         }
         let res = crate::platform_property_lookup::to_resolution(db, prop);
@@ -335,6 +343,35 @@ fn insert_standard_kind_names(set: &mut std::collections::HashSet<String>, kind:
 
 fn name_in_spec(spec_names: &std::collections::HashSet<String>, ru: &str, en: &str) -> bool {
     spec_names.contains(&ru.fold_lower()) || spec_names.contains(&en.fold_lower())
+}
+
+/// Platform documentation lists generic placeholders (`<Attribute name>`, `<Tabular section name>`)
+/// and conditional calculation-type dependency sections whose real members come from metadata XML.
+fn is_selection_placeholder_or_conditional_section(mdo_type: MdoType, ru: &str, en: &str) -> bool {
+    const PLACEHOLDERS: &[(&str, &str)] = &[
+        ("ИмяРеквизита", "AttributeName"),
+        ("ИмяОбщегоРеквизита", "CommonAttributeName"),
+        ("ИмяТабличнойЧасти", "TabularSectionName"),
+        ("ИмяРеквизитаАдресации", "AddressingAttributeName"),
+        ("ИмяПризнакаУчета", "AccountingFlagName"),
+    ];
+    if PLACEHOLDERS
+        .iter()
+        .any(|&(p_ru, p_en)| stdx::case::eq_ignore_case(ru, p_ru) || en.eq_ignore_ascii_case(p_en))
+    {
+        return true;
+    }
+    if mdo_type == MdoType::ChartOfCalculationTypes {
+        const DEP_SECTIONS: &[(&str, &str)] = &[
+            ("БазовыеВидыРасчета", "BaseCalculationTypes"),
+            ("ВедущиеВидыРасчета", "LeadingCalculationTypes"),
+            ("ВытесняющиеВидыРасчета", "DisplacingCalculationTypes"),
+        ];
+        return DEP_SECTIONS.iter().any(|&(s_ru, s_en)| {
+            stdx::case::eq_ignore_case(ru, s_ru) || en.eq_ignore_ascii_case(s_en)
+        });
+    }
+    false
 }
 
 fn enumerate_mdo_fields(

@@ -549,10 +549,24 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
+    let fields = enumerate_fields_inner(db, resolver, effective_ty);
+    if let Some(found) = fields.iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-    })
+    }) {
+        return Some(found.clone());
+    }
+    // Some platform properties carry an alternate English spelling in the help corpus
+    // (e.g. `EffectivePeriodIsBase` alongside `ActionPeriodIsBasic` for `ПериодДействияБазовый`).
+    // Map it back through the canonical Russian property name onto an existing field of this MDO.
+    let kind = match db.lookup_type(effective_ty) {
+        TypeKind::MetadataRef(facet) => facet.kind,
+        TypeKind::MetadataObject(facet) => facet.kind,
+        _ => return None,
+    };
+    let prefix = kind.platform_prefix()?;
+    let prop = bsl_platform::PlatformData::instance().find_prefixed_property(prefix, needle)?;
+    fields.into_iter().find(|f| stdx::case::eq_ignore_case(f.name.as_str(), prop.name.as_str()))
 }
 
 fn lookup_field_in_query_projection(

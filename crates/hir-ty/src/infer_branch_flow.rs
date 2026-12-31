@@ -688,6 +688,47 @@ impl<'db> InferenceContext<'db> {
         !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
     }
 
+    /// False when a write reaching `receiver_expr` may hold a value on which `field` is writable
+    /// (for example, when a read-only selection was assigned only in an early-return or sibling
+    /// branch).
+    pub(super) fn readonly_field_holds_on_every_write(
+        &self,
+        receiver_expr: ExprId,
+        field: &hir_def::Name,
+    ) -> bool {
+        if !self.read_through_local(receiver_expr) {
+            return true;
+        }
+        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
+        let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
+            return false;
+        };
+        let obj_resolver =
+            crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+        !types.is_empty()
+            && types
+                .iter()
+                .all(|ty| self.value_field_is_certainly_readonly(&obj_resolver, *ty, field))
+    }
+
+    fn value_field_is_certainly_readonly(
+        &self,
+        obj_resolver: &dyn crate::object_resolver::MetadataResolution,
+        ty: TypeId,
+        field: &hir_def::Name,
+    ) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::Union(arms) => {
+                !arms.is_empty()
+                    && arms.iter().all(|arm| {
+                        self.value_field_is_certainly_readonly(obj_resolver, *arm, field)
+                    })
+            }
+            _ => crate::field_lookup::lookup_field(self.db, obj_resolver, ty, field)
+                .is_some_and(|info| info.is_readonly),
+        }
+    }
+
     /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
     /// field set is closed and lacks it. Every alternative of a union must be such a value.
     pub(super) fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {

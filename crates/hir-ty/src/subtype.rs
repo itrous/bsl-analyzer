@@ -45,6 +45,17 @@ pub fn is_assignable(db: &dyn TypeKernelDb, from: TypeId, to: TypeId) -> bool {
         }
     }
 
+    if let (TypeKind::MetadataRef(from_facet), TypeKind::MetadataRef(to_facet)) =
+        (from_kind, to_kind)
+    {
+        if from_facet.kind == to_facet.kind
+            && from_facet.config_id == to_facet.config_id
+            && stdx::case::eq_ignore_case(&from_facet.name, &to_facet.name)
+        {
+            return true;
+        }
+    }
+
     // Cold-kind metadata references (`Метаданные.Роли.X`, `.РегламентныеЗадания.X`, `.HTTPСервисы.X`,
     // …) are a soft, navigation-only inference. Before this type existed the expression was
     // `Unknown`, which assigns freely; keep them Unknown-like for assignability so a cold-kind
