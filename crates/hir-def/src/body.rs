@@ -841,6 +841,7 @@ pub enum BodyDiagnostic<R = TextRange> {
 
     OneStatementPerLine {
         range: R,
+        overlap_envs: crate::common_module_ref::EnvScope,
     },
 
     OSUsersMethod {
@@ -1136,8 +1137,8 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::IfElseIfEndsWithElse { range } => {
                 BodyDiagnostic::IfElseIfEndsWithElse { range: f(range) }
             }
-            BodyDiagnostic::OneStatementPerLine { range } => {
-                BodyDiagnostic::OneStatementPerLine { range: f(range) }
+            BodyDiagnostic::OneStatementPerLine { range, overlap_envs } => {
+                BodyDiagnostic::OneStatementPerLine { range: f(range), overlap_envs }
             }
             BodyDiagnostic::OSUsersMethod { range } => {
                 BodyDiagnostic::OSUsersMethod { range: f(range) }
@@ -1456,7 +1457,7 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::MissingSemicolon { range, .. } => *range,
             BodyDiagnostic::IfElseDuplicatedCondition { range, .. } => *range,
             BodyDiagnostic::IfElseIfEndsWithElse { range } => *range,
-            BodyDiagnostic::OneStatementPerLine { range } => *range,
+            BodyDiagnostic::OneStatementPerLine { range, .. } => *range,
             BodyDiagnostic::OSUsersMethod { range } => *range,
             BodyDiagnostic::ProcedureReturnsValue { range } => *range,
             BodyDiagnostic::ReservedWordAsMethodName { range, .. } => *range,

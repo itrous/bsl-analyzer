@@ -269,8 +269,8 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::IfElseIfEndsWithElse { range } => {
             handlers::if_else_if_ends_with_else::from_hir(*range, ctx)
         }
-        BodyDiagnostic::OneStatementPerLine { range } => {
-            handlers::one_statement_per_line::from_hir(*range, ctx)
+        BodyDiagnostic::OneStatementPerLine { range, overlap_envs } => {
+            handlers::one_statement_per_line::from_hir(*range, *overlap_envs, ctx)
         }
         BodyDiagnostic::OSUsersMethod { range } => handlers::os_users_method::from_hir(*range, ctx),
         BodyDiagnostic::ProcedureReturnsValue { range } => {

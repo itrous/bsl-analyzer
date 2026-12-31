@@ -189,10 +189,23 @@ impl LoweringCtx {
                 continue;
             }
             for (idx, entry) in entries.iter().enumerate().skip(1) {
-                if entries[..idx].iter().any(|prev| {
-                    prev.env.may_overlap(entry.env) && !arms_conflict(&prev.arms, &entry.arms)
-                }) {
-                    self.emit(BodyDiagnostic::OneStatementPerLine { range: entry.range });
+                let mut overlap_envs = crate::common_module_ref::EnvScope::empty();
+                let mut dead_overlap = false;
+                for prev in &entries[..idx] {
+                    if arms_conflict(&prev.arms, &entry.arms) {
+                        continue;
+                    }
+                    if prev.env.is_dead() && entry.env.is_dead() {
+                        dead_overlap = true;
+                    } else if prev.env.may_overlap(entry.env) {
+                        overlap_envs = overlap_envs.union(prev.env.intersect(entry.env));
+                    }
+                }
+                if !overlap_envs.is_dead() || dead_overlap {
+                    self.emit(BodyDiagnostic::OneStatementPerLine {
+                        range: entry.range,
+                        overlap_envs,
+                    });
                 }
             }
         }

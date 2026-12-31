@@ -148,10 +148,7 @@ pub(super) fn is_preproc_branch(node: &SyntaxNode) -> bool {
 /// Environment mask in which `node` counts as a standalone statement on its line, or `None`
 /// when `node` is only a torn expression continuation after a preprocessor boundary.
 pub(super) fn line_tracking_env(ctx: &LoweringCtx, node: &SyntaxNode) -> Option<EnvScope> {
-    if node.kind() != SyntaxKind::CALL_STMT
-        || ctx.current_env.is_dead()
-        || ctx.torn_tail_envs.is_dead()
-    {
+    if node.kind() != SyntaxKind::CALL_STMT {
         return Some(ctx.current_env);
     }
     let Some(first_kind) = first_non_trivia_token_kind(node) else {
@@ -160,15 +157,17 @@ pub(super) fn line_tracking_env(ctx: &LoweringCtx, node: &SyntaxNode) -> Option<
     if !is_expr_continuation_token(first_kind, true) {
         return Some(ctx.current_env);
     }
+    // Only `(` can start a valid standalone call statement (e.g. `(А).Количество()`);
+    // operators, `.`, `[`, string tails, etc. are purely torn continuations even in dead arms.
+    if first_kind != SyntaxKind::L_PAREN {
+        return None;
+    }
+    if ctx.current_env.is_dead() || ctx.torn_tail_envs.is_dead() {
+        return Some(ctx.current_env);
+    }
     let torn_envs = ctx.torn_tail_envs.intersect(ctx.current_env);
     if torn_envs.is_dead() {
         return Some(ctx.current_env);
-    }
-    // Only `(` can start a valid standalone call statement in environments where no expression
-    // remained open (e.g. `(А).Количество()`); operators, `.`, `[`, string tails, etc. are purely
-    // torn continuations.
-    if first_kind != SyntaxKind::L_PAREN {
-        return None;
     }
     let standalone = ctx.current_env.without(torn_envs);
     (!standalone.is_dead()).then_some(standalone)
