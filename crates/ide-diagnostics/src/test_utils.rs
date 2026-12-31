@@ -247,6 +247,22 @@ pub fn check_diagnostics_for_with_config(
     diagnostics
 }
 
+/// Like [`check_diagnostics_for`], but the module is `code` byte for byte: the fixture
+/// parser splits its text into lines and would turn CRLF into LF.
+pub fn check_raw_text_for(code: &str, diagnostic: crate::DiagnosticCode) -> Vec<Diagnostic> {
+    use ide_db::base_db::SourceDatabase;
+
+    let (mut db, file_id) = create_test_db(code);
+    db.set_file_text(file_id, code);
+    let config = crate::DiagnosticsConfig::all_enabled();
+    let provider = ide_db::SalsaProvider::new(&db, None);
+    let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
+    let mut diagnostics = crate::diagnostics(&ctx);
+    diagnostics.retain(|d| d.code == diagnostic);
+    diagnostics.sort_by_key(|d| (d.range.start(), d.range.end()));
+    diagnostics
+}
+
 pub fn check_hir_diagnostic(code: &str) -> Vec<Diagnostic> {
     check_ast_diagnostic(code, crate::diagnostics)
 }
