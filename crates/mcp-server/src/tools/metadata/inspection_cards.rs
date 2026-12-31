@@ -33,8 +33,9 @@ fn container(object_type: &str, object_name: Option<&str>, form: bool) -> Result
     if common {
         return Ok(if form { "CommonForms" } else { "CommonTemplates" }.into());
     }
-    let directory = mdo_type_to_dir(object_type)
-        .ok_or_else(|| McpError::invalid_params("Unsupported metadata owner type", None))?;
+    let directory = mdo_type_to_dir(object_type).ok_or_else(|| {
+        McpError::invalid_params(format!("Unsupported metadata owner type: {object_type}"), None)
+    })?;
     let name = segment(object_name.ok_or_else(|| {
         McpError::invalid_params("object_name is required for an object's forms/templates", None)
     })?)?;
@@ -1588,6 +1589,50 @@ mod tests {
             .join("\n");
         assert!(text.contains("Привязка → ДействияФормыВыполнить"));
         assert!(text.contains("ПриИзменении → КодПриИзменении"));
+    }
+
+    /// A filter criterion and a settings storage own forms like any other object, though neither
+    /// has a metadata type of its own.
+    #[test]
+    fn a_filter_criterion_and_a_settings_storage_answer_for_their_forms() {
+        let form = descriptor(
+            "Form",
+            "Dialog",
+            "10000000-0000-0000-0000-000000000021",
+            "<FormType>Managed</FormType>",
+        );
+        let content = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'>
+            <ChildItems><InputField name='Period' id='1'/></ChildItems>
+            <Parameters/><Attributes/>
+        </Form>";
+        for (kind, alias, dir) in [
+            ("FilterCriterion", "КритерийОтбора", "FilterCriteria"),
+            ("SettingsStorage", "ХранилищеНастроек", "SettingsStorages"),
+        ] {
+            let owner = descriptor(kind, "Owner", "10000000-0000-0000-0000-000000000022", "");
+            let mut db = database(&[
+                (&format!("base/{dir}/Owner.xml"), &owner),
+                (&format!("base/{dir}/Owner/Forms/Dialog.xml"), &form),
+                (&format!("base/{dir}/Owner/Forms/Dialog/Ext/Form.xml"), content),
+            ]);
+            db.set_metadata_listing("/inspection/base", Default::default());
+            for spelling in [kind, alias] {
+                let read = |owner, form| form_from_db(&db, Some(""), spelling, Some(owner), form);
+                let list = read("Owner", None).unwrap().structured_content.unwrap();
+                assert_eq!(list["object"]["items"][0]["name"], "Dialog", "{spelling}");
+                let card = read("Owner", Some("Dialog")).unwrap().structured_content.unwrap();
+                assert_form_elements(&card, &["Period"]);
+
+                let missing = read("Absent", None).unwrap_err();
+                assert!(missing.message.contains(&format!("{spelling}.Absent")), "{missing:?}");
+                let templates =
+                    template_from_db(&db, Some(""), spelling, Some("Owner"), None).unwrap();
+                assert_eq!(templates.structured_content.unwrap()["object"]["items"], json!([]));
+            }
+        }
+
+        let refused = form_from_db(&database(&[]), Some(""), "Роль", Some("Admin"), None);
+        assert!(refused.unwrap_err().message.contains("Роль"));
     }
 
     #[test]
