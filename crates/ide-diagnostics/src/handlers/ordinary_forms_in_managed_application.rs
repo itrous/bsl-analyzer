@@ -316,10 +316,16 @@ mod tests {
         std::fs::write(real_root.join("Configuration.xml"), &header).expect("write config");
         std::fs::create_dir_all(real_root.join("Ext")).expect("create Ext");
         std::fs::write(real_root.join(SESSION), CODE).expect("write session module");
+        std::fs::create_dir_all(real_root.join("Configuration")).expect("create Configuration");
+        std::fs::write(real_root.join("Configuration/SessionModule.bsl"), CODE)
+            .expect("write stale EDT session module");
 
         let nested = real_root.join("Tests");
         std::fs::create_dir_all(nested.join("Ext")).expect("create nested Ext");
         std::fs::write(nested.join(SESSION), CODE).expect("write nested session module");
+        std::fs::create_dir_all(nested.join("Configuration")).expect("create nested Configuration");
+        std::fs::write(nested.join("Configuration/Configuration.mdo"), "<Configuration/>")
+            .expect("write nested EDT header");
 
         let mut db = RootDatabaseImpl::new();
         db.set_all_config_paths(vec![(None, link_root.clone())], None);
@@ -330,8 +336,14 @@ mod tests {
         );
         file_set
             .insert(FileId(1), VfsPath::new(nested.join(SESSION).to_string_lossy().into_owned()));
+        file_set.insert(
+            FileId(2),
+            VfsPath::new(
+                real_root.join("Configuration/SessionModule.bsl").to_string_lossy().into_owned(),
+            ),
+        );
         db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-        for fid in [FileId(0), FileId(1)] {
+        for fid in [FileId(0), FileId(1), FileId(2)] {
             db.set_file_source_root(fid, SourceRootId(0));
             db.set_file_text(fid, CODE);
         }
@@ -344,15 +356,16 @@ mod tests {
         let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
         let config = DiagnosticsConfig::all_enabled();
         let counts = || {
-            [FileId(0), FileId(1)].map(|fid| {
+            [FileId(0), FileId(1), FileId(2)].map(|fid| {
                 super::check(&crate::DiagnosticsContext::new(&config, fid, &provider)).len()
             })
         };
-        assert_eq!(counts(), [1, 0]);
+        assert_eq!(counts(), [1, 0, 0]);
 
-        // Retargeting the symlink on disk after snapshot registration must not move the carrier.
+        // Retargeting the symlink on disk (even to an EDT directory) after snapshot registration
+        // must not shift the detected storage format or move the carrier.
         std::fs::remove_file(&link_root).expect("remove symlink");
         std::os::unix::fs::symlink(&nested, &link_root).expect("retarget symlink");
-        assert_eq!(counts(), [1, 0]);
+        assert_eq!(counts(), [1, 0, 0]);
     }
 }
