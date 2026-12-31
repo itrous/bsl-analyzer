@@ -576,7 +576,21 @@ pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::Me
         return true;
     }
     let method_input = hir_def::MethodIdInput::new(db, method_id);
-    crate::method_graph::method_result_open_query(db, method_input)
+    crate::method_graph::method_result_open_query(db, method_input).open
+}
+
+/// Whether a call's inferred return reads a module variable whose writes may have been lost
+/// to syntax errors.
+pub(crate) fn result_returns_lost_write(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    if documented_return_decides(db, method_id) || crate::method_graph::return_type_depth_exceeded()
+    {
+        return false;
+    }
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    crate::method_graph::method_result_open_query(db, method_input).lost_write
 }
 
 pub(crate) fn materialise_signature_enriched(

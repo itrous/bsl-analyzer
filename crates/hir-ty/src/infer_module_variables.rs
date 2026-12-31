@@ -572,17 +572,41 @@ impl InferenceContext<'_> {
         }
     }
 
-    /// Call sites whose receiver is open and arguments whose value flows from an open source
-    /// (including a module variable with syntax-error lost writes or a user function returning
-    /// one). Empty when this body neither read a lost-write variable nor called an open user
-    /// method, so normal bodies pay nothing and add no extra Salsa dependencies.
-    pub(super) fn collect_open_arg_suppressions(&mut self) -> OpenArgSuppressions {
-        if self.call_arg_bindings.is_empty() {
-            return OpenArgSuppressions::default();
+    fn call_returns_lost_write(&self, callee: ExprId) -> bool {
+        self.user_call_targets.get(&callee).is_some_and(|targets| {
+            targets.iter().any(|&method_id| match self.effective_local_entry(method_id) {
+                Some(entry) => entry.lost_write,
+                None => crate::method_resolution::result_returns_lost_write(self.db, method_id),
+            })
+        })
+    }
+
+    fn body_may_depend_on_lost_write(&self) -> bool {
+        self.saw_lost_write_module_var.get()
+            || self.user_call_targets.keys().any(|&callee| self.call_returns_lost_write(callee))
+    }
+
+    /// Whether any non-dead return of this body reads a module variable whose writes may have
+    /// been lost to syntax errors. Always `false` in syntactically valid modules.
+    pub(super) fn returns_lost_write_value(&mut self) -> bool {
+        if self.return_expr_ids.is_empty() || !self.body_may_depend_on_lost_write() {
+            return false;
         }
-        let has_open_source = self.saw_lost_write_module_var.get()
-            || self.user_call_targets.keys().any(|&callee| self.call_result_open(callee));
-        if !has_open_source {
+        let return_exprs = self.return_expr_ids.clone();
+        let mut seen = FxHashSet::default();
+        return_exprs.into_iter().any(|expr| {
+            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
+                return false;
+            }
+            self.expr_reads_lost_write(expr, &mut seen)
+        })
+    }
+
+    /// Call sites whose receiver reads a `writes_lost` module variable and arguments whose value
+    /// flows from one. Always empty in syntactically valid modules, so normal bodies pay nothing
+    /// and add no extra Salsa dependencies.
+    pub(super) fn collect_lost_write_arg_suppressions(&mut self) -> OpenArgSuppressions {
+        if self.call_arg_bindings.is_empty() || !self.body_may_depend_on_lost_write() {
             return OpenArgSuppressions::default();
         }
         let entries: Vec<(ExprId, Option<ExprId>, Vec<ExprId>)> = self
@@ -601,14 +625,14 @@ impl InferenceContext<'_> {
         let mut calls = FxHashSet::default();
         let mut args = FxHashSet::default();
         for (call_expr, receiver, call_args) in entries {
-            if receiver.is_some_and(|recv| {
-                self.value_may_be_open(recv, false, false, &mut FxHashSet::default())
-            }) {
+            if receiver
+                .is_some_and(|recv| self.expr_reads_lost_write(recv, &mut FxHashSet::default()))
+            {
                 calls.insert(call_expr);
                 continue;
             }
             for arg in call_args {
-                if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
+                if self.expr_reads_lost_write(arg, &mut FxHashSet::default()) {
                     args.insert(arg);
                 }
             }
@@ -616,42 +640,111 @@ impl InferenceContext<'_> {
         OpenArgSuppressions { calls, args }
     }
 
-    /// Whether `expr` is proven to evaluate to a `Строка` on every path reaching it.
-    pub(super) fn is_string_on_every_path(&self, expr: ExprId) -> bool {
-        let mut current = expr;
-        while let Expr::BinaryOp { lhs, op: hir_def::hir::BinaryOp::Add, .. } =
-            self.body.expr(current)
-        {
-            current = ExprId::from_idx(*lhs);
-        }
-        if matches!(self.body.expr(current), Expr::Literal(hir_def::hir::Literal::String(_))) {
-            return true;
-        }
-        if !self
-            .expr_types
-            .get(&current)
-            .is_some_and(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
-            || self.reaching_defs_deferred
-        {
+    fn expr_reads_lost_write(&mut self, expr: ExprId, seen: &mut FxHashSet<ExprId>) -> bool {
+        if !seen.insert(expr) {
             return false;
         }
-        let Some(own_defs) = self.executable_reaching_defs() else {
-            return false;
-        };
-        let mut walk = PathWalk {
-            inferred_leaves: true,
-            own_defs: Some(own_defs),
-            weigh_possible_writes: true,
-            require_known_on_every_path: true,
-            reject_shared_vars: true,
-            reject_by_ref_params: true,
-            reject_open_calls: true,
-            ..PathWalk::default()
-        };
-        self.types_on_every_path(current, &mut walk).is_some_and(|types| {
-            !types.is_empty()
-                && types.iter().all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_)))
-        })
+        let node = self.body.expr(expr).clone();
+        match node {
+            Expr::Call { callee, .. }
+                if self.user_call_targets.contains_key(&ExprId::from_idx(callee)) =>
+            {
+                let callee_id = ExprId::from_idx(callee);
+                if self.call_returns_lost_write(callee_id) {
+                    return true;
+                }
+                match self.body.expr(callee_id).clone() {
+                    Expr::Field { base, .. } => {
+                        self.expr_reads_lost_write(ExprId::from_idx(base), seen)
+                    }
+                    _ => false,
+                }
+            }
+            Expr::Field { base, .. }
+            | Expr::Index { base, .. }
+            | Expr::MethodCall { receiver: base, .. }
+            | Expr::Await { expr: base } => {
+                self.expr_reads_lost_write(ExprId::from_idx(base), seen)
+            }
+            Expr::Call { callee, args } => match self.body.expr_idx(callee).clone() {
+                Expr::Field { base, .. } => {
+                    self.expr_reads_lost_write(ExprId::from_idx(base), seen)
+                }
+                Expr::Path(name) if builtin::returns_first_argument_type(name.as_str()) => {
+                    args.first().is_some_and(|first| {
+                        self.expr_reads_lost_write(ExprId::from_idx(*first), seen)
+                    })
+                }
+                _ => false,
+            },
+            Expr::Ternary { then_expr, else_expr, .. } => {
+                self.expr_reads_lost_write(ExprId::from_idx(then_expr), seen)
+                    || self.expr_reads_lost_write(ExprId::from_idx(else_expr), seen)
+            }
+            Expr::UnaryOp {
+                expr: inner,
+                op: hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus,
+            } => self.expr_reads_lost_write(ExprId::from_idx(inner), seen),
+            Expr::BinaryOp {
+                lhs,
+                rhs,
+                op:
+                    hir_def::hir::BinaryOp::Add
+                    | hir_def::hir::BinaryOp::Sub
+                    | hir_def::hir::BinaryOp::Mul
+                    | hir_def::hir::BinaryOp::Div
+                    | hir_def::hir::BinaryOp::Mod,
+            } => {
+                self.expr_reads_lost_write(ExprId::from_idx(lhs), seen)
+                    || self.expr_reads_lost_write(ExprId::from_idx(rhs), seen)
+            }
+            Expr::Path(name) => {
+                if self.checked_receivers.contains_key(&expr)
+                    || self.runtime_type_is_checked(&name, expr)
+                {
+                    return false;
+                }
+                if !self.body_writes_name(&name) || self.reaching_defs_deferred {
+                    return self
+                        .module_variable_types(&name, expr)
+                        .is_some_and(|shared| shared.writes_lost);
+                }
+                let use_stmt = self.enclosing_stmt_of(expr);
+                let defs = use_stmt.and_then(|stmt| {
+                    use hir_def::body::events::EvalPoint;
+                    let body_defs = self.reaching_defs()?;
+                    let raw =
+                        match body_defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(stmt)) {
+                            EvalPoint::Header(header) => {
+                                body_defs.defs_for_var_at_header(name.as_str(), header)?
+                            }
+                            EvalPoint::Stmt(_) => {
+                                body_defs.defs_for_var_at_stmt(name.as_str(), stmt)?
+                            }
+                        };
+                    Some(self.reaching_defs_of(raw))
+                });
+                let Some(defs) = defs else {
+                    return false;
+                };
+                defs.into_iter().any(|def| {
+                    let Some(stmt_id) = def.stmt else { return false };
+                    if self.is_dead_stmt(stmt_id) {
+                        return false;
+                    }
+                    match self.body.stmt(stmt_id).clone() {
+                        Stmt::Assign { value, .. } => {
+                            self.expr_reads_lost_write(ExprId::from_idx(value), seen)
+                        }
+                        Stmt::ForEach { collection, .. } => {
+                            self.expr_reads_lost_write(ExprId::from_idx(collection), seen)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            _ => false,
+        }
     }
 
     fn runtime_type_is_checked(&self, name: &Name, read: ExprId) -> bool {
