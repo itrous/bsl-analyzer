@@ -208,7 +208,7 @@ class DatesOfRenamedElements(unittest.TestCase):
         overlays = self.root / "overlays.json"
         overlays.write_text("{}", encoding="utf-8")
 
-        def verify(date_of_method, date_of_type="8.0"):
+        def verify(date_of_method, date_of_type="8.3.8"):
             previous = json.loads(json.dumps(facts))
             previous["types"][0]["min_version"] = date_of_type
             previous["methods"][0]["min_version"] = date_of_method
@@ -217,18 +217,19 @@ class DatesOfRenamedElements(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 extractor.verify_equivalence(facts, path, overlays)
 
-        # A date before the oldest archive cannot be reproduced. Here that archive is
-        # there, so it does not excuse a later date either.
         verify("8.3.27")
         with self.assertRaises(SystemExit):
             verify("8.3.8")
         with self.assertRaises(SystemExit) as failure:
             verify("8.3.18")
         self.assertIn("methods: Файл.Существует moved from 8.3.18 to 8.3.27", str(failure.exception))
+        with self.assertRaises(SystemExit) as failure:
+            verify("8.3.27", date_of_type="8.0")
+        self.assertIn("types: Файл moved from 8.0 to 8.3.8", str(failure.exception))
 
-    def refusal(self, facts, previous):
+    def refusal(self, facts, previous, corrections=None):
         overlays = self.root / "overlays.json"
-        overlays.write_text("{}", encoding="utf-8")
+        overlays.write_text(json.dumps(corrections or {}), encoding="utf-8")
         path = self.root / "previous.json"
         path.write_text(json.dumps(previous, ensure_ascii=False), encoding="utf-8")
         try:
@@ -419,6 +420,74 @@ class DatesOfRenamedElements(unittest.TestCase):
             {m["name"]: m["return_type"] for m in facts["methods"]},
             {"Прочитать": "Обещание", "Закрыть": "Обещание"},
         )
+
+    def test_the_previous_facts_date_what_the_archives_cannot(self):
+        members = member("methods", "Close", "Закрыть") + member("methods", "Hide", "Скрыть")
+        facts = self.facts(
+            ("8.3.8", [platform_type("OldForm", "СтараяФорма", members), platform_type("Boolean", "Булево")]),
+            ("8.3.27", [platform_type("Form", "Форма", members), platform_type("Boolean", "Булево")]),
+            global_context={"8.3.8": member("methods", "Find", "Найти"), "8.3.27": member("methods", "Find", "Найти")},
+        )
+        previous = json.loads(json.dumps(facts))
+        dates = {"Форма": "8.2", "Закрыть": "8.2 (в режиме совместимости)", "Скрыть": "8.5.1", "Найти": "8.0"}
+        for section in ("types", "methods", "global_functions"):
+            for record in previous[section]:
+                record["min_version"] = dates.get(record["name"])
+        previous["global_functions"].append(
+            {**previous["global_functions"][0], "name": "Булево", "english_name": "Boolean"}
+        )
+        previous["types"] = [t for t in previous["types"] if t["name"] != "Булево"]
+
+        extractor.carry_older_dates(facts, previous, "8.3.8")
+        self.assertEqual(self.date(facts, "types", name="Форма"), "8.2")
+        self.assertEqual(self.date(facts, "methods", name="Закрыть"), "8.2")
+        self.assertEqual(self.date(facts, "methods", name="Скрыть"), "8.3.27", "an archive has it already")
+        self.assertEqual(self.date(facts, "global_functions", name="Найти"), "8.0")
+        # The oldest archive has it and nothing tells since when; a function of the same
+        # name is not the type.
+        self.assertIsNone(self.date(facts, "types", name="Булево"))
+
+    def test_the_previous_date_is_found_after_a_rename_in_english(self):
+        both = member("methods", "Get", "Получить") + member("methods", "Fetch", "Получить")
+        key = [platform_type("Key", "Ключ", both)]
+        facts = self.facts(("8.3.8", key), ("8.3.27", key))
+        previous = json.loads(json.dumps(facts))
+        for record, version in zip(previous["methods"], ("8.0", "8.1")):
+            record["min_version"] = version
+        previous["types"][0].update(english_name="FormerKey", min_version="8.0")
+        for record in previous["methods"]:
+            record["type_name"] = "FormerKey"
+        namesakes = json.loads(json.dumps(facts))
+        extractor.carry_older_dates(facts, previous, "8.3.8")
+        self.assertEqual(self.date(facts, "types", name="Ключ"), "8.0")
+        self.assertEqual([m["min_version"] for m in facts["methods"]], ["8.0", "8.0"])
+
+        previous["types"][0]["english_name"] = "Key"
+        for record in previous["methods"]:
+            record["type_name"] = "Key"
+        extractor.carry_older_dates(namesakes, previous, "8.3.8")
+        self.assertEqual([m["min_version"] for m in namesakes["methods"]], ["8.0", "8.1"])
+
+    def test_the_gate_refuses_a_lost_date(self):
+        file = [platform_type("File", "Файл")]
+        facts = self.facts(("8.3.8", file), ("8.3.27", file))
+        undated = json.loads(json.dumps(facts))
+        undated["types"][0]["min_version"] = None
+        self.assertIsNone(self.refusal(undated, undated))
+        self.assertIn("types: Файл lost its date 8.3.8", self.refusal(undated, facts))
+
+    def test_the_attested_surface_includes_the_members_overlays_add(self):
+        facts = self.facts(("8.3.27", [platform_type("Form", "Форма", member("properties", "Title", "Заголовок"))]))
+        attested = {"type": "Form", "members": {"properties": ["Title", "Mode"], "methods": ["Dock"]}}
+        overlays = {"type_member_surface_attestations": [attested]}
+        self.assertIn("miss_m=['Dock'], miss_p=['Mode']", self.refusal(facts, facts, overlays))
+        overlays["removed_members"] = [
+            {"kind": "method", "canonical_type": "Form", "english_name": "Dock"},
+            {"kind": "global_function", "english_name": "Mode"},
+        ]
+        self.assertIn("miss_m=[], miss_p=['Mode']", self.refusal(facts, facts, overlays))
+        overlays["type_property_additions"] = [{"canonical_type": "Form", "english_name": "Mode"}]
+        self.assertIsNone(self.refusal(facts, facts, overlays))
 
     def test_records_newer_than_the_archives_are_carried_over(self):
         facts = self.facts(
