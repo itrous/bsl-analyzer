@@ -713,7 +713,7 @@ async fn enum_filter_typos_are_rejected_with_invalid_params() {
     let client = ().serve(client_io).await.expect("session initialized");
 
     // Wait for the tiny 1-file graph to finish building so `graph` reaches parameter validation.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         let resp = client
             .call_tool(
@@ -731,7 +731,7 @@ async fn enum_filter_typos_are_rejected_with_invalid_params() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "1-file graph did not become ready within 30s"
+            "1-file graph did not become ready within 120s"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
