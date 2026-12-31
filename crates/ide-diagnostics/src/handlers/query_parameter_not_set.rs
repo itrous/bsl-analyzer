@@ -392,6 +392,7 @@ mod tests {
             "Запрос.УстановитьПараметр(\"Дата\", ?(НЕ Истина, Запрос.Выполнить(), 1));\nЗапрос.Выполнить();",
             "Если Ложь И Запрос.Выполнить() <> Неопределено Тогда КонецЕсли;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();",
             "Если Истина ИЛИ Запрос.Выполнить() <> Неопределено Тогда КонецЕсли;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();",
+            "Если ?(Истина, Ложь, Флаг) И ЗначениеЗаполнено(Запрос) Тогда\nЗапрос.Выполнить();\nКонецЕсли;",
             "Попытка\nЕсли Ложь И ЗначениеЗаполнено(Запрос) Тогда\nВозврат;\nКонецЕсли;\nИсключение\nЗапрос.Выполнить();\nКонецПопытки;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();",
         ] {
             assert!(check(&query(rest)).is_empty(), "{rest}");
@@ -457,12 +458,67 @@ mod tests {
         assert_eq!(count, 0, "dead method must stay silent: {diags:?}");
     }
 
+    fn query_param_findings(source: &str, diags: Vec<crate::Diagnostic>) -> Vec<(usize, String)> {
+        diags
+            .into_iter()
+            .filter(|diag| diag.code == DiagnosticCode::QueryParameterNotSet)
+            .map(|diag| {
+                let start = usize::from(diag.range.start());
+                let text = source[start..usize::from(diag.range.end())].to_string();
+                (source[..start].matches('\n').count() + 1, text)
+            })
+            .collect()
+    }
+
+    fn check_paired_object_extension(
+        base_text: &str,
+        ext_text: &str,
+    ) -> (Vec<(usize, String)>, Vec<(usize, String)>) {
+        const CALLER: &str = "Documents/Заказ/Ext/ObjectModule.bsl";
+        const BASE_DOCUMENT_XML: &str = include_str!(
+            "../../../bsl-metadata/fixtures/extension_metadata/base/Documents/Заказ.xml"
+        );
+        const EXTENSION_DOCUMENT_XML: &str = include_str!(
+            "../../../bsl-metadata/fixtures/extension_metadata/extension/Documents/Заказ.xml"
+        );
+        const BASE_CONFIGURATION: &str = include_str!(
+            "../../../bsl-metadata/fixtures/extension_metadata/base/Configuration.xml"
+        );
+        const EXTENSION_CONFIGURATION: &str = include_str!(
+            "../../../bsl-metadata/fixtures/extension_metadata/extension/Configuration.xml"
+        );
+
+        let mut builder = test_fixture::CfeFixtureBuilder::new(BASE_CONFIGURATION);
+        builder.add_extension("Расш", EXTENSION_CONFIGURATION);
+        let mut standalone = Vec::new();
+        let merged = crate::test_utils::check_cfe_at_with_db(
+            CALLER,
+            ext_text,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let base = fixture.root().join("Documents/Заказ");
+                std::fs::create_dir_all(base.join("Ext")).unwrap();
+                std::fs::write(fixture.root().join("Documents/Заказ.xml"), BASE_DOCUMENT_XML)
+                    .unwrap();
+                std::fs::write(base.join("Ext/ObjectModule.bsl"), base_text).unwrap();
+                let extension_root = &fixture.extensions()[0].root();
+                std::fs::create_dir_all(extension_root.join("Documents")).unwrap();
+                std::fs::write(extension_root.join("Documents/Заказ.xml"), EXTENSION_DOCUMENT_XML)
+                    .unwrap();
+            },
+            |db, ctx| {
+                assert!(ide_db::weaving_target(db, ctx.file_id).is_some());
+                standalone = query_param_findings(ext_text, crate::diagnostics(ctx));
+                crate::file_diagnostics(db, ctx.file_id, ctx.config)
+            },
+        );
+        (standalone, query_param_findings(ext_text, merged))
+    }
+
     #[test]
     fn extension_weaving_sees_base_module_variable() {
-        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
-        use ide_db::RootDatabaseImpl;
-        use vfs::{FileId, FileSet, VfsPath};
-
         let base_text = "Перем З;\n\
                          Процедура Провести() Экспорт\n\
                          КонецПроцедуры\n\
@@ -476,84 +532,13 @@ mod tests {
                         Настроить();\n\
                         З.Выполнить();\n\
                         КонецПроцедуры\n";
-
-        let temp = stdx::test_temp::tempdir().unwrap();
-        let main_root = temp.path().join("src/cf");
-        let ext_root = temp.path().join("src/cfe/Расш");
-        std::fs::create_dir_all(main_root.join("CommonModules/Общий/Ext")).unwrap();
-        std::fs::create_dir_all(ext_root.join("CommonModules/Общий/Ext")).unwrap();
-        std::fs::write(
-            main_root.join("Configuration.xml"),
-            "<MetaDataObject><Configuration><Properties><Name>База</Name></Properties>\
-             <ChildObjects><CommonModule>Общий</CommonModule></ChildObjects></Configuration></MetaDataObject>",
-        )
-        .unwrap();
-        std::fs::write(
-            main_root.join("CommonModules/Общий.xml"),
-            r#"<MetaDataObject><CommonModule uuid="10000000-0000-0000-0000-000000000061"><Properties><Name>Общий</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
-        )
-        .unwrap();
-        std::fs::write(
-            ext_root.join("Configuration.xml"),
-            "<MetaDataObject><Configuration><Properties><Name>Расш</Name></Properties>\
-             <ChildObjects><CommonModule>Общий</CommonModule></ChildObjects></Configuration></MetaDataObject>",
-        )
-        .unwrap();
-        std::fs::write(
-            ext_root.join("CommonModules/Общий.xml"),
-            r#"<MetaDataObject><CommonModule uuid="10000000-0000-0000-0000-000000000062"><Properties><Name>Общий</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000061</ExtendedConfigurationObject><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
-        )
-        .unwrap();
-
-        let mut db = RootDatabaseImpl::new();
-        db.set_all_config_paths(
-            vec![(None, main_root.clone()), (Some("Расш".to_string()), ext_root.clone())],
-            Some(bsl_metadata::ExtensionScope::InfoBase),
-        );
-
-        let main_file = FileId(0);
-        let ext_file = FileId(1);
-        let mut file_set = FileSet::default();
-        file_set.insert(
-            main_file,
-            VfsPath::new(
-                main_root.join("CommonModules/Общий/Ext/Module.bsl").to_string_lossy().as_ref(),
-            ),
-        );
-        file_set.insert(
-            ext_file,
-            VfsPath::new(
-                ext_root.join("CommonModules/Общий/Ext/Module.bsl").to_string_lossy().as_ref(),
-            ),
-        );
-        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-        db.set_file_source_root(main_file, SourceRootId(0));
-        db.set_file_source_root(ext_file, SourceRootId(0));
-        db.set_file_text(main_file, base_text);
-        db.set_file_text(ext_file, ext_text);
-        assert!(ide_db::weaving_target(&db, ext_file).is_some());
-
-        let cfg = crate::DiagnosticsConfig::all_enabled();
-        let config_path_input = ide_db::configuration_path_for_file(&db, ext_file);
-        let provider = ide_db::SalsaProvider::new(&db, config_path_input);
-        let standalone_ctx = crate::DiagnosticsContext::new(&cfg, ext_file, &provider);
-        let standalone = crate::diagnostics(&standalone_ctx)
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
-            .count();
-        let merged = crate::file_diagnostics(&db, ext_file, &cfg)
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
-            .count();
-        assert_eq!((standalone, merged), (1, 0));
+        let (standalone, merged) = check_paired_object_extension(base_text, ext_text);
+        assert_eq!(standalone, [(4, "&Дата".to_string())]);
+        assert!(merged.is_empty(), "base module variable must silence merged: {merged:?}");
     }
 
     #[test]
     fn extension_weaving_preserves_unspliced_cav_and_skips_dead_methods() {
-        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
-        use ide_db::RootDatabaseImpl;
-        use vfs::{FileId, FileSet, VfsPath};
-
         let base_text = "Процедура Другая() Экспорт\nКонецПроцедуры\n";
         let ext_text = "&ИзменениеИКонтроль(\"Провести\")\n\
                         Процедура Расш_Провести()\n\
@@ -568,75 +553,8 @@ mod tests {
                         З.Выполнить();\n\
                         КонецПроцедуры\n\
                         #КонецЕсли\n";
-
-        let temp = stdx::test_temp::tempdir().unwrap();
-        let main_root = temp.path().join("src/cf");
-        let ext_root = temp.path().join("src/cfe/Расш");
-        std::fs::create_dir_all(main_root.join("Catalogs/Товары/Ext")).unwrap();
-        std::fs::create_dir_all(ext_root.join("Catalogs/Товары/Ext")).unwrap();
-        std::fs::write(
-            main_root.join("Configuration.xml"),
-            "<MetaDataObject><Configuration><Properties><Name>База</Name></Properties>\
-             <ChildObjects><Catalog>Товары</Catalog></ChildObjects></Configuration></MetaDataObject>",
-        )
-        .unwrap();
-        std::fs::write(
-            main_root.join("Catalogs/Товары.xml"),
-            r#"<MetaDataObject><Catalog uuid="10000000-0000-0000-0000-000000000071"><Properties><Name>Товары</Name></Properties></Catalog></MetaDataObject>"#,
-        )
-        .unwrap();
-        std::fs::write(
-            ext_root.join("Configuration.xml"),
-            "<MetaDataObject><Configuration><Properties><Name>Расш</Name></Properties>\
-             <ChildObjects><Catalog>Товары</Catalog></ChildObjects></Configuration></MetaDataObject>",
-        )
-        .unwrap();
-        std::fs::write(
-            ext_root.join("Catalogs/Товары.xml"),
-            r#"<MetaDataObject><Catalog uuid="10000000-0000-0000-0000-000000000072"><Properties><Name>Товары</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000071</ExtendedConfigurationObject></Properties></Catalog></MetaDataObject>"#,
-        )
-        .unwrap();
-
-        let mut db = RootDatabaseImpl::new();
-        db.set_all_config_paths(
-            vec![(None, main_root.clone()), (Some("Расш".to_string()), ext_root.clone())],
-            Some(bsl_metadata::ExtensionScope::InfoBase),
-        );
-
-        let main_file = FileId(0);
-        let ext_file = FileId(1);
-        let mut file_set = FileSet::default();
-        file_set.insert(
-            main_file,
-            VfsPath::new(
-                main_root.join("Catalogs/Товары/Ext/ObjectModule.bsl").to_string_lossy().as_ref(),
-            ),
-        );
-        file_set.insert(
-            ext_file,
-            VfsPath::new(
-                ext_root.join("Catalogs/Товары/Ext/ObjectModule.bsl").to_string_lossy().as_ref(),
-            ),
-        );
-        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
-        db.set_file_source_root(main_file, SourceRootId(0));
-        db.set_file_source_root(ext_file, SourceRootId(0));
-        db.set_file_text(main_file, base_text);
-        db.set_file_text(ext_file, ext_text);
-        assert!(ide_db::weaving_target(&db, ext_file).is_some());
-
-        let cfg = crate::DiagnosticsConfig::all_enabled();
-        let config_path_input = ide_db::configuration_path_for_file(&db, ext_file);
-        let provider = ide_db::SalsaProvider::new(&db, config_path_input);
-        let standalone_ctx = crate::DiagnosticsContext::new(&cfg, ext_file, &provider);
-        let standalone = crate::diagnostics(&standalone_ctx)
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
-            .count();
-        let merged = crate::file_diagnostics(&db, ext_file, &cfg)
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
-            .count();
-        assert_eq!((standalone, merged), (1, 1));
+        let (standalone, merged) = check_paired_object_extension(base_text, ext_text);
+        assert_eq!(standalone, [(4, "&Дата".to_string())]);
+        assert_eq!(merged, [(4, "&Дата".to_string())]);
     }
 }

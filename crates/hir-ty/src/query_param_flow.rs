@@ -21,7 +21,7 @@ use crate::db::HirDatabase;
 use crate::infer::InferOwnerResult;
 use crate::query_text_dataflow::{collect_exc_edges, ExcEdges};
 use crate::query_text_dataflow_state::{
-    const_bool_expr, is_trivial_non_raising_stmt, query_constructor_args, transfer_flow_edge,
+    is_trivial_non_raising_stmt, query_constructor_args, transfer_flow_edge,
     transfer_flow_preproc_edge, FlowDomain, FlowState, Reach,
 };
 use crate::query_text_executed::{as_method_call, is_any_of};
@@ -382,17 +382,14 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
         let Reach::Reached(input) = &state.normal else {
             return ParamFlowState::unreached();
         };
-        let const_branch = const_bool_expr(body, expr_id.to_idx());
+        let mut normal = (**input).clone();
+        let const_branch = self.ctx.eval_expr(expr_id.to_idx(), &mut normal, body, None);
         let mut exceptional = state.exceptional.clone();
         let track_exc = self.ctx.exc_edges.exprs.contains(&expr_id)
             && const_branch.is_none()
             && !matches!(body.expr(expr_id), Expr::Literal(_));
         if track_exc {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
-        }
-        let mut normal = (**input).clone();
-        self.ctx.eval_expr(expr_id.to_idx(), &mut normal, body, None);
-        if track_exc {
             exceptional.join_in_place(&Reach::reached(normal.clone()));
         }
         FlowState {
