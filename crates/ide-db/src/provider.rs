@@ -795,6 +795,12 @@ pub trait AnalysisProvider {
 
     fn line_index(&self, file_id: FileId) -> Arc<line_index::LineIndex>;
 
+    fn method_line_index(&self, method_id: MethodId) -> Arc<line_index::LineIndex> {
+        let text =
+            self.method_syntax(method_id).map(|root| root.text().to_string()).unwrap_or_default();
+        Arc::new(line_index::LineIndex::new(&text))
+    }
+
     fn file_path(&self, file_id: FileId) -> Option<String>;
 
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId;

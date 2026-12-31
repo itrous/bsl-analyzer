@@ -23,7 +23,8 @@ fn finding_over(source: &str, token: &str) -> Diagnostic {
 fn jsonl_columns_are_zero_based_character_offsets() {
     let source = "Перем А;\r\n\tПеременная = \"Значение\" + Прочее;\r\n";
     let token = "Значение";
-    let output = finding_over(source, token).to_output(source);
+    let line_index = line_index::LineIndex::new(source);
+    let output = finding_over(source, token).to_output_with_index(source, &line_index);
 
     // Lines count from zero: the finding is on the second line.
     assert_eq!(output.start_line, 1);
@@ -48,7 +49,7 @@ fn jsonl_columns_are_zero_based_character_offsets() {
     );
 
     // A finding on the very first line starts at line 0.
-    let first = finding_over(source, "Перем").to_output(source);
+    let first = finding_over(source, "Перем").to_output_with_index(source, &line_index);
     assert_eq!((first.start_line, first.start_column), (0, 0));
 }
 
@@ -56,7 +57,8 @@ fn jsonl_columns_are_zero_based_character_offsets() {
 fn jsonl_lines_break_on_a_lone_carriage_return() {
     let source = "Перем А;\rПеременная = \"Значение\";\n";
     let token = "Значение";
-    let output = finding_over(source, token).to_output(source);
+    let line_index = line_index::LineIndex::new(source);
+    let output = finding_over(source, token).to_output_with_index(source, &line_index);
 
     assert_eq!(output.start_line, 1);
     assert_eq!(source.lines().count(), 1, "a `\\n`-only split must not see the second line");
@@ -77,7 +79,8 @@ fn jsonl_end_column_of_a_multiline_finding_counts_in_the_end_line() {
     let end = TextSize::try_from(source.find("Переменная").unwrap() + "Пер".len()).unwrap();
     let mut finding = finding_over(source, "Перем");
     finding.range = TextRange::new(start, end);
-    let output = finding.to_output(source);
+    let line_index = line_index::LineIndex::new(source);
+    let output = finding.to_output_with_index(source, &line_index);
 
     assert_eq!((output.start_line, output.start_column), (0, 0));
     assert_eq!((output.end_line, output.end_column), (1, 3));

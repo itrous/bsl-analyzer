@@ -21,7 +21,8 @@ fn query_error_position(source: &str) -> (usize, usize) {
             .filter(|diagnostic| diagnostic.code == DiagnosticCode::QueryParseError)
             .collect();
     assert_eq!(errors.len(), 1, "{errors:#?}");
-    let output = errors[0].to_output(source);
+    let line_index = line_index::LineIndex::new(source);
+    let output = errors[0].to_output_with_index(source, &line_index);
     (output.start_line, output.start_column)
 }
 
@@ -53,11 +54,12 @@ fn blank_line_runs(source: &str) -> Vec<(usize, usize)> {
     db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
     db.set_file_source_root(file_id, SourceRootId(0));
     db.set_file_text(file_id, source);
+    let line_index = line_index::LineIndex::new(source);
     ide_diagnostics::file_diagnostics(&db, file_id, &DiagnosticsConfig::all_enabled())
         .into_iter()
         .filter(|diagnostic| diagnostic.code == DiagnosticCode::ConsecutiveEmptyLines)
         .map(|diagnostic| {
-            let output = diagnostic.to_output(source);
+            let output = diagnostic.to_output_with_index(source, &line_index);
             (output.start_line, output.end_line)
         })
         .collect()

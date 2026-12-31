@@ -405,6 +405,7 @@ pub(crate) fn findings(
     let mut count_capped = false;
     let mut structure_omitted = 0usize;
     let mut structure_omitted_codes = std::collections::BTreeSet::new();
+    let line_index = line_index::LineIndex::new(code);
 
     for diag in diagnostics {
         let Some(range) =
@@ -418,7 +419,7 @@ pub(crate) fn findings(
             continue;
         }
         let local = ide::Diagnostic { range, ..diag };
-        let out = local.to_output(code);
+        let out = local.to_output_with_index(code, &line_index);
         if !filters.codes.is_empty() && !filters.codes.iter().any(|c| c == &out.code) {
             continue;
         }

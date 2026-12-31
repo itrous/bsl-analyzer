@@ -671,6 +671,18 @@ pub fn line_index_query<'db>(
     Arc::new(line_index::LineIndex::new(file_text.as_ref()))
 }
 
+#[salsa::tracked(lru = 8192, heap_size = heap_estimate::line_index_heap, returns(clone))]
+pub fn method_line_index_query<'db>(
+    db: &'db dyn RootDatabase,
+    method: hir::MethodIdInput<'db>,
+) -> Arc<line_index::LineIndex> {
+    let text = hir::method_syntax_query(db, method)
+        .as_ref()
+        .map(|syntax| syntax.detached_root().text().to_string())
+        .unwrap_or_default();
+    Arc::new(line_index::LineIndex::new(&text))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleHirMetrics {
     methods: rustc_hash::FxHashMap<hir::MethodKey, Arc<hir::metrics::HirMethodMetrics>>,
@@ -1048,6 +1060,7 @@ pub fn set_dataflow_lru_sweep_mode(db: &mut dyn RootDatabase, sweep: bool) {
     method_path_terminates_query::set_lru_capacity(db, cap);
     method_hir_metrics_query::set_lru_capacity(db, cap);
     method_cyclomatic_query::set_lru_capacity(db, cap);
+    method_line_index_query::set_lru_capacity(db, cap);
     module_code_reaching_definitions_query::set_lru_capacity(db, module_cap);
     module_code_body_events_query::set_lru_capacity(db, module_cap);
     module_level_cfg_query::set_lru_capacity(db, module_cap);

@@ -85,7 +85,7 @@ pub(crate) fn apply(
         return Vec::new();
     }
 
-    let line_index = line_index::LineIndex::new(&text);
+    let line_index = db.line_index(ide_db::base_db::FileIdInput::new(db, file_id));
     let root = db.parse(file_id).syntax_node();
     let parsed = parse_directives(&root, &line_index, config.bslls_suppression_compat);
 
@@ -121,16 +121,25 @@ pub(crate) fn apply(
 /// no meta-diagnostics: [`apply`] alone reports a broken directive, once, at the end.
 pub(crate) struct SuppressionLookup {
     map: SuppressionMap,
-    line_index: line_index::LineIndex,
+    line_index: std::sync::Arc<line_index::LineIndex>,
 }
 
 impl SuppressionLookup {
     pub(crate) fn of(ctx: &crate::DiagnosticsContext) -> Self {
-        Self::new(&ctx.parse().syntax_node(), &ctx.file_text(), ctx.config.bslls_suppression_compat)
+        Self::new(
+            &ctx.parse().syntax_node(),
+            &ctx.file_text(),
+            ctx.line_index(),
+            ctx.config.bslls_suppression_compat,
+        )
     }
 
-    pub(crate) fn new(root: &SyntaxNode, text: &str, bslls: bool) -> Self {
-        let line_index = line_index::LineIndex::new(text);
+    pub(crate) fn new(
+        root: &SyntaxNode,
+        text: &str,
+        line_index: std::sync::Arc<line_index::LineIndex>,
+        bslls: bool,
+    ) -> Self {
         let map = if has_directive_marker(text, bslls) {
             parse_directives(root, &line_index, bslls).map
         } else {
@@ -880,6 +889,7 @@ mod tests {
                     let lookup = SuppressionLookup::new(
                         &read.parse(file_id).syntax_node(),
                         &read.file_text(file_id),
+                        read.line_index(ide_db::base_db::FileIdInput::new(read, file_id)),
                         compat,
                     );
                     let candidates = self_assign_candidates(&code);
