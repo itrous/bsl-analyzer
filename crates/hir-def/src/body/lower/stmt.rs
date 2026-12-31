@@ -962,7 +962,7 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)
         .and_then(|except_clause| {
             except_clause.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| {
-                let except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                let except_has_raise = except_block_has_raise(&n);
                 // Вложенная `Попытка` стоит внутри внешнего `Исключение`: после неё
                 // продолжается внешний обработчик.
                 let outer_in_except = std::mem::replace(&mut ctx.in_except_block, true);
@@ -980,6 +980,21 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .unwrap_or_default();
 
     Some(Stmt::Try { body, except })
+}
+
+/// Whether this `Исключение` block itself contains an active `ВызватьИсключение`,
+/// excluding statements inside nested `Попытка ... Исключение` blocks and removed
+/// extension directives.
+fn except_block_has_raise(stmt_list: &SyntaxNode) -> bool {
+    let mut stack: Vec<SyntaxNode> = active_children(stmt_list).collect();
+    while let Some(child) = stack.pop() {
+        match child.kind() {
+            SyntaxKind::RAISE_STMT => return true,
+            SyntaxKind::TRY_STMT => {}
+            _ => stack.extend(active_children(&child)),
+        }
+    }
+    false
 }
 
 fn lower_raise_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {

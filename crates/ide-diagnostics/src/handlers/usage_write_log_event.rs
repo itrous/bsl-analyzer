@@ -923,5 +923,27 @@ EndProcedure
         };
         assert_eq!(reported(write), 1);
         assert_eq!(reported(&format!("{nested}{write}")), 1);
+
+        // `ВызватьИсключение` inside a nested `Попытка` (either try-body or inner `Исключение`)
+        // does not suppress checking the outer `Исключение` handler.
+        let nested_try_raise =
+            "\t\tПопытка\n\t\t\tВызватьИсключение;\n\t\tИсключение\n\t\t\tА = 1;\n\t\tКонецПопытки;\n";
+        assert_eq!(reported(&format!("{nested_try_raise}{write}")), 1);
+
+        let nested_except_raise =
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n\t\t\tВызватьИсключение;\n\t\tКонецПопытки;\n";
+        assert_eq!(reported(&format!("{nested_except_raise}{write}")), 1);
+
+        // An outer `ВызватьИсключение` stays suppressed on the outer handler after a nested
+        // `Попытка`, while the inner handler without its own `ВызватьИсключение` is still checked.
+        let outer_raise_inner_write = format!(
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n{write}\t\tКонецПопытки;\n{write}\t\tВызватьИсключение;\n"
+        );
+        assert_eq!(reported(&outer_raise_inner_write), 1);
+
+        // A `ВызватьИсключение` removed by an extension directive does not suppress the handler.
+        let removed_raise =
+            format!("{write}\t\t#Удаление\n\t\tВызватьИсключение;\n\t\t#КонецУдаления\n");
+        assert_eq!(reported(&removed_raise), 1);
     }
 }
