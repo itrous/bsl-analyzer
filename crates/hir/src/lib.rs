@@ -291,7 +291,7 @@ pub use hir_ty::value_origin::{
 };
 pub use hir_ty::{
     db::HirDatabase, form_control_platform_type_chain, form_control_platform_type_name,
-    form_element_kind_label, form_element_kind_sort_band, is_platform_object, proc_signature,
+    form_element_kind_label, form_element_kind_sort_band, platform_object_exprs, proc_signature,
     ArgCountVersionLimit, BareNameGap, BareNameOrigin, BareNameResolution, BareNameUse,
     BodyInferenceResult, CallArgBinding, EnvCalleeKind, EnvMemberKind, FormElementKind,
     ImplicitDatabaseReadKind, InferOwnerResult, InferenceContext, InferenceDiagnostic,

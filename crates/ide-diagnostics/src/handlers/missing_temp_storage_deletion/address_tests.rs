@@ -214,4 +214,102 @@ fn many_copied_arguments_and_copies_in_turn_do_not_grow_the_analysis() {
     let in_turn = "А = Б.П;\nБ = А.К;\n".repeat(40);
     let body = format!("{in_turn}Данные = ПолучитьИзВременногоХранилища(А.Адрес);");
     assert_eq!(reported("А, Б", &body), 1);
+
+    let shared_dag = "А = Б.М[Б.К].Узел;\nБ = А.М[А.К].Узел;\n".repeat(18);
+    let body = format!("{shared_dag}Данные = ПолучитьИзВременногоХранилища(Адрес);");
+    assert_eq!(reported("А, Б, Адрес", &body), 1);
+}
+
+#[test]
+fn different_state_owners_on_each_branch_keep_the_address() {
+    let both_kept = "Д = ПолучитьИзВременногоХранилища(Адрес);\nЕсли Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;";
+    assert_eq!(reported("Адрес, Флаг", both_kept), 0);
+
+    let one_overwritten = format!("{both_kept}\nАдресСхемы = Другой;");
+    assert_eq!(reported("Адрес, Флаг, Другой", &one_overwritten), 1);
+}
+
+#[test]
+fn details_description_ownership_does_not_leak_to_a_reassigned_variable() {
+    let body = "Р = Новый ОписаниеОбработкиРасшифровкиКомпоновкиДанных(Адрес, Код, Настройки);\n\
+                Х = Р.Данные;\n\
+                Р = Новый Структура(\"Данные\", Вход);\n\
+                Д = ПолучитьИзВременногоХранилища(Р.Данные);";
+    assert_eq!(reported("Адрес, Код, Вход", body), 1);
+
+    let copied_before_replace =
+        "Р = Новый ОписаниеОбработкиРасшифровкиКомпоновкиДанных(Адрес, Код, Настройки);\n\
+         АдресДанных = Р.Данные;\n\
+         Р = Новый Структура(\"Данные\", Вход);\n\
+         Д = ПолучитьИзВременногоХранилища(АдресДанных);";
+    assert_eq!(reported("Адрес, Код, Вход", copied_before_replace), 0);
+
+    // Documented parameter inside a header condition (`Если`).
+    let in_condition = "// Читает данные расшифровки.\n//\n// Параметры:\n\
+                        //  Расшифровка - ОписаниеОбработкиРасшифровкиКомпоновкиДанных - описание\n\
+                        //\n&НаСервере\nПроцедура Прочитать(Расшифровка)\n\
+                        Если ПолучитьИзВременногоХранилища(Расшифровка.Данные) <> Неопределено Тогда\n\
+                        Сообщить(1);\nКонецЕсли;\nКонецПроцедуры\n";
+    assert_eq!(reported_in(in_condition), 0);
+}
+
+#[test]
+fn transitive_object_copies_and_indexed_collection_updates_are_tracked() {
+    let chain =
+        "Первая = Настройки;\nВторая = Первая;\nД = ПолучитьИзВременногоХранилища(Вторая.Адрес);";
+    assert_eq!(reported("", chain), 0);
+
+    let indexed_state_replaced =
+        "Копия = Кэш;\nД = ПолучитьИзВременногоХранилища(Копия[0]);\nКопия[0] = Другой;";
+    assert_eq!(reported("Другой", indexed_state_replaced), 1);
+
+    let indexed_local_replaced = "Данные = ПолучитьИзВременногоХранилища(Массив[0]);\n\
+                                  Копия = Массив;\nКопия[0] = Другой;\n\
+                                  УдалитьИзВременногоХранилища(Массив[0]);";
+    assert_eq!(reported("Массив, Другой", indexed_local_replaced), 1);
+
+    // Changing only the index variable does not overwrite the element stored in `Кэш`.
+    let index_changed = "Д = ПолучитьИзВременногоХранилища(Кэш[Номер]);\nНомер = 1;";
+    assert_eq!(reported("Номер", index_changed), 0);
+
+    // Overwriting the container itself after the index changed still loses the address.
+    let container_replaced =
+        "Д = ПолучитьИзВременногоХранилища(Кэш[Номер]);\nНомер = 1;\nКэш = Новый Массив;";
+    assert_eq!(reported("Номер", container_replaced), 1);
+
+    let loop_keys = "Для Каждого Ключ Из Ключи Цикл\nД = ПолучитьИзВременногоХранилища(Кэш[Ключ]);\nКонецЦикла;";
+    assert_eq!(reported("Ключи", loop_keys), 0);
+}
+
+#[test]
+fn put_to_existing_address_returns_that_address() {
+    let stored = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                  АдресСхемы = ПоместитьВоВременноеХранилище(Д, Адрес);";
+    assert_eq!(reported("Адрес", stored), 0);
+
+    let deleted_via_result = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                              Адрес2 = ПоместитьВоВременноеХранилище(Д, Адрес);\n\
+                              УдалитьИзВременногоХранилища(Адрес2);";
+    assert_eq!(reported("Адрес", deleted_via_result), 0);
+}
+
+#[test]
+fn module_variable_named_parameters_and_object_attribute_after_write_are_state() {
+    let module_var = "Перем Параметры;\nПроцедура Прочитать()\n\
+                      Д = ПолучитьИзВременногоХранилища(Параметры.Адрес);\nКонецПроцедуры";
+    assert!(crate::test_utils::check_body_diagnostic(module_var, super::check_body).is_empty());
+
+    let configuration = r#"<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties><ChildObjects><Catalog>Товары</Catalog></ChildObjects></Configuration></MetaDataObject>"#;
+    let catalog = r#"<MetaDataObject><Catalog uuid="10000000-0000-0000-0000-000000000001"><Properties><Name>Товары</Name></Properties><ChildObjects><Attribute uuid="10000000-0000-0000-0000-000000000002"><Properties><Name>Текст</Name><Type><v8:Type xmlns:v8="http://v8.1c.ru/8.1/data/core">xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>"#;
+    let path = "Catalogs/Товары/Ext/ObjectModule.bsl";
+    let code = "Процедура Проба(Адрес)\nТекст = \"\";\nТекст = Адрес;\nД = ПолучитьИзВременногоХранилища(Текст);\nКонецПроцедуры";
+    let diagnostics = crate::test_utils::check_config_files(
+        &[("Configuration.xml", configuration), ("Catalogs/Товары.xml", catalog), (path, code)],
+        path,
+    );
+    assert_eq!(
+        diagnostics.iter().filter(|d| d.code == DiagnosticCode::MissingTempStorageDeletion).count(),
+        0,
+        "{diagnostics:?}"
+    );
 }

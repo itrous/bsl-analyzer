@@ -235,9 +235,14 @@ impl<'a> BodyContext<'a> {
         self.analysis.provider().value_origin(self.file_id, self.owner(), expr)
     }
 
-    /// Whether `expr` holds an object of the platform type with these Russian and English names.
-    pub fn is_platform_object(&self, expr: hir::ExprId, names: [&str; 2]) -> bool {
-        self.analysis.provider().is_platform_object(self.file_id, self.owner(), expr, names)
+    /// Subset of `exprs` holding an object of the platform type with these Russian and English
+    /// names, resolved once across the body.
+    pub fn platform_object_exprs(
+        &self,
+        exprs: &[hir::ExprId],
+        names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        self.analysis.provider().platform_object_exprs(self.file_id, self.owner(), exprs, names)
     }
 
     /// Text facts of the requested comparison operands, proven in this body.

@@ -142,23 +142,31 @@ impl InferenceContext<'_> {
         crate::form_self::form_extension_property(self.db, &resolver, field)
     }
 
-    /// The owner of a name the body writes. A write to an attribute of the form gives the
-    /// attribute a value: it does not make the name a local of the body, so the later reads keep
-    /// the owner while their type still follows the written value.
+    /// The owner of a name the body writes. A write to an attribute of the form or the module's
+    /// own object gives that member a value: it does not make the name a local of the body, so
+    /// later reads keep the owner while their type still follows the written value.
     pub(super) fn written_name_origin(
         &self,
         resolver: &Resolver,
         name: &Name,
         shadowed: bool,
     ) -> BareNameOrigin {
-        if !shadowed
-            && !self.in_method_without_form_context()
-            && crate::form_attr::is_form_attribute(self.db, resolver, name)
-        {
-            BareNameOrigin::FormMember
-        } else {
-            BareNameOrigin::FlowLocal
+        if shadowed {
+            return BareNameOrigin::FlowLocal;
         }
+        if !self.in_method_without_form_context()
+            && (crate::form_attr::is_form_attribute(self.db, resolver, name)
+                || crate::form_self::ordinary_form_surface_owns_name(self.db, resolver, name))
+        {
+            return BareNameOrigin::FormMember;
+        }
+        if crate::this_object_attr::resolve_this_object_member(self.db, resolver, name).is_some()
+            || crate::this_object_attr::resolve_this_record_set_member(self.db, resolver, name)
+                .is_some()
+        {
+            return BareNameOrigin::ObjectMember;
+        }
+        BareNameOrigin::FlowLocal
     }
 
     /// `ЭтотОбъект.Метод()` inside a client common module: select among sibling declarations

@@ -1,5 +1,9 @@
+use std::cell::OnceCell;
+
+use bsl_metadata::ModuleType;
 use hir::dataflow::temp_resource::address::{unreleased_reads, AddressCall, AddressProvider};
 use hir::{BareNameOrigin, Expr, ExprId, ExprIdx, IdConversion, InferOwnerResult, LocalRange};
+use rustc_hash::FxHashSet;
 use stdx::case::eq_ignore_case;
 
 use crate::define_metadata;
@@ -27,7 +31,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
 
-    let names = Names { ctx, inference: ctx.infer() };
+    let names = Names { ctx, inference: ctx.infer(), owned_objects: OnceCell::new() };
     let Some(reads) = unreleased_reads(ctx.body(), &ctx.cfg(), &names) else { return };
     let mut ranges: Vec<LocalRange> = reads
         .into_iter()
@@ -64,6 +68,7 @@ fn is_form_parameters(name: &str) -> bool {
 struct Names<'a, 'c> {
     ctx: &'a BodyContext<'c>,
     inference: InferOwnerResult,
+    owned_objects: OnceCell<FxHashSet<ExprId>>,
 }
 
 impl Names<'_, '_> {
@@ -107,16 +112,11 @@ impl AddressProvider for Names<'_, '_> {
     }
 
     fn is_state(&self, name: ExprIdx) -> bool {
-        if matches!(self.ctx.body().expr_idx(name), Expr::Path(name) if is_form_parameters(name.as_str()))
-        {
-            return false;
-        }
         match self.origin(name) {
-            Some(
-                BareNameOrigin::FormMember
-                | BareNameOrigin::ObjectMember
-                | BareNameOrigin::GlobalExport,
-            ) => true,
+            Some(BareNameOrigin::FormMember) => {
+                !matches!(self.ctx.body().expr_idx(name), Expr::Path(p) if is_form_parameters(p.as_str()))
+            }
+            Some(BareNameOrigin::ObjectMember | BareNameOrigin::GlobalExport) => true,
             // A module variable, unless a declaration of the body hides it.
             Some(BareNameOrigin::UserBinding) => {
                 let body = self.ctx.body();
@@ -132,11 +132,27 @@ impl AddressProvider for Names<'_, '_> {
     }
 
     fn is_state_member(&self, object: ExprIdx, member: &str) -> bool {
-        self.origin(object) == Some(BareNameOrigin::SelfName) && !is_form_parameters(member)
+        if self.origin(object) != Some(BareNameOrigin::SelfName) {
+            return false;
+        }
+        let in_form = self.ctx.module_metadata().module_type == ModuleType::FormModule;
+        !(in_form && is_form_parameters(member))
     }
 
     fn owns_addresses(&self, object: ExprIdx) -> bool {
-        self.ctx.is_platform_object(ExprId::from_idx(object), DETAILS_DESCRIPTION)
+        let owned = self.owned_objects.get_or_init(|| {
+            let bases: Vec<ExprId> = self
+                .ctx
+                .body()
+                .exprs_iter()
+                .filter_map(|(_, expr)| match expr {
+                    Expr::Field { base, .. } => Some(ExprId::from_idx(*base)),
+                    _ => None,
+                })
+                .collect();
+            self.ctx.platform_object_exprs(&bases, DETAILS_DESCRIPTION)
+        });
+        owned.contains(&ExprId::from_idx(object))
     }
 }
 

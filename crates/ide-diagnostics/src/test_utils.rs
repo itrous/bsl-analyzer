@@ -814,14 +814,14 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         hir::value_origin_of(&self.db, file_id, owner, expr)
     }
 
-    fn is_platform_object(
+    fn platform_object_exprs(
         &self,
         file_id: vfs::FileId,
         owner: hir::DefWithBodyId,
-        expr: hir::ExprId,
+        exprs: &[hir::ExprId],
         names: [&str; 2],
-    ) -> bool {
-        hir::is_platform_object(&self.db, file_id, owner, expr, names)
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        hir::platform_object_exprs(&self.db, file_id, owner, exprs, names)
     }
 
     fn unshadowed_platform_global_calls(

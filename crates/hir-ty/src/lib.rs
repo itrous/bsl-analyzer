@@ -73,7 +73,7 @@ pub use call_resolution::{
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
 pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
-pub use documented_type::is_platform_object;
+pub use documented_type::platform_object_exprs;
 pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
