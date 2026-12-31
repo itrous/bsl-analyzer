@@ -549,24 +549,12 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    let fields = enumerate_fields_inner(db, resolver, effective_ty);
-    if let Some(found) = fields.iter().find(|f| {
+    enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-    }) {
-        return Some(found.clone());
-    }
-    // Some platform properties carry an alternate English spelling in the help corpus
-    // (e.g. `EffectivePeriodIsBase` alongside `ActionPeriodIsBasic` for `ПериодДействияБазовый`).
-    // Map it back through the canonical Russian property name onto an existing field of this MDO.
-    let kind = match db.lookup_type(effective_ty) {
-        TypeKind::MetadataRef(facet) => facet.kind,
-        TypeKind::MetadataObject(facet) => facet.kind,
-        _ => return None,
-    };
-    let prefix = kind.platform_prefix()?;
-    let prop = bsl_platform::PlatformData::instance().find_prefixed_property(prefix, needle)?;
-    fields.into_iter().find(|f| stdx::case::eq_ignore_case(f.name.as_str(), prop.name.as_str()))
+            || (f.origin == crate::field_enum::FieldOrigin::StandardAttribute
+                && bsl_platform::standard_attribute_english_alias_matches(f.name.as_str(), needle))
+    })
 }
 
 fn lookup_field_in_query_projection(
@@ -2114,5 +2102,19 @@ mod tests {
             lookup_field(&configs, &receiver, &Name::new("ИспользуемоеИмяФайла")).is_some(),
             "ВнешняяОбработка's own platform property resolves through the bare type"
         );
+    }
+
+    #[test]
+    fn user_attribute_named_like_placeholder_does_not_gain_english_placeholder_alias() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(catalog(
+            "Настройки",
+            vec![attr("ИмяРеквизита", None, AttributeType::Boolean)],
+        ));
+        let configs = wrap(config);
+        let receiver =
+            metadata_ref(MetadataKind::Selection { parent: MdoType::Catalog }, "Настройки");
+        assert!(lookup_field(&configs, &receiver, &Name::new("ИмяРеквизита")).is_some());
+        assert!(lookup_field(&configs, &receiver, &Name::new("AttributeName")).is_none());
     }
 }

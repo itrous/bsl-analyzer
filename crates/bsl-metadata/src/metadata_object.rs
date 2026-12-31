@@ -1262,16 +1262,7 @@ impl MetadataObject {
                 .any(|name| stdx::case::eq_ignore_case(name, "ПериодДействияБазовый"))
         {
             self.tabular_sections.retain(|ts| {
-                !matches!(
-                    ts.name_en(),
-                    Some(
-                        "BaseCalculationTypes"
-                            | "LeadingCalculationTypes"
-                            | "DisplacingCalculationTypes"
-                    )
-                ) && !stdx::case::eq_ignore_case(ts.name(), "БазовыеВидыРасчета")
-                    && !stdx::case::eq_ignore_case(ts.name(), "ВедущиеВидыРасчета")
-                    && !stdx::case::eq_ignore_case(ts.name(), "ВытесняющиеВидыРасчета")
+                !crate::is_calculation_type_dependency_section(ts.name(), ts.name_en())
             });
         }
 

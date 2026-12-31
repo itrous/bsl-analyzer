@@ -250,11 +250,19 @@ impl MetadataKind {
             .map(|&(_, ru, en)| (ru, en))
     }
 
+    /// Canonical Russian spelling for a generic platform selection type name (RU or EN, case-folded).
+    pub fn canonical_selection_type_name(name: &str) -> Option<&'static str> {
+        Self::SELECTION_TYPE_NAMES
+            .iter()
+            .find(|&&(_, ru, en)| {
+                stdx::case::eq_ignore_case(name, ru) || name.eq_ignore_ascii_case(en)
+            })
+            .map(|&(_, ru, _)| ru)
+    }
+
     /// Whether `name` is one of the generic platform selection type names (RU or EN, case-folded).
     pub fn is_selection_type_name(name: &str) -> bool {
-        Self::SELECTION_TYPE_NAMES.iter().any(|&(_, ru, en)| {
-            stdx::case::eq_ignore_case(name, ru) || name.eq_ignore_ascii_case(en)
-        })
+        Self::canonical_selection_type_name(name).is_some()
     }
 
     pub fn record_set_kind_for(mdo_type: MdoType) -> Option<Self> {

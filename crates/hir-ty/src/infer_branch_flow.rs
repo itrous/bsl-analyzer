@@ -688,23 +688,47 @@ impl<'db> InferenceContext<'db> {
         !types.is_empty() && types.iter().all(|ty| self.value_certainly_lacks_field(*ty, field))
     }
 
+    /// Whether `ty` is (or is a union containing) a metadata reference or `ЭтотОбъект`,
+    /// where `ReadOnlyPropertyAssignment` must hold across all executable paths reaching the write.
+    pub(super) fn needs_readonly_path_proof(&self, ty: TypeId) -> bool {
+        match self.db.lookup_type(ty) {
+            TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => true,
+            TypeKind::Union(arms) => arms.iter().any(|arm| self.needs_readonly_path_proof(*arm)),
+            _ => false,
+        }
+    }
+
     /// False when a write reaching `receiver_expr` may hold a value on which `field` is writable
     /// (for example, when a read-only selection was assigned only in an early-return or sibling
-    /// branch).
+    /// branch, or replaced via a by-reference call or open call result).
     pub(super) fn readonly_field_holds_on_every_write(
-        &self,
+        &mut self,
         receiver_expr: ExprId,
+        base_ty: TypeId,
         field: &hir_def::Name,
     ) -> bool {
-        if !self.read_through_local(receiver_expr) {
-            return true;
+        if self.receiver_may_hold_open_result(receiver_expr) {
+            return false;
         }
-        let mut walk = PathWalk { inferred_leaves: true, ..PathWalk::default() };
+        let obj_resolver =
+            crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
+        if !self.read_through_local_or_ternary(receiver_expr) {
+            return self.value_field_is_certainly_readonly(&obj_resolver, base_ty, field);
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            ..PathWalk::default()
+        };
         let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
             return false;
         };
-        let obj_resolver =
-            crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
         !types.is_empty()
             && types
                 .iter()

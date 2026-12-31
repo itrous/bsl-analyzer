@@ -225,6 +225,112 @@ fn unreachable_selection_write_does_not_mark_writable_object_readonly() {
         "sibling writable branch must not trigger ReadOnlyPropertyAssignment: {:?}",
         inferred_branch.diagnostics
     );
+
+    let (db_union, file_union) = setup(
+        "Функция НайтиВыборку(Флаг)\n\
+         \tЕсли Флаг Тогда\n\
+         \t\tВозврат Справочники.Справочник1.Выбрать();\n\
+         \tКонецЕсли;\n\
+         \tВозврат Неопределено;\n\
+         КонецФункции\n\
+         Процедура Тест(Флаг, Условие)\n\
+         \tДанные = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tЕсли Флаг Тогда\n\
+         \t\tДанные = НайтиВыборку(Условие);\n\
+         \t\tВозврат;\n\
+         \tКонецЕсли;\n\
+         \tДанные.Реквизит1 = 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db_union
+            .infer(file_union)
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
+        "dead early-return union selection write must not cause ReadOnlyPropertyAssignment"
+    );
+
+    let (db_byref, file_byref) = setup(
+        "Процедура СоздатьВместоВыборки(Значение)\n\
+         \tЗначение = Справочники.Справочник1.СоздатьЭлемент();\n\
+         КонецПроцедуры\n\
+         Процедура Тест()\n\
+         \tДанные = Справочники.Справочник1.Выбрать();\n\
+         \tСоздатьВместоВыборки(Данные);\n\
+         \tДанные.Реквизит1 = 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db_byref
+            .infer(file_byref)
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
+        "by-ref call replacing selection must not cause ReadOnlyPropertyAssignment"
+    );
+}
+
+#[test]
+fn ternary_over_readonly_receivers_keeps_readonly_assignment_diagnostic() {
+    let (db_obj, file_obj) = setup(
+        "Процедура Тест(Флаг)\n\
+         \tПервый = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tВторой = Справочники.Справочник1.СоздатьЭлемент();\n\
+         \tДанные = ?(Флаг, Первый, Второй);\n\
+         \tДанные.Ссылка = Первый.Ссылка;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_obj
+            .infer(file_obj)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_sel, file_sel) = setup(
+        "Процедура Тест(Флаг)\n\
+         \tДанные = ?(Флаг, Справочники.Справочник1.Выбрать(), Справочники.Справочник1.Выбрать());\n\
+         \tДанные.Реквизит2 = 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_sel
+            .infer(file_sel)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn generic_selection_ru_and_en_doc_types_are_compatible() {
+    let (db, file_id) = setup(
+        "// Возвращаемое значение:\n\
+         //  СправочникВыборка - выборка\n\
+         Функция ПрочитатьСправочник()\n\
+         \tВозврат Справочники.Справочник1.Выбрать();\n\
+         КонецФункции\n\n\
+         // Параметры:\n\
+         //  Данные - CatalogSelection - выборка\n\
+         Процедура Обработать(Данные)\n\
+         КонецПроцедуры\n\n\
+         Процедура Тест()\n\
+         \tОбработать(ПрочитатьСправочник());\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db.arg_diagnostics(file_id)
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::TypeMismatch { .. })),
+        "СправочникВыборка and CatalogSelection must be compatible: {:?}",
+        db.arg_diagnostics(file_id)
+    );
 }
 
 #[test]

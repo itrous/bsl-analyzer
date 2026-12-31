@@ -7793,13 +7793,12 @@ impl<'db> InferenceContext<'db> {
                                 self.check_compat_mode_type_member(target_id, base_ty, field);
                             }
                             if info.is_readonly
-                                && (!matches!(
-                                    self.db.lookup_type(base_ty),
-                                    TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. }
-                                ) || self.readonly_field_holds_on_every_write(
-                                    ExprId::from_idx(*base),
-                                    field,
-                                ))
+                                && (!self.needs_readonly_path_proof(base_ty)
+                                    || self.readonly_field_holds_on_every_write(
+                                        ExprId::from_idx(*base),
+                                        base_ty,
+                                        field,
+                                    ))
                             {
                                 self.push_inference_diagnostic(
                                     InferenceDiagnostic::ReadOnlyPropertyAssignment {

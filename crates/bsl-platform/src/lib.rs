@@ -24,6 +24,7 @@ mod generated {
 }
 
 pub use standard_mdo_attributes::{
+    is_placeholder_property_name, standard_attribute_english_alias_matches,
     standard_attributes_for, AttrValueKind, MdoTemplateKind, ObjectView, PresenceCondition,
     StandardAttrSpec, StandardKind,
 };
