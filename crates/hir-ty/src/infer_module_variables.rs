@@ -37,7 +37,10 @@ pub struct ModuleVariableTypes {
 enum VariableWrite {
     Value(ExprId),
     /// A bare name given to a call that may write the argument back.
-    Argument(ExprId),
+    Argument {
+        call: ExprId,
+        arg: ExprId,
+    },
     /// A loop over the variable, an assignment through `ЭтотОбъект`.
     Opaque,
     /// `Выполнить`, which names no variable.
@@ -303,12 +306,12 @@ fn candidate_writes(
             found.push(CandidateWrite { name, stmt: Some(stmt_id), write });
         }
     }
-    for (_, expr) in body.exprs_iter() {
+    for (call_id, expr) in body.exprs_iter() {
         let (Expr::Call { args, .. } | Expr::MethodCall { args, .. }) = expr else { continue };
         for arg in args.iter() {
             let Expr::Path(name) = body.expr_idx(*arg) else { continue };
             let Some(name) = variable(name) else { continue };
-            let write = VariableWrite::Argument(ExprId::from_idx(*arg));
+            let write = VariableWrite::Argument { call: call_id, arg: ExprId::from_idx(*arg) };
             found.push(CandidateWrite { name: Some(name), stmt: None, write });
         }
     }
@@ -343,7 +346,7 @@ fn body_variable_writes<'db>(
 /// follow a text that is not weighed here.
 fn without_contents(db: &dyn HirDatabase, ty: TypeId) -> TypeId {
     match db.lookup_type(ty) {
-        TypeKind::Array(_) => db.array(None),
+        TypeKind::Array(_) | TypeKind::QueryBatchResult { .. } => db.array(None),
         TypeKind::Map(_) => db.map(None, None),
         TypeKind::Structure(_) => db.structure(None),
         TypeKind::ValueList(_) => db.value_list(None),
@@ -364,7 +367,7 @@ impl InferenceContext<'_> {
         let mut found = BodyVariableWrites::default();
         for CandidateWrite { name, stmt, write } in candidates {
             let stmt = match write {
-                VariableWrite::Argument(arg) => self.enclosing_stmt_of(arg),
+                VariableWrite::Argument { arg, .. } => self.enclosing_stmt_of(arg),
                 _ => stmt,
             };
             if stmt.is_some_and(|stmt| self.is_dead_stmt(stmt)) {
@@ -376,10 +379,12 @@ impl InferenceContext<'_> {
             };
             let types = match write {
                 VariableWrite::Value(value) => self.types_kept_from(value),
-                VariableWrite::Argument(arg) => {
+                VariableWrite::Argument { call, arg } => {
                     use crate::possible_writes::{argument_rebinding, Rebinding};
                     let passing = argument_passing_of(self.db, &self.call_arg_bindings, arg);
-                    if argument_rebinding(passing) == Rebinding::Cannot {
+                    if argument_rebinding(passing) == Rebinding::Cannot
+                        && self.argument_call_receiver_proved(call)
+                    {
                         continue;
                     }
                     None
@@ -389,6 +394,37 @@ impl InferenceContext<'_> {
             found.writes.push((name, types));
         }
         found
+    }
+
+    fn argument_call_receiver_proved(&self, call: ExprId) -> bool {
+        let has_receiver = match self.body.expr(call) {
+            Expr::New { .. } => return true,
+            Expr::Call { callee, .. } => matches!(self.body.expr_idx(*callee), Expr::Field { .. }),
+            Expr::MethodCall { .. } => true,
+            _ => return false,
+        };
+        if !has_receiver {
+            return true;
+        }
+        let Some(own_defs) = self.executable_reaching_defs() else {
+            return false;
+        };
+        let mut walk = PathWalk {
+            inferred_leaves: true,
+            own_defs: Some(own_defs),
+            weigh_possible_writes: true,
+            require_known_on_every_path: true,
+            reject_shared_vars: true,
+            reject_by_ref_params: true,
+            call_bindings: self
+                .call_arg_bindings
+                .iter()
+                .enumerate()
+                .map(|(index, binding)| (binding.call_expr, index))
+                .collect(),
+            ..PathWalk::default()
+        };
+        self.call_receiver_is_proved(call, &mut walk)
     }
 
     /// Every type `value` can have where it is assigned, as another body will find it.
@@ -408,6 +444,7 @@ impl InferenceContext<'_> {
             weigh_possible_writes: true,
             require_known_on_every_path: true,
             reject_shared_vars: true,
+            reject_by_ref_params: true,
             call_bindings: self
                 .call_arg_bindings
                 .iter()
@@ -465,7 +502,13 @@ impl InferenceContext<'_> {
                 module_variable_types_query(self.db, key)
             }
         };
-        (!types.types.is_empty()).then(|| Arc::clone(types))
+        if types.types.is_empty() {
+            return None;
+        }
+        if types.writes_lost {
+            self.saw_lost_write_module_var.set(true);
+        }
+        Some(Arc::clone(types))
     }
 
     /// The type of a read of the module variable `name`, unknown when any assignment of it is.
@@ -479,21 +522,26 @@ impl InferenceContext<'_> {
         }
     }
 
-    /// Whether `expr` is a module variable, or a member read through one, whose assignments may
-    /// be among the statements a syntax error lost.
-    pub(super) fn read_through_variable_with_lost_writes(&self, expr: ExprId) -> bool {
-        match self.body.expr(expr) {
-            Expr::Path(name) => {
-                self.module_variable_types(name, expr).is_some_and(|shared| shared.writes_lost)
-            }
-            Expr::Field { base: inner, .. }
-            | Expr::Index { base: inner, .. }
-            | Expr::MethodCall { receiver: inner, .. }
-            | Expr::Call { callee: inner, .. } => {
-                self.read_through_variable_with_lost_writes(ExprId::from_idx(*inner))
-            }
-            _ => false,
+    /// Call arguments whose type rests on a module variable with syntax-error lost writes.
+    /// Empty unless this body actually read such a variable, so normal bodies pay nothing
+    /// and add no extra Salsa dependencies to `method_arg_diagnostics_query`.
+    pub(super) fn collect_lost_write_args(&mut self) -> Box<[ExprId]> {
+        if !self.saw_lost_write_module_var.get() || self.call_arg_bindings.is_empty() {
+            return Box::default();
         }
+        let args: Vec<ExprId> = self
+            .call_arg_bindings
+            .iter()
+            .filter(|binding| !binding.in_dead_branch)
+            .flat_map(|binding| binding.args.iter().copied())
+            .collect();
+        let mut found = Vec::new();
+        for arg in args {
+            if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
+                found.push(arg);
+            }
+        }
+        found.into_boxed_slice()
     }
 
     fn runtime_type_is_checked(&self, name: &Name, read: ExprId) -> bool {

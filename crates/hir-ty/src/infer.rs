@@ -166,6 +166,7 @@ pub(crate) mod heap_estimate {
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
+            + vec_bytes::<ExprId>(r.lost_write_args.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -188,6 +189,7 @@ pub(crate) mod heap_estimate {
             )
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
+            + vec_bytes::<ExprId>(r.lost_write_args.len())
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -1423,6 +1425,8 @@ pub struct InferenceContext<'db> {
     /// Set while a body is read for the summary of module variables: it reads none itself, and
     /// keeps a local as plain as the receivers the path walk compares it with.
     module_variables_suspended: bool,
+    /// Set once this body reads a module variable whose module has syntax-error lost writes.
+    saw_lost_write_module_var: Cell<bool>,
 
     /// The same rule for every reaching-definitions read inference itself makes.
     /// When deferred, such a read answers unknown and records that the result
@@ -2093,6 +2097,8 @@ pub struct BodyInferenceResult {
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
     pub(crate) open_result: bool,
+    /// Call arguments read through a module variable whose writes may have been lost to syntax errors.
+    pub(crate) lost_write_args: Box<[ExprId]>,
 }
 
 impl BodyInferenceResult {
@@ -2122,6 +2128,7 @@ impl BodyInferenceResult {
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
             open_result: false,
+            lost_write_args: Box::default(),
         }
     }
 }
@@ -2156,6 +2163,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_work_spent: usize,
     pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
+    pub(crate) lost_write_args: Box<[ExprId]>,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2182,6 +2190,7 @@ impl Default for ModuleCodeInferenceResult {
             reaching_defs_work_spent: 0,
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
+            lost_write_args: Box::default(),
         }
     }
 }
@@ -2214,6 +2223,7 @@ impl ModuleCodeInferenceResult {
             reaching_defs_work_spent: body.reaching_defs_work_spent,
             form_data_metadata_calls: body.form_data_metadata_calls,
             spreadsheet_style_constructors: body.spreadsheet_style_constructors,
+            lost_write_args: body.lost_write_args,
         }
     }
 }
@@ -3136,6 +3146,7 @@ impl<'db> InferenceContext<'db> {
             flow,
             query_facts_deferred: false,
             module_variables_suspended: false,
+            saw_lost_write_module_var: Cell::new(false),
             reaching_defs_deferred: false,
             reaching_defs_skipped: Cell::new(false),
             reaching_defs_work_remaining: Cell::new(0),
@@ -4787,6 +4798,7 @@ impl<'db> InferenceContext<'db> {
             self.spreadsheet_style_constructors(&local_writes)
         };
         let open_result = self.returns_open_value();
+        let lost_write_args = self.collect_lost_write_args();
         if self.global_exports.is_none()
             && self
                 .call_arg_bindings
@@ -4846,6 +4858,7 @@ impl<'db> InferenceContext<'db> {
             form_data_metadata_calls,
             spreadsheet_style_constructors,
             open_result,
+            lost_write_args,
         }
     }
 
@@ -6343,7 +6356,10 @@ impl<'db> InferenceContext<'db> {
                     }
                 }
                 if !self.body_writes_name(&name) || self.reaching_defs_deferred {
-                    return untyped && self.is_expr_unknown(expr);
+                    return (untyped && self.is_expr_unknown(expr))
+                        || self
+                            .module_variable_types(&name, expr)
+                            .is_some_and(|shared| shared.writes_lost);
                 }
                 let use_stmt = self.enclosing_stmt_of(expr);
                 let defs = use_stmt.and_then(|stmt| {
@@ -6522,9 +6538,8 @@ impl<'db> InferenceContext<'db> {
     /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
     /// receiver has the type of the values the call is known to give and may be anything else.
     fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
-        self.read_through_variable_with_lost_writes(receiver)
-            || !self.user_call_targets.is_empty()
-                && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
+        (!self.user_call_targets.is_empty() || self.saw_lost_write_module_var.get())
+            && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
     }
 
     /// True when `receiver_expr` holds a metadata description with a closed member list on
@@ -7065,44 +7080,6 @@ impl<'db> InferenceContext<'db> {
             }
             _ => Some(stmt),
         }
-    }
-
-    /// Whether a `Rebinding::Cannot` verdict taken from the forward walk's call binding holds on
-    /// every path reaching the call's receiver.
-    fn rebinding_cannot_is_proved(
-        &self,
-        def: &dataflow::reaching_defs::Definition,
-        defs: &dataflow::reaching_defs::ReachingDefsResult,
-        walk: &mut PathWalk,
-    ) -> bool {
-        use dataflow::reaching_defs::{DefSite, WriteEventKind};
-
-        let DefSite::MayWrite(id) = def.def_site else { return false };
-        let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind) else {
-            return false;
-        };
-        let receiver = match self.body.expr(call) {
-            Expr::New { .. } => return true,
-            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
-                Expr::Field { base, .. } => ExprId::from_idx(*base),
-                _ => return true,
-            },
-            Expr::MethodCall { receiver, .. } => ExprId::from_idx(*receiver),
-            _ => return false,
-        };
-        if self.checked_receivers.contains_key(&receiver) {
-            return false;
-        }
-        let Some(walked) = self.expr_types.get(&receiver).copied() else {
-            return false;
-        };
-        if matches!(self.db.lookup_type(walked), TypeKind::Union(_)) {
-            return false;
-        }
-        matches!(
-            self.types_on_every_path(receiver, walk).as_deref(),
-            Some([proved]) if *proved == walked
-        )
     }
 
     fn definition_source(&self, def: &ReachingDef) -> DefinitionSource {

@@ -788,6 +788,49 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    pub(super) fn rebinding_cannot_is_proved(
+        &self,
+        def: &dataflow::reaching_defs::Definition,
+        defs: &dataflow::reaching_defs::ReachingDefsResult,
+        walk: &mut PathWalk,
+    ) -> bool {
+        use dataflow::reaching_defs::{DefSite, WriteEventKind};
+
+        let DefSite::MayWrite(id) = def.def_site else { return false };
+        let Some(WriteEventKind::Argument { call, .. }) = defs.write(id).map(|w| w.kind) else {
+            return false;
+        };
+        self.call_receiver_is_proved(call, walk)
+    }
+
+    /// True when `call`'s dispatch target is fixed to its walked receiver type on every path
+    /// (or the call has no dynamic receiver, such as a bare call or `Новый`), so a `ByVal`
+    /// parameter passing verdict cannot be invalidated by another reachable receiver.
+    pub(super) fn call_receiver_is_proved(&self, call: ExprId, walk: &mut PathWalk) -> bool {
+        let receiver = match self.body.expr(call) {
+            Expr::New { .. } => return true,
+            Expr::Call { callee, .. } => match self.body.expr_idx(*callee) {
+                Expr::Field { base, .. } => ExprId::from_idx(*base),
+                _ => return true,
+            },
+            Expr::MethodCall { receiver, .. } => ExprId::from_idx(*receiver),
+            _ => return false,
+        };
+        if self.checked_receivers.contains_key(&receiver) {
+            return false;
+        }
+        let Some(walked) = self.expr_types.get(&receiver).copied() else {
+            return false;
+        };
+        if matches!(self.db.lookup_type(walked), TypeKind::Union(_)) {
+            return false;
+        }
+        matches!(
+            self.types_on_every_path(receiver, walk).as_deref(),
+            Some([proved]) if *proved == walked
+        )
+    }
+
     pub(super) fn form_data_certainly_lacks_field(
         &self,
         ty: TypeId,

@@ -49,6 +49,7 @@ pub fn method_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
+        &infer.lost_write_args,
     ))
 }
 
@@ -88,6 +89,7 @@ pub fn module_code_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
+        &infer.lost_write_args,
     ))
 }
 
@@ -128,6 +130,7 @@ fn body_arg_diagnostics(
     expr_types: &FxHashMap<ExprId, TypeId>,
     binding_types: &FxHashMap<BindingId, TypeId>,
     dead_stmts: &[StmtId],
+    lost_write_args: &[ExprId],
 ) -> Vec<InferenceDiagnostic> {
     if bindings.is_empty() {
         return Vec::new();
@@ -176,6 +179,9 @@ fn body_arg_diagnostics(
             .args
             .iter()
             .map(|arg_id| {
+                if lost_write_args.contains(arg_id) {
+                    return db.unknown();
+                }
                 let base = expr_types.get(arg_id).copied().unwrap_or_else(|| db.unknown());
                 narrow_arg(
                     db,

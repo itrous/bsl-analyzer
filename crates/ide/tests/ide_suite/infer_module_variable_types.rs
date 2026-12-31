@@ -523,3 +523,137 @@ fn a_changed_method_reads_the_variable_with_the_assignments_of_the_woven_module(
     let misses = woven_misses(base, &format!("{reader}{own_writer}"));
     assert!(misses.is_empty(), "an assignment of the extension was not counted: {misses:?}");
 }
+
+#[test]
+fn a_documented_metadata_return_is_not_trusted_without_verifying_the_body() {
+    assert_unknown(
+        "Перем Общая;
+// Возвращаемое значение:
+//  СправочникСсылка.Контрагенты - ссылка.
+Функция Получить(Значение)
+	Возврат Значение;
+КонецФункции
+Процедура Первая(Значение) Экспорт
+	Общая = Получить(Значение);
+КонецПроцедуры
+",
+    );
+}
+
+#[test]
+fn a_by_ref_parameter_written_through_an_alias_leaves_no_type() {
+    assert_unknown(
+        "Перем Общая;
+Процедура Заполнить(Первый, Второй) Экспорт
+	Первый = Новый Массив;
+	Второй = 1;
+	Общая = Первый;
+КонецПроцедуры
+",
+    );
+    assert_array(
+        "Перем Общая;
+Процедура Заполнить(Знач Первый, Второй) Экспорт
+	Первый = Новый Массив;
+	Второй = 1;
+	Общая = Первый;
+КонецПроцедуры
+",
+    );
+}
+
+#[test]
+fn a_call_on_an_unproven_receiver_leaves_no_type_even_when_one_branch_preserves_the_argument() {
+    assert_unknown(
+        "Перем Общая;
+Процедура Заполнить(Знач Данные) Экспорт
+	Данные = 1;
+КонецПроцедуры
+Процедура Первая(Условие, Приемник) Экспорт
+	Общая = Новый Массив;
+	Если Условие Тогда
+		Приемник = ЭтотОбъект;
+	КонецЕсли;
+	Приемник.Заполнить(Общая);
+КонецПроцедуры
+",
+    );
+    assert_array(
+        "Перем Общая;
+Процедура Заполнить(Знач Данные) Экспорт
+	Данные = 1;
+КонецПроцедуры
+Процедура Первая() Экспорт
+	Общая = Новый Массив;
+	Приемник = ЭтотОбъект;
+	Приемник.Заполнить(Общая);
+КонецПроцедуры
+",
+    );
+}
+
+#[test]
+fn a_query_batch_result_keeps_its_array_kind_without_fixed_element_types() {
+    let db = setup(
+        r#"Перем Общая;
+
+Процедура Подготовить() Экспорт
+	Запрос = Новый Запрос;
+	Запрос.Текст = "ВЫБРАТЬ 1 КАК Поле";
+	Общая = Запрос.ВыполнитьПакет();
+КонецПроцедуры
+
+Процедура Изменить() Экспорт
+	Общая[0] = Новый Массив;
+КонецПроцедуры
+
+Процедура Читатель() Экспорт
+	Первый = Общая[0];
+	Первый.НетТакогоМетода();
+	Общая.НетТакогоМетодаМассива();
+КонецПроцедуры
+"#,
+    );
+    assert!(matches!(type_read_in(&db, "Читатель", "Общая"), TypeKind::Array(_)));
+    assert_eq!(misses_in(&db), ["НетТакогоМетодаМассива"]);
+}
+
+#[test]
+fn lost_writes_stay_open_through_a_local_copy_a_return_and_argument_diagnostics() {
+    let base = "Перем Общая;
+Процедура Первая() Экспорт
+	Общая = Новый Массив;
+КонецПроцедуры
+Функция Данные() Экспорт
+	Возврат Общая;
+КонецФункции
+Процедура Читатель() Экспорт
+	Копия = Общая;
+	Копия.НетТакогоМетода();
+	Данные().НетТакогоМетода();
+	Часть1 = Лев(\"абвгде\", Общая);
+	Часть2 = Лев(\"абвгде\", Копия);
+КонецПроцедуры
+";
+    let with_syntax_error = format!(
+        "{base}Процедура Вторая(Значение) Экспорт
+	Для Каждого Из Значение Цикл
+		Общая = Значение;
+	КонецЦикла;
+КонецПроцедуры
+"
+    );
+    let broken = setup(&with_syntax_error);
+    assert!(misses_in(&broken).is_empty(), "misses: {:?}", misses_in(&broken));
+    let arg_diags = hir::file_arg_diagnostics(&broken, TEXT_FILE);
+    assert!(arg_diags.is_empty(), "arg diagnostics through lost writes: {arg_diags:?}");
+
+    let clean = setup(base);
+    let clean_arg_diags = hir::file_arg_diagnostics(&clean, TEXT_FILE);
+    assert!(
+        clean_arg_diags
+            .iter()
+            .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })),
+        "without lost writes, passing the array as Лев's length should report TypeMismatch: {clean_arg_diags:?}"
+    );
+}
