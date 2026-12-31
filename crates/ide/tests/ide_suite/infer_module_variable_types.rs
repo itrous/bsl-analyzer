@@ -551,6 +551,26 @@ fn a_by_ref_parameter_written_through_an_alias_leaves_no_type() {
 КонецПроцедуры
 ",
     );
+    assert_unknown(
+        "Перем Общая;
+Процедура Заполнить(Первый, Второй) Экспорт
+	Первый = \"а\";
+	Второй = 1;
+	Общая = Макс(Первый, Первый);
+КонецПроцедуры
+",
+    );
+    assert_unknown(
+        "Перем Общая;
+Процедура Заполнить(Первый, Второй) Экспорт
+	Первый = Новый СписокЗначений;
+	Если ТипЗнч(Первый) = Тип(\"СписокЗначений\") Тогда
+		Второй = Новый ТаблицаЗначений;
+		Общая = Первый.Скопировать();
+	КонецЕсли;
+КонецПроцедуры
+",
+    );
     assert_array(
         "Перем Общая;
 Процедура Заполнить(Знач Первый, Второй) Экспорт
@@ -656,4 +676,60 @@ fn lost_writes_stay_open_through_a_local_copy_a_return_and_argument_diagnostics(
             .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })),
         "without lost writes, passing the array as Лев's length should report TypeMismatch: {clean_arg_diags:?}"
     );
+}
+
+#[test]
+fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithmetic() {
+    let broken_body = "Процедура Вторая(Значение) Экспорт
+	Для Каждого Из Значение Цикл
+		Общая = Значение;
+	КонецЦикла;
+КонецПроцедуры
+";
+
+    // Caller reads only through a function returning the lost-write variable (no direct read).
+    let via_return = "Перем Общая;
+Процедура Первая() Экспорт
+	Общая = Новый Массив;
+КонецПроцедуры
+Функция Данные() Экспорт
+	Возврат Общая;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", Данные());
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(&format!("{via_return}{broken_body}")), TEXT_FILE)
+        .is_empty());
+    assert!(!hir::file_arg_diagnostics(&setup(via_return), TEXT_FILE).is_empty());
+
+    // Method signature / arity selected from a lost-write receiver must not fire MismatchedArgCount.
+    let via_receiver = "Перем Общая;
+Процедура Первая() Экспорт
+	Общая = Новый Массив;
+КонецПроцедуры
+Процедура Читатель() Экспорт
+	Общая.Добавить(1, \"Строка\");
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(&format!("{via_receiver}{broken_body}")), TEXT_FILE)
+        .is_empty());
+    assert!(hir::file_arg_diagnostics(&setup(via_receiver), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::MismatchedArgCount { .. })));
+
+    // Arithmetic over a lost-write variable stays open for argument checks.
+    let via_arith = "Перем Общая;
+Процедура Первая() Экспорт
+	Общая = \"строка\";
+КонецПроцедуры
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", Общая + 1);
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(&format!("{via_arith}{broken_body}")), TEXT_FILE)
+        .is_empty());
+    assert!(hir::file_arg_diagnostics(&setup(via_arith), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 }

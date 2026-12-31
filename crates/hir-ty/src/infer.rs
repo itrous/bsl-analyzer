@@ -44,6 +44,7 @@ mod guarded_calls;
 use guarded_calls::{guarded_global_call, guarded_module_call};
 #[path = "infer_module_variables.rs"]
 mod module_variables;
+pub(crate) use module_variables::OpenArgSuppressions;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_register_records.rs"]
@@ -166,7 +167,7 @@ pub(crate) mod heap_estimate {
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
-            + vec_bytes::<ExprId>(r.lost_write_args.len())
+            + r.open_arg_suppressions.heap_bytes()
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -189,7 +190,7 @@ pub(crate) mod heap_estimate {
             )
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
-            + vec_bytes::<ExprId>(r.lost_write_args.len())
+            + r.open_arg_suppressions.heap_bytes()
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
                 r.notify_constructor_environments.len(),
@@ -2097,8 +2098,8 @@ pub struct BodyInferenceResult {
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
     pub(crate) open_result: bool,
-    /// Call arguments read through a module variable whose writes may have been lost to syntax errors.
-    pub(crate) lost_write_args: Box<[ExprId]>,
+    /// Call sites and arguments read through open values that must not trigger argument diagnostics.
+    pub(crate) open_arg_suppressions: OpenArgSuppressions,
 }
 
 impl BodyInferenceResult {
@@ -2128,7 +2129,7 @@ impl BodyInferenceResult {
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
             open_result: false,
-            lost_write_args: Box::default(),
+            open_arg_suppressions: OpenArgSuppressions::default(),
         }
     }
 }
@@ -2163,7 +2164,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_work_spent: usize,
     pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
-    pub(crate) lost_write_args: Box<[ExprId]>,
+    pub(crate) open_arg_suppressions: OpenArgSuppressions,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2190,7 +2191,7 @@ impl Default for ModuleCodeInferenceResult {
             reaching_defs_work_spent: 0,
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
-            lost_write_args: Box::default(),
+            open_arg_suppressions: OpenArgSuppressions::default(),
         }
     }
 }
@@ -2223,7 +2224,7 @@ impl ModuleCodeInferenceResult {
             reaching_defs_work_spent: body.reaching_defs_work_spent,
             form_data_metadata_calls: body.form_data_metadata_calls,
             spreadsheet_style_constructors: body.spreadsheet_style_constructors,
-            lost_write_args: body.lost_write_args,
+            open_arg_suppressions: body.open_arg_suppressions,
         }
     }
 }
@@ -4787,8 +4788,6 @@ impl<'db> InferenceContext<'db> {
             &self.bare_name_resolutions,
         );
         let query_facts_incomplete = self.query_facts_deferred;
-        let reaching_defs_incomplete = self.reaching_defs_skipped.get();
-        let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
         let (local_writes, visible_export_writes) = self.local_writes();
@@ -4798,7 +4797,13 @@ impl<'db> InferenceContext<'db> {
             self.spreadsheet_style_constructors(&local_writes)
         };
         let open_result = self.returns_open_value();
-        let lost_write_args = self.collect_lost_write_args();
+        let open_arg_suppressions = if query_facts_incomplete {
+            OpenArgSuppressions::default()
+        } else {
+            self.collect_open_arg_suppressions()
+        };
+        let reaching_defs_incomplete = self.reaching_defs_skipped.get();
+        let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
         if self.global_exports.is_none()
             && self
                 .call_arg_bindings
@@ -4858,7 +4863,7 @@ impl<'db> InferenceContext<'db> {
             form_data_metadata_calls,
             spreadsheet_style_constructors,
             open_result,
-            lost_write_args,
+            open_arg_suppressions,
         }
     }
 
@@ -6153,77 +6158,6 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
-    /// True when the `Если` branch holding this call rules out every definition
-    /// that reaches it.
-    ///
-    /// `Если Х = Неопределено … Иначе Х.Метод()` proves `Х` is not `Неопределено`
-    /// in the `Иначе` branch. A value inference could only type through a lossy
-    /// path — a query whose text is glued together at run time, say — comes back
-    /// as a confident `Неопределено` rather than an honest unknown, and that is
-    /// exactly the type the branch rules out. With every reaching definition
-    /// ruled out, no type is established for the receiver here at all, so
-    /// "method not found" is unprovable and reporting it is a false positive.
-    ///
-    /// Deliberately narrower than the guard itself: one surviving definition is
-    /// enough to keep the diagnostic, and a definition made inside the guarded
-    /// `Если` is left alone — the condition tested the value that flowed into the
-    /// statement, not one assigned after it. A definition that establishes no
-    /// type of its own — a BSL parameter, an element of an untyped collection —
-    /// has nothing to survive with, so it does not hold the diagnostic open.
-    fn branch_guard_rules_out_every_reaching_def(&mut self, receiver_expr: ExprId) -> bool {
-        use crate::narrow::{apply_branch_guard, branch_guards_for_stmt, guard_var, GuardVerdict};
-
-        let Expr::Path(name) = self.body.expr(receiver_expr) else {
-            return false;
-        };
-        let name = name.clone();
-        let Some(use_stmt) = self.enclosing_stmt_of(receiver_expr) else {
-            return false;
-        };
-        let mut guards = Vec::new();
-        for branch in branch_guards_for_stmt(&self.body, use_stmt) {
-            if guard_var(&branch.guard).eq_ignore_case(&name)
-                && !self.any_call_name_shadowed(&branch.callees)
-            {
-                guards.push(branch);
-            }
-        }
-        if guards.is_empty() {
-            return false;
-        }
-
-        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
-            return false;
-        };
-        if reaching.is_empty() {
-            return false;
-        }
-        reaching.iter().all(|def| {
-            // A definition establishing no type of its own — a BSL parameter, an
-            // element of an untyped collection — cannot keep the miss provable
-            // either. `Unknown` and `Any` carry no arms, so they say as little as
-            // no record at all.
-            let Some(ty) = def.ty else {
-                return true;
-            };
-            if self.is_unknown(ty) || matches!(self.db.lookup_type(ty), TypeKind::Any) {
-                return true;
-            }
-            guards.iter().any(|branch| {
-                // Only a definition made inside the guarded `Если` escapes the
-                // guard; a loop header inside the branch rebinds its variable too.
-                let def_stmt =
-                    def.stmt.or_else(|| def.binding.and_then(|b| self.loop_stmt_of_binding(b)));
-                let made_inside_the_guard = def_stmt.is_some_and(|def_stmt| {
-                    crate::narrow::stmt_covers_stmt(&self.body, branch.if_stmt, def_stmt.to_idx())
-                });
-                !made_inside_the_guard
-                    && apply_branch_guard(self.db, &branch.guard, branch.on_true, ty)
-                        == GuardVerdict::Contradicted
-            })
-        })
-    }
-
     /// Whether the call whose callee is `callee` may yield a value of no known type: some user
     /// method it resolved to takes its type from its body, and the body returns such a value on
     /// some path. The type of the call says nothing of that value, so a receiver read from it is
@@ -6309,6 +6243,24 @@ impl<'db> InferenceContext<'db> {
             },
             Expr::Await { expr: inner } => {
                 self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::UnaryOp { expr: inner, op }
+                if matches!(op, hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus) =>
+            {
+                self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::BinaryOp { lhs, rhs, op }
+                if matches!(
+                    op,
+                    hir_def::hir::BinaryOp::Add
+                        | hir_def::hir::BinaryOp::Sub
+                        | hir_def::hir::BinaryOp::Mul
+                        | hir_def::hir::BinaryOp::Div
+                        | hir_def::hir::BinaryOp::Mod
+                ) =>
+            {
+                self.value_may_be_open(ExprId::from_idx(lhs), untyped, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
             }
             Expr::Ternary { then_expr, else_expr, .. } => {
                 let then_id = ExprId::from_idx(then_expr);
@@ -6812,9 +6764,17 @@ impl<'db> InferenceContext<'db> {
         if walk.reject_user_calls && self.is_user_call_expr(expr) {
             return None;
         }
-        // A branch that checked the type fixed it on every path reaching the use inside it.
-        if let Some(checked) = self.checked_receivers.get(&expr) {
-            return Some(vec![*checked]);
+        // A branch that checked the type fixed it on every path reaching the use inside it,
+        // unless a by-reference parameter may be aliased and overwritten via another parameter.
+        let checked_by_ref_param = walk.reject_by_ref_params
+            && matches!(
+                self.body.expr(expr),
+                Expr::Path(name) if is_non_val_param(&self.body, name.as_str())
+            );
+        if !checked_by_ref_param {
+            if let Some(checked) = self.checked_receivers.get(&expr) {
+                return Some(vec![*checked]);
+            }
         }
         let has_fixed_schema = |ty: TypeId| {
             matches!(
@@ -6863,13 +6823,19 @@ impl<'db> InferenceContext<'db> {
             Expr::MethodCall { receiver, .. } if walk.inferred_leaves => {
                 through_receiver(receiver, walk, true)
             }
-            Expr::Call { callee, .. } if walk.inferred_leaves => {
+            Expr::Call { callee, args } if walk.inferred_leaves => {
                 let callee_id = ExprId::from_idx(*callee);
                 if walk.weigh_possible_writes && self.call_result_open(callee_id) {
                     return None;
                 }
                 match self.body.expr_idx(*callee) {
                     Expr::Field { base, .. } => through_receiver(base, walk, true),
+                    Expr::Path(name)
+                        if builtin::returns_first_argument_type(name.as_str())
+                            && !self.user_call_targets.contains_key(&callee_id) =>
+                    {
+                        through_receiver(args.first()?, walk, false)
+                    }
                     _ => Some(vec![self.expr_types.get(&expr).copied()?]),
                 }
             }
@@ -12228,6 +12194,7 @@ pub(crate) fn set_infer_lru_capacities(
     infer_module_code_query::set_lru_capacity(db, module_code_cap);
     effective_changed_methods::set_lru_capacity(db, aux_cap);
     effective_method_returns::set_lru_capacity(db, aux_cap);
+    module_variables::set_effective_module_variable_types_lru_capacity(db, aux_cap);
     weaving_proceed_facts::set_lru_capacity(db, aux_cap);
     weaving_proceed_facts_for_notify::set_lru_capacity(db, aux_cap);
 }

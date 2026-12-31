@@ -22,7 +22,9 @@ use crate::call_resolution::{
     CandidateRejection,
 };
 use crate::db::HirDatabase;
-use crate::infer::{ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic};
+use crate::infer::{
+    ArgCountVersionLimit, CallArgBinding, InferenceDiagnostic, OpenArgSuppressions,
+};
 use crate::narrow::{containing_expr_root, refine_by_expr_guards, NarrowSolution};
 
 #[cfg(test)]
@@ -49,7 +51,7 @@ pub fn method_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
-        &infer.lost_write_args,
+        &infer.open_arg_suppressions,
     ))
 }
 
@@ -89,7 +91,7 @@ pub fn module_code_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
-        &infer.lost_write_args,
+        &infer.open_arg_suppressions,
     ))
 }
 
@@ -130,7 +132,7 @@ fn body_arg_diagnostics(
     expr_types: &FxHashMap<ExprId, TypeId>,
     binding_types: &FxHashMap<BindingId, TypeId>,
     dead_stmts: &[StmtId],
-    lost_write_args: &[ExprId],
+    open_arg_suppressions: &OpenArgSuppressions,
 ) -> Vec<InferenceDiagnostic> {
     if bindings.is_empty() {
         return Vec::new();
@@ -152,7 +154,7 @@ fn body_arg_diagnostics(
         // A branch no environment of this body compiles never reaches the
         // platform's argument check, so neither arity nor types are judged
         // there — `#Если Сервер И Не Сервер Тогда` typing hints are the common shape.
-        if binding.in_dead_branch {
+        if binding.in_dead_branch || open_arg_suppressions.calls.contains(&binding.call_expr) {
             continue;
         }
         if narrowing_enabled && narrow.is_none() {
@@ -179,7 +181,7 @@ fn body_arg_diagnostics(
             .args
             .iter()
             .map(|arg_id| {
-                if lost_write_args.contains(arg_id) {
+                if open_arg_suppressions.args.contains(arg_id) {
                     return db.unknown();
                 }
                 let base = expr_types.get(arg_id).copied().unwrap_or_else(|| db.unknown());

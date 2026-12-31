@@ -33,6 +33,21 @@ pub struct ModuleVariableTypes {
     pub(super) writes_lost: bool,
 }
 
+/// Call sites whose receiver is open (skip arity and type checks) and arguments whose value
+/// flows from an open source (treat argument as unknown in `arg_diagnostics`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpenArgSuppressions {
+    pub(crate) calls: Box<[ExprId]>,
+    pub(crate) args: Box<[ExprId]>,
+}
+
+impl OpenArgSuppressions {
+    pub(super) fn heap_bytes(&self) -> usize {
+        heap_estimate::vec_bytes::<ExprId>(self.calls.len())
+            + heap_estimate::vec_bytes::<ExprId>(self.args.len())
+    }
+}
+
 /// A place that may assign a variable.
 enum VariableWrite {
     Value(ExprId),
@@ -180,6 +195,13 @@ pub fn effective_module_variable_types_query<'db>(
         .map(|name| (name, joined_types(db, name, writes.iter().map(|writes| &**writes))))
         .collect();
     Arc::new(types)
+}
+
+pub(super) fn set_effective_module_variable_types_lru_capacity(
+    db: &mut dyn HirDatabase,
+    cap: usize,
+) {
+    effective_module_variable_types_query::set_lru_capacity(db, cap);
 }
 
 /// The assignments the extension's own bodies make to the base variables `names`. Their values
@@ -365,6 +387,8 @@ impl InferenceContext<'_> {
     fn live_variable_writes(&mut self, candidates: Vec<CandidateWrite>) -> BodyVariableWrites {
         self.global_export_map();
         let mut found = BodyVariableWrites::default();
+        let mut call_bindings: Option<FxHashMap<ExprId, usize>> = None;
+        let mut proved_receivers: FxHashMap<ExprId, bool> = FxHashMap::default();
         for CandidateWrite { name, stmt, write } in candidates {
             let stmt = match write {
                 VariableWrite::Argument { arg, .. } => self.enclosing_stmt_of(arg),
@@ -378,12 +402,16 @@ impl InferenceContext<'_> {
                 continue;
             };
             let types = match write {
-                VariableWrite::Value(value) => self.types_kept_from(value),
+                VariableWrite::Value(value) => self.types_kept_from(value, &mut call_bindings),
                 VariableWrite::Argument { call, arg } => {
                     use crate::possible_writes::{argument_rebinding, Rebinding};
                     let passing = argument_passing_of(self.db, &self.call_arg_bindings, arg);
                     if argument_rebinding(passing) == Rebinding::Cannot
-                        && self.argument_call_receiver_proved(call)
+                        && self.argument_call_receiver_proved(
+                            call,
+                            &mut call_bindings,
+                            &mut proved_receivers,
+                        )
                     {
                         continue;
                     }
@@ -396,63 +424,80 @@ impl InferenceContext<'_> {
         found
     }
 
-    fn argument_call_receiver_proved(&self, call: ExprId) -> bool {
-        let has_receiver = match self.body.expr(call) {
-            Expr::New { .. } => return true,
-            Expr::Call { callee, .. } => matches!(self.body.expr_idx(*callee), Expr::Field { .. }),
-            Expr::MethodCall { .. } => true,
-            _ => return false,
-        };
-        if !has_receiver {
-            return true;
-        }
-        let Some(own_defs) = self.executable_reaching_defs() else {
-            return false;
-        };
-        let mut walk = PathWalk {
+    fn summary_path_walk(
+        &self,
+        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
+    ) -> Option<PathWalk> {
+        let own_defs = self.executable_reaching_defs()?;
+        let bindings = call_bindings.get_or_insert_with(|| {
+            self.call_arg_bindings
+                .iter()
+                .enumerate()
+                .map(|(index, binding)| (binding.call_expr, index))
+                .collect()
+        });
+        Some(PathWalk {
             inferred_leaves: true,
             own_defs: Some(own_defs),
             weigh_possible_writes: true,
             require_known_on_every_path: true,
             reject_shared_vars: true,
             reject_by_ref_params: true,
-            call_bindings: self
-                .call_arg_bindings
-                .iter()
-                .enumerate()
-                .map(|(index, binding)| (binding.call_expr, index))
-                .collect(),
+            call_bindings: bindings.clone(),
             ..PathWalk::default()
+        })
+    }
+
+    fn argument_call_receiver_proved(
+        &self,
+        call: ExprId,
+        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
+        proved_receivers: &mut FxHashMap<ExprId, bool>,
+    ) -> bool {
+        if let Some(&proved) = proved_receivers.get(&call) {
+            return proved;
+        }
+        let has_receiver = match self.body.expr(call) {
+            Expr::New { .. } => {
+                proved_receivers.insert(call, true);
+                return true;
+            }
+            Expr::Call { callee, .. } => matches!(self.body.expr_idx(*callee), Expr::Field { .. }),
+            Expr::MethodCall { .. } => true,
+            _ => {
+                proved_receivers.insert(call, false);
+                return false;
+            }
         };
-        self.call_receiver_is_proved(call, &mut walk)
+        let proved = if !has_receiver {
+            true
+        } else {
+            let Some(mut walk) = self.summary_path_walk(call_bindings) else {
+                proved_receivers.insert(call, false);
+                return false;
+            };
+            self.call_receiver_is_proved(call, &mut walk)
+        };
+        proved_receivers.insert(call, proved);
+        proved
     }
 
     /// Every type `value` can have where it is assigned, as another body will find it.
-    fn types_kept_from(&mut self, value: ExprId) -> Option<Vec<TypeId>> {
+    fn types_kept_from(
+        &mut self,
+        value: ExprId,
+        call_bindings: &mut Option<FxHashMap<ExprId, usize>>,
+    ) -> Option<Vec<TypeId>> {
         if let Expr::Ternary { then_expr, else_expr, .. } = self.body.expr(value) {
             let (then_expr, else_expr) = (*then_expr, *else_expr);
-            let mut types = self.types_kept_from(ExprId::from_idx(then_expr))?;
-            types.extend(self.types_kept_from(ExprId::from_idx(else_expr))?);
+            let mut types = self.types_kept_from(ExprId::from_idx(then_expr), call_bindings)?;
+            types.extend(self.types_kept_from(ExprId::from_idx(else_expr), call_bindings)?);
             return Some(types);
         }
         if self.value_may_be_open(value, true, false, &mut FxHashSet::default()) {
             return None;
         }
-        let mut walk = PathWalk {
-            inferred_leaves: true,
-            own_defs: Some(self.executable_reaching_defs()?),
-            weigh_possible_writes: true,
-            require_known_on_every_path: true,
-            reject_shared_vars: true,
-            reject_by_ref_params: true,
-            call_bindings: self
-                .call_arg_bindings
-                .iter()
-                .enumerate()
-                .map(|(index, binding)| (binding.call_expr, index))
-                .collect(),
-            ..PathWalk::default()
-        };
+        let mut walk = self.summary_path_walk(call_bindings)?;
         let mut kept = Vec::new();
         for ty in self.types_on_every_path(value, &mut walk)? {
             let arms = match self.db.lookup_type(ty) {
@@ -522,26 +567,48 @@ impl InferenceContext<'_> {
         }
     }
 
-    /// Call arguments whose type rests on a module variable with syntax-error lost writes.
-    /// Empty unless this body actually read such a variable, so normal bodies pay nothing
-    /// and add no extra Salsa dependencies to `method_arg_diagnostics_query`.
-    pub(super) fn collect_lost_write_args(&mut self) -> Box<[ExprId]> {
-        if !self.saw_lost_write_module_var.get() || self.call_arg_bindings.is_empty() {
-            return Box::default();
+    /// Call sites whose receiver is open and arguments whose value flows from an open source
+    /// (including a module variable with syntax-error lost writes or a user function returning
+    /// one). Empty when this body neither read a lost-write variable nor called an open user
+    /// method, so normal bodies pay nothing and add no extra Salsa dependencies.
+    pub(super) fn collect_open_arg_suppressions(&mut self) -> OpenArgSuppressions {
+        if self.call_arg_bindings.is_empty() {
+            return OpenArgSuppressions::default();
         }
-        let args: Vec<ExprId> = self
+        let has_open_source = self.saw_lost_write_module_var.get()
+            || self.user_call_targets.keys().any(|&callee| self.call_result_open(callee));
+        if !has_open_source {
+            return OpenArgSuppressions::default();
+        }
+        let entries: Vec<(ExprId, Option<ExprId>, Vec<ExprId>)> = self
             .call_arg_bindings
             .iter()
             .filter(|binding| !binding.in_dead_branch)
-            .flat_map(|binding| binding.args.iter().copied())
+            .map(|binding| {
+                let receiver = match self.body.expr(binding.call_expr) {
+                    Expr::Field { base, .. } => Some(ExprId::from_idx(*base)),
+                    Expr::MethodCall { receiver, .. } => Some(ExprId::from_idx(*receiver)),
+                    _ => None,
+                };
+                (binding.call_expr, receiver, binding.args.clone())
+            })
             .collect();
-        let mut found = Vec::new();
-        for arg in args {
-            if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
-                found.push(arg);
+        let mut calls = Vec::new();
+        let mut args = Vec::new();
+        for (call_expr, receiver, call_args) in entries {
+            if receiver.is_some_and(|recv| {
+                self.value_may_be_open(recv, false, false, &mut FxHashSet::default())
+            }) {
+                calls.push(call_expr);
+                continue;
+            }
+            for arg in call_args {
+                if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
+                    args.push(arg);
+                }
             }
         }
-        found.into_boxed_slice()
+        OpenArgSuppressions { calls: calls.into_boxed_slice(), args: args.into_boxed_slice() }
     }
 
     fn runtime_type_is_checked(&self, name: &Name, read: ExprId) -> bool {

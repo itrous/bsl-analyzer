@@ -831,6 +831,80 @@ impl<'db> InferenceContext<'db> {
         )
     }
 
+    /// True when the `Если` branch holding this call rules out every definition
+    /// that reaches it.
+    ///
+    /// `Если Х = Неопределено … Иначе Х.Метод()` proves `Х` is not `Неопределено`
+    /// in the `Иначе` branch. A value inference could only type through a lossy
+    /// path — a query whose text is glued together at run time, say — comes back
+    /// as a confident `Неопределено` rather than an honest unknown, and that is
+    /// exactly the type the branch rules out. With every reaching definition
+    /// ruled out, no type is established for the receiver here at all, so
+    /// "method not found" is unprovable and reporting it is a false positive.
+    ///
+    /// Deliberately narrower than the guard itself: one surviving definition is
+    /// enough to keep the diagnostic, and a definition made inside the guarded
+    /// `Если` is left alone — the condition tested the value that flowed into the
+    /// statement, not one assigned after it. A definition that establishes no
+    /// type of its own — a BSL parameter, an element of an untyped collection —
+    /// has nothing to survive with, so it does not hold the diagnostic open.
+    pub(super) fn branch_guard_rules_out_every_reaching_def(
+        &mut self,
+        receiver_expr: ExprId,
+    ) -> bool {
+        use crate::narrow::{apply_branch_guard, branch_guards_for_stmt, guard_var, GuardVerdict};
+
+        let Expr::Path(name) = self.body.expr(receiver_expr) else {
+            return false;
+        };
+        let name = name.clone();
+        let Some(use_stmt) = self.enclosing_stmt_of(receiver_expr) else {
+            return false;
+        };
+        let mut guards = Vec::new();
+        for branch in branch_guards_for_stmt(&self.body, use_stmt) {
+            if guard_var(&branch.guard).eq_ignore_case(&name)
+                && !self.any_call_name_shadowed(&branch.callees)
+            {
+                guards.push(branch);
+            }
+        }
+        if guards.is_empty() {
+            return false;
+        }
+
+        let Some(reaching) = self.reaching_assignment_types(receiver_expr, name.as_str()) else {
+            return false;
+        };
+        if reaching.is_empty() {
+            return false;
+        }
+        reaching.iter().all(|def| {
+            // A definition establishing no type of its own — a BSL parameter, an
+            // element of an untyped collection — cannot keep the miss provable
+            // either. `Unknown` and `Any` carry no arms, so they say as little as
+            // no record at all.
+            let Some(ty) = def.ty else {
+                return true;
+            };
+            if self.is_unknown(ty) || matches!(self.db.lookup_type(ty), TypeKind::Any) {
+                return true;
+            }
+            guards.iter().any(|branch| {
+                // Only a definition made inside the guarded `Если` escapes the
+                // guard; a loop header inside the branch rebinds its variable too.
+                let def_stmt =
+                    def.stmt.or_else(|| def.binding.and_then(|b| self.loop_stmt_of_binding(b)));
+                let made_inside_the_guard = def_stmt.is_some_and(|def_stmt| {
+                    crate::narrow::stmt_covers_stmt(&self.body, branch.if_stmt, def_stmt.to_idx())
+                });
+                !made_inside_the_guard
+                    && apply_branch_guard(self.db, &branch.guard, branch.on_true, ty)
+                        == GuardVerdict::Contradicted
+            })
+        })
+    }
+
     pub(super) fn form_data_certainly_lacks_field(
         &self,
         ty: TypeId,

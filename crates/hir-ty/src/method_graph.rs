@@ -26,8 +26,10 @@ pub(crate) fn return_inference_suspended() -> bool {
     RETURN_INFERENCE_SUSPENDED.with(Cell::get)
 }
 
-/// While held, the type of a user call comes from its documentation alone, as past the depth cap.
-/// No tracked query reached from there reads the cap, so none memoises a degraded answer.
+/// While held, user calls do not infer callee bodies: non-metadata return types come from
+/// documentation alone, while documented metadata returns degrade to `Unknown` because their
+/// bodies cannot be checked for refutation. No tracked query reached from there reads these
+/// flags, so none memoises a degraded answer.
 pub(crate) struct ReturnInferenceSuspended(usize, bool);
 
 impl ReturnInferenceSuspended {
