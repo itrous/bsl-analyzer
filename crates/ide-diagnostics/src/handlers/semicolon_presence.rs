@@ -1,6 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
 use hir::LocalRange;
 
@@ -18,11 +18,22 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
+pub fn from_hir(
+    range: LocalRange,
+    uncovered_envs: hir::EnvScope,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
     let code = DiagnosticCode::SemicolonPresence;
 
     if ctx.is_disabled_with_metadata(code) {
         return None;
+    }
+
+    if let Some(decl) = ctx.decl() {
+        let decl_scope = hir::EnvScope::from_mode_envs(decl.preproc_modes);
+        if !uncovered_envs.may_overlap(decl_scope) {
+            return None;
+        }
     }
 
     Some(Diagnostic {
@@ -123,6 +134,64 @@ mod tests {
             SemicolonPresence @ 3:9..3:16
               message: Пропущена точка с запятой в конце выражения
               severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn statements_under_a_preprocessor_directive_are_checked() {
+        let code = r#"Процедура Тест()
+#Если Сервер Тогда
+    А = 1
+#ИначеЕсли Клиент Тогда
+    А = 2;
+    А = 3
+#Иначе
+    А = 4
+#КонецЕсли
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SemicolonPresence,
+            expect![[r#"
+            SemicolonPresence @ 3:9..3:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information
+            SemicolonPresence @ 6:9..6:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information
+            SemicolonPresence @ 8:9..8:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn expression_continuing_after_preproc_endif_does_not_require_branch_semicolons() {
+        for code in [
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nТекст = \"А\"\n#Иначе\nТекст = \"Б\"\n#КонецЕсли\n\"В\";\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Тогда\nСумма = 2\n#Иначе\n// пусто\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
+            "#Если Сервер Тогда\nПроцедура Тест()\n#Если Не ВнешнееСоединение Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Или ВнешнееСоединение Тогда\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры\n#КонецЕсли",
+            "#Если Сервер Тогда Процедура Тест()\n#Если Не ВнешнееСоединение Тогда\nСумма = 1\n#КонецЕсли\n#Если Не Сервер Или ВнешнееСоединение Тогда\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры\n#КонецЕсли",
+        ] {
+            assert!(
+                check_diagnostics_for(code, DiagnosticCode::SemicolonPresence).is_empty(),
+                "{code}"
+            );
+        }
+
+        let missing_before_next_stmt = "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\nБ = 3;\nКонецПроцедуры";
+        assert_eq!(
+            check_diagnostics_for(missing_before_next_stmt, DiagnosticCode::SemicolonPresence)
+                .len(),
+            2
+        );
+
+        let compatible_next_branch = "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#КонецЕсли\n#Если Клиент Тогда\nХ = 2\n#КонецЕсли;\nКонецПроцедуры";
+        assert_eq!(
+            check_diagnostics_for(compatible_next_branch, DiagnosticCode::SemicolonPresence).len(),
+            1
         );
     }
 }

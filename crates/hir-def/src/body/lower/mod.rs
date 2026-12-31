@@ -31,6 +31,12 @@ use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
 use crate::Name;
 
+pub(crate) struct TrackedStatement {
+    range: TextRange,
+    env: crate::common_module_ref::EnvScope,
+    arms: Box<[(u32, u32)]>,
+}
+
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
     pub(crate) has_torn_conditionals: bool,
@@ -63,7 +69,15 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
 
-    pub(crate) statements_by_line: FxHashMap<u32, Vec<TextRange>>,
+    pub(crate) statements_by_line: FxHashMap<u32, Vec<TrackedStatement>>,
+
+    pub(crate) current_env: crate::common_module_ref::EnvScope,
+    pub(crate) unterminated_expr_envs: crate::common_module_ref::EnvScope,
+    pub(crate) torn_tail_envs: crate::common_module_ref::EnvScope,
+    pub(crate) preproc_arm_stack: Vec<(u32, u32)>,
+    pub(crate) next_preproc_directive_id: u32,
+
+    pub(crate) in_module_code: bool,
 
     pub(crate) current_method_name: Option<String>,
 
@@ -112,6 +126,12 @@ impl LoweringCtx {
             external_refs: Vec::new(),
             line_index: None,
             statements_by_line: FxHashMap::default(),
+            current_env: crate::common_module_ref::EnvScope::all(),
+            unterminated_expr_envs: crate::common_module_ref::EnvScope::empty(),
+            torn_tail_envs: crate::common_module_ref::EnvScope::empty(),
+            preproc_arm_stack: Vec::new(),
+            next_preproc_directive_id: 0,
+            in_module_code: false,
             current_method_name: None,
             return_statements: Vec::new(),
             is_instead_method: false,
@@ -131,16 +151,32 @@ impl LoweringCtx {
         self.line_index = Some(line_index);
     }
 
-    pub(crate) fn track_statement_line(&mut self, range: TextRange) -> bool {
+    pub(crate) fn alloc_preproc_directive_id(&mut self) -> u32 {
+        let id = self.next_preproc_directive_id;
+        self.next_preproc_directive_id += 1;
+        id
+    }
+
+    pub(crate) fn track_statement_line(
+        &mut self,
+        range: TextRange,
+        env: crate::common_module_ref::EnvScope,
+    ) {
         let Some(ref line_index) = self.line_index else {
-            return false;
+            return;
         };
 
         let line = line_index.line_col(range.start()).line;
-        let statements = self.statements_by_line.entry(line).or_default();
-        statements.push(range);
-
-        statements.len() > 1
+        let arms: Box<[(u32, u32)]> = if self.preproc_arm_stack.is_empty() {
+            Box::default()
+        } else {
+            self.preproc_arm_stack.as_slice().into()
+        };
+        self.statements_by_line.entry(line).or_default().push(TrackedStatement {
+            range,
+            env,
+            arms,
+        });
     }
 
     pub(crate) fn emit_one_statement_per_line_diagnostics(&mut self) {
@@ -148,10 +184,28 @@ impl LoweringCtx {
             return;
         }
 
-        for (_line, ranges) in std::mem::take(&mut self.statements_by_line) {
-            if ranges.len() > 1 {
-                for range in ranges.into_iter().skip(1) {
-                    self.emit(BodyDiagnostic::OneStatementPerLine { range });
+        for (_line, entries) in std::mem::take(&mut self.statements_by_line) {
+            if entries.len() <= 1 {
+                continue;
+            }
+            for (idx, entry) in entries.iter().enumerate().skip(1) {
+                let mut overlap_envs = crate::common_module_ref::EnvScope::empty();
+                let mut dead_overlap = false;
+                for prev in &entries[..idx] {
+                    if arms_conflict(&prev.arms, &entry.arms) {
+                        continue;
+                    }
+                    if prev.env.is_dead() && entry.env.is_dead() {
+                        dead_overlap = true;
+                    } else if prev.env.may_overlap(entry.env) {
+                        overlap_envs = overlap_envs.union(prev.env.intersect(entry.env));
+                    }
+                }
+                if !overlap_envs.is_dead() || dead_overlap {
+                    self.emit(BodyDiagnostic::OneStatementPerLine {
+                        range: entry.range,
+                        overlap_envs,
+                    });
                 }
             }
         }
@@ -681,7 +735,11 @@ fn finalize_await_exprs(ctx: &mut LoweringCtx) {
     }
 }
 
-fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
+fn arms_conflict(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    a.iter().any(|&(dir_a, arm_a)| b.iter().any(|&(dir_b, arm_b)| dir_a == dir_b && arm_a != arm_b))
+}
+
+pub(crate) fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::IF_STMT
@@ -694,6 +752,7 @@ fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
 
 pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) -> LowerResult {
     let mut ctx = LoweringCtx::new(false);
+    ctx.in_module_code = true;
 
     if let Some(li) = line_index {
         ctx.set_line_index(li);
@@ -718,6 +777,13 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             }
             continue;
         }
+        if matches!(
+            node.kind(),
+            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+        ) {
+            preproc::apply_inline_directive_state(&mut ctx, &node);
+            continue;
+        }
         // Flat region markers are skipped; module-level code that used to live
         // inside a region container is now a direct sibling here.
         if !control_flow::is_statement_node(&node) {
@@ -725,23 +791,35 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         if node.kind() == SyntaxKind::VAR_DEF {
+            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.without(ctx.current_env);
+            ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
             continue;
         }
 
         record_omissions(&mut ctx, &node);
-        if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
+        let line_env = preproc::line_tracking_env(&ctx, &node);
+        let stmt_id = stmt::lower_stmt(&mut ctx, &node);
+        preproc::advance_unterminated_state(&mut ctx, &node);
+        if let Some(stmt_id) = stmt_id {
             stmts.push(stmt_id);
 
             // A compound block statement shares its header line with its first
             // body statement, which is tracked during lowering; tracking the
             // header too would double-count it as a second statement on the line.
-            if !stmt::should_skip_one_statement_per_line(&node) && !is_compound_block_stmt(&node) {
-                ctx.track_statement_line(node.text_range());
+            if let Some(env) = line_env {
+                if !stmt::should_skip_one_statement_per_line(&node)
+                    && !is_compound_block_stmt(&node)
+                {
+                    ctx.track_statement_line(node.text_range(), env);
+                }
             }
 
             if !stmt::should_skip_semicolon_check(&node) && !stmt::has_trailing_semicolon(&node) {
                 let range = stmt::last_token_range(&node);
-                ctx.emit(BodyDiagnostic::MissingSemicolon { range });
+                ctx.emit(BodyDiagnostic::MissingSemicolon {
+                    range,
+                    uncovered_envs: ctx.current_env,
+                });
             }
         }
     }
