@@ -16,9 +16,6 @@ g2_testing_in_prod	crates/hir-ty/src/platform_manager_lookup/return_mapping.rs	1
 g2_testing_in_prod	crates/hir-ty/src/sdbl_bridge.rs	1
 g2_testing_in_prod	crates/hir-ty/src/this_object_attr.rs	3
 g2_testing_in_prod	crates/hir/src/type_facade.rs	3
-g3_no_platform_singleton	crates/hir/src/lib.rs	1
-g3_no_platform_singleton	crates/hir/src/platform_facts.rs	3
-g3_no_platform_singleton	crates/hir/src/type_facade.rs	5
 g3_no_platform_singleton	crates/mcp-server/src/graph/build.rs	2
 g3_no_platform_singleton	crates/mcp-server/src/graph/scan.rs	2
 g3_no_platform_singleton	crates/mcp-server/src/graph/snapshot.rs	2

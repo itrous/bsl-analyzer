@@ -1,5 +1,5 @@
 use bsl_metadata::{Form, FormElement, MdoType};
-use bsl_platform::{PlatformData, PlatformMethod};
+use bsl_platform::{PlatformDataInner, PlatformMethod};
 use bsl_types::builders::Builders;
 use bsl_types::display::{display_name as kernel_display, PlainDisplayCtx};
 use bsl_types::intern::TypeKernelDb;
@@ -36,20 +36,46 @@ pub enum PlatformNameKind {
     Property,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct PlatformNameEntry<'a> {
     pub kind: PlatformNameKind,
     pub name: &'a str,
     pub english_name: &'a str,
     property: Option<&'a bsl_platform::PlatformProperty>,
+    platform: &'a PlatformDataInner,
     type_name: &'a str,
 }
+
+impl std::fmt::Debug for PlatformNameEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformNameEntry")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("english_name", &self.english_name)
+            .field("property", &self.property)
+            .field("type_name", &self.type_name)
+            .finish()
+    }
+}
+
+impl PartialEq for PlatformNameEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.name == other.name
+            && self.english_name == other.english_name
+            && self.property == other.property
+            && self.type_name == other.type_name
+            && std::ptr::eq(self.platform, other.platform)
+    }
+}
+
+impl Eq for PlatformNameEntry<'_> {}
 
 impl<'a> PlatformNameEntry<'a> {
     /// The owning type's display name. Resolved on demand: most consumers filter entries by
     /// name first, and the owner is only worth a type lookup for the ones that survive.
     pub fn owner(&self) -> Option<&'a str> {
-        platform_owner_display(PlatformData::instance(), self.type_name)
+        platform_owner_display(self.platform, self.type_name)
     }
 
     /// Additional English spellings accepted by the platform alongside [`Self::english_name`].
@@ -58,58 +84,84 @@ impl<'a> PlatformNameEntry<'a> {
     }
 }
 
-static PLATFORM_NAME_ENTRIES: OnceLock<Vec<PlatformNameEntry<'static>>> = OnceLock::new();
+static PRIMARY_PLATFORM_NAME_ENTRIES: OnceLock<(usize, &'static [PlatformNameEntry<'static>])> =
+    OnceLock::new();
+static EXTRA_PLATFORM_NAME_ENTRIES: OnceLock<
+    std::sync::Mutex<rustc_hash::FxHashMap<usize, &'static [PlatformNameEntry<'static>]>>,
+> = OnceLock::new();
 
-/// Whether the process-wide platform data currently serves a help snapshot.
-pub fn platform_help_available() -> bool {
-    PlatformData::instance().help_origin().is_some()
+fn build_platform_name_entries<'a>(
+    platform: &'a bsl_platform::PlatformDataInner,
+) -> Vec<PlatformNameEntry<'a>> {
+    let mut entries = Vec::with_capacity(
+        platform.all_global_functions().len()
+            + platform.all_types().len()
+            + platform.all_methods().len()
+            + platform.all_properties().len(),
+    );
+
+    entries.extend(platform.all_global_functions().iter().map(|function| PlatformNameEntry {
+        kind: PlatformNameKind::GlobalFunction,
+        name: &function.name,
+        english_name: &function.english_name,
+        property: None,
+        platform,
+        type_name: "",
+    }));
+    entries.extend(platform.all_types().iter().map(|ty| PlatformNameEntry {
+        kind: PlatformNameKind::Type,
+        name: &ty.name,
+        english_name: &ty.english_name,
+        property: None,
+        platform,
+        type_name: "",
+    }));
+    entries.extend(platform.all_methods().iter().map(|method| PlatformNameEntry {
+        kind: PlatformNameKind::Method,
+        name: &method.name,
+        english_name: &method.english_name,
+        property: None,
+        platform,
+        type_name: &method.type_name,
+    }));
+    entries.extend(platform.all_properties().iter().map(|property| PlatformNameEntry {
+        kind: PlatformNameKind::Property,
+        name: &property.name,
+        english_name: &property.english_name,
+        property: Some(property),
+        platform,
+        type_name: &property.type_name,
+    }));
+    entries
 }
 
-/// The platform name surface exposed to IDE consumers through the HIR facade. The platform
-/// snapshot is fixed for the process, so the surface is built once.
-pub fn platform_name_entries() -> &'static [PlatformNameEntry<'static>] {
-    PLATFORM_NAME_ENTRIES.get_or_init(|| {
-        let platform = PlatformData::instance();
-        let mut entries = Vec::with_capacity(
-            platform.all_global_functions().len()
-                + platform.all_types().len()
-                + platform.all_methods().len()
-                + platform.all_properties().len(),
-        );
-
-        entries.extend(platform.all_global_functions().iter().map(|function| PlatformNameEntry {
-            kind: PlatformNameKind::GlobalFunction,
-            name: &function.name,
-            english_name: &function.english_name,
-            property: None,
-            type_name: "",
-        }));
-        entries.extend(platform.all_types().iter().map(|ty| PlatformNameEntry {
-            kind: PlatformNameKind::Type,
-            name: &ty.name,
-            english_name: &ty.english_name,
-            property: None,
-            type_name: "",
-        }));
-        entries.extend(platform.all_methods().iter().map(|method| PlatformNameEntry {
-            kind: PlatformNameKind::Method,
-            name: &method.name,
-            english_name: &method.english_name,
-            property: None,
-            type_name: &method.type_name,
-        }));
-        entries.extend(platform.all_properties().iter().map(|property| PlatformNameEntry {
-            kind: PlatformNameKind::Property,
-            name: &property.name,
-            english_name: &property.english_name,
-            property: Some(property),
-            type_name: &property.type_name,
-        }));
-        entries
-    })
+/// Whether `platform` currently serves a help snapshot.
+pub fn platform_help_available(platform: &bsl_platform::PlatformDataInner) -> bool {
+    platform.help_origin().is_some()
 }
 
-fn platform_owner_display<'a>(platform: &'a PlatformData, type_name: &'a str) -> Option<&'a str> {
+/// The platform name surface exposed to IDE consumers through the HIR facade. Cached once
+/// per `&'static PlatformDataInner` snapshot (lock-free for the primary snapshot, synchronized
+/// fallback for additional snapshots) so entries stay pointer-stable.
+pub fn platform_name_entries(
+    platform: &'static bsl_platform::PlatformDataInner,
+) -> &'static [PlatformNameEntry<'static>] {
+    let key = platform as *const bsl_platform::PlatformDataInner as usize;
+    let &(primary_key, primary_entries) = PRIMARY_PLATFORM_NAME_ENTRIES
+        .get_or_init(|| (key, Box::leak(build_platform_name_entries(platform).into_boxed_slice())));
+    if primary_key == key {
+        return primary_entries;
+    }
+    let cache = EXTRA_PLATFORM_NAME_ENTRIES.get_or_init(Default::default);
+    let mut map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Box::leak(build_platform_name_entries(platform).into_boxed_slice()))
+}
+
+fn platform_owner_display<'a>(
+    platform: &'a PlatformDataInner,
+    type_name: &'a str,
+) -> Option<&'a str> {
     if type_name.is_empty() {
         None
     } else {
@@ -242,79 +294,6 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             || lookup_manager_field(self.db, &obj_resolver, self.id, field_name).is_some()
     }
 
-    pub fn methods(&self) -> Vec<Method> {
-        if let TypeKind::FormControl { kind, .. } = self.kind() {
-            let chain = hir_def::ty::form_control_platform_type_chain(*kind);
-            let mut methods: Vec<Method> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for type_name in chain.iter().rev() {
-                for m in PlatformData::instance().get_type_methods(type_name) {
-                    let dto = self.method_dto(m);
-                    if seen.insert(dto.name.as_str().fold_lower()) {
-                        methods.push(dto);
-                    }
-                }
-            }
-            return methods;
-        }
-
-        let metadata_owner = match self.kind() {
-            TypeKind::MetadataRef(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
-            TypeKind::MetadataObject(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
-            _ => None,
-        };
-        if let Some((kind, owner_name)) = metadata_owner {
-            let mdo_type = kind.owner_mdo_type();
-            return platform_methods_for_metadata_kind(kind)
-                .iter()
-                .map(|method| self.metadata_method_dto(method, mdo_type, &owner_name))
-                .collect();
-        }
-        if let TypeKind::ObjectManager(facet) = self.kind() {
-            let owner_name = Name::new(facet.name.as_str());
-            return platform_methods_for_manager(facet.mdo)
-                .iter()
-                .map(|method| self.metadata_method_dto(method, facet.mdo, &owner_name))
-                .collect();
-        }
-
-        let Some(type_key) = platform_type_key_id(self.db, self.id) else {
-            return Vec::new();
-        };
-        PlatformData::instance()
-            .get_type_methods(&type_key)
-            .into_iter()
-            .map(|m| self.method_dto(m))
-            .collect()
-    }
-
-    /// Lowers a metadata/manager method directly against its owner without re-scanning the
-    /// prefixed platform catalog for every method on the receiver.
-    fn metadata_method_dto(
-        &self,
-        method: &PlatformMethod,
-        mdo_type: MdoType,
-        owner_name: &Name,
-    ) -> Method {
-        let return_ty = method
-            .return_type
-            .as_deref()
-            .map(|raw| lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
-        method_dto_with_return(method, return_ty)
-    }
-
-    /// The result type comes from the lookup [`Self::method_return_type`] uses so receiver-
-    /// specific rewrites (such as typed arrays or query projections) match across both surfaces.
-    fn method_dto(&self, method: &PlatformMethod) -> Method {
-        let mut dto = method_dto_from_platform(self.db, method);
-        if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
-            // A procedure is looked up as returning `Undefined`; listed, it returns nothing.
-            let returns = method.return_type.is_some() || info.return_ty != self.db.undefined();
-            dto.return_ty = returns.then_some(info.return_ty);
-        }
-        dto
-    }
-
     pub fn fields(&self) -> Vec<Field> {
         let obj_resolver = hir_ty::DbObjectResolver::new(self.db, self.file_id);
         enumerate_fields(self.db, &obj_resolver, self.id)
@@ -356,6 +335,82 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
     pub fn projection_field_displays(&self) -> Option<Vec<String>> {
         let p = self.projection()?;
         p.raw_sdbl_types.as_ref().map(|shadows| shadows.iter().map(|s| s.display.clone()).collect())
+    }
+}
+
+impl<'db, DB: hir_ty::db::HirDatabase> Type<'db, DB> {
+    pub fn methods(&self) -> Vec<Method> {
+        if let TypeKind::FormControl { kind, .. } = self.kind() {
+            let chain = hir_def::ty::form_control_platform_type_chain(*kind);
+            let mut methods: Vec<Method> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for type_name in chain.iter().rev() {
+                for m in self.db.platform_data().get_type_methods(type_name) {
+                    let dto = self.method_dto(m);
+                    if seen.insert(dto.name.as_str().fold_lower()) {
+                        methods.push(dto);
+                    }
+                }
+            }
+            return methods;
+        }
+
+        let metadata_owner = match self.kind() {
+            TypeKind::MetadataRef(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
+            TypeKind::MetadataObject(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
+            _ => None,
+        };
+        if let Some((kind, owner_name)) = metadata_owner {
+            let mdo_type = kind.owner_mdo_type();
+            return platform_methods_for_metadata_kind(kind)
+                .iter()
+                .map(|method| self.metadata_method_dto(method, mdo_type, &owner_name))
+                .collect();
+        }
+        if let TypeKind::ObjectManager(facet) = self.kind() {
+            let owner_name = Name::new(facet.name.as_str());
+            return platform_methods_for_manager(facet.mdo)
+                .iter()
+                .map(|method| self.metadata_method_dto(method, facet.mdo, &owner_name))
+                .collect();
+        }
+
+        let Some(type_key) = platform_type_key_id(self.db, self.id) else {
+            return Vec::new();
+        };
+        self.db
+            .platform_data()
+            .get_type_methods(&type_key)
+            .into_iter()
+            .map(|m| self.method_dto(m))
+            .collect()
+    }
+
+    /// Lowers a metadata/manager method directly against its owner without re-scanning the
+    /// prefixed platform catalog for every method on the receiver.
+    fn metadata_method_dto(
+        &self,
+        method: &PlatformMethod,
+        mdo_type: MdoType,
+        owner_name: &Name,
+    ) -> Method {
+        let return_ty = method
+            .return_type
+            .as_deref()
+            .map(|raw| lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
+        method_dto_with_return(method, return_ty)
+    }
+
+    /// The result type comes from the lookup [`Self::method_return_type`] uses so receiver-
+    /// specific rewrites (such as typed arrays or query projections) match across both surfaces.
+    fn method_dto(&self, method: &PlatformMethod) -> Method {
+        let mut dto = method_dto_from_platform(self.db, method);
+        if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
+            // A procedure is looked up as returning `Undefined`; listed, it returns nothing.
+            let returns = method.return_type.is_some() || info.return_ty != self.db.undefined();
+            dto.return_ty = returns.then_some(info.return_ty);
+        }
+        dto
     }
 }
 
@@ -598,7 +653,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn platform_name_entries_cover_every_kind_and_localize_owners() {
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         for kind in [
             PlatformNameKind::GlobalFunction,
             PlatformNameKind::Type,
@@ -623,7 +678,7 @@ mod tests {
     /// The name surface as it was built per call: the owner's display name resolved on the spot
     /// for every method and property.
     fn legacy_platform_name_entries() -> Vec<LegacyNameEntry<'static>> {
-        let platform = PlatformData::instance();
+        let platform = PlatformDataInner::instance();
         let mut entries = Vec::with_capacity(
             platform.all_global_functions().len()
                 + platform.all_types().len()
@@ -661,7 +716,7 @@ mod tests {
     #[test]
     fn name_entries_match_the_ones_built_with_every_owner_resolved() {
         let legacy = legacy_platform_name_entries();
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         assert!(!entries.is_empty(), "the built-in catalog is not empty");
         assert_eq!(entries.len(), legacy.len());
         for (position, (entry, legacy)) in entries.iter().zip(&legacy).enumerate() {
@@ -678,7 +733,7 @@ mod tests {
     #[test]
     fn owners_are_display_names_for_the_members_filed_under_an_english_type_name() {
         let legacy = legacy_platform_name_entries();
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         let localized_in_legacy = legacy
             .iter()
             .zip(entries)
@@ -698,7 +753,7 @@ mod tests {
     /// corpus: the built-in catalog lists every kind too, and shows owners by their Russian names.
     #[test]
     fn name_entries_cover_every_kind_and_localize_owners_on_the_built_in_catalog() {
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         for kind in [
             PlatformNameKind::GlobalFunction,
             PlatformNameKind::Type,
@@ -715,7 +770,11 @@ mod tests {
 
     #[test]
     fn the_name_entries_are_built_once_per_process() {
-        assert_eq!(platform_name_entries().as_ptr(), platform_name_entries().as_ptr());
+        let platform = PlatformDataInner::instance();
+        assert_eq!(
+            platform_name_entries(platform).as_ptr(),
+            platform_name_entries(platform).as_ptr()
+        );
     }
 
     fn designer_fixture_path() -> PathBuf {
