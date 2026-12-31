@@ -25,14 +25,18 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 /// environment.
 ///
 /// shortcut: module-level initialization code (`ctx.is_module_code()`) is skipped until
-/// platform semantics for top-level `Ждать` are verified separately, and standalone `#Вставка`
-/// blocks stay unparsed because the extension weaving/effective passes disable `body_env`
-/// (same boundary as `PlatformMemberNewerThanMinVersion`).
+/// platform semantics for top-level `Ждать` are verified separately, and `&ИзменениеИКонтроль`
+/// methods are skipped because their effective `Асинх` header belongs to the base method
+/// while the extension weaving/effective passes disable `body_env` (same boundary as
+/// `PlatformMemberNewerThanMinVersion`).
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::AwaitOutsideAsync;
     if ctx.is_disabled_with_metadata(code)
         || ctx.is_module_code()
         || async_modifier_token(ctx.root()).is_some()
+        || ctx
+            .decl()
+            .is_some_and(|decl| decl.directives.contains(&hir::AnnotationKind::ChangeAndValidate))
     {
         return;
     }
@@ -203,7 +207,7 @@ mod tests {
 
     #[test]
     fn code_the_platform_does_not_compile_is_not_reported() {
-        let removed = "&ИзменениеИКонтроль(\"Тест\")\nПроцедура Расш_Тест(Обещание)\n\
+        let removed = "Процедура Тест(Обещание)\n\
                        #Удаление\n    Ждать Обещание;\n#КонецУдаления\nКонецПроцедуры\n";
         assert!(check(removed).is_empty());
 
@@ -266,5 +270,34 @@ mod tests {
             },
         );
         assert_eq!(reported(ext, diagnostics), [(8, "Ждать".to_string())]);
+    }
+
+    #[test]
+    fn change_and_validate_inline_insert_into_async_base_stays_silent() {
+        let path = "Ext/ManagedApplicationModule.bsl";
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_extension("Own", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель(А)\n#Удаление\n\
+                   Если Истина Тогда\n#КонецУдаления\n#Вставка\nЕсли Ждать А Тогда\n\
+                   #КонецВставки\n    Б = 1;\nКонецЕсли;\nКонецПроцедуры\n";
+        let diagnostics = crate::test_utils::check_cfe_at_with_db(
+            path,
+            ext,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let p = fixture.root().join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(
+                    p,
+                    "Асинх Процедура Цель(А)\nЕсли Истина Тогда\n    Б = 1;\nКонецЕсли;\n\
+                     КонецПроцедуры\n",
+                )
+                .unwrap();
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert!(reported(ext, diagnostics).is_empty());
     }
 }
