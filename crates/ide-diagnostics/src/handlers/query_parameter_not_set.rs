@@ -384,4 +384,156 @@ mod tests {
                       Запрос.Выполнить();\n";
         assert_eq!(check(source), [(7, "&Дата".to_string())]);
     }
+
+    #[test]
+    fn short_circuit_and_ternary_skip_unselected_branches() {
+        for rest in [
+            "Запрос.УстановитьПараметр(\"Дата\", ?(Истина, 1, Запрос.Выполнить()));\nЗапрос.Выполнить();",
+            "Запрос.УстановитьПараметр(\"Дата\", ?(НЕ Истина, Запрос.Выполнить(), 1));\nЗапрос.Выполнить();",
+            "Если Ложь И Запрос.Выполнить() <> Неопределено Тогда КонецЕсли;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();",
+            "Если Истина ИЛИ Запрос.Выполнить() <> Неопределено Тогда КонецЕсли;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();",
+        ] {
+            assert!(check(&query(rest)).is_empty(), "{rest}");
+        }
+    }
+
+    #[test]
+    fn empty_for_loop_body_is_unreachable() {
+        let rest = "Для Н = 2 По 1 Цикл\n\
+                    Запрос.Выполнить();\n\
+                    Запрос.УстановитьПараметр(\"Дата\", 1);\n\
+                    КонецЦикла;\n\
+                    Запрос.УстановитьПараметр(\"Дата\", 1);\n\
+                    Запрос.Выполнить();";
+        assert!(check(&query(rest)).is_empty());
+    }
+
+    #[test]
+    fn module_variable_case_folding_matches_hir() {
+        let source = "Перем \u{039F}\u{03A3};\n\
+                      Процедура Тест()\n\
+                      \u{03BF}\u{03C3} = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");\n\
+                      Настроить();\n\
+                      \u{03BF}\u{03C3}.Выполнить();\n\
+                      КонецПроцедуры\n\
+                      Процедура Настроить()\n\
+                      \u{039F}\u{03A3}.УстановитьПараметр(\"Дата\", 1);\n\
+                      КонецПроцедуры\n";
+        assert!(check(source).is_empty());
+    }
+
+    #[test]
+    fn dead_method_under_outer_preproc_is_ignored() {
+        let source = "#Если ВебКлиент Тогда\n\
+                      Процедура Тест()\n\
+                      З = Новый Запрос(\"ВЫБРАТЬ 1 КАК Ч\");\n\
+                      З.Текст = \"ВЫБРАТЬ &Дата КАК Дата\";\n\
+                      З.Выполнить();\n\
+                      КонецПроцедуры\n\
+                      #КонецЕсли\n";
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Caller", source);
+        let diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            source,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |_, ctx| crate::diagnostics(ctx),
+        );
+        let count = diags.iter().filter(|d| d.code == DiagnosticCode::QueryParameterNotSet).count();
+        assert_eq!(count, 0, "dead method must stay silent: {diags:?}");
+    }
+
+    #[test]
+    fn extension_weaving_sees_base_module_variable() {
+        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+        use ide_db::RootDatabaseImpl;
+        use vfs::{FileId, FileSet, VfsPath};
+
+        let base_text = "Перем З;\n\
+                         Процедура Провести() Экспорт\n\
+                         КонецПроцедуры\n\
+                         Процедура Настроить()\n\
+                         З.УстановитьПараметр(\"Дата\", 1);\n\
+                         КонецПроцедуры\n";
+        let ext_text = "&Вместо(\"Провести\")\n\
+                        Процедура Расш_Провести()\n\
+                        З = Новый Запрос(\"ВЫБРАТЬ 1 КАК Ч\");\n\
+                        З.Текст = \"ВЫБРАТЬ &Дата КАК Дата\";\n\
+                        Настроить();\n\
+                        З.Выполнить();\n\
+                        КонецПроцедуры\n";
+
+        let temp = stdx::test_temp::tempdir().unwrap();
+        let main_root = temp.path().join("src/cf");
+        let ext_root = temp.path().join("src/cfe/Расш");
+        std::fs::create_dir_all(main_root.join("CommonModules/Общий/Ext")).unwrap();
+        std::fs::create_dir_all(ext_root.join("CommonModules/Общий/Ext")).unwrap();
+        std::fs::write(
+            main_root.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><Properties><Name>База</Name></Properties>\
+             <ChildObjects><CommonModule>Общий</CommonModule></ChildObjects></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            main_root.join("CommonModules/Общий.xml"),
+            r#"<MetaDataObject><CommonModule uuid="10000000-0000-0000-0000-000000000061"><Properties><Name>Общий</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_root.join("Configuration.xml"),
+            "<MetaDataObject><Configuration><Properties><Name>Расш</Name></Properties>\
+             <ChildObjects><CommonModule>Общий</CommonModule></ChildObjects></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            ext_root.join("CommonModules/Общий.xml"),
+            r#"<MetaDataObject><CommonModule uuid="10000000-0000-0000-0000-000000000062"><Properties><Name>Общий</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>10000000-0000-0000-0000-000000000061</ExtendedConfigurationObject><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
+        )
+        .unwrap();
+
+        let mut db = RootDatabaseImpl::new();
+        db.set_all_config_paths(
+            vec![(None, main_root.clone()), (Some("Расш".to_string()), ext_root.clone())],
+            Some(bsl_metadata::ExtensionScope::InfoBase),
+        );
+
+        let main_file = FileId(0);
+        let ext_file = FileId(1);
+        let mut file_set = FileSet::default();
+        file_set.insert(
+            main_file,
+            VfsPath::new(
+                main_root.join("CommonModules/Общий/Ext/Module.bsl").to_string_lossy().as_ref(),
+            ),
+        );
+        file_set.insert(
+            ext_file,
+            VfsPath::new(
+                ext_root.join("CommonModules/Общий/Ext/Module.bsl").to_string_lossy().as_ref(),
+            ),
+        );
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+        db.set_file_source_root(main_file, SourceRootId(0));
+        db.set_file_source_root(ext_file, SourceRootId(0));
+        db.set_file_text(main_file, base_text);
+        db.set_file_text(ext_file, ext_text);
+        assert!(ide_db::weaving_target(&db, ext_file).is_some());
+
+        let cfg = crate::DiagnosticsConfig::all_enabled();
+        let config_path_input = ide_db::configuration_path_for_file(&db, ext_file);
+        let provider = ide_db::SalsaProvider::new(&db, config_path_input);
+        let standalone_ctx = crate::DiagnosticsContext::new(&cfg, ext_file, &provider);
+        let standalone = crate::diagnostics(&standalone_ctx)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
+            .count();
+        let merged = crate::file_diagnostics(&db, ext_file, &cfg)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
+            .count();
+        assert_eq!((standalone, merged), (1, 0));
+    }
 }

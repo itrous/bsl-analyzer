@@ -570,11 +570,10 @@ fn finalize_diagnostics(
 /// Body-level SDBL diagnostics that must be stripped from standalone `&ИзменениеИКонтроль`
 /// bodies and recomputed against the spliced effective module.
 fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
-    let check_param_not_set = !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterNotSet);
     let check_param_source =
         !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterSourceWithoutInto);
     let check_totals = !ctx.is_disabled_with_metadata(DiagnosticCode::QueryTotalsInValueTableInto);
-    if !check_param_not_set && !check_param_source && !check_totals {
+    if !check_param_source && !check_totals {
         return Vec::new();
     }
     let sdbl = ctx.sdbl_hir_in_file();
@@ -587,9 +586,6 @@ fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         ctx,
         |owner| owners.contains(&owner),
         |body_ctx, acc| {
-            if check_param_not_set {
-                handlers::query_parameter_not_set::check_body(body_ctx, acc);
-            }
             if check_param_source {
                 handlers::query_parameter_source_without_into::check_body(body_ctx, acc);
             }
@@ -629,6 +625,13 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     // in the paired base module.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
+    }
+    // Base-module variables and attributes determine whether an assignment declares a local `Запрос`.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterNotSet) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::query_parameter_not_set::check_body,
+        ));
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result.extend(handlers::chained_in_predicate_in_query::check(ctx));

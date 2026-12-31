@@ -695,23 +695,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
         owner: DefWithBodyId,
         body: &Arc<hir::Body>,
     ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
-        let symbols = match self.effective_for(file_id) {
-            Some(eid) => hir::symbol_tree_effective(self.db, eid),
-            None => self.db.symbol_tree(ModuleId::new(file_id)),
-        };
-        let base_symbols = self
-            .weaving_for(file_id)
-            .map(|wid| self.db.symbol_tree(ModuleId::new(wid.base_file(self.db))));
-        let mut referenced_module_vars = rustc_hash::FxHashSet::default();
-        for (_, expr) in body.exprs_iter() {
-            if let hir::Expr::Path(name) = expr {
-                let is_mod_var = symbols.find_variable(name).is_some()
-                    || base_symbols.as_ref().is_some_and(|b| b.find_variable(name).is_some());
-                if is_mod_var {
-                    referenced_module_vars.insert(stdx::case::fold_lower_per_char(name.as_str()));
-                }
-            }
-        }
         let flow = self.body_flow_for(file_id, owner, body);
         let infer = self.infer_owner(file_id, owner);
         hir::executed_query_parameter_facts(
@@ -719,7 +702,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
             &flow,
             &infer,
             matches!(owner, DefWithBodyId::Method(_)),
-            &referenced_module_vars,
         )
     }
 

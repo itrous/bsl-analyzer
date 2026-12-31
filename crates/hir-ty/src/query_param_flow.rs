@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use cfg::{CfgEdgeType, CfgVertex};
-use dataflow::{DataflowSolver, Direction, Lattice, Transfer};
+use dataflow::{DataflowSolver, Direction, Transfer};
 use hir_def::body::Body;
-use hir_def::hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt};
+use hir_def::hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt, UnaryOp};
 use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use la_arena::RawIdx;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,7 +21,8 @@ use crate::db::HirDatabase;
 use crate::infer::InferOwnerResult;
 use crate::query_text_dataflow::{collect_exc_edges, ExcEdges};
 use crate::query_text_dataflow_state::{
-    const_bool_expr, is_trivial_non_raising_stmt, query_constructor_args,
+    const_bool_expr, is_trivial_non_raising_stmt, query_constructor_args, transfer_flow_edge,
+    transfer_flow_preproc_edge, FlowDomain, FlowState, Reach,
 };
 use crate::query_text_executed::{as_method_call, is_any_of};
 
@@ -100,7 +101,7 @@ struct VarState {
     vars: FxHashMap<String, TrackedQuery>,
 }
 
-impl VarState {
+impl FlowDomain for VarState {
     fn join_in_place(&mut self, other: &Self) {
         self.vars.retain(|name, state| {
             let Some(other_state) = other.vars.get(name) else {
@@ -116,76 +117,7 @@ impl VarState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Reach {
-    #[default]
-    Unreached,
-    Reached(VarState),
-}
-
-impl Reach {
-    fn join_in_place(&mut self, other: &Self) {
-        match (self, other) {
-            (_, Self::Unreached) => {}
-            (slot @ Self::Unreached, Self::Reached(o)) => *slot = Self::Reached(o.clone()),
-            (Self::Reached(s), Self::Reached(o)) => s.join_in_place(o),
-        }
-    }
-
-    fn work_weight(&self) -> usize {
-        match self {
-            Self::Unreached => 1,
-            Self::Reached(state) => state.work_weight(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ParamFlowState {
-    normal: Reach,
-    exceptional: Reach,
-    skipped: Reach,
-    const_branch: Option<bool>,
-}
-
-impl ParamFlowState {
-    fn unreached() -> Self {
-        Self::default()
-    }
-
-    fn entering(state: Reach) -> Self {
-        Self {
-            normal: state,
-            exceptional: Reach::Unreached,
-            skipped: Reach::Unreached,
-            const_branch: None,
-        }
-    }
-}
-
-impl Lattice for ParamFlowState {
-    fn join(&self, other: &Self) -> Self {
-        let mut result = self.clone();
-        result.join_in_place(other);
-        result
-    }
-
-    fn join_in_place(&mut self, other: &Self) {
-        self.normal.join_in_place(&other.normal);
-        self.exceptional.join_in_place(&other.exceptional);
-        self.skipped.join_in_place(&other.skipped);
-        if self.const_branch != other.const_branch {
-            self.const_branch = None;
-        }
-    }
-
-    fn work_weight(&self) -> usize {
-        self.normal
-            .work_weight()
-            .saturating_add(self.exceptional.work_weight())
-            .saturating_add(self.skipped.work_weight())
-    }
-}
+type ParamFlowState = FlowState<VarState>;
 
 #[derive(Default)]
 struct Observations {
@@ -201,21 +133,30 @@ impl Observations {
     }
 }
 
+fn const_number_expr(body: &Body, expr: ExprIdx) -> Option<f64> {
+    match body.expr_idx(expr) {
+        Expr::Literal(Literal::Number(n)) => Some(n.into_inner()),
+        Expr::UnaryOp { op: UnaryOp::Neg, expr } => const_number_expr(body, *expr).map(|v| -v),
+        Expr::UnaryOp { op: UnaryOp::Plus, expr } => const_number_expr(body, *expr),
+        _ => None,
+    }
+}
+
 /// Computes [`ExecutedQueryParameterFacts`] for every query literal executed as the text of a
 /// local unshared `Запрос` in `flow`.
 ///
-/// Conservatively returns an empty map when the body has incomplete lowering, torn conditionals,
-/// an unspliced `#Вставка` extension directive, an unresolved `Перейти` jump, or when the CFG
-/// solver exceeds its work budget.
+/// Conservatively returns an empty map when the owner never compiles in any environment, when
+/// the body has incomplete lowering, torn conditionals, an unspliced `#Вставка` extension
+/// directive, an unresolved `Перейти` jump, or when the CFG solver exceeds its work budget.
 pub fn executed_query_parameter_facts(
     db: &dyn HirDatabase,
     flow: &BodyFlow,
     infer: &InferOwnerResult,
     is_method: bool,
-    referenced_module_vars: &FxHashSet<String>,
 ) -> FxHashMap<ExprId, ExecutedQueryParameterFacts> {
     let body = flow.body();
-    if body.sdbl_exprs().next().is_none()
+    if infer.owner_is_dead()
+        || body.sdbl_exprs().next().is_none()
         || body.is_lowering_incomplete()
         || body.has_torn_conditionals()
         || body.has_extension_insert()
@@ -232,9 +173,22 @@ pub fn executed_query_parameter_facts(
     }
 
     let mut for_each_vars: FxHashSet<BindingId> = FxHashSet::default();
+    let mut empty_for_vars: FxHashSet<BindingId> = FxHashSet::default();
     for (_, stmt) in body.stmts_iter() {
-        if let Stmt::ForEach { var, .. } = stmt {
-            for_each_vars.insert(BindingId::from_idx(*var));
+        match stmt {
+            Stmt::ForEach { var, .. } => {
+                for_each_vars.insert(BindingId::from_idx(*var));
+            }
+            Stmt::For { var, from, to, .. } => {
+                if let (Some(start), Some(end)) =
+                    (const_number_expr(body, *from), const_number_expr(body, *to))
+                {
+                    if start > end {
+                        empty_for_vars.insert(BindingId::from_idx(*var));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -250,6 +204,7 @@ pub fn executed_query_parameter_facts(
     if compilations.is_empty() {
         compilations.push(crate::infer::TextCompilation::default());
     }
+    let local_writes = &infer.text_flow().local_writes;
 
     let cfg = flow.cfg(db);
     let mut remaining_work = QUERY_PARAM_FLOW_WORK_BUDGET;
@@ -264,29 +219,16 @@ pub fn executed_query_parameter_facts(
         };
         let active_body = label_flow.as_ref().map_or(body, BodyFlow::body);
 
-        let mut forbidden_vars = referenced_module_vars.clone();
-        if is_method {
-            for (stmt_id, stmt) in active_body.stmts_iter() {
-                if compilation.excluded.contains(&stmt_id) {
-                    continue;
-                }
-                if let Stmt::VarDecl { bindings } = stmt {
-                    for &var in bindings.iter() {
-                        let name = fold_lower_per_char(active_body.binding_idx(var).name.as_str());
-                        forbidden_vars.remove(&name);
-                    }
-                }
-            }
-            forbidden_vars.extend(param_names.iter().cloned());
-        }
-
         let exc_edges = collect_exc_edges(&active_cfg);
 
         let ctx = ParamFlowCtx {
             db,
             infer,
             for_each_vars: &for_each_vars,
-            forbidden_vars: &forbidden_vars,
+            empty_for_vars: &empty_for_vars,
+            param_names: &param_names,
+            local_writes,
+            declared_writes: &compilation.declared_writes,
             exc_edges: &exc_edges,
             preproc_choices: &compilation.choices,
             excluded_stmts: &compilation.excluded,
@@ -313,7 +255,7 @@ pub fn executed_query_parameter_facts(
         if !solver.set_bottom_factory_with_work(ParamFlowState::unreached, 1, &mut spend) {
             return FxHashMap::default();
         }
-        solver.set_initial_state(ParamFlowState::entering(Reach::Reached(VarState::default())));
+        solver.set_initial_state(ParamFlowState::entering(Reach::reached(VarState::default())));
 
         let Some(result) = solver.solve_with_work(&mut spend) else {
             return FxHashMap::default();
@@ -323,7 +265,7 @@ pub fn executed_query_parameter_facts(
         }
 
         for block_idx in active_cfg.reverse_postorder() {
-            let Some(ParamFlowState { normal: Reach::Reached(entry_state), .. }) =
+            let Some(FlowState { normal: Reach::Reached(entry_state), .. }) =
                 result.block_in(block_idx)
             else {
                 continue;
@@ -331,7 +273,7 @@ pub fn executed_query_parameter_facts(
             let Some(vertex) = active_cfg.vertex(block_idx) else {
                 continue;
             };
-            let mut state = entry_state.clone();
+            let mut state = (**entry_state).clone();
             match vertex {
                 CfgVertex::BasicBlock(block) => {
                     for &stmt_id in block.statements() {
@@ -393,7 +335,10 @@ struct ParamFlowCtx<'a> {
     db: &'a dyn HirDatabase,
     infer: &'a InferOwnerResult,
     for_each_vars: &'a FxHashSet<BindingId>,
-    forbidden_vars: &'a FxHashSet<String>,
+    empty_for_vars: &'a FxHashSet<BindingId>,
+    param_names: &'a FxHashSet<String>,
+    local_writes: &'a FxHashSet<ExprId>,
+    declared_writes: &'a FxHashSet<ExprId>,
     exc_edges: &'a ExcEdges,
     preproc_choices: &'a FxHashMap<hir_def::LocalRange, bool>,
     excluded_stmts: &'a FxHashSet<StmtId>,
@@ -452,13 +397,13 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
         if track_exc {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
         }
-        let mut normal = input.clone();
+        let mut normal = (**input).clone();
         self.ctx.eval_expr(expr_id.to_idx(), &mut normal, body, None);
         if track_exc {
-            exceptional.join_in_place(&Reach::Reached(normal.clone()));
+            exceptional.join_in_place(&Reach::reached(normal.clone()));
         }
-        ParamFlowState {
-            normal: Reach::Reached(normal),
+        FlowState {
+            normal: Reach::reached(normal),
             exceptional,
             skipped: Reach::Unreached,
             const_branch,
@@ -466,20 +411,7 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
     }
 
     fn transfer_edge(&self, edge_kind: CfgEdgeType, state: &ParamFlowState) -> ParamFlowState {
-        match edge_kind {
-            CfgEdgeType::Unexecutable => ParamFlowState::unreached(),
-            CfgEdgeType::Exception => ParamFlowState::entering(state.exceptional.clone()),
-            CfgEdgeType::TrueBranch if state.const_branch == Some(false) => {
-                ParamFlowState::unreached()
-            }
-            CfgEdgeType::FalseBranch if state.const_branch == Some(true) => {
-                ParamFlowState::unreached()
-            }
-            CfgEdgeType::FalseBranch if state.skipped != Reach::Unreached => {
-                ParamFlowState::entering(state.skipped.clone())
-            }
-            _ => ParamFlowState::entering(state.normal.clone()),
-        }
+        transfer_flow_edge(edge_kind, state)
     }
 
     fn transfer_preproc_edge(
@@ -488,9 +420,7 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
         taken: bool,
         state: &mut ParamFlowState,
     ) {
-        if self.ctx.preproc_choices.get(&condition).is_some_and(|&active| active != taken) {
-            *state = ParamFlowState::unreached();
-        }
+        transfer_flow_preproc_edge(self.ctx.preproc_choices, condition, taken, state);
     }
 
     fn transfer_loop_var_bind(&self, loop_var: BindingId, state: &mut ParamFlowState, body: &Body) {
@@ -498,23 +428,24 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
             *state = ParamFlowState::unreached();
             return;
         };
-        let skipped = if self.ctx.for_each_vars.contains(&loop_var) {
+        let is_empty_for = self.ctx.empty_for_vars.contains(&loop_var);
+        let skipped = if is_empty_for || self.ctx.for_each_vars.contains(&loop_var) {
             Reach::Reached(input.clone())
         } else {
             Reach::Unreached
         };
-        let mut normal = input.clone();
+        let mut normal = (**input).clone();
         let name = fold_lower_per_char(body.binding(loop_var).name.as_str());
         normal.vars.remove(&name);
         let mut exceptional = state.exceptional.clone();
         if self.ctx.exc_edges.loop_vars.contains(&loop_var) {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
         }
-        *state = ParamFlowState {
-            normal: Reach::Reached(normal),
+        *state = FlowState {
+            normal: Reach::reached(normal),
             exceptional,
             skipped,
-            const_branch: None,
+            const_branch: is_empty_for.then_some(false),
         };
     }
 
@@ -529,7 +460,7 @@ impl ParamFlowCtx<'_> {
         stmt_raw: RawIdx,
         state: &mut VarState,
         body: &Body,
-        mut exceptional: Option<&mut Reach>,
+        mut exceptional: Option<&mut Reach<VarState>>,
         mut obs: Option<&mut Observations>,
     ) {
         let stmt = body.stmt(StmtId::from_raw(stmt_raw));
@@ -537,6 +468,10 @@ impl ParamFlowCtx<'_> {
             Stmt::Assign { target, value } => match body.expr_idx(*target) {
                 Expr::Path(name) => {
                     let dst = fold_lower_per_char(name.as_str());
+                    let target_id = ExprId::from_idx(*target);
+                    let is_private_local = (self.local_writes.contains(&target_id)
+                        || self.declared_writes.contains(&target_id))
+                        && !self.param_names.contains(&dst);
                     if let Some((text_arg, other_args)) =
                         query_constructor_args(self.db, self.infer, body, *value)
                     {
@@ -547,7 +482,7 @@ impl ParamFlowCtx<'_> {
                             self.eval_expr(arg, state, body, obs.as_deref_mut());
                         }
                         state.vars.remove(&dst);
-                        if !self.forbidden_vars.contains(&dst) {
+                        if is_private_local {
                             let text = match text_arg {
                                 None => TextState::Unset,
                                 Some(arg) if matches!(body.expr_idx(arg), Expr::Missing) => {
@@ -633,7 +568,7 @@ impl ParamFlowCtx<'_> {
             | Stmt::Label(_) => {}
         }
         if let Some(exc) = exceptional.as_deref_mut() {
-            exc.join_in_place(&Reach::Reached(state.clone()));
+            exc.join_in_place(&Reach::reached(state.clone()));
         }
     }
 
@@ -721,12 +656,26 @@ impl ParamFlowCtx<'_> {
             }
             Expr::BinaryOp { lhs, rhs, op } => {
                 self.eval_expr(*lhs, state, body, obs.as_deref_mut());
-                if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    let mut rhs_state = state.clone();
-                    self.eval_expr(*rhs, &mut rhs_state, body, obs);
-                    state.join_in_place(&rhs_state);
-                } else {
-                    self.eval_expr(*rhs, state, body, obs);
+                match op {
+                    BinaryOp::And => match const_bool_expr(body, *lhs) {
+                        Some(false) => {}
+                        Some(true) => self.eval_expr(*rhs, state, body, obs),
+                        None => {
+                            let mut rhs_state = state.clone();
+                            self.eval_expr(*rhs, &mut rhs_state, body, obs);
+                            state.join_in_place(&rhs_state);
+                        }
+                    },
+                    BinaryOp::Or => match const_bool_expr(body, *lhs) {
+                        Some(true) => {}
+                        Some(false) => self.eval_expr(*rhs, state, body, obs),
+                        None => {
+                            let mut rhs_state = state.clone();
+                            self.eval_expr(*rhs, &mut rhs_state, body, obs);
+                            state.join_in_place(&rhs_state);
+                        }
+                    },
+                    _ => self.eval_expr(*rhs, state, body, obs),
                 }
             }
             Expr::UnaryOp { expr: inner, .. } | Expr::Await { expr: inner } => {
@@ -734,12 +683,18 @@ impl ParamFlowCtx<'_> {
             }
             Expr::Ternary { condition, then_expr, else_expr } => {
                 self.eval_expr(*condition, state, body, obs.as_deref_mut());
-                let mut then_state = state.clone();
-                self.eval_expr(*then_expr, &mut then_state, body, obs.as_deref_mut());
-                let mut else_state = state.clone();
-                self.eval_expr(*else_expr, &mut else_state, body, obs);
-                then_state.join_in_place(&else_state);
-                *state = then_state;
+                match const_bool_expr(body, *condition) {
+                    Some(true) => self.eval_expr(*then_expr, state, body, obs),
+                    Some(false) => self.eval_expr(*else_expr, state, body, obs),
+                    None => {
+                        let mut then_state = state.clone();
+                        self.eval_expr(*then_expr, &mut then_state, body, obs.as_deref_mut());
+                        let mut else_state = state.clone();
+                        self.eval_expr(*else_expr, &mut else_state, body, obs);
+                        then_state.join_in_place(&else_state);
+                        *state = then_state;
+                    }
+                }
             }
             Expr::Call { callee, args } => {
                 let is_eval = matches!(
