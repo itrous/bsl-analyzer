@@ -421,6 +421,28 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                                         Кэш[Ключ] = Адрес;\n\
                                         Кэш[Ключ] = Неопределено;";
     assert_eq!(reported("Адрес, Ключ", self_indexed_target_straight), 1);
+
+    // A branch-only container alias still records its kept target after a join.
+    let branch_local_container_store = "Кэш = Новый Массив(1);\n\
+                                        Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                        Если Флаг Тогда\nРабочий = Кэш;\n\
+                                        Иначе\nРабочий = Новый Массив(1);\nАдресСхемы = Адрес;\n\
+                                        КонецЕсли;\n\
+                                        Рабочий[0] = Адрес;";
+    assert_eq!(reported("Адрес, Флаг", branch_local_container_store), 0);
+
+    // Writing into a kept container with a self-referential index still keeps the address in the
+    // container (as a wildcard element) until the container itself is replaced.
+    let self_indexed_container_kept = "Кэш = Новый Соответствие;\n\
+                                       Если Флаг Тогда\nКэш[Ключ] = Ключ;\n\
+                                       Иначе\nКэш[Ключ] = Запасной;\nКонецЕсли;\n\
+                                       Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                       Кэш[Кэш[Ключ]] = Адрес;";
+    assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", self_indexed_container_kept), 0);
+
+    let self_indexed_container_replaced =
+        format!("{self_indexed_container_kept}\nКэш = Новый Соответствие;");
+    assert_eq!(reported("Адрес, Ключ, Запасной, Флаг", &self_indexed_container_replaced), 1);
 }
 
 #[test]

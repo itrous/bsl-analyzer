@@ -381,6 +381,12 @@ impl Places {
         if targets.contains(&place) {
             return None;
         }
+        self.degrade_written_target(place, targets)
+    }
+
+    /// Degrades a kept indexed write target (or a field inside one) whose index expression may
+    /// be altered by `targets`, while its enclosing container remains untouched, to `container[*]`.
+    pub(super) fn degrade_written_target(&self, place: Place, targets: &[Place]) -> Option<Place> {
         let shape = self.shape(place);
         if shape.head == "[]" {
             let container = shape.parts[0];
