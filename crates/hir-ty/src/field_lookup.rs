@@ -1,6 +1,6 @@
 pub use crate::field_enum::FieldInfo;
 
-use bsl_metadata::{MdoType, ModuleType};
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::facet::{DescribedObject, DescribedPart, FormDataFacet};
 use bsl_types::intern::TypeKernelDb;
@@ -217,15 +217,19 @@ fn lookup_field_raw(
             let arms = arms.to_vec();
             return lookup_field_in_union_intersection(db, resolver, &arms, field_name);
         }
-        TypeKind::MetadataRef(_) => {
+        TypeKind::MetadataRef(_) | TypeKind::MetadataObject(_) => {
             let found = lookup_field_on_metadata_ref(db, resolver, effective_ty, field_name);
             // Form data proxies its object but is a platform object of its own too:
             // `Запись.ИсходныйКлючЗаписи` belongs to ДанныеФормыСтруктура, not to the
-            // register record behind it.
-            if found.is_none() && projected_ty != receiver {
-                return lookup_field_via_platform_property(db, receiver, field_name);
+            // register record behind it. The object's module does not run behind form
+            // data, so its exported variables are not among the members.
+            if projected_ty != receiver {
+                return found
+                    .or_else(|| lookup_field_via_platform_property(db, receiver, field_name));
             }
-            return found;
+            return found.or_else(|| {
+                crate::member_enum::module_variable_field(db, resolver, effective_ty, field_name)
+            });
         }
         _ => {}
     }
@@ -545,31 +549,10 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    let metadata_field = enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
+    enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-    });
-    if metadata_field.is_some() {
-        return metadata_field;
-    }
-
-    let TypeKind::MetadataRef(facet) = db.lookup_type(effective_ty) else { return None };
-    let object = crate::method_resolution::object_kind_to_mdo(facet.kind)
-        .map(|mdo_type| (ModuleType::ObjectModule, mdo_type));
-    let (module_type, mdo_type) = object.or_else(|| {
-        crate::method_resolution::record_set_kind_to_mdo(facet.kind)
-            .map(|mdo_type| (ModuleType::RecordSetModule, mdo_type))
-    })?;
-    resolver.has_effective_module_variable(module_type, mdo_type, facet.name.as_str(), needle).then(
-        || FieldInfo {
-            name: field_name.clone(),
-            name_en: None,
-            ty: db.unknown(),
-            value_ty: None,
-            is_readonly: false,
-            origin: crate::field_enum::FieldOrigin::UserAttribute,
-        },
-    )
+    })
 }
 
 fn lookup_field_in_query_projection(

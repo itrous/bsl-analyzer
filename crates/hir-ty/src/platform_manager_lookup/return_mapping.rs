@@ -7,7 +7,7 @@ use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
-use crate::lower::type_string::lower_platform_type_name_typeid;
+use crate::lower::type_string::{lower_platform_type_name_typeid, lower_return_type_string_typeid};
 
 /// Lowers the documented return type of a metadata method.
 ///
@@ -26,7 +26,7 @@ pub(super) fn lower_metadata_return_type(
     let kinds: Vec<Option<MetadataKind>> =
         alternatives.iter().map(|name| map_generic_metadata_return_type(name, mdo_type)).collect();
     if kinds.iter().all(Option::is_none) {
-        return lower_platform_type_name_typeid(db, raw);
+        return lower_return_type_string_typeid(db, raw);
     }
     let arms: Vec<TypeId> = alternatives
         .iter()

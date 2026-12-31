@@ -19,6 +19,7 @@ pub mod iteration_lookup;
 pub mod lower;
 pub mod manager_lookup;
 mod map_keys;
+mod member_enum;
 pub mod metadata_path;
 pub mod metadata_symbol;
 pub mod method_declarations;
@@ -69,7 +70,7 @@ pub use call_resolution::{
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
 pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
-pub use field_enum::{enumerate_fields, FieldInfo, FieldOrigin};
+pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
     is_form_items_collection_ty, lower_form_element_for_file, FORM_ITEMS_TYPE_EN,
@@ -93,6 +94,7 @@ pub use infer::{
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
 pub use manager_lookup::{lookup_manager_field, ManagerMemberInfo};
+pub use member_enum::enumerate_fields;
 pub use method_environment::{
     method_has_form_context, notify_foreign_module_methods,
     notify_handler_availability_for_method_bodies_in_registration,
@@ -119,9 +121,9 @@ pub use platform_global_lookup::{
     BodyShadowScope,
 };
 pub use platform_manager_lookup::{
-    platform_methods_for_manager, platform_methods_for_metadata_kind,
-    resolve_platform_manager_method, resolve_platform_metadata_ref_method,
-    PlatformMethodResolution,
+    lower_platform_metadata_return_type, platform_methods_for_manager,
+    platform_methods_for_metadata_kind, resolve_platform_manager_method,
+    resolve_platform_metadata_ref_method, PlatformMethodResolution,
 };
 pub use platform_property_lookup::{lookup_platform_property, PlatformPropertyResolution};
 pub use platform_resolution::{

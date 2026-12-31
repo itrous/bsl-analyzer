@@ -1,6 +1,6 @@
 use bsl_metadata::MdoType;
 use bsl_platform::{MethodParam, PlatformMethod};
-use bsl_types::builders::{Builders, FixedConfigCtx};
+use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, TypeId};
 use hir_def::ty::FunctionSignature;
@@ -33,11 +33,7 @@ pub(super) fn build_method_record_resolution(
     let return_ty = method
         .return_type
         .as_ref()
-        .map(|raw| {
-            lower_metadata_return_type(db, raw, mdo_type, |kind| {
-                db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT)
-            })
-        })
+        .map(|raw| super::lower_platform_metadata_return_type(db, raw, mdo_type, mdo_name))
         .unwrap_or(db.undefined());
 
     let signature = FunctionSignature {
@@ -188,6 +184,7 @@ fn metadata_candidates(
 mod tests {
     use super::*;
     use bsl_platform::MethodVariant;
+    use bsl_types::builders::FixedConfigCtx;
     use bsl_types::testing::InMemoryDb;
     use hir_def::ty::MetadataKind;
 

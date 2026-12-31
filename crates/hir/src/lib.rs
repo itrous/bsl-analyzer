@@ -534,14 +534,6 @@ impl<'db, DB: ConfigsDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
         None
     }
 
-    pub(crate) fn try_resolve_builtin(&self, name: &str) -> Option<crate::definition::Definition> {
-        if bsl_platform::PlatformDataInner::instance().get_global_function(name).is_some() {
-            return Some(Definition::BuiltinFunction(Name::new(name)));
-        }
-
-        None
-    }
-
     fn extract_qualified_name_from_field_expr(
         &self,
         field_expr: syntax::ast::FieldExpr,
@@ -561,6 +553,14 @@ impl<'db, DB: ConfigsDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
 }
 
 impl<'db, DB: HirDatabase + base_db::RootQueryDb> Semantics<'db, DB> {
+    pub(crate) fn try_resolve_builtin(&self, name: &str) -> Option<crate::definition::Definition> {
+        if self.db.platform_data().get_global_function(name).is_some() {
+            return Some(Definition::BuiltinFunction(Name::new(name)));
+        }
+
+        None
+    }
+
     pub fn type_of_expr(&self, file_id: FileId, node: &syntax::SyntaxNode) -> TypeId {
         let module_id = ModuleId::new(file_id);
         let module_bodies = self.db.module_bodies_ref(module_id);
