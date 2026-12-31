@@ -196,6 +196,14 @@ impl<'a> AnalysisContext<'a> {
         self.provider
     }
 
+    pub fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        self.provider.platform_type_english_name(type_name)
+    }
+
+    pub fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        self.provider.global_function_is_thick_client_only(name)
+    }
+
     /// The position-free declaration interface of this file's module.
     pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
         let module_id = hir::ModuleId::new(self.file_id);

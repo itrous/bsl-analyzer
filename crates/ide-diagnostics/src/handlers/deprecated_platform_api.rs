@@ -58,7 +58,7 @@ pub fn from_hir(
     let alias = member_alias(entry, member_name.as_str())?;
     let replacement = replacement_for_alias(entry, alias)?;
     let message = type_member_message(
-        type_name_for_alias(type_name.as_str(), alias),
+        type_name_for_alias(ctx, type_name.as_str(), alias),
         member_name.as_str(),
         replacement,
         alias,
@@ -222,10 +222,14 @@ fn member_alias(entry: &DeprecationEntry, member_name: &str) -> Option<MemberAli
 /// Имя типа хранится в каноническом русском написании, а язык сообщения выбирает
 /// алиас, которым записан сам член. Владелец обязан следовать за членом, иначе
 /// английское сообщение получит русское имя типа: `Method "HTTPСоединение.Get"`.
-fn type_name_for_alias(type_name: &str, alias: MemberAlias) -> &str {
+fn type_name_for_alias<'a>(
+    ctx: &AnalysisContext,
+    type_name: &'a str,
+    alias: MemberAlias,
+) -> &'a str {
     match alias {
         MemberAlias::Russian => type_name,
-        MemberAlias::English => match hir::platform_facts::platform_type_english_name(type_name) {
+        MemberAlias::English => match ctx.platform_type_english_name(type_name) {
             Some(english_name) => english_name,
             None => type_name,
         },

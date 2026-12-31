@@ -69,7 +69,9 @@ pub trait AnalysisProvider {
 
     fn unused_local_skip_names(&self, file_id: FileId) -> Arc<rustc_hash::FxHashSet<String>> {
         let metadata = self.module_metadata(ModuleId::new(file_id));
-        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata);
+        let mut names = crate::body_shared_sets::module_attribute_skip_names(&metadata, || {
+            bsl_platform::PlatformDataInner::instance()
+        });
         names.extend(self.module_implicit_field_names(file_id));
         Arc::new(names)
     }
@@ -103,7 +105,21 @@ pub trait AnalysisProvider {
 
     /// Whether the HIR semantic facade serves a platform-help snapshot.
     fn platform_help_available(&self) -> bool {
-        hir::platform_help_available()
+        hir::platform_help_available(bsl_platform::PlatformDataInner::instance())
+    }
+
+    fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        hir::platform_facts::platform_type_english_name(
+            bsl_platform::PlatformDataInner::instance(),
+            type_name,
+        )
+    }
+
+    fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        hir::platform_facts::global_function_is_thick_client_only(
+            bsl_platform::PlatformDataInner::instance(),
+            name,
+        )
     }
 
     fn visible_configurations(&self, _file_id: FileId) -> Vec<VisibleConfigWithRoot> {
