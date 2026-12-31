@@ -278,6 +278,7 @@ pub use hir_ty::query_in_loop::{
     query_in_loop_candidates, BodyQueryFacts, LocalQueryCall, QueryCallKey, QueryExecutionKind,
     QueryExecutionSite, QueryInLoopCandidate,
 };
+pub use hir_ty::query_param_flow::{executed_query_parameter_facts, ExecutedQueryParameterFacts};
 pub use hir_ty::query_text_dataflow::{
     executed_query_texts, executed_query_texts_effective, query_literal_flow_facts,
     ExecutedQueryText, QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan,

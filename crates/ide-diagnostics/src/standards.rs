@@ -291,6 +291,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::QueryToMissingMetadata => &[],
         DiagnosticCode::QueryParameterSourceWithoutInto => &[],
         DiagnosticCode::QueryTotalsInValueTableInto => &[],
+        DiagnosticCode::QueryParameterNotSet => &[],
         DiagnosticCode::UnknownFieldInQuery => &[],
         DiagnosticCode::UnionFieldCountMismatch => &[],
         DiagnosticCode::UnknownPredefinedValueInQuery => &[],

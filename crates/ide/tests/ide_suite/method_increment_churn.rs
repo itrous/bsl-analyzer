@@ -606,3 +606,24 @@ fn catch_log_qualified_wrapper_ignores_unrelated_callee_module_signature_edit() 
         "editing unrelated Посторонняя signature in Учет must not re-execute Caller method_diagnostics_query, got {execute}"
     );
 }
+
+#[test]
+fn query_parameter_not_set_keeps_method_diagnostics_position_free() {
+    let text = "\
+Процедура Первая()
+    З = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");
+    З.Выполнить();
+КонецПроцедуры
+Процедура Вторая()
+    А = 1;
+КонецПроцедуры
+";
+    let mut stand = Stand::with_module(SyntheticModule { text: text.into(), ..synthetic_module() });
+    stand.warm();
+    stand.edit_and_diagnose(&text.replace("А = 1;", "А = 1 + 1;"));
+    let (execute, _) = stand.churn("method_diagnostics_query");
+    assert_eq!(
+        execute, 1,
+        "editing Вторая must re-execute method_diagnostics_query only for Вторая, got {execute}"
+    );
+}

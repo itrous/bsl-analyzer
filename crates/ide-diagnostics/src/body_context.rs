@@ -355,6 +355,16 @@ impl<'a> BodyContext<'a> {
         self.method_id().map(|method_id| self.analysis.executed_query_texts(method_id))
     }
 
+    pub fn executed_query_parameter_facts(
+        &self,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        self.analysis.provider().executed_query_parameter_facts(
+            self.file_id,
+            self.owner(),
+            self.body_arc(),
+        )
+    }
+
     pub fn method_sdbl_hir(&self) -> Option<hir::MethodSdblHir> {
         self.method_id().map(|method_id| self.analysis.provider().method_sdbl_hir(method_id))
     }
