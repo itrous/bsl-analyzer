@@ -23,6 +23,9 @@ pub(crate) fn lexical_object_field(owner: &MetadataObject, field: &FieldInfo) ->
                 })
         }
         FieldOrigin::TabularSection => owner.find_tabular_section(field.name.as_str()).is_some(),
+        // The extension's own variables are names of its module, found before its object's
+        // fields; what is left here is exported by another root.
+        FieldOrigin::ModuleVariable => false,
         _ => true,
     }
 }

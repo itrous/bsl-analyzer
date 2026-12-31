@@ -900,7 +900,9 @@ fn read_only_marker(locale: ide_db::base_db::Locale) -> &'static str {
 
 fn sort_key_for_origin(origin: HirFieldOrigin) -> &'static str {
     match origin {
-        HirFieldOrigin::UserAttribute => "10_",
+        HirFieldOrigin::UserAttribute
+        | HirFieldOrigin::PredefinedValue
+        | HirFieldOrigin::ModuleVariable => "10_",
         HirFieldOrigin::FormAttribute | HirFieldOrigin::MainFormAttribute => "10_",
         HirFieldOrigin::TabularSection => "20_",
         HirFieldOrigin::StandardAttribute => "30_",

@@ -35,13 +35,13 @@ pub trait ObjectResolver {
     /// same chain as `Unknown` while its methods resolve.
     fn manager_module_without_config(&self, mdo_type: MdoType, name: &str) -> bool;
 
-    fn has_effective_module_variable(
+    /// The variables the object's or the manager's module exports to the current file.
+    fn effective_module_variables(
         &self,
         module_type: ModuleType,
         mdo_type: MdoType,
         object_name: &str,
-        variable_name: &str,
-    ) -> bool;
+    ) -> Vec<Name>;
 
     fn resolve_metadata_reference(&self, kind: MetadataReferenceKind, name: &str) -> Option<Name>;
 
@@ -110,20 +110,13 @@ impl<D: ConfigsDatabase + ?Sized> ObjectResolver for DbObjectResolver<'_, D> {
             .is_some()
     }
 
-    fn has_effective_module_variable(
+    fn effective_module_variables(
         &self,
         module_type: ModuleType,
         mdo_type: MdoType,
         object_name: &str,
-        variable_name: &str,
-    ) -> bool {
-        self.db.has_effective_module_variable(
-            self.file_id,
-            module_type,
-            mdo_type,
-            object_name,
-            variable_name,
-        )
+    ) -> Vec<Name> {
+        self.db.effective_module_variables(self.file_id, module_type, mdo_type, object_name)
     }
 
     fn resolve_metadata_reference(&self, kind: MetadataReferenceKind, name: &str) -> Option<Name> {
@@ -278,14 +271,13 @@ impl ObjectResolver for ConfigsObjectResolver<'_> {
         false
     }
 
-    fn has_effective_module_variable(
+    fn effective_module_variables(
         &self,
         _module_type: ModuleType,
         _mdo_type: MdoType,
         _object_name: &str,
-        _variable_name: &str,
-    ) -> bool {
-        false
+    ) -> Vec<Name> {
+        Vec::new()
     }
 
     fn resolve_metadata_reference(&self, kind: MetadataReferenceKind, name: &str) -> Option<Name> {
