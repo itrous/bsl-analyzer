@@ -70,6 +70,7 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
 ];
 
 const CONFIGURATION_DIAGNOSTICS: &[DiagnosticCode] = &[
+    DiagnosticCode::OrdinaryFormsInManagedApplication,
     DiagnosticCode::ProtectedModule,
     DiagnosticCode::MissingEventSubscriptionHandler,
     DiagnosticCode::ScheduledJobHandler,
@@ -409,6 +410,11 @@ pub fn collect_configuration_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
 
     let mut diagnostics = Vec::new();
 
+    diagnostics.extend(run_diagnostic(
+        "OrdinaryFormsInManagedApplication",
+        ctx,
+        handlers::ordinary_forms_in_managed_application::check,
+    ));
     diagnostics.extend(run_diagnostic("ProtectedModule", ctx, handlers::protected_module::check));
 
     diagnostics.extend(run_diagnostic(

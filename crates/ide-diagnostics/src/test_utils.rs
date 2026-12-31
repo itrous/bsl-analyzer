@@ -1342,6 +1342,15 @@ pub fn check_config_files(files: &[(&str, &str)], checked: &str) -> Vec<Diagnost
     check_config_files_with_unreadable(files, checked, &[])
 }
 
+/// [`check_config_files`], with an explicit [`crate::DiagnosticsConfig`].
+pub fn check_config_files_with_config(
+    files: &[(&str, &str)],
+    checked: &str,
+    config: &crate::DiagnosticsConfig,
+) -> Vec<Diagnostic> {
+    check_config_files_inner(files, checked, &[], config)
+}
+
 /// [`check_config_files`], with the named `.bsl` files registered as bodies that exist but
 /// could not be read. The state is set through the database, not through file permissions,
 /// which root ignores and which would leave the stand green in a container whatever the code did.
@@ -1349,6 +1358,15 @@ pub fn check_config_files_with_unreadable(
     files: &[(&str, &str)],
     checked: &str,
     unreadable: &[&str],
+) -> Vec<Diagnostic> {
+    check_config_files_inner(files, checked, unreadable, &crate::DiagnosticsConfig::all_enabled())
+}
+
+fn check_config_files_inner(
+    files: &[(&str, &str)],
+    checked: &str,
+    unreadable: &[&str],
+    config: &crate::DiagnosticsConfig,
 ) -> Vec<Diagnostic> {
     use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
     use ide_db::metadata::intern_configuration_path;
@@ -1375,7 +1393,9 @@ pub fn check_config_files_with_unreadable(
 
     let modules: Vec<(FileId, &str, &str)> = files
         .iter()
-        .filter(|(relative, _)| relative.ends_with(".bsl"))
+        .filter(|(relative, _)| {
+            bsl_metadata::module_path::is_bsl_source_path(std::path::Path::new(relative))
+        })
         .enumerate()
         .map(|(idx, (relative, content))| (FileId(idx as u32), *relative, *content))
         .collect();
@@ -1417,8 +1437,7 @@ pub fn check_config_files_with_unreadable(
         db.config_root_revision_for_path(std::path::Path::new(config_path.as_ref())),
     );
     let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
-    let config = crate::DiagnosticsConfig::all_enabled();
-    let ctx = crate::DiagnosticsContext::new(&config, checked_file_id, &provider);
+    let ctx = crate::DiagnosticsContext::new(config, checked_file_id, &provider);
 
     crate::diagnostics(&ctx)
 }

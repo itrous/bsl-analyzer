@@ -492,15 +492,7 @@ fn pair_base_module_path_for_db(
 ) -> Option<std::path::PathBuf> {
     let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
     let snapshot = crate::metadata::WorkspaceConfigsInput::try_get(db).map(|i| i.snapshot(db));
-    let mut base_candidates = vec![base_root.as_path()];
-    if let Some(snap) = snapshot.as_ref() {
-        if let Some(idx) = snap.paths.iter().position(|(l, p)| l.is_none() && p == base_root) {
-            if let Some(canon) = snap.canonical_paths.get(idx).filter(|c| c.as_path() != base_root)
-            {
-                base_candidates.push(canon.as_path());
-            }
-        }
-    }
+    let base_candidates = crate::vfs_helpers::root_path_candidates(snapshot.as_deref(), base_root);
     let base_format = db
         .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
         .and_then(|meta_root| {
