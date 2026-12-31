@@ -21,7 +21,22 @@ use crate::{DataflowSolver, Lattice, Transfer};
 const MAX_KEPT_PATHS: usize = 16;
 
 type AliasSet = BTreeSet<(Place, Place)>;
-type KeptPaths = BTreeMap<BTreeSet<Place>, AliasSet>;
+type KeptPaths = BTreeMap<BTreeSet<Place>, BranchAliases>;
+
+/// Must- and may-alias relations valid on the subset of paths sharing a kept-owner set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BranchAliases {
+    same: Vec<BTreeSet<Place>>,
+    may_alias: AliasSet,
+}
+
+impl BranchAliases {
+    fn join_in_place(&mut self, other: &Self) {
+        intersect_same(&mut self.same, &other.same);
+        self.may_alias.extend(other.may_alias.iter().copied());
+        sync_same_into_may(&self.same, &mut self.may_alias);
+    }
+}
 
 /// What a call does with the address in one of its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +124,19 @@ fn alias_pair(a: Place, b: Place) -> (Place, Place) {
 fn add_may_pair(aliases: &mut AliasSet, a: Place, b: Place) {
     if a != b {
         aliases.insert(alias_pair(a, b));
+    }
+}
+
+/// Preserves the invariant `same ⊆ may_alias` so every must-alias pair is also visible to
+/// `may_group_in` and every must-target is included in `may_targets`.
+fn sync_same_into_may(same: &[BTreeSet<Place>], may_alias: &mut AliasSet) {
+    for group in same {
+        let members: Vec<Place> = group.iter().copied().collect();
+        for (i, &a) in members.iter().enumerate() {
+            for &b in &members[i + 1..] {
+                add_may_pair(may_alias, a, b);
+            }
+        }
     }
 }
 
@@ -353,19 +381,21 @@ impl OpenRead {
         if owned {
             kept.insert(EXTERNALLY_OWNED);
         }
-        let kept_paths = BTreeMap::from([(kept, may_alias.clone())]);
+        let branch = BranchAliases { same: same.clone(), may_alias: may_alias.clone() };
+        let kept_paths = BTreeMap::from([(kept, branch)]);
         Self { holders, same, may_alias, kept_paths }
     }
 
     fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
         let mut next = KeptPaths::new();
-        for (set, mut aliases) in std::mem::take(&mut self.kept_paths) {
-            aliases.retain(|&(a, b)| stays(&a) && stays(&b));
-            let updated = overwrite_kept_set(&set, targets, &self.same, places);
+        for (set, mut branch) in std::mem::take(&mut self.kept_paths) {
+            let updated = overwrite_kept_set(&set, targets, &branch.same, places);
+            apply_same_updates(&mut branch.same, targets, &[], places);
+            branch.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
             next.entry(updated)
-                .and_modify(|existing| existing.extend(aliases.iter().copied()))
-                .or_insert(aliases);
+                .and_modify(|existing| existing.join_in_place(&branch))
+                .or_insert(branch);
         }
         normalize_kept_paths(&mut next);
         self.kept_paths = next;
@@ -415,37 +445,52 @@ impl OpenRead {
             .collect();
 
         let mut next = KeptPaths::new();
-        for (set, mut aliases) in std::mem::take(&mut self.kept_paths) {
+        for (set, mut branch) in std::mem::take(&mut self.kept_paths) {
+            if let Some(src) = source {
+                if group_in(&branch.same, target).contains(&src) {
+                    next.entry(set)
+                        .and_modify(|existing| existing.join_in_place(&branch))
+                        .or_insert(branch);
+                    continue;
+                }
+            }
+            let branch_must_targets: Vec<Place> =
+                slot_aliases_with(target, places, &|p| group_in(&branch.same, p))
+                    .into_iter()
+                    .collect();
             let branch_may_targets = update_may_alias(
-                &mut aliases,
+                &mut branch.may_alias,
                 target,
                 source,
-                &must_targets,
+                &branch_must_targets,
                 named_through,
                 places,
             );
-            let extra_kept: BTreeSet<Place> = source
+            let branch_must_copies = source
                 .map(|src| {
                     compute_must_copies(
                         src,
-                        &must_targets,
+                        &branch_must_targets,
                         &branch_may_targets,
-                        &self.same,
+                        &branch.same,
                         named_through,
                         places,
                     )
-                    .into_iter()
-                    .filter(|(from, _)| !from.is_disjoint(&set) || !from.is_disjoint(&self.holders))
-                    .flat_map(|(_, to)| to)
-                    .filter(|p| places.kept.contains(p))
-                    .collect()
                 })
                 .unwrap_or_default();
-            let mut updated = overwrite_kept_set(&set, &branch_may_targets, &self.same, places);
+            let extra_kept: BTreeSet<Place> = branch_must_copies
+                .iter()
+                .filter(|(from, _)| !from.is_disjoint(&set) || !from.is_disjoint(&self.holders))
+                .flat_map(|(_, to)| to.iter().copied())
+                .filter(|p| places.kept.contains(p))
+                .collect();
+            let mut updated = overwrite_kept_set(&set, &branch_may_targets, &branch.same, places);
             updated.extend(extra_kept);
+            apply_same_updates(&mut branch.same, &branch_may_targets, &branch_must_copies, places);
+            sync_same_into_may(&branch.same, &mut branch.may_alias);
             next.entry(updated)
-                .and_modify(|existing| existing.extend(aliases.iter().copied()))
-                .or_insert(aliases);
+                .and_modify(|existing| existing.join_in_place(&branch))
+                .or_insert(branch);
         }
         normalize_kept_paths(&mut next);
         self.kept_paths = next;
@@ -453,6 +498,7 @@ impl OpenRead {
         self.holders.retain(|place| !places.mentions_any(*place, &holder_may_targets));
         self.holders.extend(new_holders);
         apply_same_updates(&mut self.same, &holder_may_targets, &holder_must_copies, places);
+        sync_same_into_may(&self.same, &mut self.may_alias);
     }
 
     fn join(&mut self, other: &Self) {
@@ -492,40 +538,46 @@ fn overwrite_kept_set(
     next
 }
 
-/// Drops entries strictly dominated by a weaker entry (`k1 ⊂ k2` and `a2 ⊆ a1`).
+/// Drops entries strictly dominated by a weaker entry (`k1 ⊂ k2`, same must-aliases, and
+/// `a2 ⊆ a1`).
 fn normalize_kept_paths(paths: &mut KeptPaths) {
-    let entries: Vec<(BTreeSet<Place>, AliasSet)> = std::mem::take(paths).into_iter().collect();
-    for (k, a) in &entries {
-        let dominated =
-            entries.iter().any(|(ok, oa)| ok.len() < k.len() && ok.is_subset(k) && a.is_subset(oa));
+    let entries: Vec<(BTreeSet<Place>, BranchAliases)> =
+        std::mem::take(paths).into_iter().collect();
+    for (k, ba) in &entries {
+        let dominated = entries.iter().any(|(ok, oba)| {
+            ok.len() < k.len()
+                && ok.is_subset(k)
+                && oba.same == ba.same
+                && ba.may_alias.is_subset(&oba.may_alias)
+        });
         if !dominated {
-            paths.insert(k.clone(), a.clone());
+            paths.insert(k.clone(), ba.clone());
         }
     }
 }
 
 fn join_kept_paths(left: &KeptPaths, right: &KeptPaths) -> KeptPaths {
     let mut combined = left.clone();
-    for (k, a) in right {
+    for (k, ba) in right {
         combined
             .entry(k.clone())
-            .and_modify(|existing| existing.extend(a.iter().copied()))
-            .or_insert_with(|| a.clone());
+            .and_modify(|existing| existing.join_in_place(ba))
+            .or_insert_with(|| ba.clone());
     }
     normalize_kept_paths(&mut combined);
     if combined.len() <= MAX_KEPT_PATHS {
         return combined;
     }
-    // Past the cap, fall back to the intersection of kept owners paired with the union of aliases.
+    // Past the cap, fall back to the intersection of kept owners paired with the joined aliases.
     let mut iter = combined.into_iter();
-    let Some((mut common_kept, mut all_aliases)) = iter.next() else {
+    let Some((mut common_kept, mut merged)) = iter.next() else {
         return KeptPaths::new();
     };
-    for (k, a) in iter {
+    for (k, ba) in iter {
         common_kept.retain(|place| k.contains(place));
-        all_aliases.extend(a);
+        merged.join_in_place(&ba);
     }
-    BTreeMap::from([(common_kept, all_aliases)])
+    BTreeMap::from([(common_kept, merged)])
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -671,6 +723,7 @@ impl Held {
         }
         self.known_addresses.extend(known_copies);
         apply_same_updates(&mut self.same, &may_targets, &must_copies, places);
+        sync_same_into_may(&self.same, &mut self.may_alias);
     }
 
     fn join(&mut self, other: &Held) {

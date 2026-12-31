@@ -559,6 +559,31 @@ fn put_to_existing_address_returns_that_address() {
                                        Кэш[Адрес] = Неопределено;";
     assert_eq!(reported("Адрес, Флаг", conditional_put_key_cleared), 1);
 
+    // Per-branch key identity survives merging with a branch holding a different kept owner.
+    let branch_put_key_identity = "Если Флаг Тогда\n\
+                                   Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                   КонецЕсли;\n\
+                                   Если ВКэш Тогда\n\
+                                   Копия = ПоместитьВоВременноеХранилище(1, Адрес);\n\
+                                   Кэш[Адрес] = Адрес;\n\
+                                   Сообщить(Кэш[Копия]);\n\
+                                   Иначе\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                   Копия = Неопределено;\n\
+                                   Кэш[Адрес] = Неопределено;";
+    assert_eq!(reported("Адрес, Флаг, ВКэш", branch_put_key_identity), 1);
+
+    // Must-aliases merged transitively via a shared group stay visible as may-targets on overwrite.
+    let transitive_must_key_overwrite = "Буфер = Новый Соответствие;\n\
+                                         Буфер[Адрес] = Адрес;\n\
+                                         Если Флаг Тогда\n\
+                                         Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                         КонецЕсли;\n\
+                                         Копия = ПоместитьВоВременноеХранилище(1, Адрес);\n\
+                                         Кэш[Адрес] = Адрес;\n\
+                                         Сообщить(Кэш[Буфер[Копия]]);\n\
+                                         Кэш[Копия] = Неопределено;";
+    assert_eq!(reported("Адрес, Флаг", transitive_must_key_overwrite), 1);
+
     // Identical inline Put expressions in Read and Release refer to the same address.
     let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\
                       УдалитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));";
