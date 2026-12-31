@@ -101,6 +101,18 @@ impl AnalysisProvider for SalsaProvider<'_> {
         })
     }
 
+    fn platform_help_available(&self) -> bool {
+        hir::platform_help_available(self.db.platform_data())
+    }
+
+    fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        hir::platform_facts::platform_type_english_name(self.db.platform_data(), type_name)
+    }
+
+    fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        hir::platform_facts::global_function_is_thick_client_only(self.db.platform_data(), name)
+    }
+
     fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
         let load = |name: Option<String>, path: std::path::PathBuf| {
             let path_input = intern_configuration_path(

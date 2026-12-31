@@ -18,7 +18,10 @@ use crate::RootDatabase;
 
 /// Lowercased attribute/tabular-section/register/form-context names that refer
 /// to the module's implicit context rather than local variables.
-pub(crate) fn module_attribute_skip_names(metadata: &hir::ModuleMetadata) -> FxHashSet<String> {
+pub(crate) fn module_attribute_skip_names<'a>(
+    metadata: &hir::ModuleMetadata,
+    platform: impl FnOnce() -> &'a bsl_platform::PlatformDataInner,
+) -> FxHashSet<String> {
     match metadata.module_type {
         bsl_metadata::ModuleType::ObjectModule => {
             let Some(mdo) = &metadata.mdo else {
@@ -70,7 +73,7 @@ pub(crate) fn module_attribute_skip_names(metadata: &hir::ModuleMetadata) -> FxH
         bsl_metadata::ModuleType::FormModule => {
             let managed_form = metadata.form.as_ref().is_none_or(|form| form.is_managed());
             let mut names: FxHashSet<String> =
-                hir::platform_facts::form_context_property_names(managed_form)
+                hir::platform_facts::form_context_property_names(platform(), managed_form)
                     .into_iter()
                     .collect();
             if let Some(form) = &metadata.form {
@@ -101,7 +104,7 @@ pub(crate) fn unused_local_skip_names_query<'db>(
 ) -> Arc<FxHashSet<String>> {
     let file_id = file_id_input.file_id(db);
     let metadata = db.module_metadata(ModuleId::new(file_id));
-    let mut names = module_attribute_skip_names(&metadata);
+    let mut names = module_attribute_skip_names(&metadata, || db.platform_data());
     names.extend(hir::module_implicit_field_names(db, file_id));
     Arc::new(names)
 }
