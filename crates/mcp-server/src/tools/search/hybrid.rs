@@ -302,7 +302,7 @@ fn promote_dotted_method_definitions(
 /// The served response: the legend, the hits sized against what the wrapping will spend, the
 /// degradation note, the envelope.
 ///
-/// Split out from [`hybrid_code`] so a test can choose the note's LENGTH: in production the
+/// Split out from [`hybrid_code_cancellable`] so a test can choose the note's LENGTH: in production the
 /// note is picked by whichever subsystem was down, and the longest of them — the
 /// embedding-identity mismatch, some 230 characters — needs a live baseline with a
 /// conflicting model to provoke. Since the note is charged to the budget by its length, a
