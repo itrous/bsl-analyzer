@@ -13,8 +13,9 @@ The finding is reported once: at the start of the session module or, when there 
 start of the managed application module. Without both modules nothing is reported. Properties of
 extensions are not checked.
 
-When the ordinary application support of the analyzer (`ordinary_app_support`) is on,
-`OrdinaryAppSupport` checks the same property and no second finding is reported.
+When the ordinary application support of the analyzer (`ordinaryAppSupport`) is on and the
+configuration has a session module, `OrdinaryAppSupport` checks the same property and no second
+finding is reported.
 
 The diagnostic is off by default because the property may be on for a reason.
 
