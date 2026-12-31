@@ -151,4 +151,36 @@ mod tests {
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::OneStatementPerLine, expect![[r#""#]]);
     }
+
+    #[test]
+    fn module_level_oneline_compound_inside_preproc_matches_top_level() {
+        let clean = "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; КонецЕсли;\n#КонецЕсли";
+        assert!(check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty());
+
+        let crowded = "#Если Сервер Тогда\nЕсли Истина Тогда А = 1; Б = 2; КонецЕсли;\n#КонецЕсли";
+        check_diagnostics_snapshot_for(
+            crowded,
+            DiagnosticCode::OneStatementPerLine,
+            expect![[r#"
+                OneStatementPerLine @ 2:26..2:31
+                  message: Несколько операторов в одной строке
+                  severity: Information"#]],
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_preproc_branches_on_one_line_are_not_crowded() {
+        let clean = "Процедура Тест()\n    #Если Сервер Тогда А = 1; #Иначе А = 2; #КонецЕсли\nКонецПроцедуры";
+        assert!(check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty());
+
+        let crowded = "Процедура Тест()\n    #Если Сервер Тогда А = 1; Б = 2; #Иначе В = 3; #КонецЕсли\nКонецПроцедуры";
+        check_diagnostics_snapshot_for(
+            crowded,
+            DiagnosticCode::OneStatementPerLine,
+            expect![[r#"
+                OneStatementPerLine @ 2:31..2:36
+                  message: Несколько операторов в одной строке
+                  severity: Information"#]],
+        );
+    }
 }

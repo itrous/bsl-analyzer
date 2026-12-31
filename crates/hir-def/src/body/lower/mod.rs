@@ -63,7 +63,12 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
 
-    pub(crate) statements_by_line: FxHashMap<u32, Vec<TextRange>>,
+    pub(crate) statements_by_line: FxHashMap<(u32, u32), Vec<TextRange>>,
+
+    pub(crate) preproc_branch_id: u32,
+    pub(crate) next_preproc_branch_id: u32,
+
+    pub(crate) in_module_code: bool,
 
     pub(crate) current_method_name: Option<String>,
 
@@ -112,6 +117,9 @@ impl LoweringCtx {
             external_refs: Vec::new(),
             line_index: None,
             statements_by_line: FxHashMap::default(),
+            preproc_branch_id: 0,
+            next_preproc_branch_id: 1,
+            in_module_code: false,
             current_method_name: None,
             return_statements: Vec::new(),
             is_instead_method: false,
@@ -131,13 +139,19 @@ impl LoweringCtx {
         self.line_index = Some(line_index);
     }
 
+    pub(crate) fn alloc_preproc_branch_id(&mut self) -> u32 {
+        let id = self.next_preproc_branch_id;
+        self.next_preproc_branch_id += 1;
+        id
+    }
+
     pub(crate) fn track_statement_line(&mut self, range: TextRange) -> bool {
         let Some(ref line_index) = self.line_index else {
             return false;
         };
 
         let line = line_index.line_col(range.start()).line;
-        let statements = self.statements_by_line.entry(line).or_default();
+        let statements = self.statements_by_line.entry((line, self.preproc_branch_id)).or_default();
         statements.push(range);
 
         statements.len() > 1
@@ -680,7 +694,7 @@ fn finalize_await_exprs(ctx: &mut LoweringCtx) {
     }
 }
 
-fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
+pub(crate) fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::IF_STMT
@@ -693,6 +707,7 @@ fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
 
 pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) -> LowerResult {
     let mut ctx = LoweringCtx::new(false);
+    ctx.in_module_code = true;
 
     if let Some(li) = line_index {
         ctx.set_line_index(li);

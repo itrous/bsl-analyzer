@@ -1,6 +1,6 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::AnalysisContext;
+use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode};
 use hir::LocalRange;
 
@@ -19,7 +19,20 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     clean_code_attribute: CleanCodeAttribute::Intentional,
 };
 
-pub fn from_hir(range: LocalRange, ctx: &AnalysisContext) -> Option<Diagnostic<LocalRange>> {
+pub fn from_hir(
+    method_name: &str,
+    callee_range: LocalRange,
+    range: LocalRange,
+    ctx: &BodyContext,
+) -> Option<Diagnostic<LocalRange>> {
+    if super::wrong_use_of_rollback_transaction_method::is_shadowed_by_module_method(
+        method_name,
+        callee_range,
+        ctx,
+    ) {
+        return None;
+    }
+
     crate::simple_hir_diagnostic(
         DiagnosticCode::BeginTransactionBeforeTryCatch,
         "Метод 'НачатьТранзакцию' должен быть за пределами блока 'Попытка-Исключение' непосредственно перед оператором 'Попытка'",
@@ -546,5 +559,71 @@ EndProcedure"#;
         ] {
             assert_eq!(reported(&body), [3], "{body}");
         }
+    }
+
+    #[test]
+    fn begin_under_matching_preproc_condition_before_next_preproc_try_is_valid() {
+        let code = r#"Процедура Тест()
+#Если Сервер Тогда
+    НачатьТранзакцию();
+#КонецЕсли
+#Если Сервер Тогда
+    Попытка
+        ЗафиксироватьТранзакцию();
+    Исключение
+        ОтменитьТранзакцию();
+    КонецПопытки;
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
+        );
+    }
+
+    #[test]
+    fn nested_preproc_code_before_try_in_following_directive_is_not_skipped() {
+        let code = r#"Процедура Тест(Флаг)
+#Если Сервер Тогда
+    Если Флаг Тогда
+        НачатьТранзакцию();
+    КонецЕсли;
+#КонецЕсли
+#Если Сервер Тогда
+    #Если Не ВнешнееСоединение Тогда
+        Подготовить();
+    #КонецЕсли
+    Попытка
+        Записать();
+    Исключение
+        ВызватьИсключение;
+    КонецПопытки;
+#Иначе
+    Попытка
+        Прочитать();
+    Исключение
+        ВызватьИсключение;
+    КонецПопытки;
+#КонецЕсли
+КонецПроцедуры"#;
+        assert_eq!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn module_defined_begin_transaction_inside_preproc_is_not_flagged() {
+        let code = r#"Процедура НачатьТранзакцию(Соединение)
+    Соединение.НачатьТранзакцию();
+КонецПроцедуры
+
+Процедура Тест(Соединение)
+#Если Сервер Тогда
+    НачатьТранзакцию(Соединение);
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(
+            check_diagnostics_for(code, DiagnosticCode::BeginTransactionBeforeTryCatch).is_empty()
+        );
     }
 }

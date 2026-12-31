@@ -716,6 +716,8 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     BeginTransactionBeforeTryCatch {
+        method_name: String,
+        callee_range: R,
         range: R,
     },
 
@@ -743,6 +745,8 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     CommitTransactionOutsideTryCatch {
+        method_name: String,
+        callee_range: R,
         range: R,
     },
 
@@ -1017,8 +1021,12 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::FunctionShouldHaveReturn { range } => {
                 BodyDiagnostic::FunctionShouldHaveReturn { range: f(range) }
             }
-            BodyDiagnostic::BeginTransactionBeforeTryCatch { range } => {
-                BodyDiagnostic::BeginTransactionBeforeTryCatch { range: f(range) }
+            BodyDiagnostic::BeginTransactionBeforeTryCatch { method_name, callee_range, range } => {
+                BodyDiagnostic::BeginTransactionBeforeTryCatch {
+                    method_name,
+                    callee_range: f(callee_range),
+                    range: f(range),
+                }
             }
             BodyDiagnostic::MisplacedLoopControl { range, is_continue } => {
                 BodyDiagnostic::MisplacedLoopControl { range: f(range), is_continue }
@@ -1044,9 +1052,15 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::CodeAfterAsyncCall { method_name, range } => {
                 BodyDiagnostic::CodeAfterAsyncCall { method_name, range: f(range) }
             }
-            BodyDiagnostic::CommitTransactionOutsideTryCatch { range } => {
-                BodyDiagnostic::CommitTransactionOutsideTryCatch { range: f(range) }
-            }
+            BodyDiagnostic::CommitTransactionOutsideTryCatch {
+                method_name,
+                callee_range,
+                range,
+            } => BodyDiagnostic::CommitTransactionOutsideTryCatch {
+                method_name,
+                callee_range: f(callee_range),
+                range: f(range),
+            },
             BodyDiagnostic::CommonModuleAssign { variable_name, range, existing_binding_kind } => {
                 BodyDiagnostic::CommonModuleAssign {
                     variable_name,
@@ -1412,12 +1426,12 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::MagicNumber { range, .. } => *range,
             BodyDiagnostic::SelfAssign { range } => *range,
             BodyDiagnostic::FunctionShouldHaveReturn { range } => *range,
-            BodyDiagnostic::BeginTransactionBeforeTryCatch { range } => *range,
+            BodyDiagnostic::BeginTransactionBeforeTryCatch { range, .. } => *range,
             BodyDiagnostic::MisplacedLoopControl { range, .. } => *range,
             BodyDiagnostic::MissedRequiredParameter { range, .. } => *range,
             BodyDiagnostic::IfElseDuplicatedCodeBlock { range } => *range,
             BodyDiagnostic::CodeAfterAsyncCall { range, .. } => *range,
-            BodyDiagnostic::CommitTransactionOutsideTryCatch { range } => *range,
+            BodyDiagnostic::CommitTransactionOutsideTryCatch { range, .. } => *range,
             BodyDiagnostic::CommonModuleAssign { range, .. } => *range,
             BodyDiagnostic::RewriteMethodParameter { ident_range, .. } => *ident_range,
             BodyDiagnostic::DeletingCollectionItem { range, .. } => *range,
@@ -1687,7 +1701,11 @@ mod tests {
             BodyDiagnostic::SelfAssign { range },
             BodyDiagnostic::FunctionShouldHaveReturn { range },
             BodyDiagnostic::IfElseDuplicatedCodeBlock { range },
-            BodyDiagnostic::CommitTransactionOutsideTryCatch { range },
+            BodyDiagnostic::CommitTransactionOutsideTryCatch {
+                method_name: "ЗафиксироватьТранзакцию".to_string(),
+                callee_range: range,
+                range,
+            },
             BodyDiagnostic::CommonModuleAssign {
                 variable_name: "Test".to_string(),
                 range,

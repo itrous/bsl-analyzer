@@ -19,19 +19,29 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     clean_code_attribute: CleanCodeAttribute::Intentional,
 };
 
+/// Whether a module's own method with `method_name` shadows the platform global method at
+/// `callee_range` (compiled in the current module or its extension interface).
+pub(crate) fn is_shadowed_by_module_method(
+    method_name: &str,
+    callee_range: LocalRange,
+    ctx: &BodyContext,
+) -> bool {
+    let Some(first) = ctx.interface_method_named(&Name::new(method_name)) else {
+        return false;
+    };
+    ctx.user_call_modules().get(&callee_range).is_some_and(|&target_module| {
+        target_module == ctx.module_id() || target_module == first.id.module
+    })
+}
+
 pub fn from_hir(
     method_name: &str,
     callee_range: LocalRange,
     range: LocalRange,
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    // A module's own method with this name hides the platform one when it compiles at the call.
-    if let Some(first) = ctx.interface_method_named(&Name::new(method_name)) {
-        if ctx.user_call_modules().get(&callee_range).is_some_and(|&target_module| {
-            target_module == ctx.module_id() || target_module == first.id.module
-        }) {
-            return None;
-        }
+    if is_shadowed_by_module_method(method_name, callee_range, ctx) {
+        return None;
     }
 
     crate::simple_hir_diagnostic(

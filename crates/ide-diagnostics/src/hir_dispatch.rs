@@ -146,8 +146,13 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::DeprecatedTypeManagedForm { type_name, range } => {
             handlers::deprecated_type_managed_form::from_hir(type_name, *range, ctx)
         }
-        BodyDiagnostic::BeginTransactionBeforeTryCatch { range } => {
-            handlers::begin_transaction_before_try_catch::from_hir(*range, ctx)
+        BodyDiagnostic::BeginTransactionBeforeTryCatch { method_name, callee_range, range } => {
+            handlers::begin_transaction_before_try_catch::from_hir(
+                method_name,
+                *callee_range,
+                *range,
+                ctx,
+            )
         }
         BodyDiagnostic::MisplacedLoopControl { range, is_continue } => {
             handlers::misplaced_loop_control::from_hir(*range, *is_continue, ctx)
@@ -179,8 +184,13 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::CodeAfterAsyncCall { method_name, range } => {
             handlers::code_after_async_call::from_hir(method_name, *range, ctx)
         }
-        BodyDiagnostic::CommitTransactionOutsideTryCatch { range } => {
-            handlers::commit_transaction_outside_try_catch::from_hir(*range, ctx)
+        BodyDiagnostic::CommitTransactionOutsideTryCatch { method_name, callee_range, range } => {
+            handlers::commit_transaction_outside_try_catch::from_hir(
+                method_name,
+                *callee_range,
+                *range,
+                ctx,
+            )
         }
         BodyDiagnostic::CommonModuleAssign { variable_name, range, existing_binding_kind } => {
             // A branch no environment compiles (`#Если Сервер И Не Сервер`) is where code

@@ -153,4 +153,24 @@ mod tests {
               severity: Information"#]],
         );
     }
+
+    #[test]
+    fn expression_continuing_after_preproc_endif_does_not_require_branch_semicolons() {
+        for code in [
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n+ 3;\nКонецПроцедуры",
+            "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\n;\nКонецПроцедуры",
+        ] {
+            assert!(
+                check_diagnostics_for(code, DiagnosticCode::SemicolonPresence).is_empty(),
+                "{code}"
+            );
+        }
+
+        let missing_before_next_stmt = "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2\n#КонецЕсли\nБ = 3;\nКонецПроцедуры";
+        assert_eq!(
+            check_diagnostics_for(missing_before_next_stmt, DiagnosticCode::SemicolonPresence)
+                .len(),
+            2
+        );
+    }
 }
