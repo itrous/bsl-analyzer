@@ -344,6 +344,102 @@ fn a_drop_query_keeps_its_table_name() {
 }
 
 #[test]
+fn a_piece_opening_with_a_separator_holds_the_query_after_it() {
+    for text in [
+        "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ";ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ";; ; select T.Ref from Catalog.Goods as T",
+        " ; УНИЧТОЖИТЬ ВТ",
+    ] {
+        // The text stays whole: positions inside the literal are counted from its start.
+        assert_eq!(collected_query_texts(&format!("Начало() + \"{text}\"")), [text]);
+        assert_eq!(collected_query_texts(&format!("Начало() + \"{text}\" + Конец()")), [text]);
+        assert_eq!(collected_query_texts(&format!("Начало() + ?(Флаг, \"{text}\", \"\")")), [text]);
+        // An opening operand without a word says nothing about the text.
+        assert_eq!(collected_query_texts(&format!("\"{text}\" + Конец()")), [text]);
+        assert_eq!(collected_query_texts(&format!("\"\" + Начало() + \"{text}\"")), [text]);
+    }
+    assert_eq!(
+        collected_query_texts("Начало() + \"// первый\n|; УНИЧТОЖИТЬ ВТ\""),
+        ["// первый\n; УНИЧТОЖИТЬ ВТ"]
+    );
+    assert_eq!(
+        collected_query_texts(
+            "Начало() + \"\n|;\n|// первый; второй\n|;\n|ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т\""
+        ),
+        ["\n;\n// первый; второй\n;\nВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
+    );
+}
+
+#[test]
+fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
+    for text in [
+        " ИЗ Справочник.Склады КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ") КАК С; УНИЧТОЖИТЬ ВТ",
+        " КАК С ГДЕ С.Код / 2 = 1; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        " ГДЕ С.Код = \"а;\"\";\"; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+    ] {
+        let literal = text.replace('"', "\"\"");
+        assert_eq!(
+            collected_query_texts(&format!("\"ВЫБРАТЬ \" + Поля() + \"{literal}\"")),
+            [text]
+        );
+        assert_eq!(
+            collected_query_texts(&format!(
+                "\"\" + Символы.ПС + \"ВЫБРАТЬ \" + Поля() + \"{literal}\""
+            )),
+            [text]
+        );
+        assert_eq!(
+            collected_query_texts(&format!(
+                "\"// Склады\n|выбрать \" + ?(Флаг, Поля(), \"1\") + (\"{literal}\" + Конец())"
+            )),
+            [text]
+        );
+    }
+    // No part of this text is a query by itself, the whole is.
+    assert_eq!(
+        collected_query_texts(r#""УНИЧТОЖИТЬ; ВЫБРАТЬ 1" + Конец()"#),
+        ["УНИЧТОЖИТЬ; ВЫБРАТЬ 1"]
+    );
+}
+
+#[test]
+fn a_separator_does_not_make_a_piece_of_text_a_query() {
+    for value in [
+        r#"Начало() + ";""#,
+        r#"Начало() + "; " + Конец()"#,
+        r#"Начало() + "; выбрать склад вручную""#,
+        r#"Начало() + "; выбрать склад; список взят из базы""#,
+        r#"Начало() + "; Организация = ВЫБРАТЬ Т.Ссылка ИЗ Т""#,
+        r#"Начало() + "; УНИЧТОЖИТЬ""#,
+        // A literal standing alone is checked as the text to execute, not as a piece of one.
+        r#""; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+        // The separator belongs to a comment or to a string of the query.
+        r#""ВЫБРАТЬ " + Поля() + " // ; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+        r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""""#,
+        r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""#,
+    ] {
+        assert!(collected_query_texts(value).is_empty(), "{value}");
+    }
+}
+
+#[test]
+fn a_text_that_does_not_open_with_a_query_is_not_a_package() {
+    for value in [
+        r#""Файл " + Имя + " не найден; выбрать файл из каталога?""#,
+        r#"Имя + " не найден; выбрать файл из каталога?""#,
+        r#""" + Символы.ПС + "Файл " + Имя + "; выбрать файл из каталога?""#,
+        r#""Найдено: " + Количество + "; уничтожить их?""#,
+        r#""Склад: " + ?(Флаг, "; выбрать склад из списка", Имя)"#,
+        r#""SET NOCOUNT ON; SELECT TOP 10 * FROM dbo.Users WHERE Id = " + Код"#,
+        r#""SET NOCOUNT ON" + Режим + "; SELECT TOP 10 * FROM dbo.Users""#,
+    ] {
+        assert!(collected_query_texts(value).is_empty(), "{value}");
+    }
+}
+
+#[test]
 fn test_multiple_queries_in_method() {
     let method = parse_method(
         r#"

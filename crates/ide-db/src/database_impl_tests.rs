@@ -3775,6 +3775,82 @@ fn test_workspace_call_graph_query_ref_links_method_to_mdo() {
     assert!(!qref.crosses_client_to_server);
 }
 
+/// The text of a package is often assembled around a call. Whatever the call returns, the
+/// queries written out after it are read by the method too, and a method that only prints text
+/// reads nothing.
+#[test]
+fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады")] {
+        std::fs::write(
+            root.join(format!("Catalogs/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-00000000000{uuid}">
+        <Properties>
+            <Name>{name}</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/РаботаСЦенами/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    let mut objects_read = |text: &str| {
+        db.set_file_text(
+            file_id,
+            &format!("Функция Прочитать() Экспорт\nВозврат {text};\nКонецФункции"),
+        );
+        let mut read: Vec<String> = db
+            .workspace_call_graph(SourceRootId(0))
+            .edges()
+            .filter(|e| e.kind == EdgeKind::QueryRef)
+            .map(|e| match &e.to {
+                GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
+                    object_name.as_str().to_string()
+                }
+                other => panic!("unexpected query_ref target: {other:?}"),
+            })
+            .collect();
+        read.sort();
+        read
+    };
+
+    let goods = "\"ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т;\"";
+    let price_kinds = "ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен КАК Ц";
+    assert_eq!(
+        objects_read(&format!("{goods} + Дополнение() + \"; {price_kinds}\"")),
+        ["ВидыЦен", "Товары"]
+    );
+    assert_eq!(objects_read(&format!("{goods} + \"; {price_kinds}\"")), ["ВидыЦен", "Товары"]);
+    assert_eq!(
+        objects_read(&format!(
+            "\"ВЫБРАТЬ 1 КАК Один ИЗ \" + Таблица() + \" КАК Т; {price_kinds};\n|;\n|// Склады\n|\
+             ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Склады КАК С\""
+        )),
+        ["ВидыЦен", "Склады"]
+    );
+    assert!(objects_read(&format!("Дополнение() + \" // ; {price_kinds}\"")).is_empty());
+}
+
 /// A query that dereferences past the first hop reads every object and declared
 /// attribute it passes. The shape is a typical warehouse check
 /// (`Товары.ЕдиницаИзмерения.ТипИзмеряемойВеличины` over `Справочник.Номенклатура КАК

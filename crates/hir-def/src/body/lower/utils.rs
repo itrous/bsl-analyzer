@@ -1,3 +1,4 @@
+use lexer::sdbl::{tokenize_sdbl, SdblTokenKind};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -23,6 +24,22 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     } else {
         false
     }
+}
+
+/// The parts of a query text between `;` separators. The lexer tells a separator from a `;`
+/// inside a string or a `//` comment.
+pub(super) fn package_members(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    tokenize_sdbl(text)
+        .into_iter()
+        .filter(|token| token.kind == SdblTokenKind::Semicolon)
+        .map(|token| token.offset)
+        .chain([text.len()])
+        .map(move |end| {
+            let member = &text[start..end];
+            start = end + 1;
+            member
+        })
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {
@@ -66,7 +83,7 @@ fn is_word_boundary(b: u8) -> bool {
 }
 
 /// Skips leading whitespace and SDBL `//` line comments.
-fn skip_sdbl_trivia(mut remaining: &str) -> &str {
+pub(super) fn skip_sdbl_trivia(mut remaining: &str) -> &str {
     loop {
         remaining = remaining.trim_start();
         if remaining.starts_with("//") {
@@ -93,7 +110,7 @@ fn has_content_after_drop(mut remaining: &str) -> bool {
 }
 
 /// The first word outside comments and the text after it.
-fn split_first_significant_word(s: &str) -> (&str, &str) {
+pub(super) fn split_first_significant_word(s: &str) -> (&str, &str) {
     let remaining = skip_sdbl_trivia(s);
     if remaining.is_empty() {
         return ("", "");

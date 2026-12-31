@@ -8,9 +8,13 @@
 use parser_error::ParseError;
 use stdx::case::CaseExt;
 use syntax::ast_utils::active_children;
-use syntax::sdbl_query::ConcatPiece;
+use syntax::sdbl_query::{extract_concatenated_text, ConcatPiece};
 use syntax::{SyntaxKind, SyntaxNode};
 use text_size::{TextRange, TextSize};
+
+use super::utils::{
+    looks_like_sdbl, package_members, skip_sdbl_trivia, split_first_significant_word,
+};
 
 /// The place of a string literal in a concatenation.
 pub(super) enum ConcatRole {
@@ -21,41 +25,31 @@ pub(super) enum ConcatRole {
     Head(Vec<ConcatPiece>),
     /// A later operand of such a concatenation: its text is part of the head's.
     Tail,
-    /// An operand of a concatenation with a value known only at run time.
-    Dynamic,
+    /// An operand of a concatenation with a value known only at run time; the pieces are the
+    /// constant operands before that value, the ones the assembled text opens with.
+    Dynamic(Vec<ConcatPiece>),
 }
 
 pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     let mut current = literal.clone();
     let mut root = None;
-    let mut in_branch = false;
     loop {
         let top = unwrap_up(&current);
         let Some(parent) = top.parent() else { break };
         if is_concatenation(&parent) {
-            // `"..." + ?(Флаг, "А", "Б")`: a branch is chosen at run time.
-            if in_branch {
-                return ConcatRole::Dynamic;
-            }
             root = Some(parent.clone());
-            current = parent;
-        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
-        {
-            in_branch = true;
-            current = parent;
-        } else {
+        } else if parent.kind() != SyntaxKind::TERNARY_EXPR || is_ternary_condition(&parent, &top) {
             break;
         }
+        current = parent;
     }
     let Some(root) = root else { return ConcatRole::Alone };
     let mut operands = Vec::new();
     collect_operands(&root, &mut operands);
-    let mut pieces = Vec::with_capacity(operands.len());
-    for operand in &operands {
-        match constant_piece(operand) {
-            Some(piece) => pieces.push(piece),
-            None => return ConcatRole::Dynamic,
-        }
+    // A `?()` operand is no constant piece: its branch is chosen at run time.
+    let pieces: Vec<_> = operands.iter().map_while(constant_piece).collect();
+    if pieces.len() < operands.len() {
+        return ConcatRole::Dynamic(pieces);
     }
     let first_literal = pieces.iter().find_map(|piece| match piece {
         ConcatPiece::Literal(node) => Some(node),
@@ -66,6 +60,32 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     } else {
         ConcatRole::Tail
     }
+}
+
+/// Whether a literal concatenated with a run-time value holds a query; `opening` is what the
+/// assembled text is known to open with.
+///
+/// The first word of the literal does not settle the question: a piece of a package may open
+/// with a separator or with the end of an earlier query. But ordinary text has a `;` followed by
+/// a word of the query language too ("не найден; выбрать другой из списка"). So the parts of a
+/// piece count only in a text that opens with a query, or, when its beginning is known only at
+/// run time, in a piece that opens with a separator itself.
+pub(super) fn holds_query(opening: &[ConcatPiece], piece: &str) -> bool {
+    if looks_like_sdbl(piece) {
+        return true;
+    }
+    if !piece.contains(';') {
+        return false;
+    }
+    let opening = extract_concatenated_text(opening)
+        .map(|(text, _)| text)
+        .filter(|text| !split_first_significant_word(text).0.is_empty());
+    let in_package = match opening {
+        Some(opening) => looks_like_sdbl(&format!("{opening} {piece}")),
+        None => skip_sdbl_trivia(piece).starts_with(';'),
+    };
+    // Last, so that ordinary text of any length is not split into words of the query language.
+    in_package && package_members(piece).any(looks_like_sdbl)
 }
 
 /// Whether the literal is not the text a query executes: it carries template placeholders or

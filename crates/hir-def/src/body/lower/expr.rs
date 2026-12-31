@@ -194,30 +194,29 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             };
 
             let role = query_fragment::concat_role(node);
+            let dynamic = matches!(role, ConcatRole::Dynamic(_));
             let query_source = match role {
                 // The head's query holds the text of this literal.
                 ConcatRole::Tail => None,
                 ConcatRole::Head(pieces) => syntax::sdbl_query::extract_concatenated_text(&pieces)
                     .filter(|(text, _)| looks_like_sdbl(text))
-                    .map(|(text, map)| (text, Vec::new(), Some(map), false)),
-                ConcatRole::Alone | ConcatRole::Dynamic => looks_like_sdbl(&value).then(|| {
-                    let dynamic = matches!(role, ConcatRole::Dynamic);
-                    match torn {
-                        Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None => match syntax::sdbl_query::extract_sdbl_literal(node) {
-                            Some(extracted) => (
-                                extracted.text,
-                                extracted.quote_corrections,
-                                extracted.literal_map,
-                                dynamic,
-                            ),
-                            None => (value.clone(), vec![], None, dynamic),
-                        },
-                    }
+                    .map(|(text, map)| (text, Vec::new(), Some(map))),
+                ConcatRole::Alone if !looks_like_sdbl(&value) => None,
+                ConcatRole::Dynamic(opening) if !query_fragment::holds_query(&opening, &value) => {
+                    None
+                }
+                ConcatRole::Alone | ConcatRole::Dynamic(_) => Some(match torn {
+                    Some((text, map)) => (text, Vec::new(), Some(map)),
+                    None => match syntax::sdbl_query::extract_sdbl_literal(node) {
+                        Some(extracted) => {
+                            (extracted.text, extracted.quote_corrections, extracted.literal_map)
+                        }
+                        None => (value.clone(), vec![], None),
+                    },
                 }),
             };
 
-            if let Some((sdbl_text, quote_corrections, literal_map, dynamic)) = query_source {
+            if let Some((sdbl_text, quote_corrections, literal_map)) = query_source {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
                 let literal_text = node.text().to_string();
                 let mut query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);
