@@ -92,23 +92,28 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
                 let text = token.text().trim_end_matches('\r');
 
                 if !is_good_comment(text, use_strict, &comments_annotation) {
-                    let slash_count = text.chars().take_while(|c| *c == '/').count() as u32;
-                    let insert_pos = token.text_range().start() + TextSize::from(slash_count);
+                    let insert_pos = token.text_range().start() + TextSize::of("//");
+                    let edits = vec![TextEdit {
+                        range: LocalRange::of_detached_node(ide_db::TextRange::empty(insert_pos)),
+                        new_text: " ".to_string(),
+                    }];
+                    let label = "Добавить пробел после //";
+                    // Inserting a space into a run of three or more `/` splits the
+                    // leading slashes (`///...` -> `// /...`), which changes the body
+                    // seen by slash-stripping consumers (native suppression directives,
+                    // documentation markers) and leaves a stylistic choice to the author.
+                    let fix = if text.starts_with("///") {
+                        Fix::manual(label, edits)
+                    } else {
+                        Fix::safe(label, edits)
+                    };
                     diagnostics.push(Diagnostic {
                         code,
                         message: "Комментарий должен иметь пробел после //".to_string(),
                         severity: ctx.severity(code),
                         range: LocalRange::of_detached_node(token.text_range()),
                         tags: ctx.tags(code),
-                        fixes: vec![Fix::safe(
-                            "Добавить пробел после //",
-                            vec![TextEdit {
-                                range: LocalRange::of_detached_node(ide_db::TextRange::empty(
-                                    insert_pos,
-                                )),
-                                new_text: " ".to_string(),
-                            }],
-                        )],
+                        fixes: vec![fix],
                     });
                 }
             }
@@ -332,5 +337,84 @@ mod tests {
 URL = "http://example.com";
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::SpaceAtStartComment, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn the_fix_leaves_nothing_to_report() {
+        let reported = |code: &str| {
+            crate::test_utils::check_diagnostics_for(code, DiagnosticCode::SpaceAtStartComment)
+        };
+        for (before, after, safe) in [
+            ("//Комментарий\n", "// Комментарий\n", true),
+            ("///Комментарий\n", "// /Комментарий\n", false),
+            ("/// Комментарий\n", "// / Комментарий\n", false),
+            ("////Комментарий\n", "// //Комментарий\n", false),
+        ] {
+            let found = reported(before);
+            assert_eq!(found.len(), 1, "{before}");
+            assert_eq!(found[0].fixes[0].safe_for_fix_all, safe, "{before}");
+            let fixed = crate::test_utils::apply_edits(before, &found[0].fixes[0].edits);
+            assert_eq!(fixed, after);
+            assert!(reported(&fixed).is_empty(), "{fixed}");
+        }
+    }
+
+    #[test]
+    fn triple_slash_directives_and_doc_markers_survive_fix_all() {
+        let apply_safe = |code: &str| {
+            let edits: Vec<_> =
+                crate::test_utils::check_diagnostics_for(code, DiagnosticCode::SpaceAtStartComment)
+                    .into_iter()
+                    .flat_map(|d| d.fixes)
+                    .filter(|f| f.safe_for_fix_all)
+                    .flat_map(|f| f.edits)
+                    .collect();
+            crate::test_utils::apply_edits(code, &edits)
+        };
+
+        let off_on = "Процедура Тест()\n    // bsl-analyzer:off SelfAssign\n    А = А;\n    /// bsl-analyzer:on SelfAssign\n    Б = Б;\nКонецПроцедуры\n";
+        let after_off_on = apply_safe(off_on);
+        assert_eq!(after_off_on, off_on);
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(&after_off_on, DiagnosticCode::SelfAssign)
+                .len(),
+            1
+        );
+
+        let disable_next_triple =
+            "///bsl-analyzer:disable-next-line SpaceAtStartComment\n//Плохой комментарий\n";
+        let after_triple = apply_safe(disable_next_triple);
+        assert_eq!(after_triple, disable_next_triple);
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                &after_triple,
+                DiagnosticCode::SpaceAtStartComment
+            )
+            .len(),
+            1
+        );
+
+        let disable_next_double = "Процедура Тест()\n    //bsl-analyzer:disable-next-line SelfAssign\n    А = А;\nКонецПроцедуры\n";
+        let after_double = apply_safe(disable_next_double);
+        assert!(after_double.contains("// bsl-analyzer:disable-next-line SelfAssign"));
+        assert!(crate::test_utils::check_diagnostics_for(
+            &after_double,
+            DiagnosticCode::SpaceAtStartComment
+        )
+        .is_empty());
+        assert!(crate::test_utils::check_diagnostics_for(
+            &after_double,
+            DiagnosticCode::SelfAssign
+        )
+        .is_empty());
+
+        let doc_example = "/// Пример:\n// А = 1;\n";
+        let after_doc = apply_safe(doc_example);
+        assert_eq!(after_doc, doc_example);
+        assert!(crate::test_utils::check_diagnostics_for(
+            &after_doc,
+            DiagnosticCode::CommentedCode
+        )
+        .is_empty());
     }
 }
