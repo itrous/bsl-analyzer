@@ -88,8 +88,31 @@ struct WorkspacePackage {
     name: String,
     manifest_dir: PathBuf,
     deps: BTreeSet<String>,
+    /// Local dependency keys (`rename.unwrap_or(name)`) for non-dev (`normal` / `build`) deps.
+    prod_dep_keys: BTreeSet<String>,
+    /// `(dep_name, feature)` pairs enabled on non-dev (`normal` / `build`) dependencies.
+    prod_dep_features: Vec<(String, String)>,
+    /// Crate `[features]` map from `cargo metadata`.
+    features: BTreeMap<String, Vec<String>>,
     /// Production target root source files (`lib`, `bin`, `custom-build`) from `cargo metadata`.
     prod_target_roots: Vec<PathBuf>,
+}
+
+fn feature_target_activates_test_support(pkg: &WorkspacePackage, target: &str) -> bool {
+    if target == "test-support" {
+        return true;
+    }
+    let Some((raw_lhs, rhs)) = target.split_once('/') else {
+        return false;
+    };
+    let (lhs, weak) = match raw_lhs.strip_suffix('?') {
+        Some(name) => (name, true),
+        None => (raw_lhs, false),
+    };
+    if !weak && lhs == "test-support" && pkg.features.contains_key("test-support") {
+        return true;
+    }
+    rhs == "test-support" && pkg.prod_dep_keys.contains(lhs)
 }
 
 fn parse_cargo_metadata_packages(json: &serde_json::Value) -> Vec<WorkspacePackage> {
@@ -108,6 +131,8 @@ fn parse_cargo_metadata_packages(json: &serde_json::Value) -> Vec<WorkspacePacka
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let mut deps = BTreeSet::new();
+        let mut prod_dep_keys = BTreeSet::new();
+        let mut prod_dep_features = Vec::new();
         if let Some(arr) = pkg.get("dependencies").and_then(serde_json::Value::as_array) {
             for dep in arr {
                 let kind = dep.get("kind").and_then(serde_json::Value::as_str);
@@ -116,7 +141,32 @@ fn parse_cargo_metadata_packages(json: &serde_json::Value) -> Vec<WorkspacePacka
                 }
                 if let Some(dep_name) = dep.get("name").and_then(serde_json::Value::as_str) {
                     deps.insert(dep_name.to_string());
+                    let dep_key =
+                        dep.get("rename").and_then(serde_json::Value::as_str).unwrap_or(dep_name);
+                    prod_dep_keys.insert(dep_key.to_string());
+                    if let Some(feats) = dep.get("features").and_then(serde_json::Value::as_array) {
+                        for feat in feats.iter().filter_map(serde_json::Value::as_str) {
+                            prod_dep_features.push((dep_name.to_string(), feat.to_string()));
+                        }
+                    }
                 }
+            }
+        }
+        prod_dep_features.sort();
+        prod_dep_features.dedup();
+        let mut features = BTreeMap::new();
+        if let Some(map) = pkg.get("features").and_then(serde_json::Value::as_object) {
+            for (feat_name, val) in map {
+                let targets = val
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                features.insert(feat_name.clone(), targets);
             }
         }
         let mut prod_target_roots = Vec::new();
@@ -155,6 +205,9 @@ fn parse_cargo_metadata_packages(json: &serde_json::Value) -> Vec<WorkspacePacka
             name: name.to_string(),
             manifest_dir,
             deps,
+            prod_dep_keys,
+            prod_dep_features,
+            features,
             prod_target_roots,
         });
     }
@@ -177,6 +230,23 @@ fn check_layer_graph(packages: &[WorkspacePackage], out: &mut GateFindings) -> V
         // Single-owner watcher crate: only `vfs-notify` may depend on `notify`.
         if crate_name != "vfs-notify" && deps.contains("notify") {
             record(out, "g1_crate_layer_dag", format!("{crate_name}->notify"), 1);
+        }
+
+        // `test-support` features must stay dev-only across EVERY workspace crate (including
+        // `Tooling` members, because virtual-workspace builds unify normal/build features across
+        // all members) so `#[cfg(any(test, feature = "test-support"))]` never compiles into prod.
+        for (dep, feat) in &pkg.prod_dep_features {
+            if feat == "test-support" {
+                record(out, "g2_testing_in_prod", format!("{crate_name}->{dep}[test-support]"), 1);
+            }
+        }
+        for (feat_name, targets) in &pkg.features {
+            if feat_name == "test-support" {
+                continue;
+            }
+            if targets.iter().any(|t| feature_target_activates_test_support(pkg, t)) {
+                record(out, "g2_testing_in_prod", format!("{crate_name}[feature:{feat_name}]"), 1);
+            }
         }
 
         if layer == Layer::Tooling {
@@ -2203,7 +2273,34 @@ fn g1_detector_enforces_monotonic_layer_dag_and_discovers_nested_packages() {
                 "name": "bsl-analyzer",
                 "manifest_path": "/ws/crates/bsl-analyzer/Cargo.toml",
                 "dependencies": [
-                    {"name": "notify", "kind": null}
+                    {"name": "notify", "kind": null},
+                    {"name": "bsl-types", "rename": "types_alias", "kind": null, "features": ["test-support"]},
+                    {"name": "bsl-conventions", "kind": "dev", "features": ["test-support"]}
+                ],
+                "features": {
+                    "default": ["test-support"],
+                    "extra": ["types_alias/test-support"],
+                    "dev-only": ["bsl-conventions/test-support"],
+                    "test-support": ["types_alias/test-support"]
+                }
+            },
+            {
+                "name": "bsl-conventions",
+                "manifest_path": "/ws/crates/bsl-conventions/Cargo.toml",
+                "dependencies": [
+                    {"name": "serde", "rename": "test-support", "kind": null, "optional": true}
+                ],
+                "features": {
+                    "default": ["test-support/derive"],
+                    "weak-only": ["test-support?/derive"],
+                    "test-support": ["dep:test-support"]
+                }
+            },
+            {
+                "name": "test-fixture",
+                "manifest_path": "/ws/crates/test-fixture/Cargo.toml",
+                "dependencies": [
+                    {"name": "bsl-types", "kind": null, "features": ["test-support"]}
                 ]
             },
             {
@@ -2239,7 +2336,33 @@ fn g1_detector_enforces_monotonic_layer_dag_and_discovers_nested_packages() {
         findings.get(&("g1_crate_layer_dag".into(), "bsl-analyzer->notify".into())),
         Some(&1)
     );
-    assert_eq!(findings.len(), 8, "dev-deps must not fire and stdx edges count once: {findings:?}");
+    assert_eq!(
+        findings
+            .get(&("g2_testing_in_prod".into(), "bsl-analyzer->bsl-types[test-support]".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.get(&("g2_testing_in_prod".into(), "bsl-analyzer[feature:default]".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.get(&("g2_testing_in_prod".into(), "bsl-analyzer[feature:extra]".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.get(&("g2_testing_in_prod".into(), "bsl-conventions[feature:default]".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings
+            .get(&("g2_testing_in_prod".into(), "test-fixture->bsl-types[test-support]".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.len(),
+        13,
+        "dev-only feature targets, weak optional dep features, and own test-support feature must not fire: {findings:?}"
+    );
 }
 
 #[test]

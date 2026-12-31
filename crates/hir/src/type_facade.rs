@@ -419,10 +419,10 @@ pub fn root_metadata_object_type(
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     let kind = MetadataKind::object_kind_for(mdo_type)?;
-    Some(db.metadata_object(kind, name.to_string(), &RootConfigCtx))
+    Some(db.metadata_object(kind, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn root_metadata_ref_type(
@@ -430,10 +430,10 @@ pub fn root_metadata_ref_type(
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     let kind = MetadataKind::ref_kind_for(mdo_type)?;
-    Some(db.metadata_ref(kind, name.to_string(), &RootConfigCtx))
+    Some(db.metadata_ref(kind, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn root_object_manager_type(
@@ -441,10 +441,10 @@ pub fn root_object_manager_type(
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     mdo_type.manager_type_prefix()?;
-    Some(db.object_manager(mdo_type, name.to_string(), &RootConfigCtx))
+    Some(db.object_manager(mdo_type, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn kernel_type_label(

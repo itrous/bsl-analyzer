@@ -41,12 +41,6 @@ impl ConfigCtx for FixedConfigCtx {
     }
 }
 
-impl ConfigCtx for crate::testing::RootConfigCtx {
-    fn resolve_config_id(&self, _kind: MetadataKind, _name: &Name) -> ConfigId {
-        ConfigId::Root
-    }
-}
-
 pub trait Builders: TypeKernelDb {
     fn unknown(&self) -> TypeId {
         self.intern_type(TypeKind::Unknown)
