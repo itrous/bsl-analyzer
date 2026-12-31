@@ -96,7 +96,7 @@ pub use hir_def::symbol_tree::{MethodSymbol, VariableSymbol};
 pub use hir_def::{
     file_exported_members_query, is_bsl_source, module_key_for_path, module_path_segment_modes,
     module_structure, parse_form_module_path, ConditionalTree, FileExportedMembers, FormKey,
-    ItemTree, ModuleIndex, ModuleKey, SymbolTree, WorkspaceMembers,
+    ItemTree, ModuleIndex, ModuleKey, SymbolTree, TornGroups, WorkspaceMembers,
 };
 
 pub use hir_def::resolver::{
@@ -278,6 +278,7 @@ pub use hir_ty::query_in_loop::{
     query_in_loop_candidates, BodyQueryFacts, LocalQueryCall, QueryCallKey, QueryExecutionKind,
     QueryExecutionSite, QueryInLoopCandidate,
 };
+pub use hir_ty::query_param_flow::{executed_query_parameter_facts, ExecutedQueryParameterFacts};
 pub use hir_ty::query_text_dataflow::{
     executed_query_texts, executed_query_texts_effective, query_literal_flow_facts,
     ExecutedQueryText, QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan,

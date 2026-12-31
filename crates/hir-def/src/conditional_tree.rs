@@ -399,14 +399,13 @@ impl ConditionalTreeBuilder {
     }
 
     fn extract_condition(&self, node: &SyntaxNode) -> (String, TextRange) {
-        let text = node.text().to_string();
-        let first_line = text.lines().next().unwrap_or(&text);
+        let first_line = crate::body::lower::preproc::directive_header_line(node);
 
         // The shared header parser strips the directive keyword and the
         // trailing `Тогда` in any case and around any whitespace; fall back
         // to the raw line for malformed headers so the display text stays
         // non-empty (such a condition never parses as a valid one anyway).
-        let condition = crate::preproc_condition::extract_condition_text(first_line)
+        let condition = crate::preproc_condition::extract_condition_text(&first_line)
             .unwrap_or(first_line.trim())
             .to_string();
 
@@ -439,10 +438,10 @@ impl ConditionalTreeBuilder {
 
 /// Includes the parsed arm between the opaque parts, which may themselves
 /// belong to different constructs.
-pub(crate) struct TornGroups(Vec<(u32, text_size::TextSize)>);
+pub struct TornGroups(Vec<(u32, text_size::TextSize)>);
 
 impl TornGroups {
-    pub(crate) fn new(root: &SyntaxNode) -> Self {
+    pub fn new(root: &SyntaxNode) -> Self {
         let mut groups: Vec<_> = torn_group_ends(root, true).into_iter().collect();
         groups.sort_unstable_by_key(|&(start, _)| start);
         // Nested groups must not shorten the enclosing interval.
@@ -452,7 +451,7 @@ impl TornGroups {
         Self(groups)
     }
 
-    pub(crate) fn overlaps(&self, range: TextRange) -> bool {
+    pub fn overlaps(&self, range: TextRange) -> bool {
         self.overlap_end(range).is_some()
     }
 

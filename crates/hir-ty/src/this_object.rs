@@ -1,8 +1,8 @@
 use bsl_metadata::{MdObject, MdoType, ModuleType};
 use bsl_platform::{PlatformDataInner, PlatformMethod, PlatformVersion};
-use bsl_types::builders::{Builders, ConfigCtx};
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::intern::TypeKernelDb;
-use bsl_types::kind::{ConfigId, TypeId, TypeKind};
+use bsl_types::kind::{TypeId, TypeKind};
 use hir_def::compilation_context::FileCompilationContext;
 use hir_def::execution_env::{self, EnvFlags, EnvOptions};
 use hir_def::resolver::Resolver;
@@ -11,18 +11,6 @@ use hir_def::{ConfigsDatabase, DefDatabase, MethodDecl, ModuleMetadata, Name};
 
 use crate::form_self::FORM_TYPE_NAME;
 use crate::method_environment::method_has_form_context;
-
-pub(crate) struct FixedConfigCtx(pub(crate) ConfigId);
-
-impl ConfigCtx for FixedConfigCtx {
-    fn resolve_config_id(&self, _kind: MetadataKind, _name: &bsl_metadata::Name) -> ConfigId {
-        self.0.clone()
-    }
-
-    fn resolve_manager_config_id(&self, _mdo: MdoType, _name: &bsl_metadata::Name) -> ConfigId {
-        self.0.clone()
-    }
-}
 
 pub fn coerce_to_metadata_ref_id(db: &dyn TypeKernelDb, receiver: TypeId) -> Option<TypeId> {
     match db.lookup_type(receiver) {

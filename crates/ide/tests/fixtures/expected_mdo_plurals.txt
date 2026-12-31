@@ -2,7 +2,7 @@
 # classifies as Global-context properties at the time of Phase C landing.
 #
 # This file is a regression pin only. It catches accidental removal or
-# rename of any of the 17 known MDO plurals in either:
+# rename of any of the 18 known MDO plurals in either:
 #   - the HBK extractor (`crates/bsl-platform/data/platform_data.json`); or
 #   - `MdoType::from_plural` (`crates/bsl-metadata/src/metadata_object.rs`).
 #
@@ -22,6 +22,7 @@
 Константы
 Обработки
 Отчеты
+Очереди
 Перечисления
 ПланыВидовРасчета
 ПланыВидовХарактеристик

@@ -689,6 +689,22 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
+    fn executed_query_parameter_facts(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &Arc<hir::Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        let flow = self.body_flow_for(file_id, owner, body);
+        let infer = self.infer_owner(file_id, owner);
+        hir::executed_query_parameter_facts(
+            self.db,
+            &flow,
+            &infer,
+            matches!(owner, DefWithBodyId::Method(_)),
+        )
+    }
+
     fn query_literal_flow_facts(
         &self,
         file_id: FileId,

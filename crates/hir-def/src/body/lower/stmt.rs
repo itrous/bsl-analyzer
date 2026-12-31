@@ -1,10 +1,6 @@
 use intern::NormName;
 use stdx::case::CaseExt;
-use syntax::{
-    ast::{AstNode, PreIfDir},
-    ast_utils::active_children,
-    SyntaxKind, SyntaxNode,
-};
+use syntax::{ast_utils::active_children, SyntaxKind, SyntaxNode};
 use text_size::TextRange;
 
 use crate::body::BodyDiagnostic;
@@ -20,7 +16,10 @@ use super::diagnostics::{
     is_global_rollback_transaction_call, is_inside_try_body,
 };
 use super::expr::lower_expr_node;
-use super::preproc::lower_preproc_if;
+use super::is_compound_block_stmt;
+use super::preproc::{
+    self, begin_pre_if_uncovered_by_try, branch_end_uncovered_by_try, lower_preproc_if,
+};
 use super::utils::{comparable_tokens, exprs_are_equal};
 use super::LoweringCtx;
 
@@ -228,17 +227,25 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
     let is_top_level = !is_inside_try_body(stmt_list);
 
+    let in_preproc_branch = preproc::is_preproc_branch(stmt_list);
+    let saved_open = (!in_preproc_branch).then(|| {
+        let prev = (ctx.unterminated_expr_envs, ctx.torn_tail_envs);
+        ctx.unterminated_expr_envs = crate::common_module_ref::EnvScope::empty();
+        ctx.torn_tail_envs = crate::common_module_ref::EnvScope::empty();
+        prev
+    });
+
     for child in stmt_list.children() {
         if child.kind() == SyntaxKind::PRE_IF_DIR {
-            if emit_diagnostics && pending_begin_transaction.is_some() {
-                if pre_if_all_branches_open_with_try(&child) {
-                    pending_begin_transaction = None;
-                } else if let Some(pending_node) = pending_begin_transaction.take() {
-                    let extended_range =
-                        extend_range_with_semicolon(&pending_node, pending_node.text_range());
-                    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch {
-                        range: extended_range,
-                    });
+            if emit_diagnostics {
+                if let Some(pending_node) = pending_begin_transaction.take() {
+                    let uncovered = begin_pre_if_uncovered_by_try(
+                        stmt_list,
+                        &child,
+                        ctx.current_env,
+                        !has_trailing_semicolon(&pending_node),
+                    );
+                    emit_begin_transaction(ctx, &pending_node, uncovered);
                 }
             }
 
@@ -248,6 +255,13 @@ pub(super) fn lower_stmt_list_with_unreachable(
             } else {
                 ctx.body.lowering_incomplete = true;
             }
+            continue;
+        }
+        if matches!(
+            child.kind(),
+            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+        ) {
+            preproc::apply_inline_directive_state(ctx, &child);
             continue;
         }
         // Flat region markers are skipped; their statements are siblings here.
@@ -264,11 +278,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
             if is_begin_trans {
                 if let Some(pending_node) = pending_begin_transaction.take() {
-                    let extended_range =
-                        extend_range_with_semicolon(&pending_node, pending_node.text_range());
-                    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch {
-                        range: extended_range,
-                    });
+                    emit_begin_transaction(ctx, &pending_node, ctx.current_env);
                 }
 
                 // An enclosing `Попытка` is not the one the standard places the begin
@@ -280,19 +290,12 @@ pub(super) fn lower_stmt_list_with_unreachable(
                 pending_begin_transaction = None;
             } else if pending_begin_transaction.is_some() {
                 if let Some(pending_node) = pending_begin_transaction.take() {
-                    let extended_range =
-                        extend_range_with_semicolon(&pending_node, pending_node.text_range());
-                    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch {
-                        range: extended_range,
-                    });
+                    emit_begin_transaction(ctx, &pending_node, ctx.current_env);
                 }
             }
 
             if is_top_level && is_global_commit_transaction_call(&child) {
-                let extended_range = extend_range_with_semicolon(&child, child.text_range());
-                ctx.emit(BodyDiagnostic::CommitTransactionOutsideTryCatch {
-                    range: extended_range,
-                });
+                emit_commit_transaction(ctx, &child);
             }
 
             if is_top_level && is_global_rollback_transaction_call(&child) {
@@ -300,100 +303,52 @@ pub(super) fn lower_stmt_list_with_unreachable(
             }
         }
 
-        if let Some(stmt_id) = lower_stmt(ctx, &child) {
+        let line_env = preproc::line_tracking_env(ctx, &child);
+        let stmt_id = lower_stmt(ctx, &child);
+        preproc::advance_unterminated_state(ctx, &child);
+        if let Some(stmt_id) = stmt_id {
             stmts.push(stmt_id);
 
-            if emit_diagnostics && !should_skip_one_statement_per_line(&child) {
-                ctx.track_statement_line(child.text_range());
+            if emit_diagnostics
+                && !should_skip_one_statement_per_line(&child)
+                && !(ctx.in_module_code && is_compound_block_stmt(&child))
+            {
+                if let Some(env) = line_env {
+                    ctx.track_statement_line(child.text_range(), env);
+                }
             }
 
             if emit_diagnostics
                 && !should_skip_semicolon_check(&child)
                 && !has_trailing_semicolon(&child)
             {
-                let range = last_token_range(&child);
-                ctx.emit(BodyDiagnostic::MissingSemicolon { range });
+                let uncovered_envs =
+                    preproc::missing_semicolon_uncovered_envs(stmt_list, &child, ctx.current_env);
+                if !uncovered_envs.is_dead() {
+                    let range = last_token_range(&child);
+                    ctx.emit(BodyDiagnostic::MissingSemicolon { range, uncovered_envs });
+                }
             }
         }
+    }
+
+    if let Some((prev_unterm, prev_torn)) = saved_open {
+        ctx.unterminated_expr_envs = prev_unterm;
+        ctx.torn_tail_envs = prev_torn;
     }
 
     if emit_diagnostics {
         if let Some(pending_node) = pending_begin_transaction {
-            if !branch_end_is_followed_by_try(stmt_list) {
-                let extended_range =
-                    extend_range_with_semicolon(&pending_node, pending_node.text_range());
-                ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch { range: extended_range });
-            }
+            let uncovered = branch_end_uncovered_by_try(
+                stmt_list,
+                ctx.current_env,
+                !has_trailing_semicolon(&pending_node),
+            );
+            emit_begin_transaction(ctx, &pending_node, uncovered);
         }
     }
 
     stmts
-}
-
-/// `НачатьТранзакцию()` that closes a branch of `Если` hands control straight to the
-/// statement after `КонецЕсли`: in `Если СвояТранзакция Тогда НачатьТранзакцию(); КонецЕсли;
-/// Попытка` nothing runs between the begin and its `Попытка`. A nested `Если` whose
-/// `КонецЕсли` also closes the enclosing branch is followed outward.
-fn branch_end_is_followed_by_try(stmt_list: &SyntaxNode) -> bool {
-    let mut list = stmt_list.clone();
-    loop {
-        let Some(parent) = list.parent() else {
-            return false;
-        };
-        let if_stmt = match parent.kind() {
-            SyntaxKind::IF_STMT => parent,
-            SyntaxKind::ELSIF_CLAUSE | SyntaxKind::ELSE_CLAUSE => match parent.parent() {
-                Some(grand) if grand.kind() == SyntaxKind::IF_STMT => grand,
-                _ => return false,
-            },
-            _ => return false,
-        };
-
-        let mut next = if_stmt.next_sibling();
-        while let Some(node) = &next {
-            if is_statement_node(node) || node.kind() == SyntaxKind::PRE_IF_DIR {
-                break;
-            }
-            next = node.next_sibling();
-        }
-        match next {
-            Some(node) => {
-                return node.kind() == SyntaxKind::TRY_STMT
-                    || (node.kind() == SyntaxKind::PRE_IF_DIR
-                        && pre_if_all_branches_open_with_try(&node));
-            }
-            None => match if_stmt.parent() {
-                Some(outer) if outer.kind() == SyntaxKind::STMT_LIST => list = outer,
-                _ => return false,
-            },
-        }
-    }
-}
-
-pub(crate) fn pre_if_all_branches_open_with_try(node: &SyntaxNode) -> bool {
-    let Some(pre_if) = PreIfDir::cast(node.clone()) else {
-        return false;
-    };
-
-    if !branch_opens_with_try(pre_if.then_body_nodes()) {
-        return false;
-    }
-
-    for elsif in pre_if.elsif_clauses() {
-        if !branch_opens_with_try(elsif.body_nodes()) {
-            return false;
-        }
-    }
-
-    let Some(else_clause) = pre_if.else_clause() else {
-        return false;
-    };
-
-    branch_opens_with_try(else_clause.body_nodes())
-}
-
-fn branch_opens_with_try(mut branch_nodes: impl Iterator<Item = SyntaxNode>) -> bool {
-    branch_nodes.find(is_statement_node).is_some_and(|node| node.kind() == SyntaxKind::TRY_STMT)
 }
 
 pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<StmtIdx> {
@@ -929,6 +884,30 @@ fn lower_for_each_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt>
     Some(Stmt::ForEach { var, collection, body })
 }
 
+fn emit_begin_transaction(
+    ctx: &mut LoweringCtx,
+    call: &SyntaxNode,
+    uncovered_envs: crate::common_module_ref::EnvScope,
+) {
+    if uncovered_envs.is_dead() {
+        return;
+    }
+    let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
+    let range = extend_range_with_semicolon(call, call.text_range());
+    ctx.emit(BodyDiagnostic::BeginTransactionBeforeTryCatch {
+        method_name,
+        callee_range,
+        range,
+        uncovered_envs,
+    });
+}
+
+fn emit_commit_transaction(ctx: &mut LoweringCtx, call: &SyntaxNode) {
+    let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
+    let range = extend_range_with_semicolon(call, call.text_range());
+    ctx.emit(BodyDiagnostic::CommitTransactionOutsideTryCatch { method_name, callee_range, range });
+}
+
 fn emit_wrong_rollback(ctx: &mut LoweringCtx, call: &SyntaxNode) {
     let Some((method_name, callee_range)) = get_call_method_ident(call) else { return };
     let range = extend_range_with_semicolon(call, call.text_range());
@@ -942,8 +921,7 @@ fn emit_wrong_rollback(ctx: &mut LoweringCtx, call: &SyntaxNode) {
 fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let violations = check_commit_transaction_in_try(node);
     for (commit_node, _violation) in violations {
-        let extended_range = extend_range_with_semicolon(&commit_node, commit_node.text_range());
-        ctx.emit(BodyDiagnostic::CommitTransactionOutsideTryCatch { range: extended_range });
+        emit_commit_transaction(ctx, &commit_node);
     }
 
     let rollback_violations = check_rollback_transaction_in_try(node);
@@ -962,13 +940,17 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)
         .and_then(|except_clause| {
             except_clause.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| {
-                ctx.in_except_block = true;
-                ctx.except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                let except_has_raise = except_block_has_raise(&n);
+                // Вложенная `Попытка` стоит внутри внешнего `Исключение`: после неё
+                // продолжается внешний обработчик.
+                let outer_in_except = std::mem::replace(&mut ctx.in_except_block, true);
+                let outer_has_raise =
+                    std::mem::replace(&mut ctx.except_has_raise, except_has_raise);
 
                 let stmts = lower_stmt_list(ctx, &n).into_boxed_slice();
 
-                ctx.in_except_block = false;
-                ctx.except_has_raise = false;
+                ctx.in_except_block = outer_in_except;
+                ctx.except_has_raise = outer_has_raise;
 
                 stmts
             })
@@ -976,6 +958,50 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .unwrap_or_default();
 
     Some(Stmt::Try { body, except })
+}
+
+/// Whether this `Исключение` block itself contains an active `ВызватьИсключение`,
+/// excluding statements inside nested `Попытка ... Исключение` blocks and removed
+/// extension directives.
+fn except_block_has_raise(stmt_list: &SyntaxNode) -> bool {
+    let mut stack: Vec<SyntaxNode> = active_children(stmt_list).collect();
+    while let Some(child) = stack.pop() {
+        match child.kind() {
+            SyntaxKind::RAISE_STMT => return true,
+            SyntaxKind::TRY_STMT => {}
+            SyntaxKind::PRE_INSERT_DIR => {
+                if opaque_insert_has_raise(&child) {
+                    return true;
+                }
+            }
+            _ => stack.extend(active_children(&child)),
+        }
+    }
+    false
+}
+
+/// Scans raw tokens of a standalone `#Вставка ... #КонецВставки` region for an
+/// unnested `ВызватьИсключение` / `Raise` statement, ignoring member accesses
+/// and nested `Попытка ... КонецПопытки` blocks.
+fn opaque_insert_has_raise(node: &SyntaxNode) -> bool {
+    let mut try_depth = 0usize;
+    let mut prev_sig: Option<SyntaxKind> = None;
+    for token in node.descendants_with_tokens().filter_map(|el| el.into_token()) {
+        let kind = token.kind();
+        if kind.is_trivia() {
+            continue;
+        }
+        if prev_sig != Some(SyntaxKind::DOT) {
+            match kind {
+                SyntaxKind::KW_TRY => try_depth += 1,
+                SyntaxKind::KW_END_TRY => try_depth = try_depth.saturating_sub(1),
+                SyntaxKind::KW_RAISE if try_depth == 0 => return true,
+                _ => {}
+            }
+        }
+        prev_sig = Some(kind);
+    }
+    false
 }
 
 fn lower_raise_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {

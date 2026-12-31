@@ -18,6 +18,27 @@ pub(crate) fn name_eq_ci(actual: &str, ru: &str, en: &str) -> bool {
     actual.eq_ignore_ascii_case(en) || actual.fold_lower() == ru.fold_lower()
 }
 
+/// Unwrap the awaited result of an `Обещание` / `Promise` expression.
+/// Platform facts carry the `Обещание` wrapper without its resolved value type,
+/// so awaiting a promise (or a union containing one) yields `Unknown`, while
+/// awaiting a non-promise value preserves its type.
+pub(crate) fn unwrap_awaited_promise<DB: bsl_types::intern::TypeKernelDb + ?Sized>(
+    db: &DB,
+    ty: bsl_types::kind::TypeId,
+) -> bsl_types::kind::TypeId {
+    use bsl_types::builders::Builders;
+    use bsl_types::kind::{TypeId, TypeKind};
+    let is_promise = |id: TypeId| match db.lookup_type(id) {
+        TypeKind::PlatformObject(facet) => name_eq_ci(facet.name.as_str(), "Обещание", "Promise"),
+        _ => false,
+    };
+    match db.lookup_type(ty) {
+        TypeKind::PlatformObject(_) if is_promise(ty) => db.unknown(),
+        TypeKind::Union(members) if members.iter().any(|&m| is_promise(m)) => db.unknown(),
+        _ => ty,
+    }
+}
+
 /// Generic manager type name per metadata kind. The single definition behind both
 /// `subtype::generic_manager_names` and the lowering gate.
 pub(crate) const MANAGER_NAMES: &[(MdoType, &str, &str)] = &[
@@ -167,6 +188,11 @@ pub(crate) fn is_module_backed_platform_object_name(name: &str) -> bool {
 pub(crate) fn is_exact_non_corpus_type_name(name: &str) -> bool {
     is_generic_bridge_target_name(name)
         || NON_CORPUS_SINGLETONS.iter().any(|(ru, en)| name_eq_ci(name, ru, en))
+}
+
+/// Whether `a` and `b` are Russian/English spellings of the same non-corpus singleton type.
+pub(crate) fn is_same_non_corpus_singleton(a: &str, b: &str) -> bool {
+    NON_CORPUS_SINGLETONS.iter().any(|(ru, en)| name_eq_ci(a, ru, en) && name_eq_ci(b, ru, en))
 }
 
 /// Pre-rename type names the platform still compiles in `Новый` although the help

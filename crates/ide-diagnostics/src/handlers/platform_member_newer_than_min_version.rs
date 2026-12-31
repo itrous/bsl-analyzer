@@ -78,15 +78,19 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     if infer.owner_is_dead() {
         return;
     }
+    let uncompiled = UncompiledStmts::new(infer.uncompiled_stmts());
     for token in ctx.tokens() {
         let Some(parent) = token.parent() else {
             continue;
         };
         let owned = match token.kind() {
-            SyntaxKind::KW_ASYNC => crate::body_context::is_method_node(&parent),
+            SyntaxKind::KW_ASYNC => {
+                crate::body_context::is_method_node(&parent)
+                    && super::await_outside_async::async_modifier_token(&parent).as_ref()
+                        == Some(&token)
+            }
             SyntaxKind::KW_AWAIT => {
-                parent.kind() == SyntaxKind::AWAIT_EXPR
-                    && !in_uncompiled_stmt(ctx, &parent, infer.uncompiled_stmts())
+                parent.kind() == SyntaxKind::AWAIT_EXPR && !uncompiled.contains_node(ctx, &parent)
             }
             _ => false,
         };
@@ -104,15 +108,22 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     }
 }
 
-/// Whether the innermost statement around `node` is one inference walked inside
-/// an uncompiled `#Если` branch.
-fn in_uncompiled_stmt(ctx: &BodyContext, node: &SyntaxNode, uncompiled: &[hir::StmtId]) -> bool {
-    if uncompiled.is_empty() {
-        return false;
+/// Statements inference walked inside uncompiled `#Если` branches, indexed for O(1) lookup.
+pub(crate) struct UncompiledStmts(rustc_hash::FxHashSet<hir::StmtId>);
+
+impl UncompiledStmts {
+    pub(crate) fn new(uncompiled: &[hir::StmtId]) -> Self {
+        Self(uncompiled.iter().copied().collect())
     }
-    node.ancestors()
-        .find_map(|ancestor| ctx.source_map().stmt_at_range(ctx.range_of(&ancestor)))
-        .is_some_and(|stmt| uncompiled.contains(&stmt))
+
+    pub(crate) fn contains_node(&self, ctx: &BodyContext, node: &SyntaxNode) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        node.ancestors()
+            .find_map(|ancestor| ctx.source_map().stmt_at_range(ctx.range_of(&ancestor)))
+            .is_some_and(|stmt| self.0.contains(&stmt))
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +487,7 @@ mod tests {
     ТабДок = Новый ТабличныйДокумент;
     Цвет = ТабДок.ЦветФонаГруппировки;
     Палитра = ПолучитьОбщуюПалитруЦветовЗначковТаблицы();
+    Сумма = ПолучитьКонтрольнуюСуммуКонфигурации();
     Важность = Элементы.КнопкаПечать.Важность;
 КонецПроцедуры
 "#;
@@ -527,6 +539,10 @@ mod tests {
             "8.5.1 global function must be flagged on min_platform 8.3.27: {newer_83:?}"
         );
         assert!(
+            newer_83.iter().any(|m| m.contains("ПолучитьКонтрольнуюСуммуКонфигурации")),
+            "8.5.4 global function must be flagged on min_platform 8.3.27: {newer_83:?}"
+        );
+        assert!(
             newer_83.iter().any(|m| m.contains("Важность")),
             "8.5.1 FormButton.Важность must be flagged on min_platform 8.3.27: {newer_83:?}"
         );
@@ -552,6 +568,16 @@ mod tests {
                 && d.message.contains("ЦветФонаГруппировки")),
             "SpreadsheetDocument.ЦветФонаГруппировки (removed in 8.5.4) must emit UnresolvedField on 8.5.4: {diags_85:?}"
         );
+    }
+
+    #[test]
+    fn a_method_named_async_does_not_require_8_3_18() {
+        for source in [
+            "Процедура Асинх(П)\n    П = 1;\nКонецПроцедуры\n",
+            "Функция Async(P)\n    Возврат P;\nКонецФункции\n",
+        ] {
+            assert!(newer(source, Some("8.3.17")).is_empty(), "{source}");
+        }
     }
 
     #[test]

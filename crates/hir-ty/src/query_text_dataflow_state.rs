@@ -281,18 +281,35 @@ impl OriginState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Reach {
-    #[default]
-    Unreached,
-    Reached(Box<OriginState>),
+pub(crate) trait FlowDomain: Clone + PartialEq + Eq {
+    fn join_in_place(&mut self, other: &Self);
+    fn work_weight(&self) -> usize;
 }
 
-impl Reach {
-    pub(crate) fn reached(state: OriginState) -> Self {
-        Self::Reached(Box::new(state))
+impl FlowDomain for OriginState {
+    fn join_in_place(&mut self, other: &Self) {
+        OriginState::join_in_place(self, other);
     }
 
+    fn work_weight(&self) -> usize {
+        OriginState::work_weight(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Reach<S = OriginState> {
+    #[default]
+    Unreached,
+    Reached(Box<S>),
+}
+
+impl<S> Reach<S> {
+    pub(crate) fn reached(state: S) -> Self {
+        Self::Reached(Box::new(state))
+    }
+}
+
+impl<S: FlowDomain> Reach<S> {
     pub(crate) fn join_in_place(&mut self, other: &Self) {
         match (self, other) {
             (_, Self::Unreached) => {}
@@ -309,20 +326,31 @@ impl Reach {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FlowState {
-    pub(crate) normal: Reach,
-    pub(crate) exceptional: Reach,
-    pub(crate) skipped: Reach,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlowState<S = OriginState> {
+    pub(crate) normal: Reach<S>,
+    pub(crate) exceptional: Reach<S>,
+    pub(crate) skipped: Reach<S>,
     pub(crate) const_branch: Option<bool>,
 }
 
-impl FlowState {
+impl<S> Default for FlowState<S> {
+    fn default() -> Self {
+        Self {
+            normal: Reach::Unreached,
+            exceptional: Reach::Unreached,
+            skipped: Reach::Unreached,
+            const_branch: None,
+        }
+    }
+}
+
+impl<S> FlowState<S> {
     pub(crate) fn unreached() -> Self {
         Self::default()
     }
 
-    pub(crate) fn entering(state: Reach) -> Self {
+    pub(crate) fn entering(state: Reach<S>) -> Self {
         Self {
             normal: state,
             exceptional: Reach::Unreached,
@@ -332,7 +360,7 @@ impl FlowState {
     }
 }
 
-impl Lattice for FlowState {
+impl<S: FlowDomain> Lattice for FlowState<S> {
     fn join(&self, other: &Self) -> Self {
         let mut result = self.clone();
         result.join_in_place(other);
@@ -353,6 +381,33 @@ impl Lattice for FlowState {
             .work_weight()
             .saturating_add(self.exceptional.work_weight())
             .saturating_add(self.skipped.work_weight())
+    }
+}
+
+pub(crate) fn transfer_flow_edge<S: FlowDomain>(
+    edge_kind: cfg::CfgEdgeType,
+    state: &FlowState<S>,
+) -> FlowState<S> {
+    match edge_kind {
+        cfg::CfgEdgeType::Unexecutable => FlowState::unreached(),
+        cfg::CfgEdgeType::Exception => FlowState::entering(state.exceptional.clone()),
+        cfg::CfgEdgeType::TrueBranch if state.const_branch == Some(false) => FlowState::unreached(),
+        cfg::CfgEdgeType::FalseBranch if state.const_branch == Some(true) => FlowState::unreached(),
+        cfg::CfgEdgeType::FalseBranch if state.skipped != Reach::Unreached => {
+            FlowState::entering(state.skipped.clone())
+        }
+        _ => FlowState::entering(state.normal.clone()),
+    }
+}
+
+pub(crate) fn transfer_flow_preproc_edge<S>(
+    preproc_choices: &FxHashMap<hir_def::LocalRange, bool>,
+    condition: hir_def::LocalRange,
+    taken: bool,
+    state: &mut FlowState<S>,
+) {
+    if preproc_choices.get(&condition).is_some_and(|&active| active != taken) {
+        *state = FlowState::unreached();
     }
 }
 
@@ -504,16 +559,19 @@ fn find_span_in_before(
 pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {
     match body.expr_idx(expr) {
         Expr::Literal(Literal::Bool(b)) => Some(*b),
-        Expr::BinaryOp { op: BinaryOp::And, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(false))) =>
-        {
-            Some(false)
+        Expr::UnaryOp { op: hir_def::hir::UnaryOp::Not, expr } => {
+            const_bool_expr(body, *expr).map(|b| !b)
         }
-        Expr::BinaryOp { op: BinaryOp::Or, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(true))) =>
-        {
-            Some(true)
-        }
+        Expr::BinaryOp { op: BinaryOp::And, lhs, rhs } => match const_bool_expr(body, *lhs) {
+            Some(false) => Some(false),
+            Some(true) => const_bool_expr(body, *rhs),
+            None => None,
+        },
+        Expr::BinaryOp { op: BinaryOp::Or, lhs, rhs } => match const_bool_expr(body, *lhs) {
+            Some(true) => Some(true),
+            Some(false) => const_bool_expr(body, *rhs),
+            None => None,
+        },
         _ => None,
     }
 }

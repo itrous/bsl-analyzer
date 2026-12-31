@@ -120,6 +120,30 @@ key back to disk. Records are curated one by one, not harvested from the prose: 
 asynchronous twin of a function repeats the sentence of its synchronous namesake and
 writes nothing back.
 
+## Optional parameter in an override
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "global_function_parameter_overrides": [
+    {
+      "russian_name": "РусскоеИмяФункции",
+      "english_name": "EnglishFunctionName",
+      "parameter_index": 0,
+      "is_optional": true,
+      "evidence_source": "the help page marks the parameter as optional",
+      "rationale": "the EDT model demands an argument the platform does not"
+    }
+  ]
+}
+```
+
+`is_optional` replaces the extracted flag of the parameter: `true` says that a call may
+leave it out. A function with call variants is refused, because a call is judged against
+the variants and the flag would not reach them.
+
 ## Result that follows an argument's text in an override
 
 <!-- overlay-document -->

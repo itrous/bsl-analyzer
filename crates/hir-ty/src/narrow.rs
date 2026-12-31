@@ -201,6 +201,9 @@ fn call_parts(expr: ExprIdx, body: &Body) -> Option<(Name, &[ExprIdx])> {
 }
 
 fn path_name(expr: ExprIdx, body: &Body) -> Option<Name> {
+    if body.is_await_expression(expr) {
+        return None;
+    }
     match body.expr_idx(expr) {
         Expr::Path(name) => Some(name.clone()),
         _ => None,
@@ -857,7 +860,7 @@ impl<'db> NarrowingTransfer<'db> {
             }
             Expr::Path(name) => {
                 let folded = fold_name(name);
-                if let Some(val) = state.narrowed.get(&folded) {
+                let val = if let Some(val) = state.narrowed.get(&folded) {
                     match val {
                         NarrowValue::Base(arms) => NarrowValue::Narrowed(arms.clone()),
                         other => other.clone(),
@@ -871,6 +874,11 @@ impl<'db> NarrowingTransfer<'db> {
                     }
                 } else {
                     NarrowValue::Opaque(Box::new([]))
+                };
+                if body.is_await_expression(value) {
+                    self.unwrap_awaited_narrow_value(val)
+                } else {
+                    val
                 }
             }
             _ => {
@@ -883,6 +891,20 @@ impl<'db> NarrowingTransfer<'db> {
             }
         }
     }
+    fn unwrap_awaited_narrow_value(&self, val: NarrowValue) -> NarrowValue {
+        let has_promise = |arms: &[TypeId]| {
+            arms.iter()
+                .any(|&arm| crate::platform_type_name::unwrap_awaited_promise(self.db, arm) != arm)
+        };
+        match val {
+            NarrowValue::Narrowed(arms) if has_promise(&arms) => {
+                NarrowValue::Narrowed(unknown_arms())
+            }
+            NarrowValue::Opaque(arms) if has_promise(&arms) => NarrowValue::Opaque(unknown_arms()),
+            other => other,
+        }
+    }
+
     fn set_and_notify(
         &self,
         state: &mut NarrowState,
@@ -1429,7 +1451,9 @@ pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
     ) else {
         return false;
     };
-    if stdx::case::eq_ignore_case(&own, &other) {
+    if stdx::case::eq_ignore_case(&own, &other)
+        || crate::platform_type_name::is_same_non_corpus_singleton(&own, &other)
+    {
         return true;
     }
     let platform = bsl_platform::PlatformData::instance();
@@ -2764,7 +2788,7 @@ fn build_base_types_for_body(
         })
         .collect();
     for (expr_id, expr) in body.exprs_iter() {
-        if assign_targets.contains(&expr_id) {
+        if assign_targets.contains(&expr_id) || body.is_await_expression(expr_id.to_idx()) {
             continue;
         }
         if let Expr::Path(name) = expr {
@@ -2796,7 +2820,21 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
         return None;
     }
-    Some(narrowed_arms_type(db, arms))
+    narrowed_expr_type(db, body, expr_idx, arms)
+}
+
+fn narrowed_expr_type<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    body: &Body,
+    expr_idx: ExprIdx,
+    arms: &[TypeId],
+) -> Option<TypeId> {
+    let ty = narrowed_arms_type(db, arms);
+    if body.is_await_expression(expr_idx) {
+        Some(crate::platform_type_name::unwrap_awaited_promise(db, ty))
+    } else {
+        Some(ty)
+    }
 }
 
 /// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
@@ -3013,7 +3051,11 @@ pub(crate) fn refine_by_expr_guards(
     for (guard, holds) in surviving.into_iter().rev() {
         refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
-    refined
+    if body.is_await_expression(expr_idx) {
+        crate::platform_type_name::unwrap_awaited_promise(db, refined)
+    } else {
+        refined
+    }
 }
 
 /// Finds the outermost expression tree in `body` that holds `expr_idx` (fallback when no
@@ -4153,7 +4195,7 @@ impl NarrowExprIndex {
         if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
             return None;
         }
-        Some(narrowed_arms_type(db, arms))
+        narrowed_expr_type(db, body, expr_idx, arms)
     }
 
     /// Indexed equivalent of [`refine_by_expr_guards`].
@@ -6919,5 +6961,14 @@ mod branch_guard_tests {
         assert!(!check(Some(NarrowValue::Narrowed(arm_set_from_type_id(&db, db.undefined())))));
         assert!(!check(Some(NarrowValue::Unknown)));
         assert!(!check(None));
+    }
+
+    #[test]
+    fn promise_russian_and_english_are_same_runtime_type() {
+        let db = InMemoryDb::new();
+        let ru = checked_type_by_name(&db, "Обещание").expect("Обещание must resolve");
+        let en = checked_type_by_name(&db, "Promise").expect("Promise must resolve");
+        assert!(is_same_runtime_type(&db, ru, en));
+        assert!(is_same_runtime_type(&db, en, ru));
     }
 }

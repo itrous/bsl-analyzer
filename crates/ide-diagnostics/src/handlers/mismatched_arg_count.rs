@@ -463,6 +463,23 @@ mod tests {
         );
     }
 
+    /// Both may be called without arguments, though the EDT model demands one.
+    #[test]
+    fn a_crypto_manager_and_a_short_caption_need_no_arguments() {
+        let fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    Менеджер = Новый МенеджерКриптографии;
+    УстановитьКраткийЗаголовокПриложения();
+КонецПроцедуры
+"#;
+        let diags = check_hir_diagnostic_with_fixtures(fixture);
+        assert!(
+            diags.iter().all(|d| d.code != DiagnosticCode::MismatchedArgCount),
+            "no argument is mandatory, got: {diags:?}"
+        );
+    }
+
     #[test]
     fn multi_overload_xml_reader_get_attribute_string_arg_silent() {
         let fixture = r#"
