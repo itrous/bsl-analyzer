@@ -72,6 +72,8 @@ pub(crate) struct LoweringCtx {
     pub(crate) statements_by_line: FxHashMap<u32, Vec<TrackedStatement>>,
 
     pub(crate) current_env: crate::common_module_ref::EnvScope,
+    pub(crate) unterminated_expr_envs: crate::common_module_ref::EnvScope,
+    pub(crate) torn_tail_envs: crate::common_module_ref::EnvScope,
     pub(crate) preproc_arm_stack: Vec<(u32, u32)>,
     pub(crate) next_preproc_directive_id: u32,
 
@@ -125,6 +127,8 @@ impl LoweringCtx {
             line_index: None,
             statements_by_line: FxHashMap::default(),
             current_env: crate::common_module_ref::EnvScope::all(),
+            unterminated_expr_envs: crate::common_module_ref::EnvScope::empty(),
+            torn_tail_envs: crate::common_module_ref::EnvScope::empty(),
             preproc_arm_stack: Vec::new(),
             next_preproc_directive_id: 0,
             in_module_code: false,
@@ -752,6 +756,16 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             }
             continue;
         }
+        if node.kind() == SyntaxKind::PRE_INSERT_DIR {
+            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
+            ctx.torn_tail_envs = ctx.torn_tail_envs.union(ctx.current_env);
+            continue;
+        }
+        if matches!(node.kind(), SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART) {
+            ctx.torn_tail_envs =
+                ctx.torn_tail_envs.union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
+            continue;
+        }
         // Flat region markers are skipped; module-level code that used to live
         // inside a region container is now a direct sibling here.
         if !control_flow::is_statement_node(&node) {
@@ -759,18 +773,23 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         if node.kind() == SyntaxKind::VAR_DEF {
+            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.without(ctx.current_env);
+            ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
             continue;
         }
 
         record_omissions(&mut ctx, &node);
-        if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
+        let is_torn_tail = preproc::is_torn_expression_tail(&ctx, &node);
+        let stmt_id = stmt::lower_stmt(&mut ctx, &node);
+        preproc::advance_unterminated_state(&mut ctx, &node);
+        if let Some(stmt_id) = stmt_id {
             stmts.push(stmt_id);
 
             // A compound block statement shares its header line with its first
             // body statement, which is tracked during lowering; tracking the
             // header too would double-count it as a second statement on the line.
             if !stmt::should_skip_one_statement_per_line(&node)
-                && !preproc::is_torn_expression_tail(&node)
+                && !is_torn_tail
                 && !is_compound_block_stmt(&node)
             {
                 ctx.track_statement_line(node.text_range());

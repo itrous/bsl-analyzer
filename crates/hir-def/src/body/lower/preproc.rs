@@ -24,14 +24,21 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
     let directive_range = get_directive_header_range(node);
 
     let outer_env = ctx.current_env;
+    let incoming_unterm = ctx.unterminated_expr_envs;
+    let incoming_torn = ctx.torn_tail_envs;
     let mut remaining = outer_env;
+    let mut outgoing_unterm = EnvScope::empty();
     let directive_id = ctx.alloc_preproc_directive_id();
     let mut arm_idx = 0u32;
 
-    ctx.current_env = remaining.take_branch(&condition);
+    let then_env = remaining.take_branch(&condition);
+    ctx.current_env = then_env;
+    ctx.unterminated_expr_envs = incoming_unterm.intersect(then_env);
+    ctx.torn_tail_envs = ctx.unterminated_expr_envs;
     ctx.preproc_arm_stack.push((directive_id, arm_idx));
     let then_branch = lower_stmt_list(ctx, node);
     ctx.preproc_arm_stack.pop();
+    outgoing_unterm = outgoing_unterm.union(ctx.unterminated_expr_envs.intersect(then_env));
 
     let mut elsif_branches = Vec::new();
     let mut elsif_conditions = Vec::new();
@@ -43,10 +50,14 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
 
         let elsif_directive_range = get_directive_header_range(&elsif);
         arm_idx += 1;
-        ctx.current_env = remaining.take_branch(&elsif_cond);
+        let elsif_env = remaining.take_branch(&elsif_cond);
+        ctx.current_env = elsif_env;
+        ctx.unterminated_expr_envs = incoming_unterm.intersect(elsif_env);
+        ctx.torn_tail_envs = ctx.unterminated_expr_envs;
         ctx.preproc_arm_stack.push((directive_id, arm_idx));
         let elsif_body = lower_stmt_list(ctx, &elsif);
         ctx.preproc_arm_stack.pop();
+        outgoing_unterm = outgoing_unterm.union(ctx.unterminated_expr_envs.intersect(elsif_env));
         elsif_conditions.push(elsif_cond);
         elsif_branches.push((
             LocalRange::of_detached_node(elsif_cond_range),
@@ -59,12 +70,21 @@ pub(crate) fn lower_preproc_if(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Opti
         node.children().find(|n| n.kind() == SyntaxKind::PRE_ELSE_CLAUSE).map(|else_node| {
             arm_idx += 1;
             ctx.current_env = remaining;
+            ctx.unterminated_expr_envs = incoming_unterm.intersect(remaining);
+            ctx.torn_tail_envs = ctx.unterminated_expr_envs;
             ctx.preproc_arm_stack.push((directive_id, arm_idx));
             let stmts = lower_stmt_list(ctx, &else_node).into_boxed_slice();
             ctx.preproc_arm_stack.pop();
+            outgoing_unterm =
+                outgoing_unterm.union(ctx.unterminated_expr_envs.intersect(remaining));
             stmts
         });
+    if else_branch.is_none() {
+        outgoing_unterm = outgoing_unterm.union(incoming_unterm.intersect(remaining));
+    }
     ctx.current_env = outer_env;
+    ctx.unterminated_expr_envs = incoming_unterm.without(outer_env).union(outgoing_unterm);
+    ctx.torn_tail_envs = incoming_torn.without(outer_env).union(outgoing_unterm);
 
     let local = LocalRange::of_detached_node;
     Some(Stmt::PreprocIf(Box::new(PreprocIfStmt {
@@ -118,89 +138,42 @@ fn get_directive_header_range(node: &SyntaxNode) -> TextRange {
     }
 }
 
-fn is_preproc_branch(node: &SyntaxNode) -> bool {
+pub(super) fn is_preproc_branch(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::PRE_IF_DIR | SyntaxKind::PRE_ELSIF_CLAUSE | SyntaxKind::PRE_ELSE_CLAUSE
     )
 }
 
-/// Whether `node` is a torn expression continuation parsed as a `CALL_STMT` immediately after a
-/// preprocessor boundary (e.g. `+ 3;` or `"В";` after `#КонецЕсли`). Standalone parenthesized
-/// calls like `(А).Добавить(1);` without a preceding unterminated preprocessor boundary return
-/// `false`.
-pub(super) fn is_torn_expression_tail(node: &SyntaxNode) -> bool {
-    if node.kind() != SyntaxKind::CALL_STMT || !node_starts_with_expr_continuation(node, true) {
-        return false;
-    }
-    let mut prev = node.prev_sibling_or_token();
-    while let Some(element) = prev {
-        match &element {
-            SyntaxElement::Token(tok) if tok.kind().is_trivia() => {}
-            SyntaxElement::Token(_) => return false,
-            SyntaxElement::Node(sib) => match sib.kind() {
-                SyntaxKind::PRE_REGION_DIR => {}
-                SyntaxKind::PRE_INSERT_DIR
-                | SyntaxKind::PRE_DELETE_DIR
-                | SyntaxKind::PRE_TORN_IF_PART => return true,
-                SyntaxKind::PRE_IF_DIR => {
-                    let (unterminated, may_be_empty) = pre_if_tail_state(sib, 0);
-                    if unterminated {
-                        return true;
-                    }
-                    if !may_be_empty {
-                        return false;
-                    }
-                }
-                _ => return false,
-            },
-        }
-        prev = element.prev_sibling_or_token();
-    }
-    false
+/// Whether `node` is a torn expression continuation parsed as a `CALL_STMT` right after a
+/// preprocessor boundary where an earlier expression remained open without `;`.
+pub(super) fn is_torn_expression_tail(ctx: &LoweringCtx, node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::CALL_STMT
+        && ctx.torn_tail_envs.may_overlap(ctx.current_env)
+        && node_starts_with_expr_continuation(node, true)
 }
 
-/// Returns `(has_unterminated_branch, may_fall_through_empty)` for a `#Если` directive.
-fn pre_if_tail_state(node: &SyntaxNode, depth: usize) -> (bool, bool) {
-    if depth >= MAX_NESTED_PREPROC_DEPTH {
-        return (false, false);
-    }
-    let Some(pre_if) = PreIfDir::cast(node.clone()) else {
-        return (false, false);
-    };
-    let inspect = |nodes: Vec<SyntaxNode>| -> (bool, bool) {
-        let mut iter = nodes
-            .into_iter()
-            .rev()
-            .filter(|n| is_statement_node(n) || n.kind() == SyntaxKind::PRE_IF_DIR);
-        for last in &mut iter {
-            if last.kind() == SyntaxKind::PRE_IF_DIR {
-                let (unterm, empty) = pre_if_tail_state(&last, depth + 1);
-                if unterm {
-                    return (true, false);
-                }
-                if !empty {
-                    return (false, false);
-                }
-            } else {
-                return (!super::stmt::has_trailing_semicolon(&last), false);
-            }
-        }
-        (false, true)
-    };
+/// Updates `ctx`'s open-expression and torn-tail environment masks after lowering `stmt`,
+/// mirroring `Parser::unterminated_expr` across `#Если` boundaries.
+pub(super) fn advance_unterminated_state(ctx: &mut LoweringCtx, stmt: &SyntaxNode) {
+    let leaves_open = matches!(
+        stmt.kind(),
+        SyntaxKind::ASSIGN_STMT
+            | SyntaxKind::CALL_STMT
+            | SyntaxKind::RETURN_STMT
+            | SyntaxKind::RAISE_STMT
+            | SyntaxKind::EXECUTE_STMT
+            | SyntaxKind::ADD_HANDLER_STMT
+            | SyntaxKind::REMOVE_HANDLER_STMT
+    ) && !super::stmt::should_skip_semicolon_check(stmt)
+        && !super::stmt::has_trailing_semicolon(stmt);
 
-    let mut any_empty = pre_if.else_clause().is_none();
-    for nodes in std::iter::once(pre_if.then_body_nodes().collect::<Vec<_>>())
-        .chain(pre_if.elsif_clauses().map(|c| c.body_nodes().collect()))
-        .chain(pre_if.else_clause().map(|c| c.body_nodes().collect()))
-    {
-        let (unterm, empty) = inspect(nodes);
-        if unterm {
-            return (true, false);
-        }
-        any_empty |= empty;
+    ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
+    if leaves_open {
+        ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
+    } else {
+        ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.without(ctx.current_env);
     }
-    (false, any_empty)
 }
 
 /// Environments within `scope` where `child` (without its own trailing `;`) is NOT continued by

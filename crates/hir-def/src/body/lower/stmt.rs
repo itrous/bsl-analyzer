@@ -227,6 +227,14 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
     let is_top_level = !is_inside_try_body(stmt_list);
 
+    let in_preproc_branch = preproc::is_preproc_branch(stmt_list);
+    let saved_open = (!in_preproc_branch).then(|| {
+        let prev = (ctx.unterminated_expr_envs, ctx.torn_tail_envs);
+        ctx.unterminated_expr_envs = crate::common_module_ref::EnvScope::empty();
+        ctx.torn_tail_envs = crate::common_module_ref::EnvScope::empty();
+        prev
+    });
+
     for child in stmt_list.children() {
         if child.kind() == SyntaxKind::PRE_IF_DIR {
             if emit_diagnostics {
@@ -247,6 +255,16 @@ pub(super) fn lower_stmt_list_with_unreachable(
             } else {
                 ctx.body.lowering_incomplete = true;
             }
+            continue;
+        }
+        if child.kind() == SyntaxKind::PRE_INSERT_DIR {
+            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
+            ctx.torn_tail_envs = ctx.torn_tail_envs.union(ctx.current_env);
+            continue;
+        }
+        if matches!(child.kind(), SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART) {
+            ctx.torn_tail_envs =
+                ctx.torn_tail_envs.union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
             continue;
         }
         // Flat region markers are skipped; their statements are siblings here.
@@ -288,12 +306,15 @@ pub(super) fn lower_stmt_list_with_unreachable(
             }
         }
 
-        if let Some(stmt_id) = lower_stmt(ctx, &child) {
+        let is_torn_tail = preproc::is_torn_expression_tail(ctx, &child);
+        let stmt_id = lower_stmt(ctx, &child);
+        preproc::advance_unterminated_state(ctx, &child);
+        if let Some(stmt_id) = stmt_id {
             stmts.push(stmt_id);
 
             if emit_diagnostics
                 && !should_skip_one_statement_per_line(&child)
-                && !preproc::is_torn_expression_tail(&child)
+                && !is_torn_tail
                 && !(ctx.in_module_code && is_compound_block_stmt(&child))
             {
                 ctx.track_statement_line(child.text_range());
@@ -311,6 +332,11 @@ pub(super) fn lower_stmt_list_with_unreachable(
                 }
             }
         }
+    }
+
+    if let Some((prev_unterm, prev_torn)) = saved_open {
+        ctx.unterminated_expr_envs = prev_unterm;
+        ctx.torn_tail_envs = prev_torn;
     }
 
     if emit_diagnostics {

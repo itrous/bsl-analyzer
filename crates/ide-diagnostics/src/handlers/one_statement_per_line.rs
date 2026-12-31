@@ -183,12 +183,23 @@ mod tests {
             "Процедура Тест()\n    #Если Сервер Тогда А = 1; #КонецЕсли #Если Не Сервер Тогда Б = 2; #КонецЕсли\nКонецПроцедуры",
             "Процедура Тест()\n#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2 #КонецЕсли + 3;\nКонецПроцедуры",
             "#Если Сервер Тогда\nСумма = 1\n#Иначе\nСумма = 2 #КонецЕсли + 3;",
+            "Процедура Тест()\n    Сумма = 1\n    #Если Сервер Тогда\n    #КонецЕсли\n    + 3; Сумма = 2;\nКонецПроцедуры",
         ] {
             assert!(
                 check_diagnostics_for(clean, DiagnosticCode::OneStatementPerLine).is_empty(),
                 "{clean}"
             );
         }
+
+        let seq_preproc = "А = Новый Массив;\n#Если Сервер Тогда Сумма = 1 #КонецЕсли #Если Сервер Тогда + 3; #КонецЕсли\n(А).Добавить(1); Б = 1;";
+        let seq_diags = check_diagnostics_for(seq_preproc, DiagnosticCode::OneStatementPerLine);
+        assert_eq!(
+            seq_diags
+                .iter()
+                .map(|d| &seq_preproc[std::ops::Range::<usize>::from(d.range)])
+                .collect::<Vec<_>>(),
+            vec!["Б = 1"]
+        );
 
         let crowded = "Процедура Тест()\n    #Если Сервер Тогда А = 1; Б = 2; #Иначе В = 3; #КонецЕсли\nКонецПроцедуры";
         check_diagnostics_snapshot_for(
