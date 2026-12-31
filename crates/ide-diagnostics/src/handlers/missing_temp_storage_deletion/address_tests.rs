@@ -807,6 +807,54 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         1
     );
+
+    // Compaction on an already-open read also keeps correlated container+index aliases separate
+    // across unrelated local branches.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Левый = Новый Массив(2);\nПравый = Новый Массив(2);\n\
+                 ИндексА = 0;\nИндексБ = 1;\n\
+                 Левый[ИндексА] = ПоместитьВоВременноеХранилище(1);\n\
+                 Д = ПолучитьИзВременногоХранилища(Левый[ИндексА]);\n\
+                 Если Флаг Тогда\nРабочий = Левый;\nНомер = ИндексБ;\n\
+                 Иначе\nРабочий = Правый;\nНомер = ИндексА;\nКонецЕсли;\n\
+                 {alias_choices}Рабочий[Номер] = Неопределено;\n\
+                 УдалитьИзВременногоХранилища(Левый[ИндексА]);"
+            )
+        ),
+        0
+    );
+
+    // A later Read on a conditional branch also proves its argument is a temp-storage address
+    // for reads opened earlier on that same branch.
+    assert_eq!(
+        reported(
+            "Флаг, Ключ",
+            "Если Флаг Тогда\n\
+             Д = ПолучитьИзВременногоХранилища(Кэш[Ключ]);\n\
+             Е = ПолучитьИзВременногоХранилища(Ключ);\n\
+             КонецЕсли;\n\
+             Копия = ПоместитьВоВременноеХранилище(1, Ключ);\n\
+             Кэш[Копия] = Неопределено;\n\
+             УдалитьИзВременногоХранилища(Копия);"
+        ),
+        1
+    );
+
+    // Synthesized indexed places for unused local copies do not split environment compaction keys.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4, Таблица",
+            &format!(
+                "{both_kept}\n{alias_choices}\
+                 Е = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Значение = Таблица[Адрес];"
+            )
+        ),
+        0
+    );
 }
 
 #[test]

@@ -403,8 +403,8 @@ impl Places {
     }
 
     /// Places whose alias relations can affect container/index resolution, kept ownership, or
-    /// temp-storage operations (kept places, all sub-parts of field/index accesses, and direct
-    /// arguments of temp-storage calls and return statements).
+    /// temp-storage operations. Must be called before `add_fields_of_copies` so synthesized
+    /// places for unrelated local copies do not pull those copies into the compaction key.
     pub(super) fn relevant_places(
         &self,
         body: &Body,
@@ -436,6 +436,21 @@ impl Places {
             }
         }
         relevant
+    }
+
+    /// Extends `relevant` with kept places synthesized by `add_fields_of_copies` whose base
+    /// sub-places are already relevant (e.g. `Настройки.Адрес` from `Копия = Настройки`),
+    /// without adding places that mention irrelevant local copies (e.g. `Таблица[Вариант1]`).
+    pub(super) fn extend_relevant_kept(&self, relevant: &mut BTreeSet<Place>) {
+        for &place in &self.kept {
+            if relevant.contains(&place) {
+                continue;
+            }
+            let shape = self.shape(place);
+            if !shape.parts.is_empty() && shape.parts.iter().all(|p| relevant.contains(p)) {
+                relevant.insert(place);
+            }
+        }
     }
 
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {
