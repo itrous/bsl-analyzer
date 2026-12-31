@@ -257,14 +257,11 @@ pub(super) fn lower_stmt_list_with_unreachable(
             }
             continue;
         }
-        if child.kind() == SyntaxKind::PRE_INSERT_DIR {
-            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
-            ctx.torn_tail_envs = ctx.torn_tail_envs.union(ctx.current_env);
-            continue;
-        }
-        if matches!(child.kind(), SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART) {
-            ctx.torn_tail_envs =
-                ctx.torn_tail_envs.union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
+        if matches!(
+            child.kind(),
+            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+        ) {
+            preproc::apply_inline_directive_state(ctx, &child);
             continue;
         }
         // Flat region markers are skipped; their statements are siblings here.
@@ -306,7 +303,7 @@ pub(super) fn lower_stmt_list_with_unreachable(
             }
         }
 
-        let is_torn_tail = preproc::is_torn_expression_tail(ctx, &child);
+        let line_env = preproc::line_tracking_env(ctx, &child);
         let stmt_id = lower_stmt(ctx, &child);
         preproc::advance_unterminated_state(ctx, &child);
         if let Some(stmt_id) = stmt_id {
@@ -314,10 +311,11 @@ pub(super) fn lower_stmt_list_with_unreachable(
 
             if emit_diagnostics
                 && !should_skip_one_statement_per_line(&child)
-                && !is_torn_tail
                 && !(ctx.in_module_code && is_compound_block_stmt(&child))
             {
-                ctx.track_statement_line(child.text_range());
+                if let Some(env) = line_env {
+                    ctx.track_statement_line(child.text_range(), env);
+                }
             }
 
             if emit_diagnostics

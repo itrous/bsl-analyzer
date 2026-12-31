@@ -145,28 +145,92 @@ pub(super) fn is_preproc_branch(node: &SyntaxNode) -> bool {
     )
 }
 
-/// Whether `node` is a torn expression continuation parsed as a `CALL_STMT` right after a
-/// preprocessor boundary where an earlier expression remained open without `;`.
-pub(super) fn is_torn_expression_tail(ctx: &LoweringCtx, node: &SyntaxNode) -> bool {
-    node.kind() == SyntaxKind::CALL_STMT
-        && ctx.torn_tail_envs.may_overlap(ctx.current_env)
-        && node_starts_with_expr_continuation(node, true)
+/// Environment mask in which `node` counts as a standalone statement on its line, or `None`
+/// when `node` is only a torn expression continuation after a preprocessor boundary.
+pub(super) fn line_tracking_env(ctx: &LoweringCtx, node: &SyntaxNode) -> Option<EnvScope> {
+    if node.kind() != SyntaxKind::CALL_STMT
+        || ctx.current_env.is_dead()
+        || ctx.torn_tail_envs.is_dead()
+    {
+        return Some(ctx.current_env);
+    }
+    let Some(first_kind) = first_non_trivia_token_kind(node) else {
+        return Some(ctx.current_env);
+    };
+    if !is_expr_continuation_token(first_kind, true) {
+        return Some(ctx.current_env);
+    }
+    let torn_envs = ctx.torn_tail_envs.intersect(ctx.current_env);
+    if torn_envs.is_dead() {
+        return Some(ctx.current_env);
+    }
+    // Only `(` can start a valid standalone call statement in environments where no expression
+    // remained open (e.g. `(А).Количество()`); operators, `.`, `[`, string tails, etc. are purely
+    // torn continuations.
+    if first_kind != SyntaxKind::L_PAREN {
+        return None;
+    }
+    let standalone = ctx.current_env.without(torn_envs);
+    (!standalone.is_dead()).then_some(standalone)
+}
+
+/// Updates open-expression and torn-tail tracking for opaque inline extension directives
+/// (`#Вставка`, `#Удаление`) and torn conditional fragments (`PRE_TORN_IF_PART`).
+pub(super) fn apply_inline_directive_state(ctx: &mut LoweringCtx, node: &SyntaxNode) {
+    match node.kind() {
+        SyntaxKind::PRE_INSERT_DIR => {
+            let last_body_token = node
+                .children_with_tokens()
+                .filter_map(|el| el.into_token())
+                .filter(|tok| {
+                    !tok.kind().is_trivia()
+                        && !matches!(
+                            tok.kind(),
+                            SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT
+                        )
+                })
+                .last();
+            match last_body_token.map(|tok| tok.kind()) {
+                Some(SyntaxKind::SEMICOLON) => {
+                    ctx.unterminated_expr_envs =
+                        ctx.unterminated_expr_envs.without(ctx.current_env);
+                    ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
+                }
+                None => {
+                    ctx.torn_tail_envs = ctx
+                        .torn_tail_envs
+                        .union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
+                }
+                Some(_) => {
+                    ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
+                    ctx.torn_tail_envs = ctx.torn_tail_envs.union(ctx.current_env);
+                }
+            }
+        }
+        SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART => {
+            ctx.torn_tail_envs =
+                ctx.torn_tail_envs.union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
+        }
+        _ => {}
+    }
 }
 
 /// Updates `ctx`'s open-expression and torn-tail environment masks after lowering `stmt`,
 /// mirroring `Parser::unterminated_expr` across `#Если` boundaries.
 pub(super) fn advance_unterminated_state(ctx: &mut LoweringCtx, stmt: &SyntaxNode) {
-    let leaves_open = matches!(
-        stmt.kind(),
+    let leaves_open = match stmt.kind() {
         SyntaxKind::ASSIGN_STMT
-            | SyntaxKind::CALL_STMT
-            | SyntaxKind::RETURN_STMT
-            | SyntaxKind::RAISE_STMT
-            | SyntaxKind::EXECUTE_STMT
-            | SyntaxKind::ADD_HANDLER_STMT
-            | SyntaxKind::REMOVE_HANDLER_STMT
-    ) && !super::stmt::should_skip_semicolon_check(stmt)
-        && !super::stmt::has_trailing_semicolon(stmt);
+        | SyntaxKind::RETURN_STMT
+        | SyntaxKind::RAISE_STMT
+        | SyntaxKind::EXECUTE_STMT
+        | SyntaxKind::ADD_HANDLER_STMT
+        | SyntaxKind::REMOVE_HANDLER_STMT => !super::stmt::has_trailing_semicolon(stmt),
+        SyntaxKind::CALL_STMT => {
+            !super::stmt::should_skip_semicolon_check(stmt)
+                && !super::stmt::has_trailing_semicolon(stmt)
+        }
+        _ => false,
+    };
 
     ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
     if leaves_open {
@@ -449,15 +513,14 @@ fn ends_with_string_literal(node: &SyntaxNode) -> bool {
         .is_some_and(|tok| matches!(tok.kind(), SyntaxKind::STRING | SyntaxKind::STRING_TAIL))
 }
 
-fn node_starts_with_expr_continuation(node: &SyntaxNode, allow_adjacent_string: bool) -> bool {
-    let Some(first_token) = node
-        .descendants_with_tokens()
+fn first_non_trivia_token_kind(node: &SyntaxNode) -> Option<SyntaxKind> {
+    node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .find(|tok| !tok.kind().is_trivia())
-    else {
-        return false;
-    };
-    let kind = first_token.kind();
+        .map(|tok| tok.kind())
+}
+
+fn is_expr_continuation_token(kind: SyntaxKind, allow_adjacent_string: bool) -> bool {
     kind.is_operator()
         || matches!(
             kind,
@@ -472,6 +535,11 @@ fn node_starts_with_expr_continuation(node: &SyntaxNode, allow_adjacent_string: 
                 | SyntaxKind::R_BRACKET
         )
         || (allow_adjacent_string && matches!(kind, SyntaxKind::STRING | SyntaxKind::STRING_START))
+}
+
+fn node_starts_with_expr_continuation(node: &SyntaxNode, allow_adjacent_string: bool) -> bool {
+    first_non_trivia_token_kind(node)
+        .is_some_and(|kind| is_expr_continuation_token(kind, allow_adjacent_string))
 }
 
 /// Environments within `scope` where a `НачатьТранзакцию()` immediately preceding `pre_if` in

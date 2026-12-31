@@ -157,7 +157,11 @@ impl LoweringCtx {
         id
     }
 
-    pub(crate) fn track_statement_line(&mut self, range: TextRange) {
+    pub(crate) fn track_statement_line(
+        &mut self,
+        range: TextRange,
+        env: crate::common_module_ref::EnvScope,
+    ) {
         let Some(ref line_index) = self.line_index else {
             return;
         };
@@ -170,7 +174,7 @@ impl LoweringCtx {
         };
         self.statements_by_line.entry(line).or_default().push(TrackedStatement {
             range,
-            env: self.current_env,
+            env,
             arms,
         });
     }
@@ -756,14 +760,11 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             }
             continue;
         }
-        if node.kind() == SyntaxKind::PRE_INSERT_DIR {
-            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.union(ctx.current_env);
-            ctx.torn_tail_envs = ctx.torn_tail_envs.union(ctx.current_env);
-            continue;
-        }
-        if matches!(node.kind(), SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART) {
-            ctx.torn_tail_envs =
-                ctx.torn_tail_envs.union(ctx.unterminated_expr_envs.intersect(ctx.current_env));
+        if matches!(
+            node.kind(),
+            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+        ) {
+            preproc::apply_inline_directive_state(&mut ctx, &node);
             continue;
         }
         // Flat region markers are skipped; module-level code that used to live
@@ -779,7 +780,7 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         record_omissions(&mut ctx, &node);
-        let is_torn_tail = preproc::is_torn_expression_tail(&ctx, &node);
+        let line_env = preproc::line_tracking_env(&ctx, &node);
         let stmt_id = stmt::lower_stmt(&mut ctx, &node);
         preproc::advance_unterminated_state(&mut ctx, &node);
         if let Some(stmt_id) = stmt_id {
@@ -788,11 +789,12 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             // A compound block statement shares its header line with its first
             // body statement, which is tracked during lowering; tracking the
             // header too would double-count it as a second statement on the line.
-            if !stmt::should_skip_one_statement_per_line(&node)
-                && !is_torn_tail
-                && !is_compound_block_stmt(&node)
-            {
-                ctx.track_statement_line(node.text_range());
+            if let Some(env) = line_env {
+                if !stmt::should_skip_one_statement_per_line(&node)
+                    && !is_compound_block_stmt(&node)
+                {
+                    ctx.track_statement_line(node.text_range(), env);
+                }
             }
 
             if !stmt::should_skip_semicolon_check(&node) && !stmt::has_trailing_semicolon(&node) {
