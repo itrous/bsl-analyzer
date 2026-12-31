@@ -12,6 +12,10 @@
 | `codequality` | `gl-code-quality-report.json`   | GitLab Code Quality (виджет в MR)           |
 | `junit`       | `bsl-analyzer.junit.xml`        | JUnit XML (вкладка «tests» в CI)            |
 
+С флагом `--sarif-suppressed` отчёт `sarif` содержит и находки, скрытые директивами в
+коде, с пометкой `suppressions`: см.
+[подавление в коде](configuration/DIAGNOSTICS.md#подавление-в-коде-директивы-комментарии).
+
 ## Проверка исходников EPF и ERF
 
 Чтобы проверять только внешнюю обработку/отчёт в контексте метаданных основной

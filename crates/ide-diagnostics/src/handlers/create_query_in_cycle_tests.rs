@@ -1161,6 +1161,48 @@ fn create_query_in_cycle_i14_effective_mask_reads_the_effective_text() {
     );
 }
 
+/// The finding of a suppressed execution is handed over as hidden, and only when the directive
+/// stands in the file the finding is reported for.
+#[test]
+fn create_query_in_cycle_i14_a_suppressed_execution_is_handed_over_as_hidden() {
+    let run = |base: &str, ext: &str| {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Сервер", base);
+        builder.add_extension("Расш", "");
+        let mut hidden = 0;
+        let reported = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            builder.build(),
+            &[],
+            DiagnosticsConfig::default(),
+            |_| {},
+            |db, ctx| {
+                let merged = crate::apply_extension_merge_with_suppressed(
+                    db,
+                    ctx.file_id,
+                    ctx.config,
+                    None,
+                    None,
+                    crate::diagnostics(ctx),
+                );
+                hidden = with_code(&merged.suppressed, CODE);
+                merged.reported
+            },
+        );
+        (with_code(&reported, CODE), hidden)
+    };
+    let base = |head: &str| format!("{head}Процедура Цель(К) Экспорт\n\tА = 1;\nКонецПроцедуры\n");
+    let ext = |directive: &str| {
+        format!("&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель(К)\n\tА = 1;\n#Вставка\n\tЗ = Новый Запрос;\n\tДля Каждого Э Из К Цикл\n\t\t{directive}\n\t\tЗ.Выполнить();\n\tКонецЦикла;\n#КонецВставки\nКонецПроцедуры\n")
+    };
+    let remark = "// Комментарий.";
+    let directive = "// bsl-analyzer:disable-next-line CreateQueryInCycle";
+    assert_eq!(run(&base(""), &ext(remark)), (1, 0));
+    assert_eq!(run(&base(""), &ext(directive)), (0, 1));
+    assert_eq!(run(&base("// bsl-analyzer:off CreateQueryInCycle\n"), &ext(remark)), (0, 0));
+}
+
 /// An interceptor keeps its own text: its helper is followed once, a base method is not.
 #[test]
 fn create_query_in_cycle_i09_weaving_stays_in_the_extension_module() {

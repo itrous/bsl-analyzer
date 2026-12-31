@@ -270,6 +270,72 @@ fn analyze_sarif_honours_in_code_suppression() {
     );
 }
 
+/// `--sarif-suppressed` marks what the directives hid; without it the report has no trace of
+/// them, and the run names their number either way. The execution in a loop is cut before
+/// reachability, so its own finding takes another path to the same report.
+#[test]
+fn analyze_sarif_marks_suppressed_findings_on_request() {
+    const MODULE: &str = "Процедура Тест(Список)
+    А = А;
+    А = А; // bsl-analyzer:disable-line SelfAssign
+    Запрос = Новый Запрос;
+    Для Каждого Элемент Из Список Цикл
+        Запрос.Выполнить(); // bsl-analyzer:disable-line CreateQueryInCycle
+    КонецЦикла;
+КонецПроцедуры
+";
+    let temp = stdx::test_temp::tempdir().expect("tempdir");
+    let source_dir = temp.path().join("src");
+    let output_dir = temp.path().join("reports");
+    fs::create_dir_all(&source_dir).expect("source dir");
+    fs::create_dir_all(&output_dir).expect("output dir");
+    fs::write(source_dir.join("Module.bsl"), MODULE).expect("fixture");
+
+    let run = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+            .args(["analyze", "-s"])
+            .arg(&source_dir)
+            .args(["-r", "sarif", "-o"])
+            .arg(&output_dir)
+            .args(extra)
+            .output()
+            .expect("run bsl-analyzer");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(output_dir.join("bsl-analyzer.sarif")).expect("report contents"),
+        )
+        .expect("valid sarif json");
+        (report, String::from_utf8(output.stdout).expect("utf-8 stdout"))
+    };
+    let lines = |report: &serde_json::Value, code: &str| -> Vec<(u64, Option<usize>)> {
+        report["runs"][0]["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .filter(|result| result["ruleId"] == code)
+            .map(|result| {
+                let region = &result["locations"][0]["physicalLocation"]["region"];
+                let suppressions = result.get("suppressions").map(|s| s.as_array().unwrap().len());
+                (region["startLine"].as_u64().unwrap(), suppressions)
+            })
+            .collect()
+    };
+    let summary = "Suppressed by in-code directives: 2 (CreateQueryInCycle: 1, SelfAssign: 1)";
+
+    let (report, stdout) = run(&[]);
+    assert_eq!(lines(&report, "SelfAssign"), [(2, None)]);
+    assert!(lines(&report, "CreateQueryInCycle").is_empty());
+    assert!(stdout.lines().any(|line| line == summary), "{stdout}");
+
+    let (report, stdout) = run(&["--sarif-suppressed"]);
+    assert_eq!(lines(&report, "SelfAssign"), [(2, Some(0)), (3, Some(1))]);
+    assert_eq!(lines(&report, "CreateQueryInCycle"), [(6, Some(1))]);
+    assert!(stdout.lines().any(|line| line == summary), "{stdout}");
+
+    let (_, stdout) = run(&["-q"]);
+    assert!(!stdout.contains("Suppressed by"), "{stdout}");
+}
+
 #[test]
 fn analyze_writes_codequality_report() {
     let temp = stdx::test_temp::tempdir().expect("tempdir");

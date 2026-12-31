@@ -64,8 +64,8 @@ pub(crate) fn is_meta_code(code: DiagnosticCode) -> bool {
 }
 
 /// Filter `diags` in place against the file's suppression directives and append the module's own
-/// meta-diagnostics (unknown code in a directive, code-less suppression). Returns `true` when it
-/// changed `diags`; the finalizer normalizes unconditionally, so the flag is informational.
+/// meta-diagnostics (unknown code in a directive, code-less suppression). Returns the findings
+/// the directives hid.
 ///
 /// Runs after the scope gate by design: the metas below point at the directive, not at a code
 /// line, and must survive the line gate the same way they survive directives and the baseline
@@ -78,31 +78,26 @@ pub(crate) fn apply(
     file_id: vfs::FileId,
     config: &DiagnosticsConfig,
     diags: &mut Vec<Diagnostic>,
-) -> bool {
+) -> Vec<Diagnostic> {
     let text = db.file_text(file_id);
 
     if !has_directive_marker(&text, config.bslls_suppression_compat) {
-        return false;
+        return Vec::new();
     }
 
     let line_index = line_index::LineIndex::new(&text);
     let root = db.parse(file_id).syntax_node();
     let parsed = parse_directives(&root, &line_index, config.bslls_suppression_compat);
 
-    if parsed.map.is_empty() && parsed.metas.is_empty() {
-        return false;
-    }
-
-    let before = diags.len();
+    let mut hidden = Vec::new();
     if !parsed.map.is_empty() {
-        diags.retain(|d| {
-            if is_meta_code(d.code) {
-                return true;
-            }
-            !parsed.map.is_suppressed_at(&line_index, d.range.start(), d.code)
+        let (suppressed, kept) = std::mem::take(diags).into_iter().partition(|d| {
+            !is_meta_code(d.code)
+                && parsed.map.is_suppressed_at(&line_index, d.range.start(), d.code)
         });
+        hidden = suppressed;
+        *diags = kept;
     }
-    let mut changed = diags.len() != before;
 
     for meta in parsed.metas {
         let code = meta.code();
@@ -117,10 +112,9 @@ pub(crate) fn apply(
             tags: vec![],
             fixes: vec![],
         });
-        changed = true;
     }
 
-    changed
+    hidden
 }
 
 /// What the file's directives say, for a check that has to know before [`apply`] runs. It adds
@@ -131,6 +125,10 @@ pub(crate) struct SuppressionLookup {
 }
 
 impl SuppressionLookup {
+    pub(crate) fn of(ctx: &crate::DiagnosticsContext) -> Self {
+        Self::new(&ctx.parse().syntax_node(), &ctx.file_text(), ctx.config.bslls_suppression_compat)
+    }
+
     pub(crate) fn new(root: &SyntaxNode, text: &str, bslls: bool) -> Self {
         let line_index = line_index::LineIndex::new(text);
         let map = if has_directive_marker(text, bslls) {
