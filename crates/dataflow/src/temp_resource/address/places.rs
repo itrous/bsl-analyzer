@@ -21,6 +21,7 @@ const COPIED_FIELDS_LIMIT: usize = 256;
 const MAX_RENAME_STEPS: usize = 4096;
 
 /// The places of a body by their structure, so two spellings of one place are one number.
+#[derive(Debug)]
 pub(super) struct Places {
     pub(super) numbers: FxHashMap<Shape, Place>,
     pub(super) shapes: Vec<Shape>,
@@ -223,24 +224,21 @@ impl Places {
 
     /// Pre-allocates a wildcard element place `container[*]` for every container of a kept
     /// indexed place, so changing an index variable preserves container ownership without
-    /// growing the place table during solving. Returns the map `indexed_kept_place -> container[*]`.
-    pub(super) fn add_kept_wildcards(&mut self) -> std::collections::BTreeMap<Place, Place> {
-        let indexed: Vec<(Place, Place)> = self
+    /// growing the place table during solving.
+    pub(super) fn add_kept_wildcards(&mut self) {
+        let containers: Vec<Place> = self
             .kept
             .iter()
             .copied()
             .filter_map(|place| {
                 let shape = self.shape(place);
-                (shape.head == "[]" && !shape.parts.is_empty()).then(|| (place, shape.parts[0]))
+                (shape.head == "[]" && !shape.parts.is_empty()).then(|| shape.parts[0])
             })
             .collect();
-        let mut covering = std::collections::BTreeMap::new();
-        for (place, container) in indexed {
+        for container in containers {
             let wildcard = self.number("[*]".to_owned(), vec![container]);
             self.kept.insert(wildcard);
-            covering.insert(place, wildcard);
         }
-        covering
     }
 
     fn wildcard_of(&self, container: Place) -> Option<Place> {

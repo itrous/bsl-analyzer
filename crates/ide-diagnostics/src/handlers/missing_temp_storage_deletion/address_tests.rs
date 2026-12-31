@@ -669,6 +669,59 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         1
     );
+
+    // Unrelated conditional reads do not crowd out another read's distinct kept-owner branches.
+    let independent_reads: String = (1..=4)
+        .map(|i| {
+            format!("Если Ф{i} Тогда\nД{i} = ПолучитьИзВременногоХранилища(Настройки.Адрес{i});\nКонецЕсли;\n")
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 {independent_reads}"
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        reported(
+            "Номер, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Д = ПолучитьИзВременногоХранилища(Кэш[Номер]);\n\
+                 Если Флаг Тогда\nНомер = Номер + 1;\nКонецЕсли;\n\
+                 {independent_reads}Кэш[Номер] = Неопределено;"
+            )
+        ),
+        1
+    );
+
+    // Compaction before a write preserves correlated slot identity so writing a reference into a
+    // reachable slot propagates to its copy, while still rejecting unreachable cross-branch pairs.
+    let alias_choices: String =
+        (1..=4).map(|i| format!("Если Ф{i} Тогда\nВариант{i} = Адрес;\nКонецЕсли;\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Левый = Новый Массив(2);\nПравый = Новый Массив(2);\n\
+                 ИндексА = 0;\nИндексБ = 1;\n\
+                 Если Флаг Тогда\nРабочий = Левый;\nНомер = ИндексБ;\n\
+                 Иначе\nРабочий = Правый;\nНомер = ИндексА;\nКонецЕсли;\n\
+                 {alias_choices}\
+                 Кэш = Новый Структура(\"Адрес\", Адрес);\n\
+                 Левый[ИндексБ] = Кэш;\n\
+                 Правый[ИндексА] = Новый Структура(\"Адрес\");\n\
+                 Копия = Рабочий[Номер];\n\
+                 Д = ПолучитьИзВременногоХранилища(Кэш.Адрес);\n\
+                 Копия.Адрес = Неопределено;"
+            )
+        ),
+        1
+    );
 }
 
 #[test]

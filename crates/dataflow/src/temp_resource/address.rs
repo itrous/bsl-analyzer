@@ -15,15 +15,15 @@ use la_arena::RawIdx;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
-    apply_may_alias_updates, apply_same_updates, compute_must_copies, container_aliases_with,
-    group_in, intersect_same, may_group_in, must_container_may_index_targets, slot_aliases_with,
-    stable_targets, sync_same_into_may, AliasSet,
+    compute_must_copies, group_in, must_container_may_index_targets, slot_aliases_with,
+    stable_targets, AliasState,
 };
 use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
 use crate::{DataflowSolver, Lattice, Transfer};
 
-/// Maximum distinct path states tracked across joined branches before compaction.
+/// Maximum distinct alias/ownership path alternatives tracked for the global environment or per
+/// open read across joined branches before compaction.
 const MAX_PATHS: usize = 16;
 
 /// Loop-header visit count after which `DataflowSolver` applies `widen_in_place` to guarantee
@@ -81,54 +81,58 @@ pub fn unreleased_reads(
         places.of_expr(body, provider, &calls, expr.to_idx());
     }
     places.add_fields_of_copies(body, &calls);
-    let kept_wildcards = Arc::new(places.add_kept_wildcards());
+    places.add_kept_wildcards();
     let named_through = places.named_through();
-    let transfer = AddressTransfer { calls, places, named_through, provider };
+    let places = Arc::new(places);
+    let transfer = AddressTransfer { calls, places: Arc::clone(&places), named_through, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
     solver.set_header_widening_threshold(HEADER_WIDENING_THRESHOLD);
     solver.set_bottom_factory(|| Addresses(None));
-    solver.set_initial_state(Addresses(Some(PathSet::initial(kept_wildcards))));
+    solver.set_initial_state(Addresses(Some(AnalysisState::initial(places))));
     let result = solver.solve().filter(|result| result.converged())?;
     let Some(Addresses(Some(end))) = result.block_out(cfg.exit()) else {
         return Some(Vec::new());
     };
-    let mut leaked = BTreeSet::new();
-    for path in &end.paths {
-        for (&read, state) in &path.open {
-            if state.kept.is_empty() {
-                leaked.insert(read);
-            }
-        }
-    }
-    Some(leaked.into_iter().collect())
+    Some(
+        end.open
+            .iter()
+            .filter(|(_, states)| states.iter().any(|state| state.kept.is_empty()))
+            .map(|(&read, _)| read)
+            .collect(),
+    )
 }
 
 /// The state at a point, `None` where no path leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Addresses(Option<PathSet>);
+struct Addresses(Option<AnalysisState>);
 
-/// Map from each kept indexed place `container[idx]` to its covering wildcard `container[*]`.
-type WildcardMap = BTreeMap<Place, Place>;
-
-/// Bounded disjunction of path states reaching a program point, plus the last condition's facts.
+/// Program-point analysis state: a bounded set of alias/ownership environments for starting new
+/// reads, plus independent bounded per-read path sets so unrelated conditional reads cannot crowd
+/// out another read's owner alternatives.
 #[derive(Debug, Clone)]
-struct PathSet {
-    paths: Vec<PathState>,
+struct AnalysisState {
+    envs: Vec<EnvState>,
+    open: BTreeMap<ExprIdx, Vec<ReadState>>,
     checked: Checked,
-    kept_wildcards: Arc<WildcardMap>,
+    places: Arc<Places>,
 }
 
-impl PartialEq for PathSet {
+impl PartialEq for AnalysisState {
     fn eq(&self, other: &Self) -> bool {
-        self.paths == other.paths && self.checked == other.checked
+        self.envs == other.envs && self.open == other.open && self.checked == other.checked
     }
 }
 
-impl Eq for PathSet {}
+impl Eq for AnalysisState {}
 
-impl PathSet {
-    fn initial(kept_wildcards: Arc<WildcardMap>) -> Self {
-        Self { paths: vec![PathState::default()], checked: Checked::default(), kept_wildcards }
+impl AnalysisState {
+    fn initial(places: Arc<Places>) -> Self {
+        Self {
+            envs: vec![EnvState::default()],
+            open: BTreeMap::new(),
+            checked: Checked::default(),
+            places,
+        }
     }
 }
 
@@ -141,173 +145,67 @@ struct Checked {
     known_when_false: Vec<Place>,
 }
 
-/// Tracking state of one open read on a single path family.
+/// Alias and ownership environment for one family of reaching paths (independent of open reads).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct OpenRead {
-    /// Places holding this read's exact address on every path in this family.
-    holders: BTreeSet<Place>,
-    /// Kept places (module/form/object state or `EXTERNALLY_OWNED`) holding this read's address on
-    /// every path in this family.
-    kept: BTreeSet<Place>,
-}
-
-impl OpenRead {
-    fn fold_in_place(&mut self, other: &Self, wildcards: &WildcardMap) {
-        self.holders.retain(|place| other.holders.contains(place));
-        let mut next = BTreeSet::new();
-        for &place in &self.kept {
-            if other.kept.contains(&place) {
-                next.insert(place);
-            } else if let Some(&wildcard) = wildcards.get(&place) {
-                if other.kept.contains(&wildcard) {
-                    next.insert(wildcard);
-                }
-            }
-        }
-        for &place in &other.kept {
-            if let Some(&wildcard) = wildcards.get(&place) {
-                if self.kept.contains(&wildcard) {
-                    next.insert(wildcard);
-                }
-            }
-        }
-        self.kept = next;
-    }
-}
-
-/// Alias, ownership, and open-read state for one family of reaching paths. Exact until overflow
-/// compaction or loop-header widening folds multiple families into one summary state.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct PathState {
-    /// Places that hold one value on every path in this family (must-aliases), two or more per set.
-    same: Vec<BTreeSet<Place>>,
-    /// Symmetric pairs `(a, b)` with `a < b` holding the same value on some path in this family.
-    may_alias: AliasSet,
-    /// Unreleased reads open on this path family.
-    open: BTreeMap<ExprIdx, OpenRead>,
-    /// Places holding an address owned by an external platform object on every path in this family.
+struct EnvState {
+    aliases: AliasState,
     owned_places: BTreeSet<Place>,
-    /// Places proven to hold a temp-storage address string (not an owner UUID) on every path.
     known_addresses: BTreeSet<Place>,
 }
 
-impl PathState {
-    fn must_aliases(&self, place: Place, places: &Places) -> BTreeSet<Place> {
-        container_aliases_with(place, places, &|p| group_in(&self.same, p))
-    }
-
-    fn must_slot_aliases(&self, place: Place, places: &Places) -> BTreeSet<Place> {
-        slot_aliases_with(place, places, &|p| group_in(&self.same, p))
-    }
-
-    fn fold_in_place(&mut self, other: &Self, wildcards: &WildcardMap) {
-        intersect_same(&mut self.same, &other.same);
-        self.may_alias.extend(other.may_alias.iter().copied());
+impl EnvState {
+    fn fold_in_place(&mut self, other: &Self, places: &Places) {
+        self.aliases.fold_in_place(&other.aliases, places);
         self.owned_places.retain(|place| other.owned_places.contains(place));
         self.known_addresses.retain(|place| other.known_addresses.contains(place));
-        for (&read, theirs) in &other.open {
-            self.open
-                .entry(read)
-                .and_modify(|ours| ours.fold_in_place(theirs, wildcards))
-                .or_insert_with(|| theirs.clone());
-        }
     }
 
     fn dominated_by(&self, other: &Self) -> bool {
-        other.same == self.same
-            && self.may_alias.is_subset(&other.may_alias)
+        self.aliases.dominated_by(&other.aliases)
             && other.owned_places.is_subset(&self.owned_places)
             && other.known_addresses.is_subset(&self.known_addresses)
-            && self.open.iter().all(|(read, ours)| {
-                other.open.get(read).is_some_and(|theirs| {
-                    theirs.holders.is_subset(&ours.holders) && theirs.kept.is_subset(&ours.kept)
-                })
-            })
     }
 
-    fn read(
-        mut self,
-        call: ExprIdx,
-        place: Option<Place>,
-        owned_field: bool,
-        places: &Places,
-    ) -> Vec<Self> {
-        let holders = place.map(|place| self.must_aliases(place, places)).unwrap_or_default();
-        self.known_addresses.extend(holders.iter().copied());
-        let owned = owned_field || holders.iter().any(|p| self.owned_places.contains(p));
-        let mut kept: BTreeSet<Place> =
-            holders.iter().copied().filter(|p| places.kept.contains(p)).collect();
-        if owned {
-            kept.insert(EXTERNALLY_OWNED);
-        }
-        let entry = OpenRead { holders, kept };
-        // A read repeated by a loop before its release answers for the earlier address too, so
-        // keep a branch tracking the earlier instance alongside the fresh read.
-        if let Some(earlier) = self.open.get(&call) {
-            if *earlier != entry {
-                let mut current = self.clone();
-                current.open.insert(call, entry);
-                return vec![self, current];
-            }
-        }
-        self.open.insert(call, entry);
-        vec![self]
-    }
-
-    fn release(&mut self, place: Place) {
-        self.open.retain(|_, state| !state.holders.contains(&place));
-    }
-
-    /// Strong overwrite of bare variables (such as a loop variable binding).
     fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         let stays = |place: &Place| !places.mentions_any(*place, targets);
-        for state in self.open.values_mut() {
-            state.kept = overwrite_kept_set(&state.kept, targets, &self.same, places);
-            state.holders.retain(stays);
-        }
-        apply_same_updates(&mut self.same, targets, &[], places);
-        self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
+        self.aliases.overwrite_direct(targets, places);
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
     }
 
     fn apply_assign(
-        mut self,
+        &mut self,
         target: Place,
-        global_source: Option<Place>,
-        put_address: Option<Place>,
+        source: Option<Place>,
         value_owned_field: bool,
         named_through: &[Vec<Place>],
         places: &Places,
-    ) -> Vec<Self> {
-        let must_targets: Vec<Place> = self.must_slot_aliases(target, places).into_iter().collect();
-        if let Some(src) = global_source {
-            if self.must_aliases(target, places).contains(&src) {
+    ) {
+        let must_targets: Vec<Place> =
+            self.aliases.must_slot_aliases(target, places).into_iter().collect();
+        if let Some(src) = source {
+            if self.aliases.must_aliases(target, places).contains(&src) {
                 if value_owned_field {
                     self.owned_places.extend(must_targets);
                 }
-                return vec![self];
+                return;
             }
         }
-        let may_targets: Vec<Place> =
-            slot_aliases_with(target, places, &|p| may_group_in(&self.may_alias, p))
-                .into_iter()
-                .collect();
+        let may_targets = self.aliases.may_slot_targets(target, &must_targets, places);
         let gen_targets = stable_targets(&must_targets, &may_targets, places);
-        let must_copies = global_source
+        let must_copies = source
             .map(|src| {
                 compute_must_copies(
                     src,
                     &gen_targets,
                     &may_targets,
-                    &self.same,
+                    &self.aliases.same,
                     named_through,
                     places,
                 )
             })
             .unwrap_or_default();
-
-        let source_group = global_source.map(|src| self.must_aliases(src, places));
+        let source_group = source.map(|src| self.aliases.must_aliases(src, places));
         let source_is_owned = value_owned_field
             || source_group
                 .as_ref()
@@ -315,91 +213,6 @@ impl PathState {
         let source_is_known = source_group
             .as_ref()
             .is_some_and(|group| group.iter().any(|p| self.known_addresses.contains(p)));
-
-        let self_indexed_kept: Vec<Place> = must_targets
-            .iter()
-            .copied()
-            .filter(|&t| places.kept.contains(&t) && places.parts_mention_any(t, &may_targets))
-            .collect();
-        let mut split_groups: Option<Vec<BTreeSet<Place>>> = None;
-        let mut split_reads: Vec<ExprIdx> = Vec::new();
-        let mut fallback_wildcards: Option<BTreeSet<Place>> = None;
-
-        for (&read, state) in &mut self.open {
-            let read_source =
-                global_source.or_else(|| put_address.filter(|addr| state.holders.contains(addr)));
-            let read_copies;
-            let copies = if read_source == global_source {
-                &must_copies
-            } else {
-                read_copies = read_source
-                    .map(|src| {
-                        compute_must_copies(
-                            src,
-                            &gen_targets,
-                            &may_targets,
-                            &self.same,
-                            named_through,
-                            places,
-                        )
-                    })
-                    .unwrap_or_default();
-                &read_copies
-            };
-            let new_holders: BTreeSet<Place> = copies
-                .iter()
-                .filter(|(from, _)| !from.is_disjoint(&state.holders))
-                .flat_map(|(_, to)| to.iter().copied())
-                .collect();
-            let mut extra_kept: BTreeSet<Place> = copies
-                .iter()
-                .filter(|(from, _)| {
-                    !from.is_disjoint(&state.kept) || !from.is_disjoint(&state.holders)
-                })
-                .flat_map(|(_, to)| to.iter().copied())
-                .filter(|p| places.kept.contains(p))
-                .collect();
-
-            if extra_kept.is_empty() && !self_indexed_kept.is_empty() {
-                if let Some(src) = read_source {
-                    let src_aliases = if read_source == global_source {
-                        source_group.as_ref().expect("global_source present").clone()
-                    } else {
-                        container_aliases_with(src, places, &|p| group_in(&self.same, p))
-                    };
-                    let writes_address = !src_aliases.is_disjoint(&state.kept)
-                        || !src_aliases.is_disjoint(&state.holders);
-                    if writes_address {
-                        let groups = split_groups.get_or_insert_with(|| {
-                            self_indexed_slot_groups(
-                                &self_indexed_kept,
-                                &may_targets,
-                                &self.same,
-                                &self.may_alias,
-                                places,
-                            )
-                        });
-                        if !groups.is_empty() {
-                            split_reads.push(read);
-                        } else {
-                            let wildcards = fallback_wildcards.get_or_insert_with(|| {
-                                self_indexed_kept
-                                    .iter()
-                                    .filter_map(|&t| places.degrade_written_target(t, &may_targets))
-                                    .collect()
-                            });
-                            extra_kept.extend(wildcards.iter().copied());
-                        }
-                    }
-                }
-            }
-
-            state.kept = overwrite_kept_set(&state.kept, &may_targets, &self.same, places);
-            state.kept.extend(extra_kept);
-            state.holders.retain(|place| !places.mentions_any(*place, &may_targets));
-            state.holders.extend(new_holders);
-        }
-
         let owned_copies: BTreeSet<Place> = must_copies
             .iter()
             .filter(|(from, _)| from.iter().any(|p| self.owned_places.contains(p)))
@@ -411,18 +224,6 @@ impl PathState {
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
 
-        let may_source = global_source.or_else(|| {
-            put_address.filter(|addr| self.open.values().any(|s| s.holders.contains(addr)))
-        });
-        apply_may_alias_updates(
-            &mut self.may_alias,
-            &self.same,
-            target,
-            may_source,
-            &must_targets,
-            named_through,
-            places,
-        );
         let stays = |place: &Place| !places.mentions_any(*place, &may_targets);
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
@@ -434,25 +235,157 @@ impl PathState {
             self.known_addresses.extend(gen_targets.iter().copied());
         }
         self.known_addresses.extend(known_copies);
-        apply_same_updates(&mut self.same, &may_targets, &must_copies, places);
-        sync_same_into_may(&self.same, &mut self.may_alias);
+        self.aliases.apply_updates(
+            source,
+            &must_targets,
+            &may_targets,
+            &must_copies,
+            named_through,
+            places,
+        );
+    }
+}
 
-        if split_reads.is_empty() {
-            return vec![self];
+/// Tracking state of one open read on one family of reaching paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ReadState {
+    holders: BTreeSet<Place>,
+    kept: BTreeSet<Place>,
+    aliases: AliasState,
+}
+
+impl ReadState {
+    fn from_env(env: &EnvState, place: Option<Place>, owned_field: bool, places: &Places) -> Self {
+        let holders =
+            place.map(|place| env.aliases.must_aliases(place, places)).unwrap_or_default();
+        let owned = owned_field || holders.iter().any(|p| env.owned_places.contains(p));
+        let mut kept: BTreeSet<Place> =
+            holders.iter().copied().filter(|p| places.kept.contains(p)).collect();
+        if owned {
+            kept.insert(EXTERNALLY_OWNED);
         }
-        let groups = split_groups.unwrap_or_default();
-        groups
-            .into_iter()
-            .map(|group| {
-                let mut cloned = self.clone();
-                for &read in &split_reads {
-                    if let Some(state) = cloned.open.get_mut(&read) {
-                        state.kept.extend(group.iter().copied());
+        Self { holders, kept, aliases: env.aliases.clone() }
+    }
+
+    fn fold_in_place(&mut self, other: &Self, places: &Places) {
+        self.holders.retain(|place| other.holders.contains(place));
+        self.kept.retain(|place| other.kept.contains(place));
+        self.aliases.fold_in_place(&other.aliases, places);
+    }
+
+    fn dominated_by(&self, other: &Self) -> bool {
+        other.holders.is_subset(&self.holders)
+            && other.kept.is_subset(&self.kept)
+            && self.aliases.dominated_by(&other.aliases)
+    }
+
+    fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
+        let stays = |place: &Place| !places.mentions_any(*place, targets);
+        self.kept = overwrite_kept_set(&self.kept, targets, &self.aliases.same, places);
+        self.holders.retain(stays);
+        self.aliases.overwrite_direct(targets, places);
+    }
+
+    fn apply_assign(
+        mut self,
+        target: Place,
+        source: Option<Place>,
+        named_through: &[Vec<Place>],
+        places: &Places,
+    ) -> Vec<Self> {
+        if let Some(src) = source {
+            if self.aliases.must_aliases(target, places).contains(&src) {
+                return vec![self];
+            }
+        }
+        let must_targets: Vec<Place> =
+            self.aliases.must_slot_aliases(target, places).into_iter().collect();
+        let may_targets = self.aliases.may_slot_targets(target, &must_targets, places);
+        let gen_targets = stable_targets(&must_targets, &may_targets, places);
+        let must_copies = source
+            .map(|src| {
+                compute_must_copies(
+                    src,
+                    &gen_targets,
+                    &may_targets,
+                    &self.aliases.same,
+                    named_through,
+                    places,
+                )
+            })
+            .unwrap_or_default();
+        let new_holders: BTreeSet<Place> = must_copies
+            .iter()
+            .filter(|(from, _)| !from.is_disjoint(&self.holders))
+            .flat_map(|(_, to)| to.iter().copied())
+            .collect();
+        let mut extra_kept: BTreeSet<Place> = must_copies
+            .iter()
+            .filter(|(from, _)| !from.is_disjoint(&self.kept) || !from.is_disjoint(&self.holders))
+            .flat_map(|(_, to)| to.iter().copied())
+            .filter(|p| places.kept.contains(p))
+            .collect();
+
+        let mut split_kept: Vec<BTreeSet<Place>> = Vec::new();
+        if extra_kept.is_empty() {
+            if let Some(src) = source {
+                let src_aliases = self.aliases.must_aliases(src, places);
+                let writes_address =
+                    !src_aliases.is_disjoint(&self.kept) || !src_aliases.is_disjoint(&self.holders);
+                let self_indexed_kept: Vec<Place> = must_targets
+                    .iter()
+                    .copied()
+                    .filter(|&t| {
+                        places.kept.contains(&t) && places.parts_mention_any(t, &may_targets)
+                    })
+                    .collect();
+                if writes_address && !self_indexed_kept.is_empty() {
+                    let slot_groups = self_indexed_slot_groups(
+                        &self_indexed_kept,
+                        &may_targets,
+                        &self.aliases,
+                        places,
+                    );
+                    if !slot_groups.is_empty() {
+                        split_kept = slot_groups;
+                    } else {
+                        for t in self_indexed_kept {
+                            if let Some(wildcard) = places.degrade_written_target(t, &may_targets) {
+                                extra_kept.insert(wildcard);
+                            }
+                        }
                     }
                 }
-                cloned
-            })
-            .collect()
+            }
+        }
+
+        let mut updated = overwrite_kept_set(&self.kept, &may_targets, &self.aliases.same, places);
+        updated.extend(extra_kept);
+        self.holders.retain(|place| !places.mentions_any(*place, &may_targets));
+        self.holders.extend(new_holders);
+        self.aliases.apply_updates(
+            source,
+            &must_targets,
+            &may_targets,
+            &must_copies,
+            named_through,
+            places,
+        );
+
+        if split_kept.is_empty() {
+            self.kept = updated;
+            vec![self]
+        } else {
+            split_kept
+                .into_iter()
+                .map(|group| {
+                    let mut cloned = self.clone();
+                    cloned.kept = updated.clone();
+                    cloned.kept.extend(group);
+                    cloned
+                })
+                .collect()
+        }
     }
 }
 
@@ -463,24 +396,26 @@ impl PathState {
 fn self_indexed_slot_groups(
     self_indexed_kept: &[Place],
     may_targets: &[Place],
-    same: &[BTreeSet<Place>],
-    may_alias: &AliasSet,
+    aliases: &AliasState,
     places: &Places,
 ) -> Vec<BTreeSet<Place>> {
     let mut slot_groups = Vec::new();
     let mut seen = BTreeSet::new();
     for &t in self_indexed_kept {
-        for slot in must_container_may_index_targets(t, same, may_alias, places) {
+        for slot in must_container_may_index_targets(t, &aliases.same, &aliases.may_alias, places) {
             if !places.kept.contains(&slot)
                 || places.parts_mention_any(slot, may_targets)
                 || !seen.insert(slot)
             {
                 continue;
             }
-            let group: BTreeSet<Place> = slot_aliases_with(slot, places, &|p| group_in(same, p))
-                .into_iter()
-                .filter(|&p| places.kept.contains(&p) && !places.parts_mention_any(p, may_targets))
-                .collect();
+            let group: BTreeSet<Place> =
+                slot_aliases_with(slot, places, &|p| group_in(&aliases.same, p))
+                    .into_iter()
+                    .filter(|&p| {
+                        places.kept.contains(&p) && !places.parts_mention_any(p, may_targets)
+                    })
+                    .collect();
             seen.extend(group.iter().copied());
             if !group.is_empty() {
                 slot_groups.push(group);
@@ -519,50 +454,56 @@ fn overwrite_kept_set(
     next
 }
 
-fn collapse_to_single_path(paths: &mut Vec<PathState>, wildcards: &WildcardMap) {
-    let mut iter = std::mem::take(paths).into_iter();
+fn collapse_vec<T>(items: &mut Vec<T>, mut fold: impl FnMut(&mut T, &T)) {
+    let mut iter = std::mem::take(items).into_iter();
     let Some(mut merged) = iter.next() else { return };
-    for path in iter {
-        merged.fold_in_place(&path, wildcards);
+    for item in iter {
+        fold(&mut merged, &item);
     }
-    paths.push(merged);
+    items.push(merged);
 }
 
-fn normalize_paths(paths: &mut Vec<PathState>) {
-    paths.sort();
-    paths.dedup();
-    let entries = std::mem::take(paths);
-    for (idx, path) in entries.iter().enumerate() {
+fn normalize_vec<T: Clone + Ord>(items: &mut Vec<T>, dominated_by: impl Fn(&T, &T) -> bool) {
+    items.sort();
+    items.dedup();
+    let entries = std::mem::take(items);
+    for (idx, item) in entries.iter().enumerate() {
         let dominated = entries
             .iter()
             .enumerate()
-            .any(|(other_idx, other)| other_idx != idx && path.dominated_by(other));
+            .any(|(other_idx, other)| other_idx != idx && dominated_by(item, other));
         if !dominated {
-            paths.push(path.clone());
+            items.push(item.clone());
         }
     }
 }
 
-fn compact_paths(paths: &mut Vec<PathState>, wildcards: &WildcardMap) {
-    normalize_paths(paths);
-    if paths.len() <= MAX_PATHS {
+fn compact_envs(envs: &mut Vec<EnvState>, places: &Places) {
+    normalize_vec(envs, EnvState::dominated_by);
+    if envs.len() <= MAX_PATHS {
         return;
     }
-    let mut by_kept: BTreeMap<BTreeMap<ExprIdx, BTreeSet<Place>>, PathState> = BTreeMap::new();
-    for path in std::mem::take(paths) {
-        let key: BTreeMap<ExprIdx, BTreeSet<Place>> =
-            path.open.iter().map(|(&read, state)| (read, state.kept.clone())).collect();
+    collapse_vec(envs, |a, b| a.fold_in_place(b, places));
+}
+
+fn compact_reads(states: &mut Vec<ReadState>, places: &Places) {
+    normalize_vec(states, ReadState::dominated_by);
+    if states.len() <= MAX_PATHS {
+        return;
+    }
+    let mut by_kept: BTreeMap<BTreeSet<Place>, ReadState> = BTreeMap::new();
+    for state in std::mem::take(states) {
         by_kept
-            .entry(key)
-            .and_modify(|existing| existing.fold_in_place(&path, wildcards))
-            .or_insert(path);
+            .entry(state.kept.clone())
+            .and_modify(|existing| existing.fold_in_place(&state, places))
+            .or_insert(state);
     }
-    *paths = by_kept.into_values().collect();
-    normalize_paths(paths);
-    if paths.len() <= MAX_PATHS {
+    *states = by_kept.into_values().collect();
+    normalize_vec(states, ReadState::dominated_by);
+    if states.len() <= MAX_PATHS {
         return;
     }
-    collapse_to_single_path(paths, wildcards);
+    collapse_vec(states, |a, b| a.fold_in_place(b, places));
 }
 
 impl Lattice for Addresses {
@@ -575,8 +516,17 @@ impl Lattice for Addresses {
     fn join_in_place(&mut self, other: &Self) {
         match (&mut self.0, &other.0) {
             (Some(ours), Some(theirs)) => {
-                ours.paths.extend(theirs.paths.iter().cloned());
-                compact_paths(&mut ours.paths, &ours.kept_wildcards);
+                ours.envs.extend(theirs.envs.iter().cloned());
+                compact_envs(&mut ours.envs, &ours.places);
+                for (&read, theirs_states) in &theirs.open {
+                    ours.open
+                        .entry(read)
+                        .and_modify(|ours_states| {
+                            ours_states.extend(theirs_states.iter().cloned());
+                            compact_reads(ours_states, &ours.places);
+                        })
+                        .or_insert_with(|| theirs_states.clone());
+                }
                 ours.checked = Checked::default();
             }
             (None, Some(theirs)) => self.0 = Some(theirs.clone()),
@@ -586,15 +536,18 @@ impl Lattice for Addresses {
 
     fn widen_in_place(&mut self, old: &Self) {
         self.join_in_place(old);
-        if let Some(set) = &mut self.0 {
-            collapse_to_single_path(&mut set.paths, &set.kept_wildcards);
+        if let Some(state) = &mut self.0 {
+            collapse_vec(&mut state.envs, |a, b| a.fold_in_place(b, &state.places));
+            for states in state.open.values_mut() {
+                collapse_vec(states, |a, b| a.fold_in_place(b, &state.places));
+            }
         }
     }
 }
 
 struct AddressTransfer<'a> {
     calls: FxHashMap<ExprIdx, AddressCall>,
-    places: Places,
+    places: Arc<Places>,
     /// For every place, the places that mention it, itself included.
     named_through: Vec<Vec<Place>>,
     provider: &'a dyn AddressProvider,
@@ -609,23 +562,35 @@ impl AddressTransfer<'_> {
         matches!(body.expr_idx(expr), Expr::Field { base, .. } if self.provider.owns_addresses(*base))
     }
 
-    fn evaluate(&self, body: &Body, call: ExprIdx, set: &mut PathSet) {
+    fn release_place(open: &mut BTreeMap<ExprIdx, Vec<ReadState>>, place: Place) {
+        open.retain(|_, states| {
+            states.retain(|state| !state.holders.contains(&place));
+            !states.is_empty()
+        });
+    }
+
+    fn evaluate(&self, body: &Body, call: ExprIdx, analysis: &mut AnalysisState) {
         match self.calls.get(&call) {
             Some(AddressCall::Read(address)) => {
                 let owned = self.is_owned_field(body, *address);
-                let mut next = Vec::with_capacity(set.paths.len());
-                for path in std::mem::take(&mut set.paths) {
+                let mut created = Vec::with_capacity(analysis.envs.len());
+                for env in &mut analysis.envs {
                     let place = match self.calls.get(address) {
                         Some(AddressCall::Put(inner)) => self
                             .place(*inner)
-                            .filter(|p| path.known_addresses.contains(p))
+                            .filter(|p| env.known_addresses.contains(p))
                             .or_else(|| self.place(*address)),
                         _ => self.place(*address),
                     };
-                    next.extend(path.read(call, place, owned, &self.places));
+                    let read_state = ReadState::from_env(env, place, owned, &self.places);
+                    env.known_addresses.extend(read_state.holders.iter().copied());
+                    created.push(read_state);
                 }
-                compact_paths(&mut next, &set.kept_wildcards);
-                set.paths = next;
+                compact_envs(&mut analysis.envs, &self.places);
+                // A read repeated by a loop before its release answers for the earlier address too.
+                let entry = analysis.open.entry(call).or_default();
+                entry.extend(created);
+                compact_reads(entry, &self.places);
             }
             Some(AddressCall::Release(address)) => {
                 let direct = self.place(*address);
@@ -634,58 +599,73 @@ impl AddressTransfer<'_> {
                     Some(AddressCall::Put(inner)) => self.place(*inner),
                     _ => None,
                 };
-                for path in &mut set.paths {
-                    if let Some(place) = direct {
-                        path.release(place);
-                        if !is_put {
-                            let aliases = path.must_aliases(place, &self.places);
-                            path.known_addresses.extend(aliases);
+                if let Some(place) = direct {
+                    Self::release_place(&mut analysis.open, place);
+                    if !is_put {
+                        for env in &mut analysis.envs {
+                            let aliases = env.aliases.must_aliases(place, &self.places);
+                            env.known_addresses.extend(aliases);
                         }
-                    }
-                    if let Some(place) = put_inner {
-                        path.release(place);
+                        compact_envs(&mut analysis.envs, &self.places);
                     }
                 }
-                compact_paths(&mut set.paths, &set.kept_wildcards);
+                if let Some(place) = put_inner {
+                    Self::release_place(&mut analysis.open, place);
+                }
             }
             Some(AddressCall::Put(_) | AddressCall::Allocate | AddressCall::Check { .. })
             | None => {}
         }
     }
 
-    fn assign(&self, body: &Body, target: ExprIdx, value: ExprIdx, set: &mut PathSet) {
+    fn assign(&self, body: &Body, target: ExprIdx, value: ExprIdx, analysis: &mut AnalysisState) {
         let Some(target) = self.place(target) else { return };
         let value_owned_field = self.is_owned_field(body, value);
-        let mut next = Vec::with_capacity(set.paths.len());
-        for path in std::mem::take(&mut set.paths) {
-            let (global_source, put_address) = match self.calls.get(&value) {
-                Some(AddressCall::Put(address)) => {
-                    let addr_place = self.place(*address);
-                    let known = addr_place.filter(|p| path.known_addresses.contains(p));
-                    (known, addr_place)
-                }
-                Some(AddressCall::Allocate) => (None, None),
-                _ => {
-                    let src = match body.expr_idx(value) {
-                        Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } => {
-                            self.place(value)
-                        }
-                        _ => None,
-                    };
-                    (src, None)
-                }
-            };
-            next.extend(path.apply_assign(
+        let (put_address, plain_source) = match self.calls.get(&value) {
+            Some(AddressCall::Put(address)) => (self.place(*address), None),
+            Some(AddressCall::Allocate) => (None, None),
+            _ => {
+                let src = match body.expr_idx(value) {
+                    Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } => self.place(value),
+                    _ => None,
+                };
+                (None, src)
+            }
+        };
+        let put_known_globally = put_address.is_some_and(|addr| {
+            !analysis.envs.is_empty()
+                && analysis.envs.iter().all(|env| env.known_addresses.contains(&addr))
+        });
+
+        for states in analysis.open.values_mut() {
+            let mut next = Vec::with_capacity(states.len());
+            for state in std::mem::take(states) {
+                let read_source = plain_source.or_else(|| {
+                    put_address.filter(|addr| put_known_globally || state.holders.contains(addr))
+                });
+                next.extend(state.apply_assign(
+                    target,
+                    read_source,
+                    &self.named_through,
+                    &self.places,
+                ));
+            }
+            compact_reads(&mut next, &self.places);
+            *states = next;
+        }
+
+        for env in &mut analysis.envs {
+            let env_source = plain_source
+                .or_else(|| put_address.filter(|addr| env.known_addresses.contains(addr)));
+            env.apply_assign(
                 target,
-                global_source,
-                put_address,
+                env_source,
                 value_owned_field,
                 &self.named_through,
                 &self.places,
-            ));
+            );
         }
-        compact_paths(&mut next, &set.kept_wildcards);
-        set.paths = next;
+        compact_envs(&mut analysis.envs, &self.places);
     }
 
     fn checked(&self, body: &Body, condition: ExprIdx) -> Checked {
@@ -739,27 +719,21 @@ impl AddressTransfer<'_> {
 impl Transfer<Addresses> for AddressTransfer<'_> {
     fn transfer_stmt(&self, stmt_id: RawIdx, state: &Addresses, body: &Body) -> Addresses {
         let mut next = state.clone();
-        let Some(set) = &mut next.0 else { return next };
+        let Some(analysis) = &mut next.0 else { return next };
         let stmt = StmtId::from_raw(stmt_id);
-        walk_stmt_subexprs(body, stmt, &mut |expr| self.evaluate(body, expr, set));
+        walk_stmt_subexprs(body, stmt, &mut |expr| self.evaluate(body, expr, analysis));
         match body.stmt(stmt) {
-            Stmt::Assign { target, value } => self.assign(body, *target, *value, set),
+            Stmt::Assign { target, value } => self.assign(body, *target, *value, analysis),
             // The caller answers for an address it receives.
             Stmt::Return { value: Some(value) } => {
-                let direct = self.place(*value);
-                let put_inner = match self.calls.get(value) {
-                    Some(AddressCall::Put(address)) => self.place(*address),
-                    _ => None,
-                };
-                for path in &mut set.paths {
-                    if let Some(place) = direct {
-                        path.release(place);
-                    }
-                    if let Some(place) = put_inner {
-                        path.release(place);
+                if let Some(place) = self.place(*value) {
+                    Self::release_place(&mut analysis.open, place);
+                }
+                if let Some(AddressCall::Put(address)) = self.calls.get(value) {
+                    if let Some(place) = self.place(*address) {
+                        Self::release_place(&mut analysis.open, place);
                     }
                 }
-                compact_paths(&mut set.paths, &set.kept_wildcards);
             }
             _ => {}
         }
@@ -768,9 +742,9 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
 
     fn transfer_expr(&self, expr_id: ExprId, state: &Addresses, body: &Body) -> Addresses {
         let mut next = state.clone();
-        if let Some(set) = &mut next.0 {
-            walk_expr(body, expr_id.to_idx(), &mut |expr| self.evaluate(body, expr, set));
-            set.checked = self.checked(body, expr_id.to_idx());
+        if let Some(analysis) = &mut next.0 {
+            walk_expr(body, expr_id.to_idx(), &mut |expr| self.evaluate(body, expr, analysis));
+            analysis.checked = self.checked(body, expr_id.to_idx());
         }
         next
     }
@@ -780,41 +754,47 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
             return Addresses(None);
         }
         let mut next = state.clone();
-        if let Some(set) = &mut next.0 {
-            let checked = std::mem::take(&mut set.checked);
+        if let Some(analysis) = &mut next.0 {
+            let checked = std::mem::take(&mut analysis.checked);
             let (known_places, nothing_to_release) = match edge_kind {
                 CfgEdgeType::TrueBranch => (checked.known_when_true, checked.when_true),
                 CfgEdgeType::FalseBranch => (checked.known_when_false, checked.when_false),
                 _ => (Vec::new(), Vec::new()),
             };
-            if !known_places.is_empty() || !nothing_to_release.is_empty() {
-                for path in &mut set.paths {
+            if !known_places.is_empty() {
+                for env in &mut analysis.envs {
                     for &place in &known_places {
-                        let aliases = path.must_aliases(place, &self.places);
-                        path.known_addresses.extend(aliases);
-                    }
-                    for &place in &nothing_to_release {
-                        path.release(place);
+                        let aliases = env.aliases.must_aliases(place, &self.places);
+                        env.known_addresses.extend(aliases);
                     }
                 }
-                compact_paths(&mut set.paths, &set.kept_wildcards);
+                compact_envs(&mut analysis.envs, &self.places);
+            }
+            for place in nothing_to_release {
+                Self::release_place(&mut analysis.open, place);
             }
         }
         next
     }
 
     fn transfer_loop_var_bind(&self, loop_var: BindingId, state: &mut Addresses, body: &Body) {
-        let Some(set) = &mut state.0 else { return };
+        let Some(analysis) = &mut state.0 else { return };
         let name = body.binding(loop_var).name.as_str();
         let targets: Vec<_> = [local_name(name), state_name(name)]
             .into_iter()
             .filter_map(|head| self.places.numbers.get(&Shape { head, parts: Vec::new() }))
             .copied()
             .collect();
-        for path in &mut set.paths {
-            path.overwrite_direct(&targets, &self.places);
+        for env in &mut analysis.envs {
+            env.overwrite_direct(&targets, &self.places);
         }
-        compact_paths(&mut set.paths, &set.kept_wildcards);
+        compact_envs(&mut analysis.envs, &self.places);
+        for states in analysis.open.values_mut() {
+            for read_state in states.iter_mut() {
+                read_state.overwrite_direct(&targets, &self.places);
+            }
+            compact_reads(states, &self.places);
+        }
     }
 }
 
@@ -864,7 +844,7 @@ mod tests {
             .syntax_node()
             .descendants()
             .find(|n| n.kind() == SyntaxKind::PROCEDURE_DEF)
-            .expect("procedure");
+            .expect("procedure node");
         let lowered = lower_method(&proc_node, false);
         let cfg =
             CfgBuilder::new().build_graph_from_hir(lowered.body.body_stmts_typed(), &lowered.body);
