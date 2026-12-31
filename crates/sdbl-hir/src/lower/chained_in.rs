@@ -7,10 +7,56 @@
 //! syntax, because the lowered tree no longer tells `В ИЕРАРХИИ` from `В`.
 
 use syntax::{Parse, SyntaxKind, SyntaxNode};
-use text_size::TextRange;
+use text_size::{TextRange, TextSize};
 
 use super::expr::has_direct_token;
 use super::from_clause::unwrap_operand;
+
+/// Indexed parse-error spans for O(log M) overlap checks per candidate predicate.
+pub(super) struct ParseErrorIndex {
+    merged_non_empty: Vec<TextRange>,
+    empty_offsets: Vec<TextSize>,
+}
+
+impl ParseErrorIndex {
+    pub(super) fn from_ranges(ranges: impl IntoIterator<Item = TextRange>) -> Self {
+        let mut non_empty = Vec::new();
+        let mut empty_offsets = Vec::new();
+        for range in ranges {
+            if range.is_empty() {
+                empty_offsets.push(range.start());
+            } else {
+                non_empty.push(range);
+            }
+        }
+        non_empty.sort_unstable_by_key(|r| (r.start(), r.end()));
+        let mut merged_non_empty: Vec<TextRange> = Vec::with_capacity(non_empty.len());
+        for range in non_empty {
+            match merged_non_empty.last_mut() {
+                Some(last) if range.start() <= last.end() => {
+                    *last = TextRange::new(last.start(), last.end().max(range.end()));
+                }
+                _ => merged_non_empty.push(range),
+            }
+        }
+        empty_offsets.sort_unstable();
+        empty_offsets.dedup();
+        Self { merged_non_empty, empty_offsets }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.merged_non_empty.is_empty() && self.empty_offsets.is_empty()
+    }
+
+    fn overlaps(&self, range: TextRange) -> bool {
+        let idx = self.merged_non_empty.partition_point(|iv| iv.end() <= range.start());
+        if self.merged_non_empty.get(idx).is_some_and(|iv| iv.start() < range.end()) {
+            return true;
+        }
+        let eidx = self.empty_offsets.partition_point(|&pos| pos <= range.start());
+        self.empty_offsets.get(eidx).is_some_and(|&pos| pos < range.end())
+    }
+}
 
 /// Ranges of every first failing chained-`IN` predicate anywhere inside `sdbl_ast`.
 ///
@@ -23,21 +69,22 @@ pub fn chained_in_predicate_ranges(sdbl_ast: &Parse<SyntaxNode>) -> Vec<TextRang
     if candidates.is_empty() {
         return candidates;
     }
-    let error_ranges: Vec<TextRange> = syntax::sdbl_query::collect_query_parse_errors(sdbl_ast)
-        .into_iter()
-        .map(|(range, _)| range)
-        .collect();
-    filter_syntax_clean(candidates, &error_ranges)
+    let error_index = ParseErrorIndex::from_ranges(
+        syntax::sdbl_query::collect_query_parse_errors(sdbl_ast)
+            .into_iter()
+            .map(|(range, _)| range),
+    );
+    filter_syntax_clean(candidates, &error_index)
 }
 
-/// Same as [`chained_in_predicate_ranges`], reusing parse error ranges already collected for the
+/// Same as [`chained_in_predicate_ranges`], reusing parse error ranges already indexed for the
 /// enclosing package.
 pub(super) fn chained_in_predicate_ranges_in_node(
     root: &SyntaxNode,
-    parse_error_ranges: &[TextRange],
+    parse_errors: &ParseErrorIndex,
 ) -> Vec<TextRange> {
     let candidates = collect_candidate_ranges(root);
-    filter_syntax_clean(candidates, parse_error_ranges)
+    filter_syntax_clean(candidates, parse_errors)
 }
 
 fn collect_candidate_ranges(root: &SyntaxNode) -> Vec<TextRange> {
@@ -53,23 +100,12 @@ fn collect_candidate_ranges(root: &SyntaxNode) -> Vec<TextRange> {
 
 fn filter_syntax_clean(
     candidates: Vec<TextRange>,
-    parse_error_ranges: &[TextRange],
+    parse_errors: &ParseErrorIndex,
 ) -> Vec<TextRange> {
-    if parse_error_ranges.is_empty() {
+    if parse_errors.is_empty() {
         return candidates;
     }
-    candidates
-        .into_iter()
-        .filter(|range| {
-            !parse_error_ranges.iter().any(|err| {
-                if err.is_empty() {
-                    range.start() < err.start() && err.start() < range.end()
-                } else {
-                    err.start() < range.end() && err.end() > range.start()
-                }
-            })
-        })
-        .collect()
+    candidates.into_iter().filter(|&range| !parse_errors.overlaps(range)).collect()
 }
 
 /// The positive `В (...)` that makes `predicate` fail when the query runs.

@@ -8,7 +8,7 @@ use std::ops::Deref;
 pub enum DiagnosticsIncompleteReason {
     /// The semantic projection of notification registrations hit its work limit.
     NotifyProjection,
-    /// Query-text flow analysis for [`QUERY_TEXT_FLOW_CONSUMERS`] hit its work/iteration limit.
+    /// Query-text flow analysis for flow-gated SDBL diagnostics hit its work/iteration limit.
     QueryTextFlow,
 }
 

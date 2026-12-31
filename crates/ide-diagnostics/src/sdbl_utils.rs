@@ -664,9 +664,6 @@ pub(crate) fn query_text_flow_incomplete(
     let check_like = !ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery);
     let check_chained_in =
         !ctx.is_disabled_with_metadata(DiagnosticCode::ChainedInPredicateInQuery);
-    if !check_like && !check_chained_in {
-        return false;
-    }
     let sdbl_hirs = ctx.sdbl_hir_in_file();
     let sdbl_queries = ctx.all_sdbl_in_file();
     let mut bsl_source: Option<std::sync::Arc<String>> = None;
