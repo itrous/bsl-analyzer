@@ -67,6 +67,7 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnusedLocalMethod,
     DiagnosticCode::UnboundFormEventHandler,
     DiagnosticCode::MissingNotifyHandler,
+    DiagnosticCode::CalculationRegisterRepeatedFullWrite,
 ];
 
 const CONFIGURATION_DIAGNOSTICS: &[DiagnosticCode] = &[
@@ -398,6 +399,11 @@ pub fn collect_module_bodies_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
         "ServerCallsInFormEvents",
         ctx,
         handlers::server_calls_in_form_events::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "CalculationRegisterRepeatedFullWrite",
+        ctx,
+        handlers::calculation_register_repeated_full_write::check,
     ));
 
     diagnostics

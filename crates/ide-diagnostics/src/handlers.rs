@@ -7,6 +7,7 @@ pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
 pub mod builtin_function_name_as_declaration;
 pub mod cached_public;
+pub mod calculation_register_repeated_full_write;
 pub mod calculation_register_virtual_table_without_recorder;
 pub mod canonical_spelling_keywords;
 pub mod chained_in_predicate_in_query;
@@ -438,6 +439,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         }
         DiagnosticCode::AwaitOutsideAsync => Some(&await_outside_async::METADATA),
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
+        DiagnosticCode::CalculationRegisterRepeatedFullWrite => {
+            Some(&calculation_register_repeated_full_write::METADATA)
+        }
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)
         }

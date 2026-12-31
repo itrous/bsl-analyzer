@@ -255,6 +255,11 @@ pub struct Register {
     /// used to synthesize `ДанныеГрафика` fields (`<V>ПериодДействия`, ...).
     #[serde(rename = "scheduleValue", default)]
     schedule_value: Option<String>,
+
+    /// `ПериодДействия` of a calculation register: writing its records also fills the table of the
+    /// actual action period. `None` when the metadata does not state it.
+    #[serde(rename = "actionPeriod", default)]
+    action_period: Option<bool>,
 }
 
 impl Register {
@@ -443,6 +448,10 @@ impl Register {
         self.schedule_value.as_deref()
     }
 
+    pub fn action_period(&self) -> Option<bool> {
+        self.action_period
+    }
+
     /// Overlay an extension's adopted copy of this register onto the base: merge
     /// dimensions, resources, and attributes by name (1C lets an extension add new
     /// measurements/resources/attributes to a borrowed register, or replace a
@@ -600,6 +609,9 @@ impl Register {
         if overlay.schedule_value.is_some() {
             self.schedule_value.clone_from(&overlay.schedule_value);
         }
+        if overlay.action_period.is_some() {
+            self.action_period = overlay.action_period;
+        }
         crate::common_attribute::merge_common_attribute_fields(
             &mut self.common_attributes,
             &overlay.common_attributes,
@@ -708,6 +720,7 @@ pub struct RegisterBuilder {
     period_adjustment_length: Option<u32>,
     schedule: Option<String>,
     schedule_value: Option<String>,
+    action_period: Option<bool>,
 }
 
 impl RegisterBuilder {
@@ -813,6 +826,11 @@ impl RegisterBuilder {
         self
     }
 
+    pub fn action_period(mut self, action_period: Option<bool>) -> Self {
+        self.action_period = action_period;
+        self
+    }
+
     pub fn build(self) -> Register {
         Register {
             read_properties: Default::default(),
@@ -837,6 +855,7 @@ impl RegisterBuilder {
             period_adjustment_length: self.period_adjustment_length,
             schedule: self.schedule,
             schedule_value: self.schedule_value,
+            action_period: self.action_period,
         }
     }
 }
