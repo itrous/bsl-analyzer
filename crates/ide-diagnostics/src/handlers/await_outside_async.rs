@@ -24,11 +24,16 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 /// inside torn `#Если` expression fragments whose selected branch depends on the target
 /// environment.
 ///
-/// shortcut: module-level initialization code (`ctx.is_module_code()`) is intentionally
-/// skipped until platform semantics for top-level `Ждать` are verified separately.
+/// shortcut: module-level initialization code (`ctx.is_module_code()`) is skipped until
+/// platform semantics for top-level `Ждать` are verified separately, and standalone `#Вставка`
+/// blocks stay unparsed because the extension weaving/effective passes disable `body_env`
+/// (same boundary as `PlatformMemberNewerThanMinVersion`).
 pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::AwaitOutsideAsync;
-    if ctx.is_disabled_with_metadata(code) || ctx.is_module_code() || is_async(ctx.root()) {
+    if ctx.is_disabled_with_metadata(code)
+        || ctx.is_module_code()
+        || async_modifier_token(ctx.root()).is_some()
+    {
         return;
     }
     let mut awaits = ctx
@@ -66,15 +71,17 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     }
 }
 
-fn is_async(method: &SyntaxNode) -> bool {
+/// The `Асинх`/`Async` modifier token of a method declaration, stopping at
+/// `Процедура`/`Функция` so a method named `Асинх`/`Async` is not treated as async.
+pub(crate) fn async_modifier_token(method: &SyntaxNode) -> Option<SyntaxToken> {
     for child in method.children_with_tokens() {
         match child.kind() {
-            SyntaxKind::KW_ASYNC => return true,
-            SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION => return false,
+            SyntaxKind::KW_ASYNC => return child.into_token(),
+            SyntaxKind::KW_PROCEDURE | SyntaxKind::KW_FUNCTION => return None,
             _ => {}
         }
     }
-    false
+    None
 }
 
 /// The keyword of `node`, when it is certainly the operator. `Ждать` is not a reserved word:
@@ -235,28 +242,29 @@ mod tests {
     }
 
     #[test]
-    fn extension_insert_is_judged_by_its_effective_method() {
-        let check_insert = |base_header: &str| {
-            let mut builder = test_fixture::CfeFixtureBuilder::new("");
-            builder.add_base_module(
-                "Сервер",
-                &format!("{base_header} Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n"),
-            );
-            builder.add_extension("Расш", "");
-            let ext = "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель(А)\n\tБ = 1;\n\
-                       #Вставка\n\tЖдать А;\n#КонецВставки\nКонецПроцедуры\n";
-            let diagnostics = crate::test_utils::check_cfe_at_with_db(
-                "CommonModules/Сервер/Ext/Module.bsl",
-                ext,
-                builder.build(),
-                &[],
-                crate::DiagnosticsConfig::all_enabled(),
-                |_| {},
-                |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
-            );
-            reported(ext, diagnostics)
-        };
-        assert_eq!(check_insert("Процедура"), [(5, "Ждать".to_string())]);
-        assert!(check_insert("Асинх Процедура").is_empty());
+    fn paired_extension_keeps_compilation_conditions() {
+        let path = "Ext/ManagedApplicationModule.bsl";
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_extension("Own", "");
+        let ext = "#Если Сервер И Не Сервер Тогда\nПроцедура А(П)\n    Ждать П;\nКонецПроцедуры\n\
+                   #КонецЕсли\nПроцедура Б(П)\n#Если Клиент Тогда\n    Ждать П;\n#КонецЕсли\n\
+                   КонецПроцедуры\n";
+        let diagnostics = crate::test_utils::check_cfe_at_with_db(
+            path,
+            ext,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let p = fixture.root().join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, "Процедура База()\nКонецПроцедуры\n").unwrap();
+            },
+            |db, ctx| {
+                assert!(ide_db::weaving_target(db, ctx.file_id).is_some());
+                crate::file_diagnostics(db, ctx.file_id, ctx.config)
+            },
+        );
+        assert_eq!(reported(ext, diagnostics), [(8, "Ждать".to_string())]);
     }
 }

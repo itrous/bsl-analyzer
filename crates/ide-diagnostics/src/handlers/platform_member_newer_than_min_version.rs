@@ -84,7 +84,11 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
             continue;
         };
         let owned = match token.kind() {
-            SyntaxKind::KW_ASYNC => crate::body_context::is_method_node(&parent),
+            SyntaxKind::KW_ASYNC => {
+                crate::body_context::is_method_node(&parent)
+                    && super::await_outside_async::async_modifier_token(&parent).as_ref()
+                        == Some(&token)
+            }
             SyntaxKind::KW_AWAIT => {
                 parent.kind() == SyntaxKind::AWAIT_EXPR && !uncompiled.contains_node(ctx, &parent)
             }
@@ -564,6 +568,16 @@ mod tests {
                 && d.message.contains("ЦветФонаГруппировки")),
             "SpreadsheetDocument.ЦветФонаГруппировки (removed in 8.5.4) must emit UnresolvedField on 8.5.4: {diags_85:?}"
         );
+    }
+
+    #[test]
+    fn a_method_named_async_does_not_require_8_3_18() {
+        for source in [
+            "Процедура Асинх(П)\n    П = 1;\nКонецПроцедуры\n",
+            "Функция Async(P)\n    Возврат P;\nКонецФункции\n",
+        ] {
+            assert!(newer(source, Some("8.3.17")).is_empty(), "{source}");
+        }
     }
 
     #[test]
