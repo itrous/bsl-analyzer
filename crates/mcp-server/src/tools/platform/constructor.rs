@@ -77,7 +77,11 @@ pub(super) fn format_constructor(
         Some(docs) => {
             let _ = writeln!(out, "```bsl\n{}\n```\n", docs.syntax);
         }
-        None => format_constructor_signature(out, type_name, &constructor.parameters),
+        None => format_constructor_signature(
+            out,
+            &display_type_name(type_name),
+            &constructor.parameters,
+        ),
     }
     if let Some(docs) = docs.as_ref() {
         let notes = docs.notes.as_deref();

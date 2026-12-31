@@ -156,7 +156,7 @@ fn candidate_value(
     let display = if candidate.platform_ref.is_some() {
         display_type_name(&candidate.display)
     } else {
-        candidate.display.to_string()
+        candidate.display.clone()
     };
     let mut out = Map::new();
     out.insert("display".into(), json!(display));

@@ -3190,12 +3190,52 @@ mod tests {
         };
         assert!(!items.iter().any(shown), "an entity is left in the items");
 
+        // A member may be stored under either name of its type.
+        let english_names: std::collections::BTreeMap<_, _> = items
+            .iter()
+            .filter(|item| item["kind"] == "type")
+            .map(|item| (item["name"].as_str().unwrap(), item["english_name"].as_str().unwrap()))
+            .collect();
+        let mut opened = std::collections::BTreeMap::<&str, usize>::new();
+        for item in items {
+            let text = |key: &str| item[key].as_str().unwrap();
+            let kind = text("kind");
+            let owner = match kind {
+                "type" if text("name").contains(".<") => None,
+                "method" | "property" if text("owner").contains(".<") => Some(text("owner")),
+                _ => continue,
+            };
+            *opened.entry(kind).or_default() += 1;
+            // A method hides a property of the same English name, as in any other type.
+            let hidden = kind == "property"
+                && items.iter().any(|other| {
+                    other["kind"] == "method"
+                        && other["owner"] == item["owner"]
+                        && other["english_name"] == item["english_name"]
+                });
+            let spellings = [text("name"), text("english_name")];
+            for spelling in &spellings[..if hidden { 1 } else { 2 }] {
+                let help = bsl_syntax_help(spelling, owner, 50_000).unwrap();
+                let card = structured(&help);
+                assert_eq!(card["kind"], kind, "{owner:?} {spelling}: {card}");
+                for answer in [extract_text(&help), &card.to_string()] {
+                    assert!(!answer.contains("&lt;"), "{owner:?} {spelling}: {answer}");
+                }
+                let card = if kind == "method" { &card["matches"][0] } else { card };
+                assert_eq!(card["name"], item["name"], "{owner:?} {spelling}");
+                if let Some(owner) = owner {
+                    let shown = card["owner_type"].as_str().unwrap();
+                    let same_type = shown == owner || english_names.get(owner) == Some(&shown);
+                    assert!(same_type, "{owner} {spelling} is answered for {shown}");
+                }
+            }
+        }
+        assert_eq!(opened.len(), 3, "types, methods and properties were opened: {opened:?}");
+
         let pattern = items
             .iter()
             .find(|item| item["kind"] == "type" && item["name"].as_str().unwrap().contains(".<"))
-            .expect("the corpus has pattern types");
-        let by_name = bsl_syntax_help(pattern["name"].as_str().unwrap(), None, 50_000).unwrap();
-        assert_eq!(structured(&by_name)["name"], pattern["name"]);
+            .unwrap();
         let by_id =
             bsl_syntax_help_by_reference_id(pattern["reference_id"].as_str().unwrap(), 50_000)
                 .unwrap();
