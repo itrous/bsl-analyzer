@@ -1403,6 +1403,12 @@ struct TracedValue {
 /// field assigned earlier in the same handler, also when the comment only
 /// concatenates such a variable or passes it through a string function, and
 /// when the error info itself was saved to a variable first.
+///
+/// shortcut: assignments are collected from `except_clause.descendants()` in
+/// text order without CFG reachability, so an assignment inside an exiting
+/// branch (`Возврат`/`Прервать`/`Продолжить` in `Если` or a nested `Исключение`)
+/// is still treated as overwriting earlier bindings. Accurate per-path tracking
+/// belongs in a CFG/dataflow pass rather than CST control-flow walks in `hir-def`.
 fn resolve_comment_in_except_block(arg: &SyntaxNode, call_node: &SyntaxNode) -> Option<bool> {
     let except_clause = call_node.ancestors().find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)?;
 
