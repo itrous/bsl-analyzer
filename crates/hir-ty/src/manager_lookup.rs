@@ -483,6 +483,28 @@ mod tests {
     }
 
     #[test]
+    fn union_field_merging_does_not_intern_intermediate_prefixes() {
+        let db = InMemoryDb::new();
+        let mut config = Configuration::new("Test");
+        let mut managers = Vec::new();
+        let mut refs = Vec::new();
+        for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            config.add_metadata_object(enum_mdo(name, vec!["Да"]));
+            managers.push(db.object_manager(MdoType::Enum, name.to_string(), &RootConfigCtx));
+            refs.push(db.metadata_ref(MetadataKind::EnumRef, name.to_string(), &RootConfigCtx));
+        }
+        let configs = wrap(config);
+        let union = db.union(managers);
+        let expected = db.union(refs);
+        let before = db.len();
+
+        let fields = crate::enumerate_fields(&db, &ConfigsObjectResolver(&configs), union);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].ty, expected);
+        assert_eq!(db.len(), before, "must not intern intermediate prefix unions");
+    }
+
+    #[test]
     fn lookup_catalog_predefined_resolves_to_catalog_ref() {
         let mut config = Configuration::new("Test");
         config.add_metadata_object(catalog("Валюты", vec!["Доллар", "Евро"]));

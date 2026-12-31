@@ -296,12 +296,11 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         mdo_type: MdoType,
         owner_name: &Name,
     ) -> Method {
-        let mut dto = method_dto_from_platform(self.db, method);
-        if let Some(raw) = method.return_type.as_deref() {
-            dto.return_ty =
-                Some(lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
-        }
-        dto
+        let return_ty = method
+            .return_type
+            .as_deref()
+            .map(|raw| lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
+        method_dto_with_return(method, return_ty)
     }
 
     /// The result type comes from the lookup [`Self::method_return_type`] uses: the catalog
@@ -507,6 +506,11 @@ pub fn module_implicit_field_names(
 }
 
 fn method_dto_from_platform(db: &dyn TypeKernelDb, method: &PlatformMethod) -> Method {
+    let return_ty = method.return_type.as_ref().map(|ret| lower_return_type_string_typeid(db, ret));
+    method_dto_with_return(method, return_ty)
+}
+
+fn method_dto_with_return(method: &PlatformMethod, return_ty: Option<TypeId>) -> Method {
     // Имена берутся у каталога, а не у сырых полей: у шаблонных записей менеджера `name`
     // усечено до `&lt;Имя`, и карточка показала бы двадцать два одинаковых члена с этим
     // именем вместо `СоздатьЭлемент`, `СоздатьГруппу` и остальных.
@@ -514,7 +518,7 @@ fn method_dto_from_platform(db: &dyn TypeKernelDb, method: &PlatformMethod) -> M
     Method {
         name: Name::new(russian.as_str()),
         english_name: fallback_name(english.as_str(), russian.as_str()),
-        return_ty: method.return_type.as_ref().map(|ret| lower_return_type_string_typeid(db, ret)),
+        return_ty,
         params: method.parameters.clone(),
         env: Some(hir_def::execution_env::EnvFlags::from_platform_context(method.context.as_ref())),
     }

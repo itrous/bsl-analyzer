@@ -1999,4 +1999,42 @@ mod tests {
             assert_eq!(field.ty, looked_up.ty, "enumeration and lookup agree on {name}");
         }
     }
+
+    #[test]
+    fn union_field_merge_keeps_english_alias_separate_and_preserves_filter_value_ty() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(catalog(
+            "A",
+            vec![attr("Код", Some("Code"), AttributeType::String { length: None })],
+        ));
+        let mut doc = MetadataObject::new(MdoType::Document, "B");
+        doc.add_attribute(attr("Код", None, AttributeType::String { length: None }));
+        doc.add_attribute(attr("Code", None, AttributeType::Boolean));
+        config.add_metadata_object(doc);
+        let parent = MdoType::AccumulationRegister;
+        for name in ["A", "B"] {
+            config.add_register(register_with(name, parent, vec![], vec![], vec![]));
+        }
+        let configs = wrap(config);
+
+        let union_objects = union(vec![
+            metadata_ref(MetadataKind::CatalogRef, "A"),
+            metadata_ref(MetadataKind::DocumentRef, "B"),
+        ]);
+        let object_fields = enumerate_fields(&configs, &union_objects);
+        assert_eq!(
+            object_fields.iter().find(|f| f.name.as_str() == "Код").unwrap().ty,
+            string(),
+            "English alias on one arm must not absorb a separate attribute on another arm",
+        );
+
+        let filter_kind = MetadataKind::RegisterFilter { parent };
+        let union_filters =
+            union(vec![metadata_ref(filter_kind, "A"), metadata_ref(filter_kind, "B")]);
+        let filter_fields = enumerate_fields(&configs, &union_filters);
+        assert_value_ty(
+            filter_fields.iter().find(|f| f.name.as_str() == "Период").unwrap(),
+            date(),
+        );
+    }
 }

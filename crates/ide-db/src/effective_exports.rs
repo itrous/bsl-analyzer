@@ -295,15 +295,20 @@ pub fn effective_module_exports_query(
         let (rank, source_extension) =
             db.config_root_rank_and_label(file).unwrap_or((usize::MAX, None));
         let module_id = ModuleId::new(file);
+        if let Some((mdo_type, object_name)) = owner {
+            if !candidate_matches_winning_owner(
+                db,
+                file,
+                mdo_type,
+                object_name.as_str(),
+                winning_mdo.as_deref(),
+                winning_register.as_deref(),
+            ) {
+                continue;
+            }
+        }
         let tree = db.symbol_tree(module_id);
         let meta = db.module_metadata(module_id);
-        if !candidate_matches_winning_owner(
-            winning_mdo.as_deref(),
-            winning_register.as_deref(),
-            &meta,
-        ) {
-            continue;
-        }
 
         if source_extension.is_none() {
             result.methods.extend(tree.exported_methods().cloned().map(|method| {
@@ -493,27 +498,29 @@ pub fn effective_module_exports_query(
 }
 
 fn candidate_matches_winning_owner(
+    db: &dyn RootDatabase,
+    file: FileId,
+    mdo_type: MdoType,
+    object_name: &str,
     winning_mdo: Option<&bsl_metadata::MetadataObject>,
     winning_register: Option<&bsl_metadata::Register>,
-    meta: &ModuleMetadata,
 ) -> bool {
-    if let (Some(winning), Some(candidate)) = (winning_mdo, meta.mdo.as_deref()) {
-        let origin = |obj: &bsl_metadata::MetadataObject| {
-            match obj.object_belonging() {
-                bsl_metadata::ObjectBelonging::Adopted => obj.extends_uuid().or_else(|| obj.uuid()),
-                _ => obj.uuid(),
+    if let Some(winning) = winning_mdo {
+        if let Some(winning_uuid) = winning.uuid() {
+            if let Some(candidate) = db.resolve_metadata_object(file, mdo_type, object_name) {
+                if let Some(cand_uuid) = candidate.uuid() {
+                    return cand_uuid == winning_uuid;
+                }
             }
-            .copied()
-        };
-        if let (Some(w), Some(c)) = (origin(winning), origin(candidate)) {
-            return w == c;
         }
     }
-    if let (Some(winning), Some(candidate)) = (winning_register, meta.register.as_deref()) {
-        if !winning.uuid().is_nil() && !candidate.uuid().is_nil() {
-            return candidate.uuid() == winning.uuid()
-                || candidate.adopts(winning)
-                || winning.adopts(candidate);
+    if let Some(winning) = winning_register {
+        if !winning.uuid().is_nil() {
+            if let Some(candidate) = db.resolve_register(file, mdo_type, object_name) {
+                if !candidate.uuid().is_nil() {
+                    return candidate.uuid() == winning.uuid();
+                }
+            }
         }
     }
     true

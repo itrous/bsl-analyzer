@@ -481,6 +481,28 @@ fn declared_dependency_is_visible_without_merging_independent_same_named_objects
         !own_ty.has_field(&hir::Name::new("ЧужойФлаг")),
         "independent same-named catalog in dependency must not leak exported variables into has_field()"
     );
+    let unrelated_form = FileId(6);
+    let form_path =
+        fixture.directory.path().join("unrelated/Catalogs/Свой/Forms/Форма/Ext/Form/Module.bsl");
+    let mut files =
+        fixture.db.source_root_input(SourceRootId(0)).root(&fixture.db).file_set().clone();
+    files.insert(unrelated_form, VfsPath::new(form_path.to_string_lossy().as_ref()));
+    fixture.db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    fixture.db.set_file_source_root(unrelated_form, SourceRootId(0));
+    fixture.db.set_file_text(unrelated_form, "Перем ЧужойФлагФормы Экспорт;");
+    assert!(
+        ide_db::effective_module_exports_query(
+            &fixture.db,
+            SourceRootId(0),
+            Some(fixture.extension),
+            ide_db::EffectiveModuleRole::ManagedForm,
+            Some((MdoType::Catalog, "Свой".to_string())),
+            Some("Форма".to_string()),
+        )
+        .variables
+        .is_empty(),
+        "independent same-named catalog's form module must not leak exported variables"
+    );
     let result = effective(&fixture);
     assert_eq!(ty(&result, "нетполучателя"), fixture.db.number(None, None));
     let fields = messages(&fixture, fixture.extension, DiagnosticCode::UnresolvedField);
@@ -488,6 +510,54 @@ fn declared_dependency_is_visible_without_merging_independent_same_named_objects
     assert!(fields[0].contains("ПолеЧужого"));
     assert_query_ranges(&fixture);
     assert!(messages(&fixture, fixture.extension, DiagnosticCode::UnresolvedMethodCall).is_empty());
+}
+
+#[test]
+fn adopted_register_with_stale_target_uuid_keeps_its_record_set_exports() {
+    let mut fixture = setup(false, ExtensionScope::InfoBase, "", "");
+    let root = fixture.directory.path();
+    write(
+        &root.join("base"),
+        "InformationRegisters/РегистрСведенийТест.xml",
+        &object("InformationRegister", "РегистрСведенийТест", 10, None, ""),
+    );
+    write(
+        &root.join("extension"),
+        "InformationRegisters/РегистрСведенийТест.xml",
+        &object("InformationRegister", "РегистрСведенийТест", 20, Some(99), ""),
+    );
+    let mut snapshot = WorkspaceConfigsSnapshot::from_paths(vec![
+        (None, root.join("base")),
+        (Some("СвоеРасширение".to_owned()), root.join("extension")),
+    ]);
+    snapshot.closures = vec![vec![], vec![]];
+    snapshot.topological_order = vec![0, 1];
+    snapshot.extension_scopes = vec![None, Some(ExtensionScope::InfoBase)];
+    fixture.db.set_workspace_configs_snapshot(snapshot);
+
+    let ext_record_set = FileId(5);
+    let rs_path =
+        root.join("extension/InformationRegisters/РегистрСведенийТест/Ext/RecordSetModule.bsl");
+    let mut files =
+        fixture.db.source_root_input(SourceRootId(0)).root(&fixture.db).file_set().clone();
+    files.insert(ext_record_set, VfsPath::new(rs_path.to_string_lossy().as_ref()));
+    fixture.db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    fixture.db.set_file_source_root(ext_record_set, SourceRootId(0));
+    fixture.db.set_file_text(ext_record_set, "Перем СвойФлагРегистра Экспорт;");
+    assert!(
+        ide_db::effective_module_exports_query(
+            &fixture.db,
+            SourceRootId(0),
+            Some(fixture.extension),
+            ide_db::EffectiveModuleRole::RecordSet,
+            Some((MdoType::InformationRegister, "РегистрСведенийТест".to_string())),
+            None,
+        )
+        .variables
+        .iter()
+        .any(|v| v.variable.name.as_str() == "СвойФлагРегистра"),
+        "adopted register with stale target UUID must keep its own record-set module exports"
+    );
 }
 
 #[test]
