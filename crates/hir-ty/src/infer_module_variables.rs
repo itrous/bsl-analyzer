@@ -48,34 +48,34 @@ impl OpenArgSuppressions {
     }
 }
 
-/// Cycle-safe memoised walk state for [`InferenceContext::value_may_be_open`].
+/// Linear cycle-safe memoised walk state for [`InferenceContext::value_may_be_open`].
 #[derive(Default)]
 pub(super) struct OpenWalk {
-    active: FxHashSet<(ExprId, bool, bool)>,
-    memo: FxHashMap<(ExprId, bool, bool), bool>,
-    hit_cycle: bool,
+    known_open: FxHashSet<(ExprId, bool, bool)>,
+    known_closed: FxHashSet<(ExprId, bool, bool)>,
+    visited: FxHashSet<(ExprId, bool, bool)>,
 }
 
 impl OpenWalk {
-    pub(super) fn enter(&mut self, key: (ExprId, bool, bool)) -> Result<bool, bool> {
-        if let Some(&cached) = self.memo.get(&key) {
-            return Err(cached);
+    pub(super) fn enter(&mut self, key: (ExprId, bool, bool)) -> Option<bool> {
+        if self.known_open.contains(&key) {
+            return Some(true);
         }
-        if !self.active.insert(key) {
-            self.hit_cycle = true;
-            return Err(false);
+        if self.known_closed.contains(&key) || !self.visited.insert(key) {
+            return Some(false);
         }
-        let prev = self.hit_cycle;
-        self.hit_cycle = false;
-        Ok(prev)
+        None
     }
 
-    pub(super) fn leave(&mut self, key: (ExprId, bool, bool), prev_cycle: bool, open: bool) {
-        self.active.remove(&key);
-        let cycled = self.hit_cycle;
-        self.hit_cycle |= prev_cycle;
-        if open || !cycled {
-            self.memo.insert(key, open);
+    pub(super) fn mark_open(&mut self, key: (ExprId, bool, bool)) {
+        self.known_open.insert(key);
+    }
+
+    pub(super) fn finish_root(&mut self, open: bool) {
+        if open {
+            self.visited.clear();
+        } else {
+            self.known_closed.extend(self.visited.drain());
         }
     }
 }
@@ -634,12 +634,18 @@ impl InferenceContext<'_> {
         let mut args = FxHashSet::default();
         let mut walk = OpenWalk::default();
         for (call_expr, receiver, call_args) in entries {
-            if receiver.is_some_and(|recv| self.value_may_be_open(recv, false, false, &mut walk)) {
-                calls.insert(call_expr);
-                continue;
+            if let Some(recv) = receiver {
+                let open = self.value_may_be_open(recv, false, false, &mut walk);
+                walk.finish_root(open);
+                if open {
+                    calls.insert(call_expr);
+                    continue;
+                }
             }
             for arg in call_args {
-                if self.value_may_be_open(arg, false, false, &mut walk) {
+                let open = self.value_may_be_open(arg, false, false, &mut walk);
+                walk.finish_root(open);
+                if open {
                     args.insert(arg);
                 }
             }
@@ -659,7 +665,9 @@ impl InferenceContext<'_> {
             if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
                 return false;
             }
-            self.value_may_be_open(expr, true, false, &mut walk)
+            let open = self.value_may_be_open(expr, true, false, &mut walk);
+            walk.finish_root(open);
+            open
         })
     }
 

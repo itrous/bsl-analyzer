@@ -6208,12 +6208,13 @@ impl<'db> InferenceContext<'db> {
         seen: &mut OpenWalk,
     ) -> bool {
         let key = (expr, untyped, member_read);
-        let prev_cycle = match seen.enter(key) {
-            Ok(prev) => prev,
-            Err(cached) => return cached,
-        };
+        if let Some(cached) = seen.enter(key) {
+            return cached;
+        }
         let open = self.value_may_be_open_inner(expr, untyped, member_read, seen);
-        seen.leave(key, prev_cycle, open);
+        if open {
+            seen.mark_open(key);
+        }
         open
     }
 
