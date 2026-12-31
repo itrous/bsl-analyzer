@@ -15,9 +15,9 @@ use la_arena::RawIdx;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
-    apply_may_alias_updates, apply_same_updates, compute_must_copies, group_in, intersect_same,
-    may_group_in, must_container_may_index_targets, slot_aliases_with, stable_targets,
-    sync_same_into_may, update_may_alias, AliasSet,
+    apply_may_alias_updates, apply_same_updates, compute_must_copies, container_aliases_with,
+    group_in, intersect_same, may_group_in, must_container_may_index_targets, slot_aliases_with,
+    stable_targets, sync_same_into_may, update_may_alias, AliasSet,
 };
 use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
@@ -289,7 +289,8 @@ impl OpenRead {
             let mut split_kept: Vec<BTreeSet<Place>> = Vec::new();
             if extra_kept.is_empty() {
                 if let Some(src) = source {
-                    let src_group = group_in(&branch.aliases.same, src);
+                    let src_group =
+                        container_aliases_with(src, places, &|p| group_in(&branch.aliases.same, p));
                     let writes_address =
                         !src_group.is_disjoint(&branch.kept) || !src_group.is_disjoint(holders);
                     let self_indexed_kept: Vec<Place> = branch_must_targets
@@ -498,7 +499,9 @@ impl Held {
     }
 
     fn read(&mut self, call: ExprIdx, place: Option<Place>, owned_field: bool, places: &Places) {
-        let holders = place.map(|place| self.group(place)).unwrap_or_default();
+        let holders = place
+            .map(|place| container_aliases_with(place, places, &|p| self.group(p)))
+            .unwrap_or_default();
         self.known_addresses.extend(holders.iter().copied());
         let owned = owned_field || holders.iter().any(|p| self.owned_places.contains(p));
         let mut entry = OpenRead::from_holders(
@@ -562,7 +565,7 @@ impl Held {
             }
             return;
         }
-        let source_group = self.group(source);
+        let source_group = container_aliases_with(source, places, &|p| self.group(p));
         let source_is_owned =
             value_owned_field || source_group.iter().any(|p| self.owned_places.contains(p));
         let source_is_known = source_group.iter().any(|p| self.known_addresses.contains(p));

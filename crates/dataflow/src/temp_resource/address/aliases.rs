@@ -143,6 +143,15 @@ fn container_aliases_memo(
     aliases
 }
 
+pub(super) fn container_aliases_with(
+    place: Place,
+    places: &Places,
+    lookup: &impl Fn(Place) -> BTreeSet<Place>,
+) -> BTreeSet<Place> {
+    let mut memo = FxHashMap::default();
+    container_aliases_memo(place, places, lookup, &mut memo)
+}
+
 pub(super) fn slot_aliases_with(
     place: Place,
     places: &Places,
@@ -240,12 +249,15 @@ pub(super) fn compute_must_copies(
     if gen_targets.is_empty() {
         return Vec::new();
     }
+    let mut memo = FxHashMap::default();
     unaffected_sources(named_through, source, may_targets, places)
         .into_iter()
         .filter_map(|place| {
             let to: BTreeSet<_> =
                 gen_targets.iter().filter_map(|&t| places.renamed(place, source, t)).collect();
-            (!to.is_empty()).then(|| (group_in(same, place), to))
+            (!to.is_empty()).then(|| {
+                (container_aliases_memo(place, places, &|p| group_in(same, p), &mut memo), to)
+            })
         })
         .collect()
 }
@@ -281,6 +293,7 @@ pub(super) fn apply_may_alias_updates(
         .copied()
         .filter(|&t| !places.parts_mention_any(t, must_targets))
         .collect();
+    let mut memo = FxHashMap::default();
     let may_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = source
         .map(|src| {
             unaffected_sources(named_through, src, must_targets, places)
@@ -290,7 +303,17 @@ pub(super) fn apply_may_alias_updates(
                         .iter()
                         .filter_map(|&t| places.renamed(place, src, t))
                         .collect();
-                    (!to_may.is_empty()).then(|| (may_group_in(may_alias, place), to_may))
+                    (!to_may.is_empty()).then(|| {
+                        (
+                            container_aliases_memo(
+                                place,
+                                places,
+                                &|p| may_group_in(may_alias, p),
+                                &mut memo,
+                            ),
+                            to_may,
+                        )
+                    })
                 })
                 .collect()
         })
