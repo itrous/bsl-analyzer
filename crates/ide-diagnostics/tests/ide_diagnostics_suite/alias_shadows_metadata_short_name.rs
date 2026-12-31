@@ -6,7 +6,8 @@
 //! dimensions, no `Ссылка`) must not take it over. The configuration is synthetic and staged on
 //! disk, so no installed platform is needed. The scope control (an alias of a subquery does not
 //! reach the outer query) lives next to the scope itself, in `sdbl-hir`: the checker stays silent
-//! on an unknown qualifier, so no diagnostic could tell a leaked alias from a missing one.
+//! on an unknown qualifier when a source is a subquery, so no diagnostic could tell a leaked alias
+//! from a missing one.
 
 use std::path::Path;
 
