@@ -373,6 +373,26 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         1
     );
+
+    // An alias created only on a branch without the read does not block holder copying for the read.
+    let other_branch_alias_allows_holder_copy =
+        "Если Флаг Тогда\nКурсор = Новый Структура(\"Ряд\");\n\
+         Д = ПолучитьИзВременногоХранилища(Ячейки[Позиция.Ряд][Колонка]);\n\
+         Иначе\nКурсор = Позиция;\nКонецЕсли;\n\
+         Курсор.Ряд = Колонка;\n\
+         УдалитьИзВременногоХранилища(Ячейки[Позиция.Ряд][Курсор.Ряд]);";
+    assert_eq!(
+        reported("Флаг, Позиция, Ячейки, Колонка", other_branch_alias_allows_holder_copy),
+        0
+    );
+
+    // A weak target appearing both inside `source` and in an outer base invalidates the renamed holder.
+    let weak_target_inside_and_outside_source =
+        "Если Флаг Тогда\nКурсор = Позиция;\nИначе\nКурсор = Запасная;\nКонецЕсли;\n\
+         Д = ПолучитьИзВременногоХранилища(Позиция.Узел.Адреса[Позиция.Узел.Следующий.Номер]);\n\
+         Курсор.Узел = Позиция.Узел.Следующий;\n\
+         УдалитьИзВременногоХранилища(Позиция.Узел.Адреса[Курсор.Узел.Номер]);";
+    assert_eq!(reported("Флаг, Позиция, Запасная", weak_target_inside_and_outside_source), 1);
 }
 
 #[test]
@@ -526,6 +546,18 @@ fn put_to_existing_address_returns_that_address() {
                                      Кэш[Копия] = Копия;\n\
                                      Кэш[Адрес] = Неопределено;";
     assert_eq!(reported("Адрес, Флаг", conditional_put_key_alias), 1);
+
+    // Rebinding a key obtained from conditional Put does not leave a ghost wildcard when the
+    // original slot key is subsequently cleared.
+    let conditional_put_key_cleared = "Если Флаг Тогда\n\
+                                       Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                       КонецЕсли;\n\
+                                       Кэш[Адрес] = Адрес;\n\
+                                       Копия = ПоместитьВоВременноеХранилище(1, Адрес);\n\
+                                       Сообщить(Кэш[Копия]);\n\
+                                       Копия = Неопределено;\n\
+                                       Кэш[Адрес] = Неопределено;";
+    assert_eq!(reported("Адрес, Флаг", conditional_put_key_cleared), 1);
 
     // Identical inline Put expressions in Read and Release refer to the same address.
     let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\

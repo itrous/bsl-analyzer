@@ -339,6 +339,32 @@ impl Places {
         false
     }
 
+    /// True when `place` reaches any target in `targets` along a path that does not pass through
+    /// `source` (so replacing `source` still leaves an occurrence of that target in the renamed
+    /// expression).
+    pub(super) fn mentions_any_outside(
+        &self,
+        place: Place,
+        source: Place,
+        targets: &[Place],
+    ) -> bool {
+        if targets.is_empty() || place == source {
+            return false;
+        }
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if cur == source || !seen.insert(cur) {
+                continue;
+            }
+            if targets.contains(&cur) {
+                return true;
+            }
+            stack.extend(&self.shape(cur).parts);
+        }
+        false
+    }
+
     /// When a kept place mentions `targets` only inside an index expression (not its own
     /// container chain), degrades it to the enclosing container's wildcard element `container[*]`.
     pub(super) fn degrade_for_index_change(
