@@ -51,7 +51,7 @@ crates/hir-ty/src/notify_targets.rs	2300
 crates/hir-ty/src/query_text_dataflow.rs	2650
 crates/hir-ty/src/value_origin.rs	1100
 crates/ide-db/src/database.rs	5150
-crates/ide-db/src/metadata.rs	3950
+crates/ide-db/src/metadata.rs	3823
 crates/ide-db/src/queries.rs	1250
 crates/ide-diagnostics/src/sdbl_utils.rs	1150
 crates/ide-host-core/src/diagnostics_baseline.rs	1050
@@ -94,7 +94,7 @@ crates/mcp-server/src/workspace_lease.rs	1350
 crates/parser/src/grammar/sdbl/expressions.rs	1150
 crates/parser/src/grammar/sdbl/select.rs	1500
 crates/parser/src/parser.rs	1450
-crates/project-model/src/lib.rs	6450
+crates/project-model/src/lib.rs	6165
 crates/sdbl-hir/src/hir.rs	1550
 crates/sdbl-hir/src/lower/diagnostics.rs	1500
 crates/sdbl-hir/src/lower/from_clause.rs	2050

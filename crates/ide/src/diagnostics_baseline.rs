@@ -64,7 +64,7 @@ pub struct DiagnosticsBaselineScope {
     pub extensions: Vec<DiagnosticsBaselineExtension>,
 }
 
-pub type DiagnosticsBaselineExtension = project_model::DiagnosticsBaselineProjectExtension;
+pub type DiagnosticsBaselineExtension = bsl_config::DiagnosticsBaselineProjectExtension;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,7 +133,7 @@ pub enum DiagnosticsBaselineState {
 pub struct DiagnosticsBaselineSummary {
     pub state: DiagnosticsBaselineState,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<project_model::DiagnosticsBaselineSelection>,
+    pub selection: Option<bsl_config::DiagnosticsBaselineSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partitions_enabled: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,8 +177,8 @@ pub struct DiagnosticsBaselineErrorSummary {
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticsBaselinePartitionSummary {
     pub id: String,
-    pub identity: project_model::DiagnosticsBaselinePartitionIdentity,
-    pub policy: project_model::DiagnosticsBaselinePartitionPolicy,
+    pub identity: bsl_config::DiagnosticsBaselinePartitionIdentity,
+    pub policy: bsl_config::DiagnosticsBaselinePartitionPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -759,7 +759,7 @@ mod tests {
                 dependency_scopes: if legacy_root {
                     vec![]
                 } else {
-                    vec![project_model::DiagnosticsBaselineDependencyScope {
+                    vec![bsl_config::DiagnosticsBaselineDependencyScope {
                         name: "Base".to_owned(),
                         scope: None,
                         legacy_scope: Some(true),

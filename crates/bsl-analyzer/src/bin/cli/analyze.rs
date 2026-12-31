@@ -692,7 +692,7 @@ fn analyze_salsa(
     // merge (`effective_target` → `pair_base_module_path`) — can pair an extension
     // module to its base. Mirrors the LSP workspace loader; without this
     // `all_config_paths` is empty and extension merging silently never activates.
-    let workspace_configs = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+    let workspace_configs = ide_host_core::workspace_configs_from_project(&project);
     let has_non_external_roots =
         workspace_configs.has_base() || !project.extension_paths().is_empty();
     db.set_workspace_configs_snapshot(workspace_configs);

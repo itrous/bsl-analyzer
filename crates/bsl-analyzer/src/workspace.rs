@@ -392,7 +392,7 @@ impl GlobalState {
                 .flatten()
                 .collect();
         let legacy_scope_warning = project.legacy_extension_scope_warning();
-        let configs_snapshot = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+        let configs_snapshot = ide_host_core::workspace_configs_from_project(&project);
         let diagnostics_baseline =
             ide_host_core::diagnostics_baseline::DiagnosticsBaselineSnapshot::load(&project);
         let roots = project.source_roots();

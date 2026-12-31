@@ -124,7 +124,7 @@ impl ProjectSnapshot {
         Self {
             workspace_root: project.root.clone(),
             scan_roots,
-            configs: ide::WorkspaceConfigsSnapshot::from_project(project).canonicalized(),
+            configs: ide_host_core::workspace_configs_from_project(project).canonicalized(),
             portable_topology,
             search_roots: Some(search_roots),
             excluded: excluded.to_vec(),
