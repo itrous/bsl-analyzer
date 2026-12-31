@@ -1127,29 +1127,25 @@ fn is_record_set_creator(method_lower: &str) -> bool {
     )
 }
 
-/// Canonical-spelling map for metadata objects. BSL identifiers are
-/// case-insensitive, so different spellings of the same object across call sites
-/// and query texts must collapse to a single `Mdo`/`Attribute` node. First-seen
-/// spelling wins; shared between the call-edge and query-ref projections.
-/// First-seen canonical object spelling per `(type, lowercased object)`, plus the
-/// objects seen with more than one casing. The canonical spelling (first-seen in the
-/// build's deterministic order) becomes part of the durable node id; a casing variant
-/// (a later, case-insensitively-equal but exact-different spelling) is recorded so an
-/// incremental rebuild can refuse the body-only fast path for that object — the fast
-/// path cannot reproduce the cross-module first-seen ordering for inconsistently-cased
-/// objects.
+/// Resolved owners use the definition's spelling, independently of module order.
+/// Retain first-seen spelling and its safety guard for unproven identities.
 #[derive(Default)]
 pub(crate) struct MdoCanonical {
+    pub(crate) declared: crate::graph_index::DeclaredNames,
     map: FxHashMap<(MdoType, String), crate::name::Name>,
     variants: FxHashSet<(MdoType, String)>,
 }
 
 impl MdoCanonical {
-    /// The canonical spelling for `spelling`'s object: the first one seen wins; a
-    /// later differently-cased spelling of the same object is recorded as a variant
-    /// and the first-seen spelling is returned (matching the build's first-wins rule).
+    pub(crate) fn for_db(db: &dyn crate::configs::ConfigsDatabase) -> Self {
+        Self { declared: crate::graph_index::DeclaredNames::collect(db), ..Self::default() }
+    }
+
     pub(crate) fn canonical(&mut self, mdo_type: MdoType, spelling: &str) -> crate::name::Name {
         let key = (mdo_type, spelling.fold_lower());
+        if let Some(name) = self.declared.get(&key) {
+            return name.clone();
+        }
         match self.map.get(&key) {
             Some(existing) => {
                 if existing.as_str() != spelling {
@@ -1765,7 +1761,7 @@ pub fn workspace_call_graph_query(
     let _span = tracing::info_span!("workspace_call_graph", module_count = modules.len()).entered();
 
     let mut graph = WorkspaceCallGraph::default();
-    let mut mdo_canonical = MdoCanonical::default();
+    let mut mdo_canonical = MdoCanonical::for_db(db);
 
     // Pass 1: per-method client/server dispatch, needed before edges so the
     // boundary flag can consult a callee that lives in another module. Common
