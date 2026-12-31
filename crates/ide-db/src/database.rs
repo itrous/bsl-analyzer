@@ -593,6 +593,17 @@ impl RootDatabaseImpl {
         }
     }
 
+    /// Record a panic on whichever [`RootDatabaseImpl`] storage is attached to
+    /// the current thread, if any. Keeps the Salsa plumbing downcast inside
+    /// `ide-db` where the concrete database lives.
+    pub fn record_attached_query_panic() {
+        salsa::plumbing::with_attached_database(|attached| {
+            if let Some(db) = (attached as &dyn std::any::Any).downcast_ref::<Self>() {
+                db.record_query_panic(salsa::plumbing::current_revision(attached));
+            }
+        });
+    }
+
     /// Whether a real panic in this storage can be replayed in `revision`.
     pub fn query_panicked_in(&self, revision: Revision) -> bool {
         self.panic_revision
