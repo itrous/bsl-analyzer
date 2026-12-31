@@ -390,7 +390,9 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     ) {
         Ok(logging) => logging,
         Err(error) if client_stderr => {
-            cli::logging::write_stderr_bounded(&format!("Error: {error:?}\n"));
+            cli::logging::write_stderr_bounded(&format!(
+                "Failed to setup logging: {error}\nError: {error:?}\n"
+            ));
             std::process::exit(1);
         }
         Err(error) => return Err(error.into()),
@@ -562,19 +564,35 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanicBacktraceStyle {
+    Off,
+    Short,
+    Full,
+}
+
 /// Matches Rust's standard panic hook, which checks `RUST_BACKTRACE` (not `RUST_LIB_BACKTRACE`).
-fn panic_backtrace_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
+fn panic_backtrace_style_from(value: Option<&std::ffi::OsStr>) -> PanicBacktraceStyle {
+    match value {
+        None => PanicBacktraceStyle::Off,
+        Some(v) if v == "0" => PanicBacktraceStyle::Off,
+        Some(v) if v == "full" => PanicBacktraceStyle::Full,
+        Some(_) => PanicBacktraceStyle::Short,
+    }
 }
 
 /// The text the standard panic hook prints.
 fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
-    let backtrace = if panic_backtrace_enabled_from(env::var_os("RUST_BACKTRACE").as_deref()) {
-        format!("stack backtrace:\n{}", std::backtrace::Backtrace::force_capture())
-    } else {
-        String::new()
+    let backtrace = match panic_backtrace_style_from(env::var_os("RUST_BACKTRACE").as_deref()) {
+        PanicBacktraceStyle::Off => String::new(),
+        PanicBacktraceStyle::Short => {
+            format!("stack backtrace:\n{}", std::backtrace::Backtrace::force_capture())
+        }
+        PanicBacktraceStyle::Full => {
+            format!("stack backtrace:\n{:#}", std::backtrace::Backtrace::force_capture())
+        }
     };
     format!("\nthread '{name}' {info}\n{backtrace}")
 }
@@ -587,11 +605,11 @@ mod contract_surface {
     fn panic_backtrace_follows_rust_backtrace_setting() {
         use std::ffi::OsStr;
 
-        assert!(!panic_backtrace_enabled_from(None));
-        assert!(!panic_backtrace_enabled_from(Some(OsStr::new(""))));
-        assert!(!panic_backtrace_enabled_from(Some(OsStr::new("0"))));
-        assert!(panic_backtrace_enabled_from(Some(OsStr::new("1"))));
-        assert!(panic_backtrace_enabled_from(Some(OsStr::new("full"))));
+        assert_eq!(panic_backtrace_style_from(None), PanicBacktraceStyle::Off);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("0"))), PanicBacktraceStyle::Off);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new(""))), PanicBacktraceStyle::Short);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("1"))), PanicBacktraceStyle::Short);
+        assert_eq!(panic_backtrace_style_from(Some(OsStr::new("full"))), PanicBacktraceStyle::Full);
     }
     use expect_test::expect;
     use serde_json::Value;

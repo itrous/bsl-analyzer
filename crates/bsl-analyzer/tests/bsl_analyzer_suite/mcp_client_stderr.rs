@@ -225,8 +225,37 @@ fn stdio_flag_refusal_ends_with_a_full_stderr() {
         .args(["--stdio", "mcp", "serve", "--profile", "workspace", "--mode", "stdio", "-s"])
         .arg(temp.path().join("src"))
         .env("BSL_MCP_BROKER", "0")
-        .env_remove("BSL_LOG_FILE")
+        .env("BSL_LOG_FILE", temp.path().join("app.log"))
         .env_remove("BSL_LOG")
+        .env_remove("BSL_PROFILE_JSON")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_without_log_file_refusal_ends_with_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .args([
+            "mcp",
+            "serve",
+            "--profile",
+            "workspace",
+            "--mode",
+            "daemon",
+            "--port",
+            "10001",
+            "-s",
+        ])
+        .arg(temp.path().join("src"))
+        .env_clear()
+        .env("BSL_LOG", "warn")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)

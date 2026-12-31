@@ -23,6 +23,8 @@ struct Entry {
     bytes: Vec<u8>,
     /// Non-zero when this entry is a synthetic drop notice reporting this many lost records.
     dropped_notice: u64,
+    /// Whether this notice carried a leading `\n` to separate it from a partial write.
+    leading_newline: bool,
 }
 
 #[derive(Default)]
@@ -35,16 +37,21 @@ struct State {
     /// Set when the last write hit `WouldBlock`, so the writer parks instead of spinning on
     /// repeated notice retries until new traffic arrives.
     write_blocked: bool,
+    /// Set when a partial write ended without a trailing `\n` before `WouldBlock`, so the next
+    /// drop notice starts on a fresh line instead of gluing onto the prefix.
+    needs_leading_newline: bool,
 }
 
 impl State {
-    fn drop_notice_bytes(dropped: u64) -> Vec<u8> {
-        format!("{dropped} log records dropped: the client was not reading stderr\n").into_bytes()
+    fn drop_notice_bytes(dropped: u64, leading_newline: bool) -> Vec<u8> {
+        let prefix = if leading_newline { "\n" } else { "" };
+        format!("{prefix}{dropped} log records dropped: the client was not reading stderr\n")
+            .into_bytes()
     }
 
     fn pending_drop_notice_len(&self) -> usize {
         if self.dropped > 0 {
-            Self::drop_notice_bytes(self.dropped).len()
+            Self::drop_notice_bytes(self.dropped, self.needs_leading_newline).len()
         } else {
             0
         }
@@ -56,13 +63,18 @@ impl State {
     }
 
     fn append_record(&mut self, bytes: Vec<u8>) {
-        self.append(Entry { bytes, dropped_notice: 0 });
+        self.append(Entry { bytes, dropped_notice: 0, leading_newline: false });
     }
 
     fn append_drop_notice(&mut self) {
         let dropped = std::mem::take(&mut self.dropped);
         if dropped > 0 {
-            self.append(Entry { bytes: Self::drop_notice_bytes(dropped), dropped_notice: dropped });
+            let leading_newline = std::mem::take(&mut self.needs_leading_newline);
+            self.append(Entry {
+                bytes: Self::drop_notice_bytes(dropped, leading_newline),
+                dropped_notice: dropped,
+                leading_newline,
+            });
         }
     }
 
@@ -195,6 +207,29 @@ impl Write for StderrQueue {
     }
 }
 
+/// Writes `buf` like `Write::write_all`, returning the last written byte on failure so the
+/// caller knows whether an incomplete line was left in `sink`.
+fn write_entry(sink: &mut impl Write, mut buf: &[u8]) -> Result<(), (io::Error, Option<u8>)> {
+    let mut last_byte = None;
+    while !buf.is_empty() {
+        match sink.write(buf) {
+            Ok(0) => {
+                return Err((
+                    io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
+                    last_byte,
+                ));
+            }
+            Ok(n) => {
+                last_byte = Some(buf[n - 1]);
+                buf = &buf[n..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err((error, last_byte)),
+        }
+    }
+    Ok(())
+}
+
 fn write_records(shared: &Shared, mut sink: impl Write) {
     let mut state = shared.state.lock();
     loop {
@@ -211,15 +246,20 @@ fn write_records(shared: &Shared, mut sink: impl Write) {
         // A closed stderr has no reader left to tell, and logging the failure would come back
         // here; a transient `WouldBlock` on a non-blocking descriptor is counted as dropped so
         // the next write reports the loss without spinning the writer thread.
-        let write_result = sink.write_all(&entry.bytes);
+        let write_result = write_entry(&mut sink, &entry.bytes);
         state = shared.state.lock();
         state.writing = false;
         state.bytes -= entry.bytes.len();
         match write_result {
             Ok(()) => state.write_blocked = false,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err((error, last_byte)) if error.kind() == io::ErrorKind::WouldBlock => {
                 state.dropped += if entry.dropped_notice > 0 { entry.dropped_notice } else { 1 };
                 state.write_blocked = true;
+                match last_byte {
+                    Some(byte) => state.needs_leading_newline = byte != b'\n',
+                    None if entry.leading_newline => state.needs_leading_newline = true,
+                    None => {}
+                }
             }
             Err(_) => {}
         }
@@ -370,5 +410,46 @@ mod tests {
         assert!(queue.flush_within(HANG_WATCHDOG));
         let text = String::from_utf8(written.lock().clone()).unwrap();
         assert_eq!(text, "1 log records dropped: the client was not reading stderr\nlater\n");
+    }
+
+    #[test]
+    fn a_partial_write_before_would_block_separates_the_drop_notice_with_a_newline() {
+        struct PartialSink {
+            step: u8,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for PartialSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                match self.step {
+                    0 => {
+                        self.step = 1;
+                        self.written.lock().push(bytes[0]);
+                        Ok(1)
+                    }
+                    1 => {
+                        self.step = 2;
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    _ => {
+                        self.written.lock().extend_from_slice(bytes);
+                        Ok(bytes.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let queue =
+            StderrQueue::over(PartialSink { step: 0, written: written.clone() }, QUEUE_BYTES)
+                .unwrap();
+        queue.push(b"9first\n");
+        assert!(!queue.flush_within(HANG_WATCHDOG));
+        queue.push(b"later\n");
+        assert!(queue.flush_within(HANG_WATCHDOG));
+        let text = String::from_utf8(written.lock().clone()).unwrap();
+        assert_eq!(text, "9\n1 log records dropped: the client was not reading stderr\nlater\n");
     }
 }

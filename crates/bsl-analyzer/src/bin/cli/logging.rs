@@ -122,16 +122,21 @@ pub fn start_logging(
                         Some(queue) => queue.push(notice.as_bytes()),
                         None => eprint!("{notice}"),
                     },
-                    Err(_) if client_stderr => write_stderr_bounded(&notice),
+                    Err(_) if client_stderr => {}
                     Err(_) => eprint!("{notice}"),
                 }
                 return fallback;
             }
             if client_stderr {
-                write_stderr_bounded(&notice);
-            } else {
-                eprint!("{notice}");
+                if let Some(path) = &log_file {
+                    let _ =
+                        bounded::BoundedLog::with_limit(path, true, limit).and_then(|mut file| {
+                            writeln!(file, "ERROR: Failed to setup logging: {error}")
+                        });
+                }
+                return Err(error);
             }
+            eprint!("{notice}");
             if let Some(path) = &log_file {
                 let _ = bounded::BoundedLog::with_limit(path, true, limit)
                     .and_then(|mut file| writeln!(file, "ERROR: Failed to setup logging: {error}"));
@@ -307,16 +312,9 @@ fn setup_logging(
     // A file log is appended to and bounded in place (keeping the inode): a restart keeps
     // the previous run's trail, concurrent processes sharing `BSL_LOG_FILE` follow the same
     // live file, and losing broker spawn candidates do not truncate or rename the winner's log.
-    // A non-daemon `mcp serve` with non-terminal stderr also routes JSON profiling through the
-    // queue even when `BSL_LOG_FILE` redirects text logs.
-    let stderr = if client_stderr
-        && !bounded_file
-        && (log_file.is_none() || json_profile_filter.is_some())
-    {
-        Some(StderrQueue::start()?)
-    } else {
-        None
-    };
+    // Every `mcp serve` with non-terminal stderr keeps a bounded queue ready for stderr logs,
+    // JSON profiling, panics, and startup/exit errors even when `BSL_LOG_FILE` redirects text logs.
+    let stderr = client_stderr.then(StderrQueue::start).transpose()?;
     let writer: BoxMakeWriter = match &log_file {
         Some(file) => BoxMakeWriter::new(Mutex::new(bounded::BoundedLog::with_limit(
             file,
