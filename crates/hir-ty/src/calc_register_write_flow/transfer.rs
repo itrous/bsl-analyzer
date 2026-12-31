@@ -10,9 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::eq_ignore_case;
 
 use super::state::{
-    folded, is_declared, is_eval, is_one_of, is_own_write, is_records, is_this_object,
-    pass_args_external, EvalOut, ExcSummary, Observations, RecordFlowState, State, Value,
-    WriteMode, ADD_RECORD, GET_RECORD, LOAD_COLUMN, NEUTRAL_PROPERTIES, READ_ONLY, WRITE,
+    folded, is_eval, is_one_of, is_own_write, is_records, is_this_object, pass_args_external,
+    EvalOut, ExcSummary, Observations, RecordFlowState, State, Value, WriteMode, ADD_RECORD,
+    GET_RECORD, LOAD_COLUMN, NEUTRAL_PROPERTIES, READ_ONLY, WRITE,
 };
 use super::{ModuleAnalyzer, CALL_DEPTH_LIMIT};
 use crate::query_text_dataflow::ExcEdges;
@@ -105,7 +105,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
 
     fn transfer_stmt_in_place(&self, stmt_id: RawIdx, state: &mut RecordFlowState, body: &Body) {
         let Reach::Reached(normal) = &mut state.normal else {
-            *state = RecordFlowState::unreached();
+            state.skipped = Reach::Unreached;
+            state.const_branch = None;
             return;
         };
         let stmt_id_typed = StmtId::from_raw(stmt_id);
@@ -155,7 +156,12 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
         body: &Body,
     ) -> RecordFlowState {
         let Reach::Reached(input) = &state.normal else {
-            return RecordFlowState::unreached();
+            return FlowState {
+                normal: Reach::Unreached,
+                exceptional: state.exceptional.clone(),
+                skipped: Reach::Unreached,
+                const_branch: None,
+            };
         };
         let mut normal = (**input).clone();
         let non_literal = !matches!(body.expr(expr_id), Expr::Literal(_));
@@ -184,7 +190,7 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
             }
         }
         let mut exceptional = state.exceptional.clone();
-        let track_exc = may_raise && out.const_bool.is_none();
+        let track_exc = may_raise && (out.may_raise || aborted);
         if track_exc {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
             if let Reach::Reached(exc) = &mut exceptional {
@@ -195,7 +201,7 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
                 }
             }
         }
-        if non_literal {
+        if non_literal && (out.may_raise || aborted) {
             self.ctx.record_callee_exc_from_step(&step_exc, normal.sets.len());
             if !aborted {
                 self.ctx.record_callee_exc_snapshot(&normal);
@@ -238,7 +244,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
         body: &Body,
     ) {
         let Reach::Reached(input) = &state.normal else {
-            *state = RecordFlowState::unreached();
+            state.skipped = Reach::Unreached;
+            state.const_branch = None;
             return;
         };
         let is_for_each = self.ctx.for_each_vars.contains(&loop_var);
@@ -248,7 +255,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
         let binding_name = &body.binding(loop_var).name;
         let item = if is_for_each {
             match normal.loop_collections.get(&loop_var).copied() {
-                Some(Value::Set(set) | Value::MaybeSet(set)) => Some(Value::Record(set)),
+                Some(Value::Set(set)) => Some(Value::Record(set)),
+                Some(Value::MaybeSet(set)) => Some(Value::MaybeRecord(set)),
                 Some(Value::AllSets) => {
                     normal.unknown(Value::AllSets);
                     None
@@ -258,7 +266,7 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
         } else {
             None
         };
-        self.ctx.analyzer.store_binding_name(body, binding_name, item, &mut normal);
+        self.ctx.analyzer.store_binding_name(self.ctx.method_key, binding_name, item, &mut normal);
         let mut exceptional = state.exceptional.clone();
         if self.ctx.exc_edges.loop_vars.contains(&loop_var) {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
@@ -354,9 +362,11 @@ impl MethodFlowCtx<'_> {
             return EvalOut::NONE;
         }
         match body.expr_idx(expr) {
-            Expr::Literal(Literal::Bool(b)) => EvalOut { value: None, const_bool: Some(*b) },
-            Expr::Missing | Expr::Literal(_) => EvalOut::NONE,
-            Expr::Path(name) => EvalOut::value(self.lookup_name(body, name, state)),
+            Expr::Literal(Literal::Bool(b)) => {
+                EvalOut { value: None, const_bool: Some(*b), may_raise: false }
+            }
+            Expr::Missing | Expr::Literal(_) => EvalOut::PURE_NONE,
+            Expr::Path(name) => EvalOut::value(self.lookup_name(name, state)),
             Expr::Field { base, field } => {
                 let Some(base_val) = self.eval_expr(*base, state, body, sink).value else {
                     return EvalOut::NONE;
@@ -379,13 +389,20 @@ impl MethodFlowCtx<'_> {
                     return EvalOut::NONE;
                 };
                 let value = match (base_val, body.expr_idx(*index)) {
-                    (Value::Set(set) | Value::MaybeSet(set), _) => Some(Value::Record(set)),
+                    (Value::Set(set), _) => Some(Value::Record(set)),
+                    (Value::MaybeSet(set), _) => Some(Value::MaybeRecord(set)),
                     (base_val, Expr::Literal(Literal::String(name))) => self.member(base_val, name),
                     (Value::AllSets, _) => {
                         state.escaped(Value::AllSets);
                         None
                     }
-                    (Value::ThisObject | Value::Record(_) | Value::Conflict, _) => None,
+                    (
+                        Value::ThisObject
+                        | Value::Record(_)
+                        | Value::MaybeRecord(_)
+                        | Value::Conflict,
+                        _,
+                    ) => None,
                 };
                 EvalOut::value(value)
             }
@@ -428,35 +445,65 @@ impl MethodFlowCtx<'_> {
                 }
                 match op {
                     BinaryOp::And => match lhs_out.const_bool {
-                        Some(false) => EvalOut { value: None, const_bool: Some(false) },
-                        Some(true) => EvalOut {
+                        Some(false) => EvalOut {
                             value: None,
-                            const_bool: self.eval_expr(*rhs, state, body, sink).const_bool,
+                            const_bool: Some(false),
+                            may_raise: lhs_out.may_raise,
                         },
+                        Some(true) => {
+                            let rhs_out = self.eval_expr(*rhs, state, body, sink);
+                            EvalOut {
+                                value: None,
+                                const_bool: rhs_out.const_bool,
+                                may_raise: lhs_out.may_raise
+                                    || rhs_out.may_raise
+                                    || rhs_out.const_bool.is_none(),
+                            }
+                        }
                         None => {
                             let mut rhs_state = state.clone();
-                            let mut rhs_sink = sink.reborrow();
-                            let _ = self.eval_expr(*rhs, &mut rhs_state, body, &mut rhs_sink);
-                            if !rhs_sink.aborted {
+                            let (rhs_out, rhs_aborted) = {
+                                let mut rhs_sink = sink.reborrow();
+                                let out = self.eval_expr(*rhs, &mut rhs_state, body, &mut rhs_sink);
+                                (out, rhs_sink.aborted)
+                            };
+                            if !rhs_aborted {
                                 state.join_in_place(&rhs_state);
                             }
-                            EvalOut::NONE
+                            let const_bool =
+                                (rhs_aborted || rhs_out.const_bool == Some(false)).then_some(false);
+                            EvalOut { value: None, const_bool, may_raise: true }
                         }
                     },
                     BinaryOp::Or => match lhs_out.const_bool {
-                        Some(true) => EvalOut { value: None, const_bool: Some(true) },
-                        Some(false) => EvalOut {
+                        Some(true) => EvalOut {
                             value: None,
-                            const_bool: self.eval_expr(*rhs, state, body, sink).const_bool,
+                            const_bool: Some(true),
+                            may_raise: lhs_out.may_raise,
                         },
+                        Some(false) => {
+                            let rhs_out = self.eval_expr(*rhs, state, body, sink);
+                            EvalOut {
+                                value: None,
+                                const_bool: rhs_out.const_bool,
+                                may_raise: lhs_out.may_raise
+                                    || rhs_out.may_raise
+                                    || rhs_out.const_bool.is_none(),
+                            }
+                        }
                         None => {
                             let mut rhs_state = state.clone();
-                            let mut rhs_sink = sink.reborrow();
-                            let _ = self.eval_expr(*rhs, &mut rhs_state, body, &mut rhs_sink);
-                            if !rhs_sink.aborted {
+                            let (rhs_out, rhs_aborted) = {
+                                let mut rhs_sink = sink.reborrow();
+                                let out = self.eval_expr(*rhs, &mut rhs_state, body, &mut rhs_sink);
+                                (out, rhs_sink.aborted)
+                            };
+                            if !rhs_aborted {
                                 state.join_in_place(&rhs_state);
                             }
-                            EvalOut::NONE
+                            let const_bool =
+                                (rhs_aborted || rhs_out.const_bool == Some(true)).then_some(true);
+                            EvalOut { value: None, const_bool, may_raise: true }
                         }
                     },
                     _ => {
@@ -470,11 +517,12 @@ impl MethodFlowCtx<'_> {
                 if sink.aborted {
                     return EvalOut::NONE;
                 }
+                let const_bool =
+                    (*op == UnaryOp::Not).then(|| inner_out.const_bool.map(|b| !b)).flatten();
                 EvalOut {
                     value: None,
-                    const_bool: (*op == UnaryOp::Not)
-                        .then(|| inner_out.const_bool.map(|b| !b))
-                        .flatten(),
+                    const_bool,
+                    may_raise: inner_out.may_raise || const_bool.is_none(),
                 }
             }
             Expr::Ternary { condition, then_expr, else_expr } => {
@@ -483,8 +531,16 @@ impl MethodFlowCtx<'_> {
                     return EvalOut::NONE;
                 }
                 match cond.const_bool {
-                    Some(true) => self.eval_expr(*then_expr, state, body, sink),
-                    Some(false) => self.eval_expr(*else_expr, state, body, sink),
+                    Some(true) => {
+                        let mut out = self.eval_expr(*then_expr, state, body, sink);
+                        out.may_raise |= cond.may_raise;
+                        out
+                    }
+                    Some(false) => {
+                        let mut out = self.eval_expr(*else_expr, state, body, sink);
+                        out.may_raise |= cond.may_raise;
+                        out
+                    }
                     None => {
                         let mut then_state = state.clone();
                         let (then_out, then_aborted) = {
@@ -507,17 +563,20 @@ impl MethodFlowCtx<'_> {
                             }
                             (true, false) => {
                                 *state = else_state;
-                                else_out
+                                EvalOut { may_raise: true, ..else_out }
                             }
                             (false, true) => {
                                 *state = then_state;
-                                then_out
+                                EvalOut { may_raise: true, ..then_out }
                             }
                             (false, false) => {
                                 then_state.join_in_place(&else_state);
                                 let value = then_state.join_values(then_out.value, else_out.value);
                                 *state = then_state;
-                                EvalOut::value(value)
+                                let const_bool = (then_out.const_bool == else_out.const_bool)
+                                    .then_some(then_out.const_bool)
+                                    .flatten();
+                                EvalOut { value, const_bool, may_raise: true }
                             }
                         }
                     }
@@ -556,8 +615,9 @@ impl MethodFlowCtx<'_> {
         out
     }
 
-    fn lookup_name(&self, body: &Body, name: &hir_def::Name, state: &State) -> Option<Value> {
-        if let Some(&value) = state.names.get(&folded(name.as_str())) {
+    fn lookup_name(&self, name: &hir_def::Name, state: &State) -> Option<Value> {
+        let key = folded(name.as_str());
+        if let Some(&value) = state.names.get(&key) {
             return Some(value);
         }
         let value = if is_records(name.as_str()) {
@@ -567,8 +627,9 @@ impl MethodFlowCtx<'_> {
         } else {
             return None;
         };
-        (!is_declared(body, name.as_str()) && !self.analyzer.is_module_variable(name))
-            .then_some(value)
+        (!self.analyzer.is_declared_in(self.method_key, &key)
+            && !self.analyzer.is_module_variable(name))
+        .then_some(value)
     }
 
     fn member(&self, base: Value, member: &str) -> Option<Value> {
@@ -596,7 +657,7 @@ impl MethodFlowCtx<'_> {
         sink: &mut StepSink<'_>,
     ) {
         match body.expr_idx(target) {
-            Expr::Path(_) => self.analyzer.store_path(body, target, value, state),
+            Expr::Path(_) => self.analyzer.store_path(self.method_key, body, target, value, state),
             Expr::Field { base, field } => {
                 let base_val = self.eval_expr(*base, state, body, sink).value;
                 if sink.aborted {
@@ -638,13 +699,19 @@ impl MethodFlowCtx<'_> {
 
     fn store_member(&self, base: Option<Value>, member: Option<&str>, state: &mut State) {
         match (base, member) {
-            (Some(Value::Record(set)), Some(field)) => self.field_assigned(set, field, state),
+            (Some(Value::Record(set)), Some(field)) => self.field_assigned(set, field, true, state),
+            (Some(Value::MaybeRecord(set)), Some(field)) => {
+                self.field_assigned(set, field, false, state)
+            }
             (Some(Value::Set(_) | Value::MaybeSet(_)), Some(property))
                 if is_one_of(property, NEUTRAL_PROPERTIES) => {}
             (
                 Some(
-                    value
-                    @ (Value::Record(_) | Value::Set(_) | Value::MaybeSet(_) | Value::AllSets),
+                    value @ (Value::Record(_)
+                    | Value::MaybeRecord(_)
+                    | Value::Set(_)
+                    | Value::MaybeSet(_)
+                    | Value::AllSets),
                 ),
                 _,
             ) => state.changed(value),
@@ -654,10 +721,12 @@ impl MethodFlowCtx<'_> {
 
     /// A resource and an attribute live in the main table only; a dimension, period, or
     /// calculation type decides the actual action period.
-    fn field_assigned(&self, set: usize, field: &str, state: &mut State) {
+    fn field_assigned(&self, set: usize, field: &str, certain_record: bool, state: &mut State) {
         let register = &self.analyzer.registers[set];
         if register.resources().iter().any(|it| eq_ignore_case(it.name(), field)) {
-            state.calculated(set);
+            if certain_record {
+                state.calculated(set);
+            }
         } else if !register
             .attributes()
             .iter()
@@ -745,7 +814,7 @@ impl MethodFlowCtx<'_> {
                     }
                     return None;
                 }
-                Some(record @ Value::Record(_)) => {
+                Some(record @ (Value::Record(_) | Value::MaybeRecord(_))) => {
                     pass_args_external(&values, state);
                     state.changed(record);
                     if let Some(obs) = sink.obs.as_deref_mut() {
@@ -773,12 +842,15 @@ impl MethodFlowCtx<'_> {
                     return None;
                 }
                 if is_one_of(site.method, GET_RECORD) {
-                    return Some(Value::Record(set));
+                    return Some(match value {
+                        Value::Set(_) => Value::Record(set),
+                        _ => Value::MaybeRecord(set),
+                    });
                 }
                 if is_one_of(site.method, LOAD_COLUMN) {
                     match site.args.get(1).map(|&field| body.expr_idx(field)) {
                         Some(Expr::Literal(Literal::String(field))) => {
-                            self.field_assigned(set, field, state)
+                            self.field_assigned(set, field, matches!(value, Value::Set(_)), state)
                         }
                         _ => state.changed(value),
                     }
@@ -786,14 +858,17 @@ impl MethodFlowCtx<'_> {
                 }
                 pass_args_external(&values, state);
                 state.changed(value);
-                return is_one_of(site.method, ADD_RECORD).then_some(Value::Record(set));
+                return is_one_of(site.method, ADD_RECORD).then_some(match value {
+                    Value::Set(_) => Value::Record(set),
+                    _ => Value::MaybeRecord(set),
+                });
             }
             Some(Value::AllSets) => {
                 pass_args_external(&values, state);
                 state.unknown(Value::AllSets);
                 state.escaped(Value::AllSets);
             }
-            Some(record @ Value::Record(_)) => {
+            Some(record @ (Value::Record(_) | Value::MaybeRecord(_))) => {
                 pass_args_external(&values, state);
                 state.changed(record);
             }
@@ -855,7 +930,7 @@ impl MethodFlowCtx<'_> {
 
     fn place(&self, body: &Body, expr: ExprIdx, state: &State) -> Option<Value> {
         match body.expr_idx(expr) {
-            Expr::Path(name) => self.lookup_name(body, name, state),
+            Expr::Path(name) => self.lookup_name(name, state),
             Expr::Field { base, field } => {
                 self.member(self.place(body, *base, state)?, field.as_str())
             }

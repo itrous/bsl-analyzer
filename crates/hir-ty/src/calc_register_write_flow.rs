@@ -30,7 +30,7 @@ use stdx::case::eq_ignore_case;
 use vfs::FileId;
 
 use self::state::{
-    folded, is_declared, is_records, is_this_object, pass_args_external, ExcSummary, Observations,
+    folded, is_records, is_this_object, pass_args_external, ExcSummary, Observations,
     RecordFlowState, State, Value,
 };
 use self::transfer::{MethodFlowCtx, RecordFlowTransfer, StepSink};
@@ -127,6 +127,14 @@ pub fn calculation_register_repeated_full_writes(
         }
     }
 
+    let declared_names: FxHashMap<MethodKey, FxHashSet<String>> = relevant
+        .iter()
+        .filter_map(|&key| {
+            let body = bodies.body(key)?;
+            Some((key, collect_declared_names(body)))
+        })
+        .collect();
+
     let analyzer = ModuleAnalyzer {
         db,
         module,
@@ -135,6 +143,7 @@ pub fn calculation_register_repeated_full_writes(
         interface: &interface,
         registers: &registers,
         relevant,
+        declared_names,
         stack: RefCell::new(Vec::new()),
         remaining_work: Cell::new(WORK_BUDGET),
         budget_exhausted: Cell::new(false),
@@ -173,6 +182,19 @@ pub fn calculation_register_repeated_full_writes(
             })
         })
         .collect()
+}
+
+fn collect_declared_names(body: &Body) -> FxHashSet<String> {
+    let mut names: FxHashSet<String> =
+        body.params().map(|param| folded(body.binding(param).name.as_str())).collect();
+    for (_, stmt) in body.stmts_iter() {
+        if let Stmt::VarDecl { bindings } = stmt {
+            for &binding in bindings.iter() {
+                names.insert(folded(body.binding_idx(binding).name.as_str()));
+            }
+        }
+    }
+    names
 }
 
 fn is_unreadable_body(body: &Body) -> bool {
@@ -232,6 +254,7 @@ struct ModuleAnalyzer<'a> {
     interface: &'a ModuleInterface,
     registers: &'a [Arc<Register>],
     relevant: FxHashSet<MethodKey>,
+    declared_names: FxHashMap<MethodKey, FxHashSet<String>>,
     stack: RefCell<Vec<MethodKey>>,
     remaining_work: Cell<usize>,
     budget_exhausted: Cell<bool>,
@@ -476,7 +499,7 @@ impl ModuleAnalyzer<'_> {
             if let Some(sets) = &callee_exc.sets {
                 parent_exc.join_safety_sets(sets);
             }
-            if let Some(caller_body) = caller_body {
+            if let Some((caller_key, caller_body)) = caller_key.zip(caller_body) {
                 let set_count = self.registers.len();
                 for (param, (arg, before)) in body.params().zip(args) {
                     let binding = body.binding(param);
@@ -487,7 +510,14 @@ impl ModuleAnalyzer<'_> {
                         && after != *before
                         && matches!(caller_body.expr_idx(*arg), Expr::Path(_))
                     {
-                        self.store_path_exc(caller_body, *arg, after, parent_exc, set_count);
+                        self.store_path_exc(
+                            caller_key,
+                            caller_body,
+                            *arg,
+                            after,
+                            parent_exc,
+                            set_count,
+                        );
                     }
                 }
             }
@@ -525,7 +555,7 @@ impl ModuleAnalyzer<'_> {
         *state = exit_state;
 
         // A parameter without `Знач` writes back into the caller's variable.
-        if let Some(caller_body) = caller_body {
+        if let Some((caller_key, caller_body)) = caller_key.zip(caller_body) {
             for (param, (arg, before)) in body.params().zip(args) {
                 let binding = body.binding(param);
                 let after = callee_names.get(&folded(binding.name.as_str())).copied();
@@ -533,7 +563,7 @@ impl ModuleAnalyzer<'_> {
                     && after != *before
                     && matches!(caller_body.expr_idx(*arg), Expr::Path(_))
                 {
-                    self.store_path(caller_body, *arg, after, state);
+                    self.store_path(caller_key, caller_body, *arg, after, state);
                 }
             }
         }
@@ -545,30 +575,43 @@ impl ModuleAnalyzer<'_> {
         self.interface.find_variable(name).is_some()
     }
 
+    fn is_declared_in(&self, method_key: MethodKey, folded_name: &str) -> bool {
+        self.declared_names.get(&method_key).is_some_and(|names| names.contains(folded_name))
+    }
+
     fn store_binding_name(
         &self,
-        body: &Body,
+        method_key: MethodKey,
         name: &hir_def::Name,
         value: Option<Value>,
         state: &mut State,
     ) {
-        if self.is_module_variable(name) && !is_declared(body, name.as_str()) {
+        let key = folded(name.as_str());
+        if self.is_module_variable(name) && !self.is_declared_in(method_key, &key) {
             if let Some(value) = value {
                 state.escaped(value);
             }
         } else {
-            state.set_name(folded(name.as_str()), value);
+            state.set_name(key, value);
         }
     }
 
-    fn store_path(&self, body: &Body, target: ExprIdx, value: Option<Value>, state: &mut State) {
+    fn store_path(
+        &self,
+        method_key: MethodKey,
+        body: &Body,
+        target: ExprIdx,
+        value: Option<Value>,
+        state: &mut State,
+    ) {
         if let Expr::Path(name) = body.expr_idx(target) {
-            self.store_binding_name(body, name, value, state);
+            self.store_binding_name(method_key, name, value, state);
         }
     }
 
     fn store_path_exc(
         &self,
+        method_key: MethodKey,
         body: &Body,
         target: ExprIdx,
         value: Option<Value>,
@@ -576,12 +619,13 @@ impl ModuleAnalyzer<'_> {
         set_count: usize,
     ) {
         if let Expr::Path(name) = body.expr_idx(target) {
-            if self.is_module_variable(name) && !is_declared(body, name.as_str()) {
+            let key = folded(name.as_str());
+            if self.is_module_variable(name) && !self.is_declared_in(method_key, &key) {
                 if let Some(value) = value {
                     exc.escape_value(value, set_count);
                 }
             } else {
-                exc.join_name(folded(name.as_str()), value, set_count);
+                exc.join_name(key, value, set_count);
             }
         }
     }

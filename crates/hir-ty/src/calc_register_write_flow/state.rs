@@ -1,5 +1,5 @@
 use hir_def::body::Body;
-use hir_def::hir::{Expr, ExprIdx, Literal, Stmt};
+use hir_def::hir::{Expr, ExprIdx, Literal};
 use hir_def::{BindingId, MethodKey};
 use rustc_hash::FxHashMap;
 use stdx::case::{eq_ignore_case, fold_lower_per_char};
@@ -18,6 +18,8 @@ pub(super) enum Value {
     MaybeSet(usize),
     /// A record of that set.
     Record(usize),
+    /// A record of that set on some paths only.
+    MaybeRecord(usize),
     /// Top: conflicting values joined across paths (already marked escaped).
     Conflict,
 }
@@ -95,7 +97,10 @@ impl ExcSummary {
                     f.escaped = true;
                 }
             }
-            Value::Set(set) | Value::MaybeSet(set) | Value::Record(set) => {
+            Value::Set(set)
+            | Value::MaybeSet(set)
+            | Value::Record(set)
+            | Value::MaybeRecord(set) => {
                 if let Some(f) = sets.get_mut(set) {
                     f.escaped = true;
                 }
@@ -121,7 +126,7 @@ fn join_value_pair(
     left: Option<Value>,
     right: Option<Value>,
 ) -> (Option<Value>, [Option<Value>; 2]) {
-    use Value::{Conflict, MaybeSet, Record, Set};
+    use Value::{Conflict, MaybeRecord, MaybeSet, Record, Set};
     match (left, right) {
         (a, b) if a == b => (a, [None, None]),
         (Some(Conflict), other) | (other, Some(Conflict)) => (Some(Conflict), [other, None]),
@@ -131,7 +136,11 @@ fn join_value_pair(
         (Some(Set(set) | MaybeSet(set)), None) | (None, Some(Set(set) | MaybeSet(set))) => {
             (Some(MaybeSet(set)), [None, None])
         }
-        (Some(Record(set)), None) | (None, Some(Record(set))) => (Some(Record(set)), [None, None]),
+        (Some(Record(a) | MaybeRecord(a)), Some(Record(b) | MaybeRecord(b))) if a == b => {
+            (Some(MaybeRecord(a)), [None, None])
+        }
+        (Some(Record(set) | MaybeRecord(set)), None)
+        | (None, Some(Record(set) | MaybeRecord(set))) => (Some(MaybeRecord(set)), [None, None]),
         (left, right) => (Some(Conflict), [left, right]),
     }
 }
@@ -228,9 +237,10 @@ impl State {
     fn each(&mut self, value: Value, change: impl Fn(&mut Facts)) {
         match value {
             Value::ThisObject | Value::AllSets => self.sets.iter_mut().for_each(change),
-            Value::Set(set) | Value::MaybeSet(set) | Value::Record(set) => {
-                change(&mut self.sets[set])
-            }
+            Value::Set(set)
+            | Value::MaybeSet(set)
+            | Value::Record(set)
+            | Value::MaybeRecord(set) => change(&mut self.sets[set]),
             Value::Conflict => {}
         }
     }
@@ -314,13 +324,15 @@ pub(super) type RecordFlowState = FlowState<State>;
 pub(super) struct EvalOut {
     pub(super) value: Option<Value>,
     pub(super) const_bool: Option<bool>,
+    pub(super) may_raise: bool,
 }
 
 impl EvalOut {
-    pub(super) const NONE: Self = Self { value: None, const_bool: None };
+    pub(super) const NONE: Self = Self { value: None, const_bool: None, may_raise: true };
+    pub(super) const PURE_NONE: Self = Self { value: None, const_bool: None, may_raise: false };
 
     pub(super) fn value(value: Option<Value>) -> Self {
-        Self { value, const_bool: None }
+        Self { value, const_bool: None, may_raise: true }
     }
 }
 
@@ -454,20 +466,6 @@ pub(super) fn is_own_write(name: &str) -> bool {
 
 pub(super) fn is_eval(name: &str) -> bool {
     is_one_of(name, &["Вычислить", "Eval"])
-}
-
-/// True when `name` is explicitly declared as a method parameter or local `Перем` (not merely
-/// referenced as a `For`/`ForEach` loop variable, which still binds to a module variable in 1C).
-pub(super) fn is_declared(body: &Body, name: &str) -> bool {
-    if body.params().any(|param| eq_ignore_case(body.binding(param).name.as_str(), name)) {
-        return true;
-    }
-    body.stmts_iter().any(|(_, stmt)| match stmt {
-        Stmt::VarDecl { bindings } => {
-            bindings.iter().any(|&b| eq_ignore_case(body.binding_idx(b).name.as_str(), name))
-        }
-        _ => false,
-    })
 }
 
 pub(super) fn folded(name: &str) -> String {

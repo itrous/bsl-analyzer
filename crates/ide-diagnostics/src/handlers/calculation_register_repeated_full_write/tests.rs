@@ -263,6 +263,45 @@ fn stays_silent_when_the_period_may_have_to_be_recalculated() {
 
     // A thin-client preprocessor branch never compiles in a document object module.
     silent(&posting(&format!("{FULL}#Если ТонкийКлиент Тогда\n{CALCULATE}#КонецЕсли\n{FULL}")));
+
+    // Ternary / short-circuit conditions with an aborting branch keep exception edges and
+    // prune unreachable normal branches.
+    let fail_fn = "Функция Сбой()\nВызватьИсключение \"Стоп\";\nКонецФункции\n";
+    silent(
+        &(posting(&format!(
+            "{FULL}Попытка\nЕсли ?(Отказ, Истина, Сбой()) Тогда\nХ = 1;\nКонецЕсли;\n\
+         Исключение\nДвижения.Начисления[0].ПериодДействияКонец = Дата;\nКонецПопытки;\n\
+         {CALCULATE}{FULL}"
+        )) + fail_fn),
+    );
+    silent(
+        &(posting(&format!("{FULL}{CALCULATE}Если Отказ И Сбой() Тогда\n{FULL}КонецЕсли;"))
+            + fail_fn),
+    );
+    silent(
+        &(posting(&format!(
+            "{FULL}{CALCULATE}Если Не (Отказ И Сбой()) Тогда\nИначе\n{FULL}КонецЕсли;"
+        )) + fail_fn),
+    );
+
+    // An aborting lower bound of `Для` preserves its exception edge across the upper bound.
+    silent(
+        &(posting(&format!(
+            "{FULL}Если Отказ Тогда\nПопытка\nДля Индекс = НачальныйИндекс() По 10 Цикл\n\
+         Х = Индекс;\nКонецЦикла;\nИсключение\nДвижения.Начисления[0].ПериодДействияКонец = Дата;\n\
+         КонецПопытки;\nКонецЕсли;\n{CALCULATE}{FULL}"
+        )) + "Функция НачальныйИндекс()\nВызватьИсключение \"Нет границы\";\nКонецФункции\n"),
+    );
+
+    // A transient record assignment in a callee does not turn an untracked struct in `Исключение`
+    // into a proven resource calculation.
+    silent(
+        &(posting(&format!(
+            "Н = Новый Структура(\"Результат\", 0);\n{FULL}Попытка\nПодготовить(Н, Отказ);\n\
+         Возврат;\nИсключение\nН.Результат = 1;\nКонецПопытки;\n{FULL}"
+        )) + "Процедура Подготовить(П, Флаг)\nЕсли Флаг Тогда\nВызватьИсключение \"Стоп\";\n\
+          КонецЕсли;\nП = Движения.Начисления[0];\nП = 0;\nКонецПроцедуры\n"),
+    );
 }
 
 #[test]
