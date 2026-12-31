@@ -283,6 +283,47 @@ index would hold ambiguous entries. `is_readonly` defaults to `false` and
 `min_version` is optional. When the property is added it receives a synthetic id
 so documentation lookups do not alias an existing property.
 
+## Global function addition schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "global_function_additions": [
+    {
+      "russian_name": "РусскоеИмяФункции",
+      "english_name": "EnglishFunctionName",
+      "return_type": "ТипЗначения",
+      "parameters": [
+        { "name": "ИмяПараметра", "param_type": "Булево", "is_optional": true }
+      ],
+      "min_version": "8.3.27",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "the help page of the release that has the function",
+      "rationale": "why the extracted data omits it"
+    }
+  ]
+}
+```
+
+Adds a global function the extract lacks, for example one that came with a later
+build of the release than the build the EDT model describes. `return_type` is
+omitted for a procedure; every environment of `context` and `is_optional` of every
+parameter are stated, because an omitted one would read as a fact of its own.
+
+A corpus that already has the function under both names keeps its own record. A
+function that shares only one of the names is rejected. A corpus of a release
+before `min_version` goes without the function, so a call there is still reported
+as unknown: the release of a corpus is that of its newest dated record.
+
 ## Type property correction schema
 
 <!-- overlay-document -->
