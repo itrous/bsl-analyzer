@@ -1364,7 +1364,8 @@ mod tests {
         }
 
         let db_path = tmp.path().join("cli-baseline.db");
-        build_sqlite_graph_for_cli(&root_a, &db_path).unwrap();
+        build_sqlite_graph_for_cli(&root_a, &db_path, bsl_platform::ProcessPlatform::instance())
+            .unwrap();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let published_topology_fp: u64 = conn
             .query_row("SELECT value FROM meta WHERE key = 'topology_fp'", [], |r| {
@@ -1702,7 +1703,12 @@ mod tests {
         );
 
         let sqlite_base = tmp.path().join(".baseline.db");
-        let built_modules = build_sqlite_graph_for_cli(root, &sqlite_base).unwrap();
+        let built_modules = build_sqlite_graph_for_cli(
+            root,
+            &sqlite_base,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         assert_eq!(built_modules, 3);
 
         let report = publish_sqlite_graph_to_postgres(
@@ -1728,7 +1734,12 @@ mod tests {
                 crate::cache::WorkspaceCacheLayout::for_workspace(root).exclusions(root);
             let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
             let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-            let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
+            let fp = crate::graph::scan::fingerprint_of_project(
+                &universe.stats,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+            )
+            .unwrap();
             let outcome = build_pg_graph_overlay(
                 &adapter,
                 &snapshot,
@@ -1739,7 +1750,8 @@ mod tests {
             )
             .unwrap();
             let cold_path = tmp.path().join(format!(".cold-{tag}.db"));
-            build_sqlite_graph_for_cli(root, &cold_path).unwrap();
+            build_sqlite_graph_for_cli(root, &cold_path, bsl_platform::ProcessPlatform::instance())
+                .unwrap();
             let cold_db = crate::graph_query::GraphDb::open(&cold_path).unwrap();
             (outcome, cold_db, project.search_roots.unwrap())
         };
@@ -1896,7 +1908,12 @@ mod tests {
                 crate::cache::WorkspaceCacheLayout::for_workspace(root).exclusions(root);
             let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
             let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-            let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
+            let fp = crate::graph::scan::fingerprint_of_project(
+                &universe.stats,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+            )
+            .unwrap();
             let outcome = build_pg_graph_overlay(
                 &adapter,
                 &snapshot,

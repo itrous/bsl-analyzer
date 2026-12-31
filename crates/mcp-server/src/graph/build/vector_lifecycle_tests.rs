@@ -546,7 +546,12 @@ async fn issue441_start_mcp(
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) {
     use rmcp::ServiceExt;
-    let state = crate::state::SharedState::workspace_with_cache(root.to_path_buf(), cache).unwrap();
+    let state = crate::state::SharedState::workspace_with_cache(
+        root.to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let server = crate::McpServer::new(crate::McpProfile::Workspace, state.clone());
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(crate::serve_stream(server.clone(), server_io));

@@ -16,7 +16,7 @@ impl super::SharedState {
         root: std::path::PathBuf,
         lease: crate::workspace_lease::WorkspaceLease,
     ) -> Self {
-        let mut state = Self::shared();
+        let mut state = Self::shared(bsl_platform::ProcessPlatform::instance());
         state.workspace_root = Some(root);
         state.workspace_lease = lease;
         state
@@ -75,7 +75,7 @@ pub(crate) use fixtures::{
 /// Explicit local fixtures for the handler acceptance tests: no environment changes,
 /// cache discovery, resident graph or filesystem watcher is needed by these search routes.
 pub(crate) fn payload_workspace_state(engine: bsl_search::SearchEngine) -> super::SharedState {
-    let state = super::SharedState::shared();
+    let state = super::SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.search_engine.lock().unwrap() = Some(engine);
     *state.semantic_runtime.lock().unwrap() = super::SemanticRuntimeStatus::Indexing;
     state
@@ -85,7 +85,7 @@ pub(crate) fn payload_reference_state(
     engine: Option<bsl_search::SearchEngine>,
     runtime: super::SemanticRuntimeStatus,
 ) -> super::SharedState {
-    let mut state = super::SharedState::shared();
+    let mut state = super::SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *state.reference_search.lifecycle.lock().unwrap() = if engine.is_some() {
         super::ReferenceSearchLifecycle::Ready
     } else {

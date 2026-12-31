@@ -23,7 +23,7 @@ async fn a_live_shared_broker_keeps_its_sdk_client_across_bounded_log_rotations(
         SharedBackendIdentity::new(source.path(), logs.path(), [1; 32], [2; 32], [3; 32], [4; 32]);
     let key = SharedBackendKey::new(identity.clone());
     let socket = key.socket_path().unwrap();
-    let state = SharedState::reference(None);
+    let state = SharedState::reference(None, bsl_platform::ProcessPlatform::instance());
     let server = McpServer::new(McpProfile::Reference, state.clone());
     let session_starts = Arc::new(AtomicUsize::new(0));
     let started = session_starts.clone();

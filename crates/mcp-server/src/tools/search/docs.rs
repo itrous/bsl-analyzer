@@ -61,6 +61,7 @@ pub fn find_docs(
     max_output_tokens: usize,
 ) -> Result<CallToolResult, SearchFailure> {
     find_docs_with_runtime(
+        bsl_platform::PlatformDataInner::instance(),
         engine,
         cancel,
         semantic_failure,
@@ -81,6 +82,7 @@ fn runtime_embedding_failure(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_docs_with_runtime(
+    platform: &'static bsl_platform::PlatformDataInner,
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
     semantic_failure: Option<EmbeddingFailure>,
@@ -114,7 +116,7 @@ pub(crate) fn find_docs_with_runtime(
                 Ok(hits) if !hits.is_empty() => {
                     return Ok(match semantic_failure {
                         Some(failure) => failure_hits_response(
-                            lexical_doc_hit_blocks(&hits),
+                            lexical_doc_hit_blocks(platform, &hits),
                             "",
                             None,
                             Envelope::No,
@@ -123,12 +125,17 @@ pub(crate) fn find_docs_with_runtime(
                             max_output_tokens,
                             None,
                         ),
-                        None => format_lexical_doc_hits(&hits, max_output_tokens)
+                        None => format_lexical_doc_hits(platform, &hits, max_output_tokens)
                             .into_response("find_docs"),
                     });
                 }
                 Ok(_) => {
-                    return Ok(find_docs_response(&[], semantic_failure, max_output_tokens));
+                    return Ok(find_docs_response(
+                        platform,
+                        &[],
+                        semantic_failure,
+                        max_output_tokens,
+                    ));
                 }
                 Err(error) => {
                     if error.is_terminal() {
@@ -148,7 +155,12 @@ pub(crate) fn find_docs_with_runtime(
                 "failed to resolve external reference baseline view for lexical search",
             )? {
                 let hits = lexical_hits_for_resolved_view(&view, query, limit, Some("platform"));
-                return Ok(find_docs_response(&hits, semantic_failure, max_output_tokens));
+                return Ok(find_docs_response(
+                    platform,
+                    &hits,
+                    semantic_failure,
+                    max_output_tokens,
+                ));
             }
         }
     }
@@ -160,17 +172,18 @@ pub(crate) fn find_docs_with_runtime(
         .text_search(query, limit, Some("platform"))
         .map_err(|e| McpError::internal_error(format!("search error: {e}"), None))?;
 
-    Ok(find_docs_response(&hits, semantic_failure, max_output_tokens))
+    Ok(find_docs_response(platform, &hits, semantic_failure, max_output_tokens))
 }
 
 fn find_docs_response(
+    platform: &'static bsl_platform::PlatformDataInner,
     hits: &[SearchHit],
     failure: Option<EmbeddingFailure>,
     budget: usize,
 ) -> CallToolResult {
     match failure {
         Some(failure) => failure_hits_response(
-            doc_hit_blocks(hits),
+            doc_hit_blocks(platform, hits),
             "",
             None,
             Envelope::No,
@@ -180,7 +193,7 @@ fn find_docs_response(
             None,
         ),
         None if hits.is_empty() => no_hits_response(None, Envelope::No, "find_docs", None),
-        None => format_doc_hits(hits, budget).into_response("find_docs"),
+        None => format_doc_hits(platform, hits, budget).into_response("find_docs"),
     }
 }
 
@@ -205,6 +218,7 @@ pub fn search_docs(
     max_output_tokens: usize,
 ) -> Result<CallToolResult, SearchFailure> {
     search_docs_with_runtime(
+        bsl_platform::PlatformDataInner::instance(),
         engine,
         cancel,
         semantic_failure,
@@ -219,6 +233,7 @@ pub fn search_docs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search_docs_with_runtime(
+    platform: &'static bsl_platform::PlatformDataInner,
     engine: &crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
     semantic_failure: Option<EmbeddingFailure>,
@@ -327,9 +342,8 @@ pub(crate) fn search_docs_with_runtime(
             limit,
         ))? {
             Ok(hits) if !hits.is_empty() => {
-                return Ok(
-                    format_semantic_doc_hits(&hits, max_output_tokens).into_response("search_docs")
-                );
+                return Ok(format_semantic_doc_hits(platform, &hits, max_output_tokens)
+                    .into_response("search_docs"));
             }
             Ok(_) => {
                 return Ok(no_hits_response(None, Envelope::No, "search_docs", None));
@@ -357,7 +371,7 @@ pub(crate) fn search_docs_with_runtime(
         return Ok(no_hits_response(None, Envelope::No, "search_docs", None));
     }
 
-    Ok(format_doc_hits(&hits, max_output_tokens).into_response("search_docs"))
+    Ok(format_doc_hits(platform, &hits, max_output_tokens).into_response("search_docs"))
 }
 
 #[cfg(test)]
@@ -382,10 +396,11 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
-        let document = crate::build_reference_documents()
-            .into_iter()
-            .find(|document| document.kind == "type" && document.title.starts_with("Массив /"))
-            .expect("Array reference document");
+        let document =
+            crate::build_reference_documents_from(bsl_platform::PlatformDataInner::instance())
+                .into_iter()
+                .find(|document| document.kind == "type" && document.title.starts_with("Массив /"))
+                .expect("Array reference document");
         engine.index_documents("platform", "platform/Массив", b"v1", &[document], None).unwrap();
 
         let result = find_docs(
@@ -424,13 +439,15 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let db_path = dir.path().join("reference-search.db");
         let mut engine = SearchEngine::fts_only(&db_path).unwrap();
-        let (document, expected) = crate::build_reference_documents()
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let (document, expected) = crate::build_reference_documents_from(platform)
             .into_iter()
             .find_map(|document| {
                 if document.kind != "property" {
                     return None;
                 }
                 let reference = crate::tools::platform::platform_reference_for_document(
+                    platform,
                     &document.kind,
                     &document.title,
                 )?;
@@ -469,13 +486,15 @@ mod tests {
         let mut engine =
             SearchEngine::new(&db_path, crate::state::test_support::mock_semantic_config(&mock))
                 .unwrap();
-        let (document, expected) = crate::build_reference_documents()
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let (document, expected) = crate::build_reference_documents_from(platform)
             .into_iter()
             .find_map(|document| {
                 if document.kind != "constructor" {
                     return None;
                 }
                 let reference = crate::tools::platform::platform_reference_for_document(
+                    platform,
                     &document.kind,
                     &document.title,
                 )?;

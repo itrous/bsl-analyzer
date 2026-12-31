@@ -2773,7 +2773,7 @@ mod tests {
             "the graph's root table carries the ids search serves",
         );
 
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.set_workspace_root(fixture.workspace.clone());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let validate = |root_id: &str| {

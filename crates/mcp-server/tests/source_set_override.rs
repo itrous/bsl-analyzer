@@ -92,7 +92,9 @@ fn a_cli_source_set_changes_the_backend_identity() {
     // would serve the workspace directory (or nothing) as its source root while the daemon
     // it lives in was keyed on the flags: the identity forks and the served roots do not,
     // which is worse than either alone.
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     // One assertion for the whole property: a `None` here (no source root at all), the
     // workspace directory, or any other path all mean the boot composed its project without
     // the flags — the exact divergence this gate exists for.

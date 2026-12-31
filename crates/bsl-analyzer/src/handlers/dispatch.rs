@@ -963,7 +963,7 @@ mod tests {
 
     #[test]
     fn shared_admission_declines_before_launching_an_extra_waiter() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, receiver) = unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.vfs_done = true;

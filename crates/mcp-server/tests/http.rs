@@ -61,8 +61,12 @@ fn isolate_reference_cache() {
 impl TestServer {
     async fn start(allowed_hosts: Vec<String>) -> Self {
         isolate_reference_cache();
-        Self::start_with_state(McpProfile::Reference, SharedState::reference(None), allowed_hosts)
-            .await
+        Self::start_with_state(
+            McpProfile::Reference,
+            SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+            allowed_hosts,
+        )
+        .await
     }
 
     async fn start_with_state(
@@ -146,8 +150,11 @@ async fn http_initializes_lists_tools_and_calls_a_safe_tool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_http_preserves_the_metadata_meta_type_contract() {
     let project = stdx::test_temp::tempdir().expect("temporary workspace should be created");
-    let state = SharedState::workspace(project.path().to_path_buf())
-        .expect("temporary workspace should initialize");
+    let state = SharedState::workspace(
+        project.path().to_path_buf(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("temporary workspace should initialize");
     let server =
         TestServer::start_with_state(McpProfile::Workspace, state, loopback_allowed_hosts()).await;
     let client = server.connect().await;

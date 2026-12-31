@@ -353,7 +353,7 @@ fn format_eval_result(value: &str, type_name: &str, max_output_tokens: usize) ->
 
 #[cfg(test)]
 fn test_shared_state() -> SharedState {
-    SharedState::shared()
+    SharedState::shared(bsl_platform::ProcessPlatform::instance())
 }
 
 #[cfg(test)]

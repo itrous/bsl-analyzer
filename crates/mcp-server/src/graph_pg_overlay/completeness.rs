@@ -71,7 +71,11 @@ pub(super) fn collect_overlay_completeness(
 /// Build a portable SQLite call-graph database for `workspace_root` at `out_path` for CLI
 /// baseline publishing (`bsl-analyzer graph baseline publish`). Returns the number of `.bsl`
 /// modules indexed.
-pub fn build_sqlite_graph_for_cli(workspace_root: &Path, out_path: &Path) -> anyhow::Result<usize> {
+pub fn build_sqlite_graph_for_cli(
+    workspace_root: &Path,
+    out_path: &Path,
+    platform: bsl_platform::ProcessPlatform,
+) -> anyhow::Result<usize> {
     let exclusions = crate::project::at(workspace_root)
         .ok()
         .and_then(|proj| {
@@ -81,8 +85,12 @@ pub fn build_sqlite_graph_for_cli(workspace_root: &Path, out_path: &Path) -> any
         .unwrap_or_default();
     let project = crate::graph::ProjectSnapshot::load_excluding(workspace_root, &exclusions);
     let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-    let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project)
-        .ok_or_else(|| anyhow::anyhow!("incomplete portable workspace fingerprint"))?;
+    let fp = crate::graph::scan::fingerprint_of_project(
+        &universe.stats,
+        &project,
+        platform.snapshot_fingerprint(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("incomplete portable workspace fingerprint"))?;
     let meta = crate::graph_db::GraphMeta {
         revision: 1,
         fingerprint: fp,

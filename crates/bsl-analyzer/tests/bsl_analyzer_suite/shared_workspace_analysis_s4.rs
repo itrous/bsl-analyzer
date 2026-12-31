@@ -41,7 +41,8 @@ fn fixture() -> tempfile::TempDir {
 async fn mcp_client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid fixture workspace"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid fixture workspace"),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));

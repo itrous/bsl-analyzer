@@ -11,7 +11,7 @@ use selection::{
 };
 
 use bsl_search::{
-    baseline_ref_from_config, fingerprint_documents, BaselineRef, CorpusId, Document,
+    baseline_ref_from_config, fingerprint_documents, BaselineRef, CorpusId,
     ExternalBaselineAdapter, ExternalBaselineBackend, ExternalBaselineConfig, IndexedDocument,
     ResolvedView, SnapshotCatalog, SnapshotContentStore, WorkspaceBaselineManifest,
 };
@@ -358,6 +358,7 @@ pub(crate) struct BaselineConnectPlan {
     selection: String,
     project_root: Option<PathBuf>,
     policy: SearchBaselinePolicyConfig,
+    platform: Option<&'static bsl_platform::PlatformDataInner>,
 }
 
 /// A captured PostgreSQL configuration and selected corpus, waiting to invoke the
@@ -371,6 +372,7 @@ pub(crate) struct BaselineCredentialPlan {
     context: RefreshContext,
     selection: String,
     policy: SearchBaselinePolicyConfig,
+    platform: Option<&'static bsl_platform::PlatformDataInner>,
 }
 
 impl BaselineCredentialPlan {
@@ -379,7 +381,8 @@ impl BaselineCredentialPlan {
     }
 
     fn resolve(self) -> BaselineRuntime {
-        let Self { corpus, project_root, postgres, schema, context, selection, policy } = self;
+        let Self { corpus, project_root, postgres, schema, context, selection, policy, platform } =
+            self;
         match resolve_postgres_url(&postgres, PostgresAccessMode::Reader) {
             Ok(resolved) => BaselineConnectPlan {
                 corpus,
@@ -389,6 +392,7 @@ impl BaselineCredentialPlan {
                 selection,
                 project_root,
                 policy,
+                platform,
             }
             .connect(),
             Err(error) => BaselineRuntime {
@@ -416,7 +420,8 @@ impl BaselineConnectPlan {
     /// in-line tail of `BaselineRuntime::for_corpus` exactly, including its
     /// failure-to-issue folding.
     pub(crate) fn connect(self) -> BaselineRuntime {
-        let Self { corpus, connection, schema, context, selection, project_root, policy } = self;
+        let Self { corpus, connection, schema, context, selection, project_root, policy, platform } =
+            self;
         match RefreshableExternalBaselineSource::new(connection, schema, context) {
             Ok(source) => {
                 let support = if matches!(corpus, CorpusId::WorkspaceCode) {
@@ -424,7 +429,7 @@ impl BaselineConnectPlan {
                 } else {
                     None
                 };
-                let service = ExternalBaselineService::spawn(source);
+                let service = ExternalBaselineService::spawn(source, platform);
                 tracing::info!(corpus = %corpus, "refreshable external baseline source configured");
                 BaselineRuntime {
                     configured_baseline: ConfiguredBaselineStatus {
@@ -638,28 +643,29 @@ impl BaselineRuntime {
             &["BSL_SEARCH_BASELINE_PG_SCHEMA"],
             false,
             defer_credentials,
+            None,
         )
     }
 
-    pub(crate) fn reference(project_config: Option<&ProjectConfig>) -> Self {
-        Self::reference_bootstrap(project_config).connect_now()
-    }
-
-    pub(crate) fn reference_bootstrap(project_config: Option<&ProjectConfig>) -> BaselineBootstrap {
-        Self::reference_bootstrap_with_resolution(project_config, false)
-    }
-
-    /// Capture the reference baseline without running credentials; shared workspaces call
-    /// this from the reference search's existing lazy activation path.
-    pub(crate) fn reference_bootstrap_deferred(
+    pub(crate) fn reference(
         project_config: Option<&ProjectConfig>,
+        platform: Option<&'static bsl_platform::PlatformDataInner>,
+    ) -> Self {
+        Self::reference_bootstrap_with_resolution(project_config, false, platform).connect_now()
+    }
+
+    pub(crate) fn reference_bootstrap(
+        project_config: Option<&ProjectConfig>,
+        defer_credentials: bool,
+        platform: &'static bsl_platform::PlatformDataInner,
     ) -> BaselineBootstrap {
-        Self::reference_bootstrap_with_resolution(project_config, true)
+        Self::reference_bootstrap_with_resolution(project_config, defer_credentials, Some(platform))
     }
 
     fn reference_bootstrap_with_resolution(
         project_config: Option<&ProjectConfig>,
         defer_credentials: bool,
+        platform: Option<&'static bsl_platform::PlatformDataInner>,
     ) -> BaselineBootstrap {
         Self::bootstrap_for_corpus(
             CorpusId::Reference,
@@ -669,6 +675,7 @@ impl BaselineRuntime {
             &["BSL_SEARCH_REFERENCE_PG_SCHEMA", "BSL_SEARCH_BASELINE_PG_SCHEMA"],
             project_config.is_none(),
             defer_credentials,
+            platform,
         )
     }
 
@@ -681,6 +688,7 @@ impl BaselineRuntime {
         schema_keys: &[&str],
         allow_env_backend_without_config: bool,
         defer_credentials: bool,
+        platform: Option<&'static bsl_platform::PlatformDataInner>,
     ) -> BaselineBootstrap {
         let configured_backend = project_config.map(|config| config.backend.clone());
         let use_postgres = matches!(configured_backend, Some(SearchBaselineBackend::Postgres));
@@ -761,6 +769,7 @@ impl BaselineRuntime {
             context,
             selection,
             policy: baseline_target.policy.clone(),
+            platform,
         };
         if defer_credentials {
             BaselineBootstrap::ResolveCredentials(Box::new(credential_plan))
@@ -774,6 +783,7 @@ impl BaselineRuntime {
                     selection: credential_plan.selection,
                     project_root: credential_plan.project_root,
                     policy: credential_plan.policy,
+                    platform: credential_plan.platform,
                 })),
                 Err(error) => BaselineBootstrap::Immediate(BaselineRuntime {
                     configured_baseline: ConfiguredBaselineStatus {
@@ -804,16 +814,20 @@ pub fn resolve_project_baseline_diagnostics(
     project_config: &ProjectConfig,
 ) -> BaselineConfigDiagnostics {
     let workspace = BaselineRuntime::workspace(project_root, project_config).summary();
-    let reference = BaselineRuntime::reference(Some(project_config)).summary();
+    let reference = BaselineRuntime::reference(Some(project_config), None).summary();
     BaselineConfigDiagnostics { workspace, reference }
 }
 
 impl ExternalBaselineService {
-    fn spawn(source: RefreshableExternalBaselineSource) -> Self {
+    fn spawn(
+        source: RefreshableExternalBaselineSource,
+        platform: Option<&bsl_platform::PlatformDataInner>,
+    ) -> Self {
         let corpus = source.corpus().clone();
         let schema = source._schema_for_status();
         let selection = source._selection();
-        let local_reference_fingerprint = source.local_reference_fingerprint();
+        let local_reference_fingerprint =
+            platform.and_then(|platform| source.local_reference_fingerprint(platform));
         let source = Arc::new(source);
         let (sender, receiver) = mpsc::channel();
         let worker_source = Arc::clone(&source);
@@ -841,7 +855,7 @@ impl ExternalBaselineService {
 
     #[cfg(test)]
     pub(crate) fn for_test(source: RefreshableExternalBaselineSource) -> Arc<Self> {
-        Arc::new(Self::spawn(source))
+        Arc::new(Self::spawn(source, Some(bsl_platform::PlatformDataInner::instance())))
     }
 
     fn worker_loop(
@@ -1733,9 +1747,12 @@ impl RefreshableExternalBaselineSource {
         self.delegate(|source| source.snapshot_details(snapshot_id))
     }
 
-    pub(crate) fn local_reference_fingerprint(&self) -> Option<String> {
+    pub(crate) fn local_reference_fingerprint(
+        &self,
+        platform: &bsl_platform::PlatformDataInner,
+    ) -> Option<String> {
         let reader = self.inner.read().expect("baseline source lock poisoned");
-        reader.local_reference_fingerprint()
+        reader.local_reference_fingerprint(platform)
     }
 
     pub(crate) fn resolve_snapshot(
@@ -2093,11 +2110,14 @@ impl ExternalBaselineSource {
         &self.baselines[0].corpus
     }
 
-    pub(crate) fn local_reference_fingerprint(&self) -> Option<String> {
+    pub(crate) fn local_reference_fingerprint(
+        &self,
+        platform: &bsl_platform::PlatformDataInner,
+    ) -> Option<String> {
         if !matches!(self.corpus(), CorpusId::Reference) {
             return None;
         }
-        Some(fingerprint_documents(&platform_reference_documents()))
+        Some(fingerprint_documents(&crate::build_reference_documents_from(platform)))
     }
 
     pub(crate) fn resolve_snapshot(
@@ -2120,10 +2140,6 @@ pub(crate) struct ExternalBaselineStatus {
     pub resolved: Option<String>,
     pub state: ExternalBaselineState,
     pub semantic_details: Option<BaselineSemanticDetails>,
-}
-
-fn platform_reference_documents() -> Vec<Document> {
-    crate::build_reference_documents()
 }
 
 #[cfg(test)]
@@ -2231,6 +2247,7 @@ mod tests {
             },
             selection: "branch main".to_owned(),
             project_root: None,
+            platform: None,
             policy: SearchBaselinePolicyConfig {
                 publish_branches: vec!["main".to_owned()],
                 ..SearchBaselinePolicyConfig::default()

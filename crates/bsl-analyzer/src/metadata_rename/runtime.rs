@@ -2471,6 +2471,7 @@ mod tests {
             fixture.source.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .unwrap();
         let owner = backend.workspace_handle();
@@ -2810,6 +2811,7 @@ mod tests {
             fixture.source.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .unwrap();
         let owner = backend.workspace_handle();
@@ -3459,6 +3461,7 @@ mod tests {
                             root.clone(),
                             cache,
                             None,
+                            bsl_platform::ProcessPlatform::instance(),
                         )?);
                     Ok(backend.as_ref().unwrap().workspace_handle())
                 },

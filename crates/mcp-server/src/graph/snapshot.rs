@@ -1916,7 +1916,11 @@ impl GraphState {
             {
                 if self.now().saturating_duration_since(walked_at) < WALK_VERIFY_INTERVAL {
                     let fp = super::scan::with_dependency_fingerprint(
-                        fold_portable_fingerprint(map, fp_state.topology),
+                        fold_portable_fingerprint(
+                            map,
+                            fp_state.topology,
+                            self.platform_help_fingerprint(),
+                        ),
                         fp_state.dependency_fingerprint,
                     );
                     let clean = fp_state.clean && !roots.is_empty();
@@ -1946,7 +1950,11 @@ impl GraphState {
                 .all(|stat| stat.key(roots).is_some() && stat.content_hash().is_some())
         });
         let topology = project.portable_topology;
-        let observed = super::scan::fingerprint_with_dependencies(&universe.stats, &project);
+        let observed = super::scan::fingerprint_with_dependencies(
+            &universe.stats,
+            &project,
+            self.platform_help_fingerprint(),
+        );
         let dependency_fingerprint = observed.as_ref().and_then(|(_, dependencies)| *dependencies);
         let fp = observed.map(|(fingerprint, _)| fingerprint);
         let portable_complete = keys_complete && fp.is_some();
@@ -1954,7 +1962,7 @@ impl GraphState {
         let fp = fp.unwrap_or(crate::graph_db::GraphFp {
             files: 0,
             topology,
-            platform_help: bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+            platform_help: self.platform_help_fingerprint(),
         });
         let map = portable_complete.then(|| {
             project.search_roots.as_ref().expect("portable_complete implies roots").clone()
@@ -2132,6 +2140,7 @@ pub(super) fn entry_is_config_file(entry: &ChangeEntry) -> bool {
 fn fold_portable_fingerprint(
     entries: &std::collections::BTreeMap<bsl_search::FileKey, [u8; 32]>,
     topology: u64,
+    platform_help: u64,
 ) -> crate::graph_db::GraphFp {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"bsl-analyzer-portable-files-v1\0");
@@ -2148,7 +2157,7 @@ fn fold_portable_fingerprint(
             digest.as_bytes()[..8].try_into().expect("blake3 yields >= 8 bytes"),
         ),
         topology,
-        platform_help: bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        platform_help,
     }
 }
 

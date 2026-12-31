@@ -3686,7 +3686,7 @@ mod build_stamp_tests {
     /// be in that answer too, not only in the one `main_loop` gives.
     #[test]
     fn a_shared_session_stamps_server_info_in_the_initialize_answer() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let handle = backend.workspace_handle();
         let (server, client) = lsp_server::Connection::memory();
         let session =
@@ -9016,6 +9016,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9119,6 +9120,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9204,6 +9206,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9280,6 +9283,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9356,6 +9360,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9562,6 +9567,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9724,6 +9730,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9817,6 +9824,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9885,7 +9893,7 @@ mod tests {
     /// already counts as loaded, so only the owner's state can decline it.
     #[test]
     fn a_shared_request_without_owner_analysis_is_declined() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let owner = backend.workspace_handle();
         assert!(!matches!(owner.request_analysis(), mcp_server::WorkspaceRead::Ready(_)));
         let (sender, receiver) = crossbeam_channel::unbounded();
@@ -9920,7 +9928,7 @@ mod tests {
     /// so the request is declined as not ready instead of failing on a missing file.
     #[test]
     fn a_view_less_shared_syntax_request_is_declined_while_not_ready() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.vfs_done = true;
@@ -10358,6 +10366,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk owner");
         let owner = backend.workspace_handle();
@@ -10494,6 +10503,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -10533,7 +10543,7 @@ mod tests {
     /// waits in the client's channel.
     #[test]
     fn a_shared_session_answers_initialize_before_asking_for_its_owner() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let handle = backend.workspace_handle();
         let (server, client) = lsp_server::Connection::memory();
         let answers = client.receiver.clone();
@@ -10588,7 +10598,7 @@ mod tests {
     /// document is answered from its buffer. The input sends all three to one view.
     #[test]
     fn an_unseeded_shared_view_answers_only_its_open_documents() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.analysis_host.prepare_view();
@@ -10660,7 +10670,7 @@ mod tests {
     /// is a view-less shared session, where the cancellation reaches only the fallback store.
     #[test]
     fn a_reloaded_baseline_retries_view_less_shared_requests() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         assert!(state.analysis_host.view().is_none());
