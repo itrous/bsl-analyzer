@@ -514,4 +514,37 @@ EndProcedure"#;
                   severity: Major"#]],
         );
     }
+
+    #[test]
+    fn a_branch_of_a_preprocessor_directive_is_checked_like_any_block() {
+        let reported = |body: &str| -> Vec<u32> {
+            let code = format!("Процедура Тест()\n{body}\nКонецПроцедуры\n");
+            check_diagnostics_for(&code, DiagnosticCode::BeginTransactionBeforeTryCatch)
+                .iter()
+                .map(|d| range_to_line_col(&code, d.range).0 + 1)
+                .collect()
+        };
+        let try_block =
+            "Попытка\nЗафиксироватьТранзакцию();\nИсключение\nОтменитьТранзакцию();\nКонецПопытки;";
+        let begin = "НачатьТранзакцию();";
+        // Между началом и `Попытка` ничего не выполняется: внутри ветки, на выходе из
+        // неё и на выходе из вложенных ветвлений.
+        for body in [
+            format!("#Если Сервер Тогда\n{begin}\n{try_block}\n#КонецЕсли"),
+            format!("#Если Сервер Тогда\n{begin}\n#КонецЕсли\n{try_block}"),
+            format!("#Если Клиент Тогда\nА = 1;\n#Иначе\n{begin}\n#КонецЕсли\n{try_block}"),
+            format!(
+                "#Если Сервер Тогда\nЕсли Х Тогда\n{begin}\nКонецЕсли;\n#КонецЕсли\n{try_block}"
+            ),
+        ] {
+            assert_eq!(reported(&body), Vec::<u32>::new(), "{body}");
+        }
+        for body in [
+            format!("#Если Сервер Тогда\n{begin}\nА = 1;\n{try_block}\n#КонецЕсли"),
+            format!("#Если Сервер Тогда\n{begin}\n#КонецЕсли\nА = 1;\n{try_block}"),
+            format!("#Если Сервер Тогда\n{begin}\n#Иначе\nА = 1;\n#КонецЕсли"),
+        ] {
+            assert_eq!(reported(&body), [3], "{body}");
+        }
+    }
 }

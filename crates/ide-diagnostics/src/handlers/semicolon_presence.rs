@@ -125,4 +125,32 @@ mod tests {
               severity: Information"#]],
         );
     }
+
+    #[test]
+    fn statements_under_a_preprocessor_directive_are_checked() {
+        let code = r#"Процедура Тест()
+#Если Сервер Тогда
+    А = 1
+#ИначеЕсли Клиент Тогда
+    А = 2;
+    А = 3
+#Иначе
+    А = 4
+#КонецЕсли
+КонецПроцедуры"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::SemicolonPresence,
+            expect![[r#"
+            SemicolonPresence @ 3:9..3:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information
+            SemicolonPresence @ 6:9..6:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information
+            SemicolonPresence @ 8:9..8:10
+              message: Пропущена точка с запятой в конце выражения
+              severity: Information"#]],
+        );
+    }
 }
