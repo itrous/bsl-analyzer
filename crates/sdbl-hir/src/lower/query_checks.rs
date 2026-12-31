@@ -7,7 +7,7 @@ use crate::hir::{
 };
 use crate::standard_fields::{virtual_table_parameters_for, ParameterSlot, VirtualTableType};
 use crate::types::{MdoRef, SdblType};
-use bsl_metadata::{MdoType, QueryMetadataResolver};
+use bsl_metadata::{DataLockControlMode, MdoType, QueryMetadataResolver};
 use stdx::case::eq_ignore_case;
 
 impl LoweringContext<'_> {
@@ -77,6 +77,40 @@ impl LoweringContext<'_> {
         }
     }
 
+    /// Reports every `ДЛЯ ИЗМЕНЕНИЯ` inside `root` (top-level queries, `UNION` branches, and
+    /// nested subqueries, including those inside unlowered joins of second+ comma sources) in a
+    /// configuration whose data lock control mode is managed.
+    ///
+    /// Checks the AST and external-data-source exclusion before asking the resolver for the
+    /// configuration mode so queries without `FOR UPDATE` never take a Salsa dependency on
+    /// `Configuration.xml` / `Configuration.mdo` or fall back to loading metadata.
+    pub(super) fn for_update_under_managed_locks_in_node(
+        &self,
+        root: &syntax::SyntaxNode,
+    ) -> Vec<SdblDiagnostic> {
+        let mut out = Vec::new();
+        let mut cached_is_managed: Option<bool> = None;
+
+        for clause in
+            root.descendants().filter(|node| node.kind() == syntax::SyntaxKind::SDBL_FOR_UPDATE)
+        {
+            let Some(range) = for_update_keyword_range(&clause) else { continue };
+            if for_update_targets_only_external_data_source(&clause) {
+                continue;
+            }
+            let is_managed = *cached_is_managed.get_or_insert_with(|| {
+                self.resolver.is_some_and(|resolver| {
+                    resolver.data_lock_control_mode() == Some(DataLockControlMode::Managed)
+                })
+            });
+            if is_managed {
+                out.push(SdblDiagnostic::ForUpdateUnderManagedLocks { range });
+            }
+        }
+
+        out
+    }
+
     /// Reports subqueries inside virtual-table parameters that contain explicit joins,
     /// tabular-section sources (proven by metadata), or reference dereferences (proven implicit
     /// joins).
@@ -92,6 +126,142 @@ impl LoweringContext<'_> {
             }
         }
     }
+}
+
+/// The range of `ДЛЯ ИЗМЕНЕНИЯ` / `FOR UPDATE` in an `SDBL_FOR_UPDATE` clause, or `None` for a lone
+/// `ДЛЯ` that the parser kept as the clause: that is a syntax error, not a lock. Lowering and
+/// `ide-db` span tracking share it, so a rewrite of the clause is found under the same range.
+pub fn for_update_keyword_range(clause: &syntax::SyntaxNode) -> Option<text_size::TextRange> {
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let first = tokens.next()?;
+    let second = tokens.next().filter(|token| {
+        eq_ignore_case(token.text(), "ИЗМЕНЕНИЯ") || eq_ignore_case(token.text(), "UPDATE")
+    })?;
+    Some(text_size::TextRange::new(first.text_range().start(), second.text_range().end()))
+}
+
+/// Full text range of a `FOR UPDATE` clause including any comma-separated target tables that
+/// follow `clause` in the token stream (the parser closes `SDBL_FOR_UPDATE` after the first
+/// target).
+pub fn for_update_clause_range(clause: &syntax::SyntaxNode) -> text_size::TextRange {
+    let base = syntax::ast_utils::tight_text_range(clause);
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let _for_kw = tokens.next();
+    let _update_kw = tokens.next();
+    if tokens.next().is_none() {
+        return base;
+    }
+
+    let mut end = base.end();
+    let mut cursor = next_non_trivia_token_after(clause);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::COMMA {
+            break;
+        }
+        let Some(head) = next_non_trivia_token(tok) else {
+            break;
+        };
+        if !head.kind().is_name_token() {
+            break;
+        }
+        end = head.text_range().end();
+        cursor = advance_qualified_target(head, &mut end);
+    }
+    text_size::TextRange::new(base.start(), end)
+}
+
+/// Whether `clause` locks only `ExternalDataSource` tables, which carry their own
+/// `DataLockControlMode` and `BeginTransaction` independent of the main configuration.
+fn for_update_targets_only_external_data_source(clause: &syntax::SyntaxNode) -> bool {
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let _for_kw = tokens.next();
+    let _update_kw = tokens.next();
+    if let Some(target_first) = tokens.next() {
+        return explicit_for_update_targets_all_eds(clause, &target_first);
+    }
+
+    let Some(scope) =
+        clause.ancestors().find(|node| node.kind() == syntax::SyntaxKind::SDBL_SUBQUERY)
+    else {
+        return false;
+    };
+    let mut has_eds = false;
+    for table_ref in scope.descendants().filter(|n| n.kind() == syntax::SyntaxKind::SDBL_TABLE_REF)
+    {
+        if is_external_data_source_table_ref(&table_ref) {
+            has_eds = true;
+        } else {
+            return false;
+        }
+    }
+    has_eds
+}
+
+fn explicit_for_update_targets_all_eds(
+    clause: &syntax::SyntaxNode,
+    first_target: &syntax::SyntaxToken,
+) -> bool {
+    if first_target.text().parse::<MdoType>().ok() != Some(MdoType::ExternalDataSource) {
+        return false;
+    }
+    let mut cursor = next_non_trivia_token_after(clause);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::COMMA {
+            break;
+        }
+        let Some(head) = next_non_trivia_token(tok) else {
+            return false;
+        };
+        if head.text().parse::<MdoType>().ok() != Some(MdoType::ExternalDataSource) {
+            return false;
+        }
+        let mut ignored_end = head.text_range().end();
+        cursor = advance_qualified_target(head, &mut ignored_end);
+    }
+    true
+}
+
+fn advance_qualified_target(
+    head: syntax::SyntaxToken,
+    end: &mut text_size::TextSize,
+) -> Option<syntax::SyntaxToken> {
+    let mut cursor = next_non_trivia_token(head);
+    while let Some(tok) = cursor {
+        if tok.kind() != syntax::SyntaxKind::DOT {
+            return Some(tok);
+        }
+        let seg = next_non_trivia_token(tok)?;
+        *end = seg.text_range().end();
+        cursor = next_non_trivia_token(seg);
+    }
+    None
+}
+
+fn next_non_trivia_token_after(node: &syntax::SyntaxNode) -> Option<syntax::SyntaxToken> {
+    let last = node.last_token()?;
+    next_non_trivia_token(last)
+}
+
+fn next_non_trivia_token(tok: syntax::SyntaxToken) -> Option<syntax::SyntaxToken> {
+    let mut cur = tok.next_token();
+    while let Some(next) = cur {
+        if !next.kind().is_trivia() {
+            return Some(next);
+        }
+        cur = next.next_token();
+    }
+    None
+}
+
+fn is_external_data_source_table_ref(table_ref: &syntax::SyntaxNode) -> bool {
+    if table_ref.children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_PARAMETER) {
+        return false;
+    }
+    table_ref
+        .children_with_tokens()
+        .filter_map(|el| el.into_token())
+        .find(|tok| !tok.kind().is_trivia())
+        .is_some_and(|tok| tok.text().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource))
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

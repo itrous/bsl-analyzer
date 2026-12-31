@@ -14,6 +14,7 @@ pub mod http_service;
 pub mod inspection_sources;
 pub mod integration_service;
 pub mod loader;
+pub mod lock_control;
 pub mod mdo_collections;
 pub mod metadata_object;
 pub mod metadata_resolver;
@@ -88,6 +89,7 @@ pub use loader::{
     DiscoveredHTTPService, DiscoveredIntegrationService, DiscoveredMdo, DiscoveredRole,
     DiscoveredScheduledJob, DiscoveredSubsystem, DiscoveredWebService,
 };
+pub use lock_control::DataLockControlMode;
 pub use metadata_object::{
     is_document_standard_attribute_name, is_standard_attribute_for, is_standard_attribute_name,
     Attribute, AttributeType, MdoType, MetadataObject, Name, PlatformValueType,

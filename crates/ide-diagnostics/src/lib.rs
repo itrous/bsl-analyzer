@@ -638,6 +638,7 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result.extend(handlers::chained_in_predicate_in_query::check(ctx));
+    result.extend(handlers::query_for_update_under_managed_locks::check(ctx));
     result
 }
 

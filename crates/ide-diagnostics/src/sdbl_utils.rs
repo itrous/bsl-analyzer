@@ -475,6 +475,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
 
 /// Whether `diag` cannot be trusted because `query_info` is a dynamic concatenation fragment:
 /// - `UnionFieldCountMismatch` needs the complete select lists of every union part;
+/// - `ForUpdateUnderManagedLocks`: the rest of the text may still rewrite or drop the clause;
 /// - `QueryToMissingMetadata` and `UnknownPredefinedValue` whose span reaches the very end of the
 ///   fragment may be a name cut mid-identifier by `+ Suffix`, whereas a complete name earlier in
 ///   the fragment stays reported.
@@ -487,6 +488,7 @@ pub(crate) fn suppressed_by_incomplete_fragment(
     }
     match diag {
         sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { .. }
         | sdbl_hir::SdblDiagnostic::TempTableWithoutIndex { .. }
         | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
@@ -580,7 +582,8 @@ impl SdblQueryCache {
 }
 
 /// Rule-specific suppression backed by `hir::QueryLiteralFlowFacts` and template checks:
-/// - `IncorrectUseLikeInQuery` (`Computed`) and `ChainedInPredicateInQuery`: require the embedded
+/// - `IncorrectUseLikeInQuery` (`Computed`), `ChainedInPredicateInQuery` and
+///   `QueryForUpdateUnderManagedLocks`: require the embedded
 ///   literal to be attested as SDBL and neither incomplete nor rewritten on the diagnostic span
 ///   before execution/escape;
 /// - `QueryToMissingMetadata`: suppresses when a whole segment of the table path is substituted
@@ -622,6 +625,10 @@ pub(crate) fn suppressed_for_rule(
         | (
             DiagnosticCode::ChainedInPredicateInQuery,
             sdbl_hir::SdblDiagnostic::ChainedInPredicate { range },
+        )
+        | (
+            DiagnosticCode::QueryForUpdateUnderManagedLocks,
+            sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { range },
         ) => {
             if query_info.incomplete {
                 return true;
@@ -650,8 +657,9 @@ pub(crate) fn suppressed_for_rule(
     }
 }
 
-/// Returns `true` when any candidate flow-gated SDBL diagnostic (`Computed` `LIKE` or
-/// `ChainedInPredicateInQuery`, whose mapped BSL range matches `include_range`, when provided)
+/// Returns `true` when any candidate flow-gated SDBL diagnostic (`Computed` `LIKE`,
+/// `ChainedInPredicateInQuery` or `QueryForUpdateUnderManagedLocks`, whose mapped BSL range
+/// matches `include_range`, when provided)
 /// had its `query_literal_flow_facts` analysis stop (`None`) due to the solver's budget/iteration
 /// limit.
 pub(crate) fn query_text_flow_incomplete(
@@ -664,6 +672,8 @@ pub(crate) fn query_text_flow_incomplete(
     let check_like = !ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery);
     let check_chained_in =
         !ctx.is_disabled_with_metadata(DiagnosticCode::ChainedInPredicateInQuery);
+    let check_for_update =
+        !ctx.is_disabled_with_metadata(DiagnosticCode::QueryForUpdateUnderManagedLocks);
     let sdbl_hirs = ctx.sdbl_hir_in_file();
     let sdbl_queries = ctx.all_sdbl_in_file();
     let mut bsl_source: Option<std::sync::Arc<String>> = None;
@@ -681,6 +691,11 @@ pub(crate) fn query_text_flow_incomplete(
                     kind: sdbl_hir::LikeUsageKind::Computed,
                 } if check_like => Some(*range),
                 sdbl_hir::SdblDiagnostic::ChainedInPredicate { range } if check_chained_in => {
+                    Some(*range)
+                }
+                sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { range }
+                    if check_for_update =>
+                {
                     Some(*range)
                 }
                 _ => None,

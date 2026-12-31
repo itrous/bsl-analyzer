@@ -300,6 +300,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "needs accumulation register metadata with dimensions; a bare query text resolves no register",
     ),
     (
+        DiagnosticCode::QueryForUpdateUnderManagedLocks,
+        "needs the lock control mode of a configuration; RU/EN coverage lives in the handler tests",
+    ),
+    (
         DiagnosticCode::QueryParameterSourceForbiddenClause,
         "SDBL clause check; bilingual RU/EN coverage lives in the handler tests",
     ),
@@ -1051,7 +1055,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 261, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 262, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

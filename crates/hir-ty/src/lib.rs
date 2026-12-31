@@ -48,6 +48,7 @@ pub mod proc_signature_lookup;
 pub mod query_in_loop;
 pub mod query_param_flow;
 pub mod query_text_dataflow;
+mod query_text_dataflow_scan;
 mod query_text_dataflow_state;
 mod query_text_executed;
 pub mod query_unload_refinement;

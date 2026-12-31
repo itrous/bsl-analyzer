@@ -11333,3 +11333,47 @@ fn an_anonymous_source_root_does_not_prove_journal_absence_from_an_empty_listing
     assert_eq!(AcrossRootsQueryResolver::new(&db).document_journal_exists("Продажи"), None);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn data_lock_control_mode_falls_back_in_single_file_mode_and_skips_plain_queries() {
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("Configuration.xml"),
+        "<MetaDataObject><Configuration><Properties><Name>Тест</Name>\
+         <DataLockControlMode>Managed</DataLockControlMode></Properties>\
+         </Configuration></MetaDataObject>",
+    )
+    .unwrap();
+    let mod_path = dir.path().join("CommonModules/Запросы/Ext/Module.bsl");
+    std::fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+    let src = "Процедура Ост() Экспорт\n\
+        Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\");\n\
+        КонецПроцедуры\n";
+    std::fs::write(&mod_path, src).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(mod_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, src);
+
+    assert_eq!(
+        db.data_lock_control_mode_for_file(file_id),
+        Some(bsl_metadata::DataLockControlMode::Managed)
+    );
+
+    let mut f = extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
+    f.db.set_file_text(
+        f.consumer,
+        "Процедура Тест()\nЗ = Новый Запрос(\"ВЫБРАТЬ 1 КАК Ч\");\nКонецПроцедуры\n",
+    );
+    assert_eq!(f.db.sdbl_hir_in_file(f.consumer).len(), 1);
+    assert!(f
+        .db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .all(|row| !row.name.contains("load_configuration")));
+}
