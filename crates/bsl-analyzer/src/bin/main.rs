@@ -351,11 +351,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error)
-            if error.use_stderr()
-                && !std::io::stderr().is_terminal()
-                && argv_looks_like_mcp_serve(env::args_os().skip(1)) =>
-        {
+        Err(error) if error.use_stderr() && !std::io::stderr().is_terminal() => {
             cli::logging::write_stderr_bounded(&error.render().to_string());
             std::process::exit(error.exit_code());
         }
@@ -575,37 +571,6 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     result
 }
 
-/// Best-effort check of raw argv when `Cli::try_parse` failed, so `mcp serve` parse errors
-/// still go through the bounded stderr queue instead of hanging on an unread client pipe.
-fn argv_looks_like_mcp_serve(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut iter = args.into_iter();
-    let mut saw_mcp = false;
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            return false;
-        };
-        if text == "--" {
-            return false;
-        }
-        if matches!(text, "--trace-profile" | "--trace-profile-json") {
-            let _ = iter.next();
-            continue;
-        }
-        if text.starts_with('-') {
-            continue;
-        }
-        if !saw_mcp {
-            if text != "mcp" {
-                return false;
-            }
-            saw_mcp = true;
-        } else {
-            return text == "serve";
-        }
-    }
-    false
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanicBacktraceStyle {
     Off,
@@ -650,22 +615,6 @@ fn format_panic_text(name: &str, info: &str, style: PanicBacktraceStyle) -> Stri
 #[cfg(test)]
 mod contract_surface {
     use super::*;
-
-    #[test]
-    fn argv_detector_recognizes_mcp_serve_even_with_global_flags() {
-        let os = |args: &[&str]| args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        assert!(argv_looks_like_mcp_serve(os(&["mcp", "serve", "--mode", "bad"])));
-        assert!(argv_looks_like_mcp_serve(os(&[
-            "--trace-profile",
-            "*",
-            "mcp",
-            "serve",
-            "--unknown"
-        ])));
-        assert!(argv_looks_like_mcp_serve(os(&["--stdio", "mcp", "serve", "--bad"])));
-        assert!(!argv_looks_like_mcp_serve(os(&["mcp", "install", "--bad"])));
-        assert!(!argv_looks_like_mcp_serve(os(&["analyze", "mcp", "serve"])));
-    }
 
     #[test]
     fn panic_backtrace_follows_rust_backtrace_setting() {

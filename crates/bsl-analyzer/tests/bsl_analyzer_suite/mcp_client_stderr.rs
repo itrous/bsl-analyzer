@@ -297,16 +297,21 @@ fn invalid_profile_filter_ends_with_a_full_stderr() {
 #[test]
 fn invalid_mcp_serve_cli_arg_ends_with_a_full_stderr() {
     let temp = workspace();
-    let (_unread, stderr) = full_pipe();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
-        .args(["mcp", "serve", "--mode", "nonexistent"])
-        .current_dir(temp.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .unwrap();
-    assert_eq!(wait_for_exit(&mut child).code(), Some(2));
+    for args in [
+        &["mcp", "serve", "--mode", "nonexistent"][..],
+        &["--trace-profile", "--trace-profile-json", "*", "mcp", "serve", "--mode", "stdio"][..],
+    ] {
+        let (_unread, stderr) = full_pipe();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+            .args(args)
+            .current_dir(temp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        assert_eq!(wait_for_exit(&mut child).code(), Some(2), "args={args:?}");
+    }
 }
 
 #[test]

@@ -196,18 +196,27 @@ impl StderrQueue {
         let deadline = Instant::now() + wait;
         let shared = self.shared();
         let mut state = shared.state.lock();
-        // Give a previously blocked drop notice one final delivery attempt in case the reader
-        // resumed without any new log records arriving before exit.
-        if state.write_blocked && state.dropped > 0 {
-            state.write_blocked = false;
-            shared.queued.notify_one();
-        }
-        while !state.is_settled() {
+        let mut retried_blocked = false;
+        loop {
+            // Give a blocked drop notice one delivery attempt during the final flush in case the
+            // reader resumed without any new log records arriving before exit.
+            if state.records.is_empty()
+                && !state.writing
+                && state.write_blocked
+                && state.dropped > 0
+                && !retried_blocked
+            {
+                retried_blocked = true;
+                state.write_blocked = false;
+                shared.queued.notify_one();
+            }
+            if state.is_settled() {
+                return state.is_drained();
+            }
             if shared.drained.wait_until(&mut state, deadline).timed_out() {
                 return state.is_drained();
             }
         }
-        state.is_drained()
     }
 
     pub(super) fn flush_before_exit(&self) {
@@ -424,25 +433,26 @@ mod tests {
         assert!(out.starts_with('д'), "prefix was lost: {out:?}");
     }
 
-    #[test]
-    fn a_transient_would_block_counts_as_dropped_and_surfaces_later() {
-        struct FlakySink {
-            blocked: Arc<AtomicBool>,
-            written: Arc<Mutex<Vec<u8>>>,
-        }
-        impl Write for FlakySink {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if self.blocked.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                self.written.lock().extend_from_slice(bytes);
-                Ok(bytes.len())
+    struct FlakySink {
+        blocked: Arc<AtomicBool>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for FlakySink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.blocked.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+            self.written.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
         }
 
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn flaky_blocked_queue() -> (StderrQueue, Arc<AtomicBool>, Arc<Mutex<Vec<u8>>>) {
         let blocked = Arc::new(AtomicBool::new(true));
         let written = Arc::new(Mutex::new(Vec::new()));
         let queue = StderrQueue::over(
@@ -452,6 +462,12 @@ mod tests {
         .unwrap();
         queue.push(b"first\n");
         assert!(!queue.flush_within(HANG_WATCHDOG));
+        (queue, blocked, written)
+    }
+
+    #[test]
+    fn a_transient_would_block_counts_as_dropped_and_surfaces_later() {
+        let (queue, blocked, written) = flaky_blocked_queue();
         blocked.store(false, Ordering::Release);
         queue.push(b"later\n");
         assert!(queue.flush_within(HANG_WATCHDOG));
@@ -461,13 +477,34 @@ mod tests {
 
     #[test]
     fn a_final_flush_delivers_the_drop_notice_once_the_reader_resumes() {
-        struct FlakySink {
-            blocked: Arc<AtomicBool>,
+        let (queue, blocked, written) = flaky_blocked_queue();
+        blocked.store(false, Ordering::Release);
+        assert!(queue.flush_within(HANG_WATCHDOG));
+        let text = String::from_utf8(written.lock().clone()).unwrap();
+        assert_eq!(text, "1 log records dropped: the client was not reading stderr\n");
+    }
+
+    #[test]
+    fn a_final_flush_retries_a_transient_would_block_that_happens_mid_flush() {
+        struct MidFlushWouldBlock {
+            entered_first: Option<mpsc::Sender<()>>,
+            shared: mpsc::Receiver<Arc<Shared>>,
+            calls: usize,
             written: Arc<Mutex<Vec<u8>>>,
         }
-        impl Write for FlakySink {
+        impl Write for MidFlushWouldBlock {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if self.blocked.load(Ordering::Acquire) {
+                self.calls += 1;
+                if self.calls == 1 {
+                    if let Some(tx) = self.entered_first.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Ok(shared) = self.shared.recv() {
+                        while !shared.drained.notify_one() {
+                            std::thread::yield_now();
+                        }
+                    }
+                } else if self.calls == 2 {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 self.written.lock().extend_from_slice(bytes);
@@ -478,19 +515,31 @@ mod tests {
             }
         }
 
-        let blocked = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (shared_tx, shared_rx) = mpsc::channel();
         let written = Arc::new(Mutex::new(Vec::new()));
         let queue = StderrQueue::over(
-            FlakySink { blocked: blocked.clone(), written: written.clone() },
-            QUEUE_BYTES,
+            MidFlushWouldBlock {
+                entered_first: Some(entered_tx),
+                shared: shared_rx,
+                calls: 0,
+                written: written.clone(),
+            },
+            128,
         )
         .unwrap();
-        queue.push(b"first\n");
-        assert!(!queue.flush_within(HANG_WATCHDOG));
-        blocked.store(false, Ordering::Release);
-        assert!(queue.flush_within(HANG_WATCHDOG));
+        queue.push(&[b'x'; 128]);
+        entered_rx.recv_timeout(HANG_WATCHDOG).expect("first write reached sink");
+        queue.push(b"lost\n");
+        let flusher = queue.clone();
+        let handle = std::thread::spawn(move || flusher.flush_within(HANG_WATCHDOG));
+        shared_tx.send(queue.0 .0.clone()).unwrap();
+        assert!(handle.join().unwrap());
         let text = String::from_utf8(written.lock().clone()).unwrap();
-        assert_eq!(text, "1 log records dropped: the client was not reading stderr\n");
+        assert!(
+            text.ends_with("1 log records dropped: the client was not reading stderr\n"),
+            "{text:?}"
+        );
     }
 
     #[test]
