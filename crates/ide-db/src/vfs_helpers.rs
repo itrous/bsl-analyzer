@@ -237,8 +237,6 @@ pub(crate) fn resolve_config_module_file(
             })
         })?
     } else {
-        let exclusions = snapshot.as_ref().map(|s| s.source_exclusions.clone()).unwrap_or_default();
-        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
         let disk_root = snapshot
             .as_deref()
             .and_then(|snap| {
@@ -246,6 +244,19 @@ pub(crate) fn resolve_config_module_file(
                     .and_then(|idx| snap.canonical_paths.get(idx).map(PathBuf::as_path))
             })
             .unwrap_or(config_root);
+        let mut exclusions =
+            snapshot.as_ref().map(|s| s.source_exclusions.clone()).unwrap_or_default();
+        if !exclusions.is_empty() {
+            let aliases: Vec<(PathBuf, PathBuf)> = candidates
+                .iter()
+                .filter(|&&alias| alias != disk_root)
+                .map(|&alias| (disk_root.to_path_buf(), alias.to_path_buf()))
+                .collect();
+            if !aliases.is_empty() {
+                exclusions = exclusions.with_root_aliases(&aliases);
+            }
+        }
+        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
         bsl_metadata::source_layout::detect_root_format_in(disk_root, &scoped)
     };
     candidates.into_iter().find_map(|cand_root| {

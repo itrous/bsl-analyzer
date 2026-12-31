@@ -368,4 +368,74 @@ mod tests {
         std::os::unix::fs::symlink(&nested, &link_root).expect("retarget symlink");
         assert_eq!(counts(), [1, 0, 0]);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn honors_declared_symlink_exclusions_in_disk_format_fallback() {
+        use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
+        use ide_db::metadata::intern_configuration_path;
+        use ide_db::RootDatabaseImpl;
+        use vfs::{FileId, FileSet, VfsPath};
+
+        let real_dir = stdx::test_temp::tempdir().expect("create real config dir");
+        let alias_dir = stdx::test_temp::tempdir().expect("create alias dir");
+        let real_root = std::fs::canonicalize(real_dir.path()).expect("canonicalize real root");
+        let link_root = alias_dir.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink config root");
+
+        let header = format!(
+            "<MetaDataObject><Configuration><Properties><Name>Тест</Name>{ORDINARY_FORMS}{MANAGED}\
+             </Properties><ChildObjects/></Configuration></MetaDataObject>"
+        );
+        let mdo = r#"<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
+  <name>Тест</name>
+  <defaultRunMode>ManagedApplication</defaultRunMode>
+  <useOrdinaryFormInManagedApplication>true</useOrdinaryFormInManagedApplication>
+</mdclass:Configuration>"#;
+        std::fs::write(real_root.join("Configuration.xml"), &header).expect("write config");
+        std::fs::create_dir_all(real_root.join("Ext")).expect("create Ext");
+        std::fs::write(real_root.join(SESSION), CODE).expect("write designer session module");
+        std::fs::create_dir_all(real_root.join("Configuration")).expect("create Configuration");
+        std::fs::write(real_root.join("Configuration/Configuration.mdo"), mdo).expect("write mdo");
+        std::fs::write(real_root.join("Configuration/SessionModule.bsl"), CODE)
+            .expect("write edt session module");
+
+        let mut db = RootDatabaseImpl::new();
+        let mut snapshot =
+            ide_db::metadata::WorkspaceConfigsSnapshot::from_paths(vec![(None, link_root.clone())]);
+        snapshot.source_exclusions = stdx::path_exclusion::ExcludedPaths::default()
+            .with_patterns(alias_dir.path(), ["link/Configuration.xml"])
+            .expect("compile exclude glob");
+        db.set_workspace_configs_snapshot(snapshot);
+
+        let mut file_set = FileSet::default();
+        file_set.insert(
+            FileId(0),
+            VfsPath::new(real_root.join(SESSION).to_string_lossy().into_owned()),
+        );
+        file_set.insert(
+            FileId(1),
+            VfsPath::new(
+                real_root.join("Configuration/SessionModule.bsl").to_string_lossy().into_owned(),
+            ),
+        );
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+        for fid in [FileId(0), FileId(1)] {
+            db.set_file_source_root(fid, SourceRootId(0));
+            db.set_file_text(fid, CODE);
+        }
+
+        let config_path_input = intern_configuration_path(
+            &db,
+            &link_root.to_string_lossy(),
+            db.config_root_revision_for_path(&link_root),
+        );
+        let provider = ide_db::SalsaProvider::new(&db, Some(config_path_input));
+        let config = DiagnosticsConfig::all_enabled();
+        let counts = [FileId(0), FileId(1)].map(|fid| {
+            super::check(&crate::DiagnosticsContext::new(&config, fid, &provider)).len()
+        });
+        assert_eq!(counts, [0, 1]);
+    }
 }
