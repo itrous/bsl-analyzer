@@ -89,7 +89,13 @@ fn build_sequential(
             batch,
             open_batch,
             pool,
-            |db| intents.extend(graph_index.add_batch_extracting_pair_intents(pool, db, batch)),
+            |db| {
+                intents.extend(graph_index.add_batch_extracting_pair_intents(
+                    &ide_db::RayonBatchExecutor(pool),
+                    db,
+                    batch,
+                ))
+            },
             |release| match release {
                 BatchDbRelease::DatabaseDropped(_) => {
                     batch_database_dropped(lifecycle, batch_index, batch.len());
@@ -148,7 +154,11 @@ fn build_pipelined(
             let db = open_batch(batch);
             let lane_pool = &lane_pools[batch_index % lanes];
             let handle = scope.spawn(move || {
-                let extractions = extract_batch_index_and_pair_intents(lane_pool, &db, batch);
+                let extractions = extract_batch_index_and_pair_intents(
+                    &ide_db::RayonBatchExecutor(lane_pool),
+                    &db,
+                    batch,
+                );
                 drop(db);
                 clear_node_caches(lane_pool);
                 extractions
