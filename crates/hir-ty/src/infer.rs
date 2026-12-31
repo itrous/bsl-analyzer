@@ -257,7 +257,6 @@ struct ReachingDef {
 pub struct EffectiveReturn {
     pub ty: TypeId,
     pub open: bool,
-    pub lost_write: bool,
 }
 
 enum LoopRebind {
@@ -2099,9 +2098,7 @@ pub struct BodyInferenceResult {
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
     pub(crate) open_result: bool,
-    /// Some return value reads a module variable whose writes may have been lost to syntax errors.
-    pub(crate) returns_lost_write: bool,
-    /// Call sites and arguments read through lost-write module variables (suppressed in `arg_diagnostics`).
+    /// Call sites and arguments read through open values that must not trigger argument diagnostics.
     pub(crate) open_arg_suppressions: OpenArgSuppressions,
 }
 
@@ -2132,7 +2129,6 @@ impl BodyInferenceResult {
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
             open_result: false,
-            returns_lost_write: false,
             open_arg_suppressions: OpenArgSuppressions::default(),
         }
     }
@@ -4801,11 +4797,10 @@ impl<'db> InferenceContext<'db> {
             self.spreadsheet_style_constructors(&local_writes)
         };
         let open_result = self.returns_open_value();
-        let returns_lost_write = self.returns_lost_write_value();
         let open_arg_suppressions = if query_facts_incomplete {
             OpenArgSuppressions::default()
         } else {
-            self.collect_lost_write_arg_suppressions()
+            self.collect_open_arg_suppressions()
         };
         let reaching_defs_incomplete = self.reaching_defs_skipped.get();
         let reaching_defs_work_spent = self.reaching_defs_work_spent.get();
@@ -4868,7 +4863,6 @@ impl<'db> InferenceContext<'db> {
             form_data_metadata_calls,
             spreadsheet_style_constructors,
             open_result,
-            returns_lost_write,
             open_arg_suppressions,
         }
     }
@@ -6208,9 +6202,9 @@ impl<'db> InferenceContext<'db> {
         expr: ExprId,
         untyped: bool,
         member_read: bool,
-        seen: &mut FxHashSet<(ExprId, bool)>,
+        seen: &mut FxHashSet<(ExprId, bool, bool)>,
     ) -> bool {
-        if !seen.insert((expr, member_read)) {
+        if !seen.insert((expr, untyped, member_read)) {
             return false;
         }
         let node = self.body.expr(expr).clone();
@@ -6239,16 +6233,50 @@ impl<'db> InferenceContext<'db> {
                 self.value_may_be_open(recv_id, untyped, true, seen)
                     || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr))
             }
-            Expr::Call { callee, .. } => match self.body.expr_idx(callee).clone() {
+            Expr::Call { callee, args } => match self.body.expr_idx(callee).clone() {
                 Expr::Field { base, .. } => {
                     let base_id = ExprId::from_idx(base);
                     self.value_may_be_open(base_id, untyped, true, seen)
                         || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
                 }
+                Expr::Path(name) if builtin::returns_first_argument_type(name.as_str()) => {
+                    (untyped && self.is_expr_unknown(expr))
+                        || args.first().is_some_and(|first| {
+                            self.value_may_be_open(
+                                ExprId::from_idx(*first),
+                                untyped,
+                                member_read,
+                                seen,
+                            )
+                        })
+                }
                 _ => untyped && self.is_expr_unknown(expr),
             },
             Expr::Await { expr: inner } => {
                 self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::UnaryOp {
+                expr: inner,
+                op: hir_def::hir::UnaryOp::Neg | hir_def::hir::UnaryOp::Plus,
+            } => {
+                (untyped && self.is_expr_unknown(expr))
+                    || self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::BinaryOp { lhs, rhs, op: hir_def::hir::BinaryOp::Add } => {
+                self.add_chain_may_be_open(expr, lhs, rhs, untyped, member_read, seen)
+            }
+            Expr::BinaryOp {
+                lhs,
+                rhs,
+                op:
+                    hir_def::hir::BinaryOp::Sub
+                    | hir_def::hir::BinaryOp::Mul
+                    | hir_def::hir::BinaryOp::Div
+                    | hir_def::hir::BinaryOp::Mod,
+            } => {
+                (untyped && self.is_expr_unknown(expr))
+                    || self.value_may_be_open(ExprId::from_idx(lhs), untyped, member_read, seen)
+                    || self.value_may_be_open(ExprId::from_idx(rhs), untyped, member_read, seen)
             }
             Expr::Ternary { then_expr, else_expr, .. } => {
                 let then_id = ExprId::from_idx(then_expr);
@@ -6840,6 +6868,20 @@ impl<'db> InferenceContext<'db> {
             }
             Expr::Literal(_) | Expr::New { .. } | Expr::Array(_) if walk.inferred_leaves => {
                 Some(vec![self.expr_types.get(&expr).copied()?])
+            }
+            Expr::BinaryOp { lhs, op: hir_def::hir::BinaryOp::Add, .. } if walk.inferred_leaves => {
+                let mut root = ExprId::from_idx(*lhs);
+                while let Expr::BinaryOp { lhs: next, op: hir_def::hir::BinaryOp::Add, .. } =
+                    self.body.expr(root)
+                {
+                    root = ExprId::from_idx(*next);
+                }
+                let types = self.types_on_every_path(root, walk)?;
+                (!types.is_empty()
+                    && types
+                        .iter()
+                        .all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_))))
+                .then(|| vec![self.db.string(None, false)])
             }
             Expr::Path(name) => {
                 let cache_key = (expr, walk.follow_in_place_writes);
@@ -11653,11 +11695,10 @@ fn effective_method_returns_and_incompleteness<'db>(
         remaining = remaining.saturating_sub(result.reaching_defs_work_spent);
         let ty = body_return_type(db, &result);
         let method_id = hir_def::MethodId { module: base_module, local_id };
-        let doc_decides = crate::method_resolution::documented_return_decides(db, method_id);
-        let open = result.open_result && !doc_decides;
-        let lost_write = result.returns_lost_write && !doc_decides;
-        if ty != db.unknown() || open || lost_write {
-            returns.insert(local_id, EffectiveReturn { ty, open, lost_write });
+        let open = result.open_result
+            && !crate::method_resolution::documented_return_decides(db, method_id);
+        if ty != db.unknown() || open {
+            returns.insert(local_id, EffectiveReturn { ty, open });
         }
     }
     (Arc::new(returns), incomplete, spent)

@@ -113,20 +113,11 @@ pub fn method_return_type_query<'db>(
     ty
 }
 
-/// Openness flags projected from a method's body inference.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReturnOpenness {
-    /// Some return path may yield a value of no known type (including a lost-write variable).
-    pub open: bool,
-    /// Some return path reads a module variable whose writes may have been lost to syntax errors.
-    pub lost_write: bool,
-}
-
 // Whether a value the method returns has no known type, projected from the same body inference
 // as the return type. The type cannot carry it: an unknown arm is absorbed by the concrete
 // arms of the union, so a result typed as one catalog reference may still hold anything the
-// unknown arm produced. A separate `Copy` struct keeps the early cutoff: an edit that changes
-// neither the type nor these flags does not recompute the callers.
+// unknown arm produced. A separate `bool` keeps the early cutoff: an edit that changes neither
+// the type nor this fact does not recompute the callers.
 //
 // The recursion floor is `false`, so a recursive method is open only through a return that is
 // open on its own: its provisional value never makes the next round open.
@@ -137,12 +128,8 @@ pub struct ReturnOpenness {
     cycle_initial = method_result_open_initial,
     returns(copy),
 )]
-pub fn method_result_open_query<'db>(
-    db: &'db dyn HirDatabase,
-    method: MethodIdInput<'db>,
-) -> ReturnOpenness {
-    let result = infer_method_query(db, method);
-    ReturnOpenness { open: result.open_result, lost_write: result.returns_lost_write }
+pub fn method_result_open_query<'db>(db: &'db dyn HirDatabase, method: MethodIdInput<'db>) -> bool {
+    infer_method_query(db, method).open_result
 }
 
 #[allow(
@@ -152,10 +139,10 @@ pub fn method_result_open_query<'db>(
 pub fn method_result_open_initial<'db>(
     _db: &'db dyn HirDatabase,
     _id: salsa::Id,
-    _last_provisional: Option<&ReturnOpenness>,
+    _last_provisional: Option<&bool>,
     _method: MethodIdInput<'db>,
-) -> ReturnOpenness {
-    ReturnOpenness::default()
+) -> bool {
+    false
 }
 
 #[allow(
@@ -165,14 +152,11 @@ pub fn method_result_open_initial<'db>(
 pub fn method_result_open_cycle<'db>(
     _db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
-    last_provisional: &ReturnOpenness,
-    value: ReturnOpenness,
+    last_provisional: &bool,
+    value: bool,
     _method: MethodIdInput<'db>,
-) -> ReturnOpenness {
-    ReturnOpenness {
-        open: last_provisional.open || value.open,
-        lost_write: last_provisional.lost_write || value.lost_write,
-    }
+) -> bool {
+    *last_provisional || value
 }
 
 #[allow(

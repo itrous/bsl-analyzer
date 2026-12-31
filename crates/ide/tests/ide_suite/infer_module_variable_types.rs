@@ -745,7 +745,34 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 
-    // First-argument-typed builtins (Макс/Мин) preserve lost-write suppression of their first argument.
+    let closed_concat = "Функция Подпись(Суффикс) Экспорт
+	Возврат \"код:\" + Суффикс;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", Подпись(\"А\"));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(closed_concat), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    let local_prefix_concat = closed_concat.replace(
+        "Возврат \"код:\" + Суффикс;",
+        "Префикс = \"код:\";\n\tВозврат Префикс + Суффикс;",
+    );
+    assert!(hir::file_arg_diagnostics(&setup(&local_prefix_concat), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    let chained_prefix_concat = closed_concat.replace(
+        "Возврат \"код:\" + Суффикс;",
+        "Префикс = \"код:\" + \"-\";\n\tВозврат Префикс + Суффикс;",
+    );
+    assert!(hir::file_arg_diagnostics(&setup(&chained_prefix_concat), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    // First-argument-typed builtins (Макс/Мин) preserve openness of their first argument.
     let via_max = via_return
         .replace("Новый Массив", "\"строка\"")
         .replace(", Данные());", ", Макс(Данные(), Данные()));");
@@ -756,18 +783,82 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 
-    // Clean functions without lost writes keep existing argument diagnostics untouched.
-    let closed_concat = "Функция Подпись(Суффикс) Экспорт
-	Префикс = \"код:\";
-	Возврат Префикс + Суффикс;
+    // Multiple returns where an earlier concat visits a shared local in a closed prefix
+    // must not hide an untyped return of that same local, and an addition whose left operand
+    // is untyped on one branch stays open.
+    let multi_return = "Перем ПрефиксКода;
+Процедура Настроить() Экспорт
+	ПрефиксКода = \"код:\";
+КонецПроцедуры
+Функция Подпись(СФорматом, Вход) Экспорт
+	Копия = Вход;
+	Если СФорматом Тогда
+		Возврат ПрефиксКода + Копия;
+	КонецЕсли;
+	Возврат Копия;
 КонецФункции
 Процедура Читатель() Экспорт
-	Часть = Лев(\"абвгде\", Подпись(\"А\"));
+	Часть = Лев(\"абвгде\", Подпись(Ложь, 2));
 КонецПроцедуры
 ";
-    assert!(hir::file_arg_diagnostics(&setup(closed_concat), TEXT_FILE)
-        .iter()
-        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+    assert!(hir::file_arg_diagnostics(&setup(multi_return), TEXT_FILE).is_empty());
+
+    let branch_sum = "Перем ПрефиксКода;
+Процедура Настроить() Экспорт
+	ПрефиксКода = \"код:\";
+КонецПроцедуры
+Функция ДлинаЧасти(СФорматом, Вход) Экспорт
+	Основа = Вход;
+	Если СФорматом Тогда
+		Основа = ПрефиксКода;
+	КонецЕсли;
+	Возврат Основа + 1;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", ДлинаЧасти(Ложь, 1));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(branch_sum), TEXT_FILE).is_empty());
+
+    let mixed_lhs_open_rhs = branch_sum
+        .replace("Основа = Вход;", "Основа = 1;")
+        .replace("Основа + 1;", "Основа + Добавка(Вход);")
+        .replace(
+            "Функция ДлинаЧасти",
+            "Функция Добавка(Знач Аргумент) Экспорт\n\tВозврат Аргумент;\nКонецФункции\nФункция ДлинаЧасти",
+        );
+    assert!(hir::file_arg_diagnostics(&setup(&mixed_lhs_open_rhs), TEXT_FILE).is_empty());
+
+    // A closed user-call return whose body merged known Number and String writes must not
+    // be trusted as a proven string prefix for `+` when the right operand is open.
+    let user_call_prefix = "Перем ПрефиксКода;
+Процедура Настроить() Экспорт
+	ПрефиксКода = \"код:\";
+КонецПроцедуры
+Функция ВыбратьОснову(СФорматом) Экспорт
+	Основа = 1;
+	Если СФорматом Тогда
+		Основа = ПрефиксКода;
+	КонецЕсли;
+	Возврат Основа;
+КонецФункции
+Функция ДлинаЧасти(СФорматом, Вход) Экспорт
+	Возврат ВыбратьОснову(СФорматом) + Вход;
+КонецФункции
+Процедура Читатель() Экспорт
+	Часть = Лев(\"абвгде\", ДлинаЧасти(Ложь, 1));
+КонецПроцедуры
+";
+    assert!(hir::file_arg_diagnostics(&setup(user_call_prefix), TEXT_FILE).is_empty());
+
+    // A literal string prefix still reports TypeMismatch even when the right operand has lost writes.
+    let literal_prefix_lost_rhs = via_arith.replace("Общая + 1", "\"код:\" + Общая");
+    assert!(hir::file_arg_diagnostics(
+        &setup(&format!("{literal_prefix_lost_rhs}{broken_body}")),
+        TEXT_FILE,
+    )
+    .iter()
+    .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 }
 
 #[test]
