@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.17",
+  "contract_version": "3.18",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -92,7 +92,7 @@ uri: bsl-analyzer://contract
             "name": "format",
             "required": false,
             "takes_value": true,
-            "values": ["console", "jsonl"],
+            "values": ["console", "jsonl", "json"],
             "default": ["console"]
           }
         ]
@@ -265,6 +265,9 @@ assert major == "3" and int(minor) >= 2
 
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
+
+В контракте `3.18` аргумент `analyze --format` принимает значение `json` как синоним `jsonl`:
+вывод тот же, по одному JSON-событию в строке.
 
 В контракте `3.17` в CLI-поверхность команды `analyze` добавлен флаг `--sarif-suppressed`:
 отчёт SARIF содержит и находки, скрытые директивами в коде, с полем `suppressions`.

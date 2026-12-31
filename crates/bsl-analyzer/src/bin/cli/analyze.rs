@@ -25,7 +25,8 @@ pub enum OutputFormat {
     #[default]
     Console,
     /// One JSON event per line. Finding coordinates are 0-based (lines and columns, columns
-    /// in characters, range end exclusive); see docs/CI_REPORTERS.md.
+    /// in characters, range end exclusive); see docs/CI_REPORTERS.md. Also accepted as `json`.
+    #[value(alias = "json")]
     Jsonl,
 }
 
@@ -126,22 +127,6 @@ struct ScopeCliArgs {
     changed_files: Option<Vec<PathBuf>>,
     git_diff: Option<String>,
     diff_filter: Option<PathBuf>,
-}
-
-#[cfg(test)]
-fn collect_bsl_files(source_roots: &[PathBuf]) -> Result<Vec<PathBuf>, walkdir::Error> {
-    collect_bsl_files_in_scope(source_roots, &project_model::ExcludedPaths::default())
-}
-
-#[cfg(test)]
-fn collect_bsl_files_in_scope(
-    source_roots: &[PathBuf],
-    exclusions: &project_model::ExcludedPaths,
-) -> Result<Vec<PathBuf>, walkdir::Error> {
-    Ok(collect_bsl_files_with_roots(source_roots, exclusions)?
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect())
 }
 
 /// The analysis file universe: every module body under the source roots paired with the
@@ -1663,7 +1648,26 @@ fn analyze_salsa(
 
 #[cfg(test)]
 mod analyze_walk_tests {
-    use super::{analysis_is_full, diagnostic_author_lines, read_analyzed_text, CoverageProof};
+    use std::path::PathBuf;
+
+    use super::{
+        analysis_is_full, collect_bsl_files_with_roots, diagnostic_author_lines,
+        read_analyzed_text, CoverageProof,
+    };
+
+    fn collect_bsl_files(source_roots: &[PathBuf]) -> Result<Vec<PathBuf>, walkdir::Error> {
+        collect_bsl_files_in_scope(source_roots, &project_model::ExcludedPaths::default())
+    }
+
+    fn collect_bsl_files_in_scope(
+        source_roots: &[PathBuf],
+        exclusions: &project_model::ExcludedPaths,
+    ) -> Result<Vec<PathBuf>, walkdir::Error> {
+        Ok(collect_bsl_files_with_roots(source_roots, exclusions)?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect())
+    }
 
     #[test]
     fn author_filter_rejects_file_that_changed_after_analysis() {
@@ -1745,7 +1749,7 @@ mod analyze_walk_tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("CommonModules/X/Ext")).unwrap();
         std::fs::write(dir.path().join("CommonModules/X/Ext/Module.BSL"), "").unwrap();
-        let files = super::collect_bsl_files(&[dir.path().to_path_buf()]).unwrap();
+        let files = collect_bsl_files(&[dir.path().to_path_buf()]).unwrap();
         assert_eq!(files.len(), 1, "Module.BSL — тело модуля и входит во вселенную обхода");
     }
 
@@ -1760,7 +1764,7 @@ mod analyze_walk_tests {
         std::fs::write(hidden.join("Hidden.bsl"), "").unwrap();
         std::os::unix::fs::symlink(&hidden, hidden.join("loop")).unwrap();
 
-        let files = super::collect_bsl_files_in_scope(
+        let files = collect_bsl_files_in_scope(
             &[root.to_path_buf()],
             &project_model::ExcludedPaths::new([hidden]),
         )
@@ -1780,7 +1784,7 @@ mod analyze_walk_tests {
         }
         let excluded = project_model::ExcludedPaths::new([root.join(".tmp")]);
 
-        let files = super::collect_bsl_files_in_scope(&[root.to_path_buf()], &excluded).unwrap();
+        let files = collect_bsl_files_in_scope(&[root.to_path_buf()], &excluded).unwrap();
 
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(files.iter().all(|path| !path.starts_with(root.join(".tmp"))));
