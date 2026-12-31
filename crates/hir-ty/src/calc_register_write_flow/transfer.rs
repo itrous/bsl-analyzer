@@ -164,12 +164,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
             };
         };
         let mut normal = (**input).clone();
-        let non_literal = !matches!(body.expr(expr_id), Expr::Literal(_));
-        let may_raise = non_literal && self.ctx.exc_edges.exprs.contains(&expr_id);
-        let collect_exc = may_raise || (non_literal && self.ctx.callee_exc.is_some());
-        if non_literal {
-            self.ctx.record_callee_exc_snapshot(&normal);
-        }
+        let may_raise = self.ctx.exc_edges.exprs.contains(&expr_id);
+        let collect_exc = may_raise || self.ctx.callee_exc.is_some();
         let mut step_exc = ExcSummary::default();
         let (out, aborted) = {
             let mut sink =
@@ -202,7 +198,8 @@ impl Transfer<RecordFlowState> for RecordFlowTransfer<'_> {
                 }
             }
         }
-        if non_literal && can_fail {
+        if can_fail {
+            self.ctx.record_callee_exc_snapshot(input);
             self.ctx.record_callee_exc_from_step(&step_exc, normal.sets.len());
             if !aborted {
                 self.ctx.record_callee_exc_snapshot(&normal);
@@ -365,6 +362,9 @@ impl MethodFlowCtx<'_> {
         match body.expr_idx(expr) {
             Expr::Literal(Literal::Bool(b)) => {
                 EvalOut { value: None, const_bool: Some(*b), may_raise: false }
+            }
+            Expr::Literal(Literal::Number(n)) => {
+                EvalOut { value: None, const_bool: Some(*n != 0.0), may_raise: false }
             }
             Expr::Missing | Expr::Literal(_) => EvalOut::PURE_NONE,
             Expr::Path(name) => EvalOut::value(self.lookup_name(name, state)),
@@ -752,7 +752,10 @@ impl MethodFlowCtx<'_> {
             }
             return None;
         }
-        if !self.analyzer.relevant.contains(&key) && args.iter().all(|(_, value)| value.is_none()) {
+        if !self.analyzer.relevant.contains(&key)
+            && !self.analyzer.has_visited(key)
+            && args.iter().all(|(_, value)| value.is_none())
+        {
             return None;
         }
         let ambiguous = self.analyzer.bodies.body(MethodKey::nth(name, 1)).is_some();

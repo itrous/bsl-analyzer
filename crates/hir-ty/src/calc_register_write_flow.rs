@@ -136,7 +136,6 @@ pub fn calculation_register_repeated_full_writes(
         registers: &registers,
         relevant,
         declared_names: RefCell::new(FxHashMap::default()),
-        visited: RefCell::new(FxHashSet::default()),
         stack: RefCell::new(Vec::new()),
         remaining_work: Cell::new(WORK_BUDGET),
         budget_exhausted: Cell::new(false),
@@ -168,9 +167,9 @@ pub fn calculation_register_repeated_full_writes(
 
     loop {
         let extra_roots: Vec<MethodKey> = analyzer
-            .visited
+            .declared_names
             .borrow()
-            .iter()
+            .keys()
             .copied()
             .filter(|&key| !roots_run.contains(&key) && is_called_from_outside(key))
             .collect();
@@ -274,7 +273,6 @@ struct ModuleAnalyzer<'a> {
     registers: &'a [Arc<Register>],
     relevant: FxHashSet<MethodKey>,
     declared_names: RefCell<FxHashMap<MethodKey, FxHashSet<String>>>,
-    visited: RefCell<FxHashSet<MethodKey>>,
     stack: RefCell<Vec<MethodKey>>,
     remaining_work: Cell<usize>,
     budget_exhausted: Cell<bool>,
@@ -302,7 +300,6 @@ impl ModuleAnalyzer<'_> {
     ) -> Option<Value> {
         let body_arc = self.bodies.body_arc(key)?;
         let body = body_arc.as_ref();
-        self.visited.borrow_mut().insert(key);
         self.declared_names.borrow_mut().entry(key).or_insert_with(|| collect_declared_names(body));
 
         if is_unreadable_body(body) {
@@ -595,6 +592,10 @@ impl ModuleAnalyzer<'_> {
 
     fn is_module_variable(&self, name: &hir_def::Name) -> bool {
         self.interface.find_variable(name).is_some()
+    }
+
+    fn has_visited(&self, method_key: MethodKey) -> bool {
+        self.declared_names.borrow().contains_key(&method_key)
     }
 
     fn is_declared_in(&self, method_key: MethodKey, folded_name: &str) -> bool {
