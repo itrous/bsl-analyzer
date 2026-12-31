@@ -1,6 +1,7 @@
 pub mod arg_diagnostics;
 pub mod body_flow;
 pub mod builtin;
+pub mod calc_register_write_flow;
 mod call_binding;
 pub mod call_resolution;
 pub mod catch_log_wrapper;

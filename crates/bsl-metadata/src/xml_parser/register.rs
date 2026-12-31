@@ -114,6 +114,12 @@ pub(crate) fn parse_register_xml_with_options(
         } else {
             (None, None)
         };
+        let action_period = (mdo_type == MdoType::CalculationRegister)
+            .then(|| match edt_find_child(root, "actionPeriod") {
+                Some(_) => edt_optional_bool(root, "actionPeriod"),
+                None => prop_active("actionPeriod").then_some(false),
+            })
+            .flatten();
 
         let mut dimensions = Vec::new();
         let mut resources = Vec::new();
@@ -249,6 +255,7 @@ pub(crate) fn parse_register_xml_with_options(
             .period_adjustment_length(period_adjustment_length)
             .schedule(schedule)
             .schedule_value(schedule_value)
+            .action_period(action_period)
             .build();
         if keeps_totals(mdo_type) {
             register.set_enable_totals_splitting(
@@ -314,6 +321,9 @@ pub(crate) fn parse_register_xml_with_options(
     } else {
         (None, None)
     };
+    let action_period = (mdo_type == MdoType::CalculationRegister)
+        .then(|| same_ns_find_child(props, "ActionPeriod").and_then(node_strict_bool))
+        .flatten();
 
     let mut attributes = Vec::new();
     match mdo_type {
@@ -381,6 +391,7 @@ pub(crate) fn parse_register_xml_with_options(
         .period_adjustment_length(period_adjustment_length)
         .schedule(schedule)
         .schedule_value(schedule_value)
+        .action_period(action_period)
         .build();
     if keeps_totals(mdo_type) {
         register.set_enable_totals_splitting(
@@ -853,6 +864,7 @@ mod tests {
 
         let calc_edt = r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000027">
             <name>Начисления</name>
+            <actionPeriod>true</actionPeriod>
             <schedule>InformationRegister.ГрафикиРаботы</schedule>
             <scheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</scheduleValue>
             <dimensions uuid="00000000-0000-0000-0000-000000000028"><name>Сотрудник</name><type><types>CatalogRef.Сотрудники</types></type></dimensions>
@@ -864,12 +876,18 @@ mod tests {
         assert_eq!(calc.resources().len(), 1);
         assert_eq!(calc.schedule(), Some("ГрафикиРаботы"));
         assert_eq!(calc.schedule_value(), Some("Часы"));
+        assert_eq!(calc.action_period(), Some(true));
+        let without =
+            parse_calculation_register_xml(&calc_edt.replace("actionPeriod>", "comment>")).unwrap();
+        assert_eq!(without.action_period(), Some(false));
+        assert_eq!(accum.action_period(), None);
 
         let calc_designer = r#"<?xml version="1.0" encoding="UTF-8"?>
         <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
             <CalculationRegister uuid="00000000-0000-0000-0000-00000000002a">
                 <Properties>
                     <Name>Начисления</Name>
+                    <ActionPeriod>true</ActionPeriod>
                     <Schedule>InformationRegister.ГрафикиРаботы</Schedule>
                     <ScheduleValue>InformationRegister.ГрафикиРаботы.Resource.Часы</ScheduleValue>
                 </Properties>
@@ -879,6 +897,50 @@ mod tests {
         let calc_d = parse_calculation_register_xml(calc_designer).unwrap();
         assert_eq!(calc_d.schedule(), Some("ГрафикиРаботы"));
         assert_eq!(calc_d.schedule_value(), Some("Часы"));
+        assert_eq!(calc_d.action_period(), Some(true));
+        assert_eq!(
+            parse_calculation_register_xml(
+                &calc_designer.replace(">true</ActionPeriod>", ">1</ActionPeriod>")
+            )
+            .unwrap()
+            .action_period(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_calculation_register_xml(
+                &calc_designer.replace(">true</ActionPeriod>", ">0</ActionPeriod>")
+            )
+            .unwrap()
+            .action_period(),
+            Some(false)
+        );
+        assert_eq!(
+            parse_calculation_register_xml(
+                &calc_designer.replace(">true</ActionPeriod>", ">maybe</ActionPeriod>")
+            )
+            .unwrap()
+            .action_period(),
+            None
+        );
+        let foreign_ns = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:x="urn:foreign">
+            <CalculationRegister uuid="00000000-0000-0000-0000-00000000002a">
+                <Properties>
+                    <Name>Начисления</Name>
+                    <x:ActionPeriod>true</x:ActionPeriod>
+                </Properties>
+            </CalculationRegister>
+        </MetaDataObject>"#;
+        assert_eq!(parse_calculation_register_xml(foreign_ns).unwrap().action_period(), None);
+
+        let mut adopted_base = parse_calculation_register_xml(calc_designer).unwrap();
+        let adopted_overlay = parse_calculation_register_xml(
+            &calc_designer.replace("<ActionPeriod>true</ActionPeriod>", ""),
+        )
+        .unwrap();
+        assert_eq!(adopted_overlay.action_period(), None);
+        adopted_base.apply_extension_overlay(&adopted_overlay);
+        assert_eq!(adopted_base.action_period(), Some(true));
     }
 
     #[test]

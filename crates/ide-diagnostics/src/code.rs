@@ -103,6 +103,7 @@ pub enum DiagnosticCode {
     LockForUpdateWithoutTotalsSplitting,
     AwaitOutsideAsync,
     ObjectModifiedInOnWrite,
+    CalculationRegisterRepeatedFullWrite,
     PostingWhileDataExchangeLoading,
     StructureKeyIsNotIdentifier,
     TypeNameComparedAsText,

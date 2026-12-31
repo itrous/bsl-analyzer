@@ -352,6 +352,12 @@ impl<'a> AnalysisContext<'a> {
         self.provider.kernel_type_is_metadata_reference(id)
     }
 
+    pub fn calculation_register_repeated_full_writes(
+        &self,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        self.provider.calculation_register_repeated_full_writes(self.file_id)
+    }
+
     /// The project's minimum platform release, parsed; `None` when unset or not a
     /// version.
     pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {

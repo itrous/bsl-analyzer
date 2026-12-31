@@ -890,6 +890,13 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
             .executed_query_parameter_facts(file_id, owner, body)
     }
 
+    fn calculation_register_repeated_full_writes(
+        &self,
+        file_id: vfs::FileId,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        hir::calculation_register_repeated_full_writes(&self.db, file_id)
+    }
+
     fn query_literal_flow_facts(
         &self,
         file_id: vfs::FileId,

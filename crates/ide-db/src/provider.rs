@@ -183,6 +183,15 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
+    /// Repeated full writes of calculation register record sets with an action period in a
+    /// document's object module.
+    fn calculation_register_repeated_full_writes(
+        &self,
+        _file_id: FileId,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        Vec::new()
+    }
+
     /// The declared metadata object/register name for `(mdo_type, name)` (matched
     /// case-insensitively in BSL, preserving the declaration's exact casing for path lookups).
     fn resolve_metadata_object_declared_name(

@@ -137,6 +137,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::LockForUpdateWithoutTotalsSplitting => &[664, 663],
         DiagnosticCode::AwaitOutsideAsync => &[],
         DiagnosticCode::ObjectModifiedInOnWrite => &[465, 464],
+        DiagnosticCode::CalculationRegisterRepeatedFullWrite => &[],
         DiagnosticCode::PostingWhileDataExchangeLoading => &[],
         DiagnosticCode::StructureKeyIsNotIdentifier => &[],
         DiagnosticCode::TypeNameComparedAsText => &[],
