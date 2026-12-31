@@ -244,7 +244,7 @@ pub fn diagnostics_completeness(
     if notify.incomplete_reason().is_some() {
         return notify;
     }
-    if config.is_disabled(DiagnosticCode::IncorrectUseLikeInQuery) {
+    if !config.any_enabled(&result::QUERY_TEXT_FLOW_CONSUMERS) {
         return DiagnosticsCompleteness::Complete;
     }
     let config_path_input = ide_db::configuration_path_for_file(db, file_id);
@@ -401,7 +401,7 @@ pub fn apply_extension_merge_with_suppressed<'db>(
         std_base_sensitive.extend(standalone_sdbl.into_iter().filter(|diagnostic| {
             // Already collected by `collect_base_sensitive`; skip here to avoid
             // double-stripping it from `standalone`.
-            diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery
+            !result::QUERY_TEXT_FLOW_CONSUMERS.contains(&diagnostic.code)
                 && effective::range_inside_any(diagnostic.range, &cav_bodies)
         }));
     }
@@ -428,10 +428,9 @@ pub fn apply_extension_merge_with_suppressed<'db>(
         let mut w_base_sensitive =
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
-            if matches!(
-                d.code,
-                DiagnosticCode::IncorrectUseLikeInQuery | DiagnosticCode::SelfAssign
-            ) {
+            if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
+                || d.code == DiagnosticCode::SelfAssign
+            {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
                 !effective::range_inside_any(d.range, &cav_bodies)
@@ -475,7 +474,7 @@ pub fn apply_extension_merge_with_suppressed<'db>(
             safe_collect("merge:effective_sdbl", || collect_sdbl_hir_diagnostics(&eff_ctx))
                 .into_iter()
                 // Already collected by `collect_base_sensitive`; skip here to avoid duplicates.
-                .filter(|diagnostic| diagnostic.code != DiagnosticCode::IncorrectUseLikeInQuery),
+                .filter(|diagnostic| !result::QUERY_TEXT_FLOW_CONSUMERS.contains(&diagnostic.code)),
         );
         eff_base_sensitive.extend(safe_collect("merge:effective_body_sdbl", || {
             collect_body_sdbl_diagnostics(&eff_ctx)
@@ -628,6 +627,7 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
     }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
+    result.extend(handlers::chained_in_predicate_in_query::check(ctx));
     result
 }
 

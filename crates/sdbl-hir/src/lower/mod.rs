@@ -89,7 +89,15 @@ fn lower_sdbl_to_hir_impl(
     } else {
         LoweringContext::new(resolver)
     };
-    ctx.syntax_clean = syntax::sdbl_query::collect_query_parse_errors(sdbl_ast).is_empty();
+    let parse_error_ranges: Vec<text_size::TextRange> = if graph_only {
+        Vec::new()
+    } else {
+        syntax::sdbl_query::collect_query_parse_errors(sdbl_ast)
+            .into_iter()
+            .map(|(range, _)| range)
+            .collect()
+    };
+    ctx.syntax_clean = parse_error_ranges.is_empty();
 
     let mut sdbl_queries = Vec::new();
     let mut parameter_sources = Vec::new();
@@ -254,7 +262,10 @@ fn lower_sdbl_to_hir_impl(
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
             if let Some(first) = sdbl_queries.get_mut(first_member) {
-                for range in chained_in::chained_in_predicate_ranges(select_query.syntax()) {
+                for range in chained_in::chained_in_predicate_ranges_in_node(
+                    select_query.syntax(),
+                    &parse_error_ranges,
+                ) {
                     first
                         .hir
                         .diagnostics

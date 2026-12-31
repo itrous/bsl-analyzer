@@ -658,6 +658,9 @@ pub(crate) fn query_text_flow_incomplete(
     ctx: &DiagnosticsContext,
     mut include_range: Option<&mut dyn FnMut(syntax::TextRange) -> bool>,
 ) -> bool {
+    if !ctx.config.any_enabled(&crate::result::QUERY_TEXT_FLOW_CONSUMERS) {
+        return false;
+    }
     let check_like = !ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery);
     let check_chained_in =
         !ctx.is_disabled_with_metadata(DiagnosticCode::ChainedInPredicateInQuery);

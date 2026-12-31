@@ -870,7 +870,7 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
             _ => {}
         }
     }
-    for range in sdbl_hir::chained_in_predicate_ranges(&ast.syntax_node()) {
+    for range in sdbl_hir::chained_in_predicate_ranges(ast) {
         let span = (u32::from(range.start()), u32::from(range.end()));
         spans.push(hir::TrackedQuerySpan {
             key_range: span,

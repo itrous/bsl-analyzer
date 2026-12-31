@@ -212,6 +212,7 @@ mod tests {
             "SELECT 1 WHERE 1 IN (1) IN",
             "SELECT 1 WHERE 1 IN (1) IN ()",
             "SELECT 1 WHERE 1 IN (1) BETWEEN TRUE",
+            "SELECT 1 WHERE 1 IN (1) IN (&P REFS Catalog.)",
         ] {
             let ds = validate_query_text(&DiagnosticsConfig::all_enabled(), None, query);
             assert!(
@@ -263,6 +264,35 @@ EndProcedure"#;
                 DiagnosticCode::ChainedInPredicateInQuery
             )
             .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn weaving_interceptor_sees_base_module_shadowing_of_str_replace() {
+        let mut f = test_fixture::CfeFixtureBuilder::new("");
+        f.add_base_module(
+            "Caller",
+            "Процедура Test() Экспорт\nКонецПроцедуры\n\
+             Функция СтрЗаменить(Знач А, Знач Б, Знач В)\n\tВозврат А;\nКонецФункции\n",
+        )
+        .add_extension("Own", "");
+        let src = "&После(\"Test\")\nПроцедура Changed()\n\
+             \tТ = СтрЗаменить(\"ВЫБРАТЬ 1 КАК П ГДЕ 1 В (1, 2) В (ИСТИНА)\", \"В (ИСТИНА)\", \"= ИСТИНА\");\n\
+             \tЗ = Новый Запрос(Т);\n\
+             \tЗ.Выполнить();\n\
+             КонецПроцедуры\n";
+        let d = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            src,
+            f.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            d.iter().filter(|x| x.code == DiagnosticCode::ChainedInPredicateInQuery).count(),
             1
         );
     }

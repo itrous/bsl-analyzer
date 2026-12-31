@@ -6,17 +6,41 @@
 //! The check follows the measured boundaries and stays silent beyond them. It reads the
 //! syntax, because the lowered tree no longer tells `В ИЕРАРХИИ` from `В`.
 
-use syntax::{SyntaxKind, SyntaxNode};
+use syntax::{Parse, SyntaxKind, SyntaxNode};
 use text_size::TextRange;
 
 use super::expr::has_direct_token;
+use super::from_clause::unwrap_operand;
 
-/// Ranges of every first failing chained-`IN` predicate anywhere inside `root`.
+/// Ranges of every first failing chained-`IN` predicate anywhere inside `sdbl_ast`.
 ///
-/// Walks the entire syntax subtree (including nested queries inside unlowered `JOIN` clauses and
+/// Walks the entire syntax tree (including nested queries inside unlowered `JOIN` clauses and
 /// tail clauses outside `SDBL_QUERY`) so both lowering and `ide-db` span tracking share one
 /// definition of the reported ranges.
-pub fn chained_in_predicate_ranges(root: &SyntaxNode) -> Vec<TextRange> {
+pub fn chained_in_predicate_ranges(sdbl_ast: &Parse<SyntaxNode>) -> Vec<TextRange> {
+    let root = sdbl_ast.syntax_node();
+    let candidates = collect_candidate_ranges(&root);
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let error_ranges: Vec<TextRange> = syntax::sdbl_query::collect_query_parse_errors(sdbl_ast)
+        .into_iter()
+        .map(|(range, _)| range)
+        .collect();
+    filter_syntax_clean(candidates, &error_ranges)
+}
+
+/// Same as [`chained_in_predicate_ranges`], reusing parse error ranges already collected for the
+/// enclosing package.
+pub(super) fn chained_in_predicate_ranges_in_node(
+    root: &SyntaxNode,
+    parse_error_ranges: &[TextRange],
+) -> Vec<TextRange> {
+    let candidates = collect_candidate_ranges(root);
+    filter_syntax_clean(candidates, parse_error_ranges)
+}
+
+fn collect_candidate_ranges(root: &SyntaxNode) -> Vec<TextRange> {
     let mut ranges = Vec::new();
     for node in root.descendants() {
         // Of a chain only the first failing pair is reported: the rest rests on it.
@@ -25,6 +49,27 @@ pub fn chained_in_predicate_ranges(root: &SyntaxNode) -> Vec<TextRange> {
         }
     }
     ranges
+}
+
+fn filter_syntax_clean(
+    candidates: Vec<TextRange>,
+    parse_error_ranges: &[TextRange],
+) -> Vec<TextRange> {
+    if parse_error_ranges.is_empty() {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|range| {
+            !parse_error_ranges.iter().any(|err| {
+                if err.is_empty() {
+                    range.start() < err.start() && err.start() < range.end()
+                } else {
+                    err.start() < range.end() && err.end() > range.start()
+                }
+            })
+        })
+        .collect()
 }
 
 /// The positive `В (...)` that makes `predicate` fail when the query runs.
@@ -37,17 +82,13 @@ fn chained_in(predicate: &SyntaxNode) -> Option<SyntaxNode> {
         SyntaxKind::SDBL_BETWEEN_EXPR => false,
         _ => return None,
     };
-    let mut operand = predicate.first_child()?;
+    let mut operand = unwrap_operand(&predicate.first_child()?);
     loop {
-        let next = match operand.kind() {
+        match operand.kind() {
             SyntaxKind::SDBL_IN_EXPR => {
-                return (is_complete_predicate(&operand)
+                return (has_complete_shape(&operand)
                     && !has_direct_token(&operand, SyntaxKind::KW_NOT))
                 .then_some(operand);
-            }
-            // `(...).Поле` is a value read from the parentheses, not the condition in them.
-            SyntaxKind::SDBL_PAREN_EXPR => {
-                (!has_direct_token(&operand, SyntaxKind::DOT)).then(|| operand.first_child())?
             }
             // On 1C 8.3, `= ИСТИНА` folds back to its other operand (`IN (...)`), whereas `= ЛОЖЬ`
             // folds to `NOT IN` and non-literal comparisons stay as comparisons and execute.
@@ -60,35 +101,29 @@ fn chained_in(predicate: &SyntaxNode) -> Option<SyntaxNode> {
                 if children.next().is_some() {
                     return None;
                 }
-                if is_true_literal(&rhs) {
-                    Some(lhs)
+                operand = if is_true_literal(&rhs) {
+                    unwrap_operand(&lhs)
                 } else if is_true_literal(&lhs) {
-                    Some(rhs)
+                    unwrap_operand(&rhs)
                 } else {
-                    None
-                }
+                    return None;
+                };
             }
-            // Every expression is wrapped in one node per precedence level.
-            SyntaxKind::SDBL_LOGICAL_OR_EXPR
-            | SyntaxKind::SDBL_LOGICAL_AND_EXPR
-            | SyntaxKind::SDBL_ADDITIVE_EXPR
-            | SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
-                if operand.children().nth(1).is_none() =>
-            {
-                operand.first_child()
-            }
-            _ => None,
-        };
-        operand = next?;
+            _ => return None,
+        }
     }
 }
 
 /// Recovery nodes emitted by the SDBL parser without their mandatory right-hand side already
 /// fail to parse and must not be reported as runtime-only SDBL errors.
 fn is_complete_predicate(node: &SyntaxNode) -> bool {
-    if node.descendants().any(|c| matches!(c.kind(), SyntaxKind::ERROR | SyntaxKind::SDBL_ERROR)) {
-        return false;
-    }
+    has_complete_shape(node)
+        && !node
+            .descendants()
+            .any(|c| matches!(c.kind(), SyntaxKind::ERROR | SyntaxKind::SDBL_ERROR))
+}
+
+fn has_complete_shape(node: &SyntaxNode) -> bool {
     match node.kind() {
         SyntaxKind::SDBL_IN_EXPR | SyntaxKind::SDBL_IN_HIERARCHY_EXPR => {
             has_direct_token(node, SyntaxKind::L_PAREN)
@@ -104,33 +139,16 @@ fn is_complete_predicate(node: &SyntaxNode) -> bool {
 }
 
 fn is_true_literal(node: &SyntaxNode) -> bool {
-    let mut current = node.clone();
-    loop {
-        match current.kind() {
-            SyntaxKind::SDBL_LITERAL => {
-                let mut tokens = syntax::ast_utils::significant_tokens(&current);
-                let Some(tok) = tokens.next() else {
-                    return false;
-                };
-                return tokens.next().is_none()
-                    && (tok.kind() == SyntaxKind::KW_TRUE
-                        || tok.text().eq_ignore_ascii_case("true")
-                        || stdx::case::eq_ignore_case(tok.text(), "истина"));
-            }
-            SyntaxKind::SDBL_PAREN_EXPR if !has_direct_token(&current, SyntaxKind::DOT) => {
-                let Some(child) = current.first_child() else { return false };
-                current = child;
-            }
-            SyntaxKind::SDBL_LOGICAL_OR_EXPR
-            | SyntaxKind::SDBL_LOGICAL_AND_EXPR
-            | SyntaxKind::SDBL_ADDITIVE_EXPR
-            | SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
-                if current.children().nth(1).is_none() =>
-            {
-                let Some(child) = current.first_child() else { return false };
-                current = child;
-            }
-            _ => return false,
-        }
+    let inner = unwrap_operand(node);
+    if inner.kind() != SyntaxKind::SDBL_LITERAL {
+        return false;
     }
+    let mut tokens = syntax::ast_utils::significant_tokens(&inner);
+    let Some(tok) = tokens.next() else {
+        return false;
+    };
+    tokens.next().is_none()
+        && (tok.kind() == SyntaxKind::KW_TRUE
+            || tok.text().eq_ignore_ascii_case("true")
+            || stdx::case::eq_ignore_case(tok.text(), "истина"))
 }
