@@ -23,8 +23,9 @@ impl LoweringContext<'_> {
     /// NULL, so a selected value has to be replaced through `ЕСТЬNULL` or reached only where
     /// the missing row cannot arrive. A use in a condition only filters the row out and is
     /// not reported. The owner of a tabular section joined by its own ref always has a row
-    /// while the section has one, so its own fields are not reported. One diagnostic per
-    /// join lists every unprotected use, so the fix can be made in one place.
+    /// while the section has one, so its own fields are not reported. Uses are grouped per
+    /// join, and each unprotected use is reported once even when several joins can leave its
+    /// table without a row.
     pub(super) fn check_joins_for_unprotected_fields(
         &mut self,
         hir: &SdblHir,
@@ -40,9 +41,18 @@ impl LoweringContext<'_> {
         let owners = owners_present_for_every_row(hir, query);
         // The query's own sources are an optional side of every ПРАВОЕ and ПОЛНОЕ of the
         // query, and one use needs one message however many joins can leave it without a row.
+        // Lowering records nested joins before their enclosing joins, so visit top-level joins
+        // first in written order so `hir.from` uses stay attributed to the outer join they belong to.
+        let mut joins: Vec<&JoinHir> = hir.joins.iter().collect();
+        if let Some(first_source) = query.from_clause().and_then(|from| from.data_sources().next())
+        {
+            let top_level: Vec<_> =
+                first_source.join_clauses().map(|clause| clause.syntax().text_range()).collect();
+            joins.sort_by_key(|join| (!top_level.contains(&join.range), join.range.start()));
+        }
         let mut reported = std::collections::HashSet::new();
 
-        for join in &hir.joins {
+        for join in joins {
             // The preserved side of ПРАВОЕ and the other side of ПОЛНОЕ are the query's own
             // sources.
             let optional_sides: Vec<&TableRef> = match join.join_type {
