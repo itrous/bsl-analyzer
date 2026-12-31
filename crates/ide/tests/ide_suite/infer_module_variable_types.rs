@@ -772,6 +772,14 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 
+    let documented_prefix_concat = format!(
+        "// Возвращаемое значение:\n//  Строка - префикс.\nФункция Префикс() Экспорт\n\tВозврат \"код:\";\nКонецФункции\n{}",
+        closed_concat.replace("\"код:\" + Суффикс", "Префикс() + Суффикс")
+    );
+    assert!(hir::file_arg_diagnostics(&setup(&documented_prefix_concat), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
     // First-argument-typed builtins (Макс/Мин) preserve openness of their first argument.
     let via_max = via_return
         .replace("Новый Массив", "\"строка\"")

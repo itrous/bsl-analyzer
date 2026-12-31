@@ -48,6 +48,38 @@ impl OpenArgSuppressions {
     }
 }
 
+/// Cycle-safe memoised walk state for [`InferenceContext::value_may_be_open`].
+#[derive(Default)]
+pub(super) struct OpenWalk {
+    active: FxHashSet<(ExprId, bool, bool)>,
+    memo: FxHashMap<(ExprId, bool, bool), bool>,
+    hit_cycle: bool,
+}
+
+impl OpenWalk {
+    pub(super) fn enter(&mut self, key: (ExprId, bool, bool)) -> Result<bool, bool> {
+        if let Some(&cached) = self.memo.get(&key) {
+            return Err(cached);
+        }
+        if !self.active.insert(key) {
+            self.hit_cycle = true;
+            return Err(false);
+        }
+        let prev = self.hit_cycle;
+        self.hit_cycle = false;
+        Ok(prev)
+    }
+
+    pub(super) fn leave(&mut self, key: (ExprId, bool, bool), prev_cycle: bool, open: bool) {
+        self.active.remove(&key);
+        let cycled = self.hit_cycle;
+        self.hit_cycle |= prev_cycle;
+        if open || !cycled {
+            self.memo.insert(key, open);
+        }
+    }
+}
+
 /// A place that may assign a variable.
 enum VariableWrite {
     Value(ExprId),
@@ -499,7 +531,7 @@ impl InferenceContext<'_> {
             types.extend(self.types_kept_from(ExprId::from_idx(else_expr), summary_walk)?);
             return Some(types);
         }
-        if self.value_may_be_open(value, true, false, &mut FxHashSet::default()) {
+        if self.value_may_be_open(value, true, false, &mut OpenWalk::default()) {
             return None;
         }
         let walk = self.summary_path_walk(summary_walk)?;
@@ -600,20 +632,42 @@ impl InferenceContext<'_> {
             .collect();
         let mut calls = FxHashSet::default();
         let mut args = FxHashSet::default();
+        let mut walk = OpenWalk::default();
         for (call_expr, receiver, call_args) in entries {
-            if receiver.is_some_and(|recv| {
-                self.value_may_be_open(recv, false, false, &mut FxHashSet::default())
-            }) {
+            if receiver.is_some_and(|recv| self.value_may_be_open(recv, false, false, &mut walk)) {
                 calls.insert(call_expr);
                 continue;
             }
             for arg in call_args {
-                if self.value_may_be_open(arg, false, false, &mut FxHashSet::default()) {
+                if self.value_may_be_open(arg, false, false, &mut walk) {
                     args.insert(arg);
                 }
             }
         }
         OpenArgSuppressions { calls, args }
+    }
+
+    /// Whether this method may return a value of no known type: its return type is the union of
+    /// the types it returns that are known, and says nothing of the others.
+    pub(super) fn returns_open_value(&mut self) -> bool {
+        if self.return_expr_ids.is_empty() {
+            return false;
+        }
+        let return_exprs = self.return_expr_ids.clone();
+        let mut walk = OpenWalk::default();
+        return_exprs.into_iter().any(|expr| {
+            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
+                return false;
+            }
+            self.value_may_be_open(expr, true, false, &mut walk)
+        })
+    }
+
+    /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
+    /// receiver has the type of the values the call is known to give and may be anything else.
+    pub(super) fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
+        (!self.user_call_targets.is_empty() || self.saw_lost_write_module_var.get())
+            && self.value_may_be_open(receiver, false, false, &mut OpenWalk::default())
     }
 
     /// Linear openness check for a left-associative `+` chain: peels the chain once, short-circuits
@@ -626,7 +680,7 @@ impl InferenceContext<'_> {
         rhs: ExprIdx,
         untyped: bool,
         member_read: bool,
-        seen: &mut FxHashSet<(ExprId, bool, bool)>,
+        seen: &mut OpenWalk,
     ) -> bool {
         let mut root_lhs = ExprId::from_idx(lhs);
         let mut rhs_chain = vec![ExprId::from_idx(rhs)];
@@ -646,6 +700,24 @@ impl InferenceContext<'_> {
             || rhs_chain
                 .into_iter()
                 .any(|summand| self.value_may_be_open(summand, untyped, member_read, seen))
+    }
+
+    /// Whether `expr` calls a user method/function whose return type is NOT fixed by documentation.
+    pub(super) fn is_undocumented_user_call_expr(&self, expr: ExprId) -> bool {
+        let targets = match self.body.expr(expr) {
+            Expr::Call { callee, .. } => self
+                .user_call_targets
+                .get(&ExprId::from_idx(*callee))
+                .or_else(|| self.user_call_targets.get(&expr)),
+            Expr::MethodCall { .. } => self.user_call_targets.get(&expr),
+            _ => None,
+        };
+        targets.is_some_and(|targets| {
+            targets.is_empty()
+                || targets.iter().any(|&method| {
+                    !crate::method_resolution::documented_return_decides(self.db, method)
+                })
+        })
     }
 
     /// Whether `expr` is proven to evaluate to a `Строка` on every path reaching it.
@@ -672,7 +744,7 @@ impl InferenceContext<'_> {
             reject_shared_vars: true,
             reject_by_ref_params: true,
             reject_open_calls: true,
-            reject_user_calls: true,
+            reject_undocumented_user_calls: true,
             ..PathWalk::default()
         };
         self.types_on_every_path(expr, &mut walk).is_some_and(|types| {

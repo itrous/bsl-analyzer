@@ -45,6 +45,7 @@ use guarded_calls::{guarded_global_call, guarded_module_call};
 #[path = "infer_module_variables.rs"]
 mod module_variables;
 pub(crate) use module_variables::OpenArgSuppressions;
+use module_variables::OpenWalk;
 #[path = "infer_query_facts.rs"]
 mod query_facts;
 #[path = "infer_register_records.rs"]
@@ -299,6 +300,8 @@ struct PathWalk {
     reject_open_calls: bool,
     /// Refuse user method/function calls whose sequential return type is not flow-proved.
     reject_user_calls: bool,
+    /// Refuse user method/function calls whose return type is not fixed by documentation.
+    reject_undocumented_user_calls: bool,
     /// Resolve `Движения.<Регистр>` on a proven document collection to its record-set type.
     resolve_register_records_members: bool,
     stmt_reads: Option<Arc<dataflow::reaching_defs::StatementReadIndex>>,
@@ -6202,11 +6205,25 @@ impl<'db> InferenceContext<'db> {
         expr: ExprId,
         untyped: bool,
         member_read: bool,
-        seen: &mut FxHashSet<(ExprId, bool, bool)>,
+        seen: &mut OpenWalk,
     ) -> bool {
-        if !seen.insert((expr, untyped, member_read)) {
-            return false;
-        }
+        let key = (expr, untyped, member_read);
+        let prev_cycle = match seen.enter(key) {
+            Ok(prev) => prev,
+            Err(cached) => return cached,
+        };
+        let open = self.value_may_be_open_inner(expr, untyped, member_read, seen);
+        seen.leave(key, prev_cycle, open);
+        open
+    }
+
+    fn value_may_be_open_inner(
+        &mut self,
+        expr: ExprId,
+        untyped: bool,
+        member_read: bool,
+        seen: &mut OpenWalk,
+    ) -> bool {
         let node = self.body.expr(expr).clone();
         match node {
             Expr::Call { callee, .. }
@@ -6487,29 +6504,6 @@ impl<'db> InferenceContext<'db> {
         false
     }
 
-    /// Whether this method may return a value of no known type: its return type is the union of
-    /// the types it returns that are known, and says nothing of the others.
-    fn returns_open_value(&mut self) -> bool {
-        if self.return_expr_ids.is_empty() {
-            return false;
-        }
-        let return_exprs = self.return_expr_ids.clone();
-        let mut seen = FxHashSet::default();
-        return_exprs.into_iter().any(|expr| {
-            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
-                return false;
-            }
-            self.value_may_be_open(expr, true, false, &mut seen)
-        })
-    }
-
-    /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
-    /// receiver has the type of the values the call is known to give and may be anything else.
-    fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
-        (!self.user_call_targets.is_empty() || self.saw_lost_write_module_var.get())
-            && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
-    }
-
     /// True when `receiver_expr` holds a metadata description with a closed member list on
     /// every path reaching it, and none of those descriptions has `field`.
     ///
@@ -6778,6 +6772,9 @@ impl<'db> InferenceContext<'db> {
             return None;
         }
         if walk.reject_user_calls && self.is_user_call_expr(expr) {
+            return None;
+        }
+        if walk.reject_undocumented_user_calls && self.is_undocumented_user_call_expr(expr) {
             return None;
         }
         // A branch that checked the type fixed it on every path reaching the use inside it,
