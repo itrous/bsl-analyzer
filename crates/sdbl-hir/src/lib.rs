@@ -20,7 +20,7 @@ pub use diagnostics::{
     register_totals_from_main_table_message, temp_table_without_index_message,
     union_field_count_mismatch_message, unknown_predefined_value_message, ComplexSubqueryReason,
     ForbiddenParameterSourceClause, LikeUsageKind, SdblDiagnostic, VirtualTableParameterProblem,
-    SCHEDULE_DATA_NULL_MESSAGE,
+    CHAINED_IN_PREDICATE_MESSAGE, SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{
     ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir, JoinType, Name,
@@ -28,8 +28,8 @@ pub use hir::{
     SdblPackage, SdblQuery, SelectHir, TableRef, UnionHir, WhenClause,
 };
 pub use lower::{
-    lower_sdbl_to_hir, lower_sdbl_to_hir_for_graph, lower_sdbl_to_hir_with_resolver,
-    SdblLowerResult,
+    chained_in_predicate_ranges, lower_sdbl_to_hir, lower_sdbl_to_hir_for_graph,
+    lower_sdbl_to_hir_with_resolver, SdblLowerResult,
 };
 pub use position_detector::detect_sdbl_at_position;
 pub use scope::Scope;

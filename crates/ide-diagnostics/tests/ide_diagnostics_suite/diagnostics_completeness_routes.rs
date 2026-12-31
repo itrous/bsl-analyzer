@@ -235,15 +235,39 @@ fn query_text_flow_dead_copies_converge_and_budget_stop_reports_incomplete() {
     );
     assert_eq!(diagnostics_completeness(&db2, base2, &cfg), r2.completeness);
 
-    // Disabling IncorrectUseLikeInQuery keeps completeness Complete without running query flow.
+    // Disabling all QueryTextFlow consumers keeps completeness Complete without running query flow.
     let disabled_cfg = DiagnosticsConfig {
-        disabled: vec![DiagnosticCode::IncorrectUseLikeInQuery],
+        disabled: vec![
+            DiagnosticCode::IncorrectUseLikeInQuery,
+            DiagnosticCode::ChainedInPredicateInQuery,
+        ],
         ..Default::default()
     };
     assert_eq!(
         diagnostics_completeness(&db2, base2, &disabled_cfg),
         DiagnosticsCompleteness::Complete
     );
+
+    // ChainedInPredicateInQuery alone (with IncorrectUseLikeInQuery disabled) must still report
+    // QueryTextFlow incompleteness when query_literal_flow_facts hits its budget.
+    let chained_cfg = DiagnosticsConfig {
+        only_enabled: Some(vec![DiagnosticCode::ChainedInPredicateInQuery]),
+        ..Default::default()
+    };
+    let chained_live_src = format!(
+        "Функция Тест()\nТекст = \"ВЫБРАТЬ 1 КАК П ГДЕ 1 В (1, 2) В (ИСТИНА)\";\n{live_copies}{live_reads}Возврат Итог;\nКонецФункции\n"
+    );
+    let (_tmp2b, mut db2b, base2b, _) = extension_database("");
+    db2b.set_file_text(base2b, &chained_live_src);
+    let r2b = file_diagnostics_result(&db2b, base2b, &chained_cfg);
+    assert!(r2b.diagnostics.is_empty());
+    assert_eq!(
+        r2b.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
+    assert_eq!(diagnostics_completeness(&db2b, base2b, &chained_cfg), r2b.completeness);
 
     // #5: Missing `&ИзменениеИКонтроль` target in base (`effective.is_none()`) preserves
     // `IncorrectUseLikeInQuery` inside the unspliced method body.

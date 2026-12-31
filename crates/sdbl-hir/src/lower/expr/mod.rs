@@ -4,6 +4,8 @@ mod ops;
 mod predicates;
 mod query_functions;
 
+pub(super) use predicates::has_direct_token;
+
 use crate::diagnostics::SdblDiagnostic;
 use crate::hir::ExprHir;
 use crate::hir::Name;

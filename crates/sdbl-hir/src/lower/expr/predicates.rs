@@ -548,7 +548,10 @@ impl LoweringContext<'_> {
 
 /// A predicate owns only the tokens directly under its node; a `НЕ` deeper down belongs
 /// to a nested predicate or subquery.
-fn has_direct_token(node: &syntax::SyntaxNode, kind: syntax::SyntaxKind) -> bool {
+pub(in crate::lower) fn has_direct_token(
+    node: &syntax::SyntaxNode,
+    kind: syntax::SyntaxKind,
+) -> bool {
     node.children_with_tokens()
         .filter_map(|element| element.into_token())
         .any(|token| token.kind() == kind)

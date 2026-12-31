@@ -848,15 +848,9 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
                     .children_with_tokens()
                     .filter_map(|el| el.into_token())
                     .filter(|tok| tok.kind().is_name_token());
-                let Some(first) = name_tokens.next() else {
+                let (Some(first), Some(last)) = (name_tokens.next(), name_tokens.last()) else {
                     continue;
                 };
-                let Some(mut last) = name_tokens.next() else {
-                    continue;
-                };
-                for tok in name_tokens {
-                    last = tok;
-                }
                 let key = node.text_range();
                 spans.push(hir::TrackedQuerySpan {
                     key_range: (u32::from(key.start()), u32::from(key.end())),
@@ -869,6 +863,14 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
             }
             _ => {}
         }
+    }
+    for range in sdbl_hir::chained_in_predicate_ranges(ast) {
+        let span = (u32::from(range.start()), u32::from(range.end()));
+        spans.push(hir::TrackedQuerySpan {
+            key_range: span,
+            match_range: span,
+            match_kind: hir::SpanMatchKind::Overlap,
+        });
     }
     spans
 }
