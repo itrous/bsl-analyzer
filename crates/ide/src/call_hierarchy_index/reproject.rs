@@ -28,10 +28,12 @@ pub fn reproject_call_hierarchy_index_modules(
             open_batch,
             &pool,
             |db| {
-                let pairs = project_batch_method_call_pairs_checked(&pool, db, graph_index, batch)
-                    .map_err(CallHierarchyIndexBuildError::IncompleteNotifyProjection)?;
+                let executor = ide_db::RayonBatchExecutor(&pool);
+                let pairs =
+                    project_batch_method_call_pairs_checked(&executor, db, graph_index, batch)
+                        .map_err(CallHierarchyIndexBuildError::IncompleteNotifyProjection)?;
                 let mut refreshed_layouts = GraphIndex::new();
-                refreshed_layouts.add_batch(&pool, db, batch);
+                refreshed_layouts.add_batch(&executor, db, batch);
                 Ok::<_, CallHierarchyIndexBuildError>((pairs, refreshed_layouts))
             },
             |_release| {},

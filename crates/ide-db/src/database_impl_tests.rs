@@ -3478,8 +3478,10 @@ fn project_batch_method_pairs_include_resolved_callbacks_and_exclude_non_methods
     let index = GraphIndex::build(&base, &modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
 
+    let executor = crate::RayonBatchExecutor(&pool);
+
     // When: the index-backed batch projection resolves the caller module.
-    let pairs = project_batch_method_call_pairs(&pool, &base, &index, &modules);
+    let pairs = project_batch_method_call_pairs(&executor, &base, &index, &modules);
     fn nth_method_key(db: &dyn hir::DefDatabase, file: FileId, n: usize) -> hir::MethodKey {
         let tree = db.item_tree(file);
         let key = tree.methods().nth(n).expect("the fixture declares that many methods").key();
@@ -3541,7 +3543,7 @@ fn project_batch_method_pairs_include_resolved_callbacks_and_exclude_non_methods
 
     // When/Then: ignored graph domains cannot change the method-pair digest.
     assert_eq!(
-        project_batch_method_call_pairs(&pool, &ignored, &index, &modules),
+        project_batch_method_call_pairs(&executor, &ignored, &index, &modules),
         pairs,
         "module code, MDO, query, and SetAction additions must not alter the method-pair digest",
     );
@@ -3628,7 +3630,8 @@ fn client_common_module_named_thisobject_is_not_treated_as_form_self() {
     let modules = [caller_module, target_module];
     let index = GraphIndex::build(&db, &modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
-    let pairs = project_batch_method_call_pairs(&pool, &db, &index, &modules);
+    let pairs =
+        project_batch_method_call_pairs(&crate::RayonBatchExecutor(&pool), &db, &index, &modules);
     let caller_method =
         MethodId { module: caller_module, local_id: hir::MethodKey::first("Главная") };
     let module_handler =
@@ -4746,10 +4749,11 @@ fn compact_call_hierarchy_index<DB: hir::ConfigsDatabase + Clone + Send>(
 
     let graph_index = GraphIndex::build(db, modules);
     let pool = rayon::ThreadPoolBuilder::new().build().expect("projection pool");
+    let executor = crate::RayonBatchExecutor(&pool);
 
     let mut reverse_index = hir::CallHierarchyReverseIndex::new();
     for batch in modules.chunks(batch_size.max(1)) {
-        let pairs = project_batch_method_call_pairs(&pool, db, &graph_index, batch);
+        let pairs = project_batch_method_call_pairs(&executor, db, &graph_index, batch);
         for &module in batch {
             let layout_hash = graph_index
                 .module_layout_hash(module)
@@ -5759,10 +5763,11 @@ fn project_batch_edges_resolves_across_batches() {
     let db0 = make_db(&[(a, files[0].1)]);
     let db1 = make_db(&[(b, files[1].1)]);
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+    let executor = crate::RayonBatchExecutor(&pool);
     let mut state = GraphBuildState::new();
     let mut batched: Vec<WorkspaceCallEdge> = Vec::new();
-    batched.extend(project_batch_edges(&pool, &db0, &[module_a], &index, &mut state));
-    batched.extend(project_batch_edges(&pool, &db1, &[module_b], &index, &mut state));
+    batched.extend(project_batch_edges(&executor, &db0, &[module_a], &index, &mut state));
+    batched.extend(project_batch_edges(&executor, &db1, &[module_b], &index, &mut state));
 
     let salsa = full.workspace_call_graph(SourceRootId(0));
     let folded: Vec<WorkspaceCallEdge> = salsa.edges().cloned().collect();
@@ -5833,7 +5838,7 @@ fn event_subscription_links_to_its_exported_handler() {
     let modules = [ModuleId::new(file_id)];
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     let mut index = GraphIndex::new();
-    index.add_batch(&pool, &db, &modules);
+    index.add_batch(&crate::RayonBatchExecutor(&pool), &db, &modules);
 
     let mut state = GraphBuildState::new();
     let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);
@@ -6088,7 +6093,7 @@ fn event_subscription_with_missing_handler_yields_no_edge() {
     let modules = [ModuleId::new(file_id)];
     let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
     let mut index = GraphIndex::new();
-    index.add_batch(&pool, &db, &modules);
+    index.add_batch(&crate::RayonBatchExecutor(&pool), &db, &modules);
 
     let mut state = GraphBuildState::new();
     let edges = project_workspace_subscription_edges(&db, file_id, &index, &mut state);

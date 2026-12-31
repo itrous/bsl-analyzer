@@ -3,7 +3,6 @@
 # Rules with zero rows here (`g2_stdx_no_test_internals`, `g4_lower_no_db`,
 # `g4_no_debug_locale_dispatch`, plus clean G1 edges like syntax/stdx/sdbl-hir/hir-def->project-model)
 # are locked at 0; every remaining row is an exact-count ratchet that can only move down.
-g1_crate_layer_dag	hir-def->rayon	1
 g2_testing_in_prod	crates/bsl-types/src/builders.rs	1
 g2_testing_in_prod	crates/bsl-types/src/testing.rs	3
 g2_testing_in_prod	crates/hir-ty/src/field_enum.rs	4
