@@ -2,6 +2,7 @@ pub mod all_function_path_must_have_return;
 pub mod ambiguous_field_in_query;
 pub mod assign_alias_fields_in_query;
 pub mod at_client_at_server_form_method;
+pub mod await_outside_async;
 pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
 pub mod builtin_function_name_as_declaration;
@@ -434,6 +435,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::LockForUpdateWithoutTotalsSplitting => {
             Some(&lock_for_update_without_totals_splitting::METADATA)
         }
+        DiagnosticCode::AwaitOutsideAsync => Some(&await_outside_async::METADATA),
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)
