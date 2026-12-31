@@ -230,6 +230,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MissingNotifyHandler => &[],
         DiagnosticCode::OrdinaryAppSupport => &[467],
         DiagnosticCode::OrdinaryFormDialogUnread => &[],
+        DiagnosticCode::OrdinaryFormsInManagedApplication => &[],
         DiagnosticCode::PrivilegedModuleMethodCall => &[],
         DiagnosticCode::ProtectedModule => &[],
         DiagnosticCode::RedundantAccessToObject => &[],
