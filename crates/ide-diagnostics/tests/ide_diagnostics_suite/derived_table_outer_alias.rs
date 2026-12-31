@@ -174,7 +174,8 @@ fn each_route_reports_the_finding_in_its_own_coordinates() {
 
     // The bare route counts from the start of the query text.
     let bare_found = bare(D, &config);
-    let bare_output = only(&bare_found, CODE)[0].to_output(D);
+    let bare_index = line_index::LineIndex::new(D);
+    let bare_output = only(&bare_found, CODE)[0].to_output_with_index(D, &bare_index);
     let (line, column) = position_of(D, "Внеш.Ссылка");
     assert_eq!(
         (bare_output.start_line, bare_output.start_column),
@@ -189,7 +190,8 @@ fn each_route_reports_the_finding_in_its_own_coordinates() {
     // The module route counts in the module, past the `Запрос.Текст = "` prefix and the `|` that
     // opens every continuation line of the string.
     let module_found = module(D_MODULE, &config);
-    let module_output = only(&module_found, CODE)[0].to_output(D_MODULE);
+    let module_index = line_index::LineIndex::new(D_MODULE);
+    let module_output = only(&module_found, CODE)[0].to_output_with_index(D_MODULE, &module_index);
     let (line, column) = position_of(D_MODULE, "Внеш.Ссылка");
     assert_eq!(
         (module_output.start_line, module_output.start_column),

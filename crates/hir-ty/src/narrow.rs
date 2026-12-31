@@ -201,6 +201,9 @@ fn call_parts(expr: ExprIdx, body: &Body) -> Option<(Name, &[ExprIdx])> {
 }
 
 fn path_name(expr: ExprIdx, body: &Body) -> Option<Name> {
+    if body.is_await_expression(expr) {
+        return None;
+    }
     match body.expr_idx(expr) {
         Expr::Path(name) => Some(name.clone()),
         _ => None,
@@ -224,7 +227,7 @@ fn single_path_arg(args: &[ExprIdx], body: &Body) -> Option<Name> {
 /// - `Opaque(A) ⊔ Opaque(B) = Opaque(A ∪ B)` (when both are non-empty)
 /// - `Opaque(_) ⊔ (Unknown | Absent | Opaque([])) = Opaque([])`
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum NarrowValue {
+pub(crate) enum NarrowValue {
     /// Flow-proven runtime arms; surfaced by `narrowed_type_at`.
     Narrowed(Box<[TypeId]>),
     /// Checked against an unresolvable type name; surfaced as `db.unknown()`.
@@ -249,10 +252,10 @@ struct VarSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NarrowState {
-    narrowed: FxHashMap<Name, NarrowValue>,
+    pub(crate) narrowed: FxHashMap<Name, NarrowValue>,
     /// Orthogonal must-analysis: folded variable names proven `<> Неопределено` along every
     /// executable path since the last possible write/rebind. Joined by set intersection.
-    not_undefined: FxHashSet<Name>,
+    pub(crate) not_undefined: FxHashSet<Name>,
     pending_guard: Option<Guard>,
     /// Branch decision set on a `CfgVertex::PreprocCondition` for the active compilation
     /// environment class: `Some(true)` prunes `FalseBranch`, `Some(false)` prunes `TrueBranch`.
@@ -857,7 +860,7 @@ impl<'db> NarrowingTransfer<'db> {
             }
             Expr::Path(name) => {
                 let folded = fold_name(name);
-                if let Some(val) = state.narrowed.get(&folded) {
+                let val = if let Some(val) = state.narrowed.get(&folded) {
                     match val {
                         NarrowValue::Base(arms) => NarrowValue::Narrowed(arms.clone()),
                         other => other.clone(),
@@ -871,6 +874,11 @@ impl<'db> NarrowingTransfer<'db> {
                     }
                 } else {
                     NarrowValue::Opaque(Box::new([]))
+                };
+                if body.is_await_expression(value) {
+                    self.unwrap_awaited_narrow_value(val)
+                } else {
+                    val
                 }
             }
             _ => {
@@ -883,6 +891,20 @@ impl<'db> NarrowingTransfer<'db> {
             }
         }
     }
+    fn unwrap_awaited_narrow_value(&self, val: NarrowValue) -> NarrowValue {
+        let has_promise = |arms: &[TypeId]| {
+            arms.iter()
+                .any(|&arm| crate::platform_type_name::unwrap_awaited_promise(self.db, arm) != arm)
+        };
+        match val {
+            NarrowValue::Narrowed(arms) if has_promise(&arms) => {
+                NarrowValue::Narrowed(unknown_arms())
+            }
+            NarrowValue::Opaque(arms) if has_promise(&arms) => NarrowValue::Opaque(unknown_arms()),
+            other => other,
+        }
+    }
+
     fn set_and_notify(
         &self,
         state: &mut NarrowState,
@@ -1429,7 +1451,9 @@ pub(crate) fn is_same_runtime_type<DB: TypeKernelDb + ?Sized>(
     ) else {
         return false;
     };
-    if stdx::case::eq_ignore_case(&own, &other) {
+    if stdx::case::eq_ignore_case(&own, &other)
+        || crate::platform_type_name::is_same_non_corpus_singleton(&own, &other)
+    {
         return true;
     }
     let platform = bsl_platform::PlatformData::instance();
@@ -1474,31 +1498,32 @@ fn is_unfilled_witness(db: &dyn TypeKernelDb, id: TypeId) -> bool {
 ///
 /// Storing only per-variable change points keeps memory linear in the number of mutations
 /// inside straight-line blocks (instead of quadratic full-map snapshots).
-type BlockVarDeltas = FxHashMap<Name, Box<[(u32, NarrowValue)]>>;
+pub(crate) type BlockVarDeltas = FxHashMap<Name, Box<[(u32, NarrowValue)]>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowSolution {
-    result: dataflow::DataflowResult<NarrowState>,
-    stmt_pos: FxHashMap<StmtIdx, u32>,
-    block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
-    header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
+    pub(crate) result: dataflow::DataflowResult<NarrowState>,
+    pub(crate) stmt_pos: FxHashMap<StmtIdx, u32>,
+    pub(crate) block_deltas: FxHashMap<cfg::NodeIndex, BlockVarDeltas>,
+    pub(crate) header_deltas: FxHashMap<ExprIdx, FxHashMap<Name, NarrowValue>>,
     /// Per basic block, the earliest statement index that kills a variable's `not_undefined` fact.
-    block_not_undefined_kills: FxHashMap<cfg::NodeIndex, FxHashMap<Name, u32>>,
+    pub(crate) block_not_undefined_kills: FxHashMap<cfg::NodeIndex, FxHashMap<Name, u32>>,
     /// Per non-first root of a multi-root `LoopEntry`, variables whose `not_undefined` fact was
     /// killed by an earlier root of the same loop entry.
-    header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
-    rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    pub(crate) header_not_undefined_kills: FxHashMap<ExprIdx, FxHashSet<Name>>,
+    pub(crate) rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
     /// Per call expression, direct argument-rebound names (excluding indirect module-mutating
     /// calls) used when checking `not_undefined` hazards within a single expression tree.
-    arg_rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
+    pub(crate) arg_rebound_calls: FxHashMap<ExprIdx, Box<[Name]>>,
     /// Calls that may mutate module/caller state (excludes constructors, unshadowed guard
     /// built-ins, and pure state-free platform globals).
-    not_undefined_mutating_calls: FxHashSet<ExprIdx>,
-    shadowed_guards: FxHashSet<Name>,
-    by_ref_params: FxHashSet<Name>,
-    own_module_vars: FxHashSet<Name>,
-    call_mutable_module_vars: FxHashSet<Name>,
+    pub(crate) not_undefined_mutating_calls: FxHashSet<ExprIdx>,
+    pub(crate) shadowed_guards: FxHashSet<Name>,
+    pub(crate) by_ref_params: FxHashSet<Name>,
+    pub(crate) own_module_vars: FxHashSet<Name>,
+    pub(crate) call_mutable_module_vars: FxHashSet<Name>,
     syntactic_property_outputs: bool,
+    pub(crate) expr_index: NarrowExprIndex,
 }
 
 impl NarrowSolution {
@@ -1509,6 +1534,7 @@ impl NarrowSolution {
         arg_rebound_calls_by_expr: &FxHashMap<ExprIdx, Vec<Name>>,
         module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
         not_undefined_mutating_calls_by_node: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
+        expr_index: NarrowExprIndex,
     ) -> Self {
         let mut stmt_pos = FxHashMap::default();
         let mut block_deltas = FxHashMap::default();
@@ -1632,6 +1658,7 @@ impl NarrowSolution {
                 .collect(),
             call_mutable_module_vars: transfer.call_mutable_module_vars.iter().cloned().collect(),
             syntactic_property_outputs: transfer.syntactic_property_outputs,
+            expr_index,
         }
     }
 
@@ -1946,6 +1973,11 @@ impl NarrowSolution {
     pub fn recorded_rebound_calls(&self) -> usize {
         self.rebound_calls.len()
     }
+
+    /// Prebuilt inverted expression → CFG vertex index for O(1) lookups.
+    pub fn expr_index(&self) -> &NarrowExprIndex {
+        &self.expr_index
+    }
 }
 
 impl std::ops::Deref for NarrowSolution {
@@ -2083,6 +2115,7 @@ fn solve_narrow_solution(
         solver.set_inflationary_join(true);
         solver.set_initial_state(initial);
         let result = solver.solve().filter(|r| r.converged())?;
+        let expr_index = NarrowExprIndex::build(body, result.cfg());
         return Some(NarrowSolution::new(
             &fold_transfer,
             body,
@@ -2090,6 +2123,7 @@ fn solve_narrow_solution(
             arg_rebound_calls,
             module_mutating_calls,
             not_undefined_mutating_calls,
+            expr_index,
         ));
     }
     let mut merged: Option<NarrowSolution> = None;
@@ -2110,6 +2144,11 @@ fn solve_narrow_solution(
         solver.set_inflationary_join(true);
         solver.set_initial_state(initial.clone());
         let part_result = solver.solve().filter(|r| r.converged())?;
+        let expr_index = if merged.is_none() {
+            NarrowExprIndex::build(body, part_result.cfg())
+        } else {
+            NarrowExprIndex::default()
+        };
         let part = NarrowSolution::new(
             &fold_transfer,
             body,
@@ -2117,6 +2156,7 @@ fn solve_narrow_solution(
             arg_rebound_calls,
             module_mutating_calls,
             not_undefined_mutating_calls,
+            expr_index,
         );
         match &mut merged {
             Some(acc) => acc.join_with(part),
@@ -2149,7 +2189,11 @@ pub fn narrow_body(
     )
 }
 
-pub fn narrow_query(
+pub use crate::narrow_queries::{
+    method_narrow_query, module_code_narrow_query, narrow_query, set_narrow_lru_capacity,
+};
+
+pub(crate) fn narrow_query_inner(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
@@ -2161,19 +2205,15 @@ pub fn narrow_query(
     let module_id = ModuleId { file_id };
     // A method's body and graph come from its own memos: reading the file
     // fold here would tie every caller keyed by the method to the whole file.
-    let method_body;
-    let module_bodies;
     let (body_arc, cfg): (&Arc<Body>, _) = match owner {
         DefWithBodyId::ModuleCode => {
-            module_bodies = db.module_bodies(module_id);
-            (module_bodies.module_code_arc()?, db.module_code_cfg(file_id))
+            (db.module_bodies_ref(module_id).module_code_arc()?, db.module_code_cfg(file_id))
         }
         DefWithBodyId::Method(local_id) => {
             let method = hir_def::MethodId { module: module_id, local_id };
             db.interface_method(method)?;
             let input = MethodIdInput::new(db, method);
-            method_body = db.method_body(input);
-            (&method_body, db.method_cfg(input))
+            (db.method_body_ref(input), db.method_cfg(input))
         }
     };
     let body: &Body = body_arc;
@@ -2748,7 +2788,7 @@ fn build_base_types_for_body(
         })
         .collect();
     for (expr_id, expr) in body.exprs_iter() {
-        if assign_targets.contains(&expr_id) {
+        if assign_targets.contains(&expr_id) || body.is_await_expression(expr_id.to_idx()) {
             continue;
         }
         if let Expr::Path(name) = expr {
@@ -2780,7 +2820,21 @@ pub fn narrowed_type_at<DB: TypeKernelDb + ?Sized>(
     if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
         return None;
     }
-    Some(narrowed_arms_type(db, arms))
+    narrowed_expr_type(db, body, expr_idx, arms)
+}
+
+fn narrowed_expr_type<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    body: &Body,
+    expr_idx: ExprIdx,
+    arms: &[TypeId],
+) -> Option<TypeId> {
+    let ty = narrowed_arms_type(db, arms);
+    if body.is_await_expression(expr_idx) {
+        Some(crate::platform_type_name::unwrap_awaited_promise(db, ty))
+    } else {
+        Some(ty)
+    }
 }
 
 /// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
@@ -2997,7 +3051,11 @@ pub(crate) fn refine_by_expr_guards(
     for (guard, holds) in surviving.into_iter().rev() {
         refined = refine_type_by_guard(db, guard, holds, name, refined);
     }
-    refined
+    if body.is_await_expression(expr_idx) {
+        crate::platform_type_name::unwrap_awaited_promise(db, refined)
+    } else {
+        refined
+    }
 }
 
 /// Finds the outermost expression tree in `body` that holds `expr_idx` (fallback when no
@@ -3866,25 +3924,9 @@ pub fn narrow_or_base<DB: HirDatabase + ?Sized>(
     let Some(result) = db.narrow(file_id, owner) else {
         return base;
     };
-    narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
-        .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
-}
-
-/// [`narrow_or_base`] for callers that hold the body's dataflow result and
-/// its [`NarrowExprIndex`], paying the vertex lookup instead of a CFG scan.
-pub fn narrow_or_base_indexed<DB: HirDatabase + ?Sized>(
-    db: &DB,
-    body: &Body,
-    result: &NarrowSolution,
-    index: &NarrowExprIndex,
-    expr_id: ExprId,
-    base: TypeId,
-) -> TypeId {
-    let Expr::Path(name) = body.expr(expr_id) else {
-        return base;
-    };
-    index
-        .narrowed_type_at(db, result, body, expr_id.to_idx(), name)
+    result
+        .expr_index()
+        .narrowed_type_at(db, &result, body, expr_id.to_idx(), name)
         .map_or(base, |narrowed| prefer_refined_base(db, narrowed, base))
 }
 
@@ -3976,11 +4018,15 @@ type VertexSite = (cfg::NodeIndex, Option<StmtIdx>, ExprIdx);
 /// which is fine for a one-off query but quadratic when a caller resolves
 /// narrowed types for every path expression of a body (semantic
 /// highlighting).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NarrowExprIndex {
     expr_to_vertex: FxHashMap<ExprIdx, VertexSite>,
 }
 
 impl NarrowExprIndex {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        stdx::heap::map_table_bytes::<ExprIdx, VertexSite>(self.expr_to_vertex.len())
+    }
     /// First vertex in `cfg.vertices()` order whose roots cover the
     /// expression — the same winner `containing_vertex` picks.
     pub fn build(body: &Body, cfg: &cfg::ControlFlowGraph) -> Self {
@@ -4149,7 +4195,7 @@ impl NarrowExprIndex {
         if expr_rebound_before_read(body, stmt, root, expr_idx, name, result) {
             return None;
         }
-        Some(narrowed_arms_type(db, arms))
+        narrowed_expr_type(db, body, expr_idx, arms)
     }
 
     /// Indexed equivalent of [`refine_by_expr_guards`].
@@ -6735,6 +6781,7 @@ mod branch_guard_tests {
         solver.set_bottom_factory(NarrowState::unreachable_bottom);
         solver.set_initial_state(initial);
         let df = solver.solve().filter(|r| r.converged()).expect("converged");
+        let expr_index = NarrowExprIndex::build(body, df.cfg());
         NarrowSolution::new(
             &fold_transfer,
             body,
@@ -6742,6 +6789,7 @@ mod branch_guard_tests {
             &FxHashMap::default(),
             &FxHashMap::default(),
             &FxHashMap::default(),
+            expr_index,
         )
     }
 
@@ -6913,5 +6961,14 @@ mod branch_guard_tests {
         assert!(!check(Some(NarrowValue::Narrowed(arm_set_from_type_id(&db, db.undefined())))));
         assert!(!check(Some(NarrowValue::Unknown)));
         assert!(!check(None));
+    }
+
+    #[test]
+    fn promise_russian_and_english_are_same_runtime_type() {
+        let db = InMemoryDb::new();
+        let ru = checked_type_by_name(&db, "Обещание").expect("Обещание must resolve");
+        let en = checked_type_by_name(&db, "Promise").expect("Promise must resolve");
+        assert!(is_same_runtime_type(&db, ru, en));
+        assert!(is_same_runtime_type(&db, en, ru));
     }
 }

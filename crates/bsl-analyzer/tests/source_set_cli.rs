@@ -1306,7 +1306,7 @@ fn wait_for_scope_guard_exit(
 ) -> (ExitStatus, usize) {
     const SCOPE_STOP: &str = "workspace source composition changed; restart/reconnect MCP";
 
-    let deadline = Instant::now() + test_utils::wait::ceiling(Duration::from_secs(10));
+    let deadline = Instant::now() + test_utils::wait::hang_guard(Duration::from_secs(10));
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll scope-guarded native child") {
             break status;
@@ -1322,8 +1322,9 @@ fn wait_for_scope_guard_exit(
         }
         std::thread::sleep(Duration::from_millis(25));
     };
+    // The process is gone and its reader reached EOF, so the captured output is complete.
     stderr.join();
-    let diagnostic = stderr.wait_for_text(SCOPE_STOP, HANG_WATCHDOG).unwrap_or_else(|| {
+    let diagnostic = stderr.wait_for_text(SCOPE_STOP, Duration::ZERO).unwrap_or_else(|| {
         panic!("{phase} emits scope-stop diagnostic; stderr: {}", stderr.snapshot())
     });
     let occurrences = diagnostic.matches(SCOPE_STOP).count();

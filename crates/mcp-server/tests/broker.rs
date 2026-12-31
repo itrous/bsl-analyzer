@@ -24,7 +24,10 @@ use rmcp::ServiceExt;
 use tempfile::TempDir;
 
 fn reference_server() -> McpServer {
-    McpServer::new(McpProfile::Reference, SharedState::shared())
+    McpServer::new(
+        McpProfile::Reference,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    )
 }
 
 #[cfg(any(unix, windows))]
@@ -103,7 +106,11 @@ async fn workspace_cache_scope_drift_retires_broker_and_reconnects_on_new_key() 
     let initial_cache = cache_for(&src);
     let old_backend = tokio::spawn(broker::daemon::run(
         move || {
-            let state = SharedState::workspace_with_cache(initial_root, initial_cache)?;
+            let state = SharedState::workspace_with_cache(
+                initial_root,
+                initial_cache,
+                bsl_platform::ProcessPlatform::instance(),
+            )?;
             Ok(McpServer::new(McpProfile::Workspace, state))
         },
         old_key.clone(),
@@ -141,7 +148,11 @@ async fn workspace_cache_scope_drift_retires_broker_and_reconnects_on_new_key() 
     let new_cache = cache_for(&src);
     let new_backend = tokio::spawn(broker::daemon::run(
         move || {
-            let state = SharedState::workspace_with_cache(new_root, new_cache)?;
+            let state = SharedState::workspace_with_cache(
+                new_root,
+                new_cache,
+                bsl_platform::ProcessPlatform::instance(),
+            )?;
             Ok(McpServer::new(McpProfile::Workspace, state))
         },
         new_key.clone(),
@@ -265,7 +276,11 @@ async fn superseded_backend_lifecycle() {
         move || {
             Ok(McpServer::new(
                 McpProfile::Workspace,
-                SharedState::workspace_with_cache(backend_root, backend_cache)?,
+                SharedState::workspace_with_cache(
+                    backend_root,
+                    backend_cache,
+                    bsl_platform::ProcessPlatform::instance(),
+                )?,
             ))
         },
         key_for(&src),
@@ -277,7 +292,12 @@ async fn superseded_backend_lifecycle() {
     let stream = connect_within(&key_for(&src), Duration::from_secs(10)).await;
     let client = ().serve(stream).await.expect("active client initializes");
 
-    let newer = SharedState::workspace_with_cache(root.clone(), cache.clone()).unwrap();
+    let newer = SharedState::workspace_with_cache(
+        root.clone(),
+        cache.clone(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let mut status = serde_json::Map::new();
     status.insert("action".to_owned(), serde_json::Value::String("status".to_owned()));
     let mut deadline =
@@ -330,7 +350,11 @@ async fn superseded_backend_lifecycle() {
         move || {
             Ok(McpServer::new(
                 McpProfile::Workspace,
-                SharedState::workspace_with_cache(build_root, build_cache)?,
+                SharedState::workspace_with_cache(
+                    build_root,
+                    build_cache,
+                    bsl_platform::ProcessPlatform::instance(),
+                )?,
             ))
         },
         key_for(&transient_src),
@@ -390,7 +414,7 @@ async fn background_work_holds_the_backend_and_then_lets_it_go() {
     let src = stdx::test_temp::tempdir().unwrap();
     let key = key_for(&src);
 
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let mut pass = state.index_progress().begin_pass();
     let server = McpServer::new(McpProfile::Reference, state.clone());
 
@@ -636,7 +660,8 @@ async fn workspace_backend_serves_concurrent_sessions_without_deadlock() {
     let ws = stdx::test_temp::tempdir().unwrap();
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project"),
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project"),
     );
 
     let mut clients = Vec::new();

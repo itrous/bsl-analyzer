@@ -2,7 +2,6 @@ pub mod batch_fixes;
 mod call_hierarchy;
 mod call_hierarchy_index;
 mod completion;
-pub mod config_finder;
 mod convert_method;
 mod declarations;
 pub mod diagnostics_baseline;
@@ -25,6 +24,7 @@ mod references;
 mod rename;
 mod selection_range;
 mod signature_help;
+pub mod snippet;
 pub mod symbol_info;
 mod syntax_highlighting;
 mod type_definition;
@@ -75,15 +75,16 @@ pub use ide_db::{
     SymbolKind, TextRange,
 };
 pub use ide_diagnostics::{
-    all_diagnostic_codes, apply_extension_merge, diagnostic_in_scope,
-    diagnostics as compute_diagnostics, diagnostics_completeness, docs, file_diagnostics,
-    file_diagnostics_query, file_diagnostics_result_query, get_metadata, load_vendor_support,
-    load_vendor_support_scoped, message_with_standards, slab_verify_mismatches, standard_url,
-    standards, validate_query_text, CleanCodeAttribute, Diagnostic, DiagnosticCode,
-    DiagnosticOutput, DiagnosticSeverityLevel, DiagnosticTag, DiagnosticType,
-    DiagnosticsCompleteness, DiagnosticsConfig, DiagnosticsContext, DiagnosticsIncompleteReason,
-    DiagnosticsResult, Fix, ImpactSeverity, MetadataTag, Severity, SoftwareQuality, TextEdit,
-    FOREIGN_HANDLER_BINDINGS_READERS, METADATA_DEPENDENT_CODES,
+    all_diagnostic_codes, apply_extension_merge, apply_extension_merge_with_suppressed,
+    diagnostic_in_scope, diagnostics as compute_diagnostics, diagnostics_completeness, docs,
+    file_diagnostics, file_diagnostics_query, file_diagnostics_result_query, get_metadata,
+    load_vendor_support, load_vendor_support_scoped, message_with_standards,
+    slab_verify_mismatches, standard_url, standards, validate_query_text, CleanCodeAttribute,
+    Diagnostic, DiagnosticCode, DiagnosticOutput, DiagnosticSeverityLevel, DiagnosticTag,
+    DiagnosticType, DiagnosticsCompleteness, DiagnosticsConfig, DiagnosticsContext,
+    DiagnosticsIncompleteReason, DiagnosticsResult, Fix, ImpactSeverity, MergedDiagnostics,
+    MetadataTag, Severity, SoftwareQuality, TextEdit, FOREIGN_HANDLER_BINDINGS_READERS,
+    METADATA_DEPENDENT_CODES,
 };
 pub use inlay_hints::{InlayHint, InlayHintKind};
 pub use name_lookup::{
@@ -110,10 +111,24 @@ pub use symbol_info::{
 pub use syntax_highlighting::{highlight, HighlightResult, HlMod, HlRange, HlTag};
 
 use ide_db::base_db::DiagnosticsConfigInput;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use stdx::case::CaseExt;
 use syntax::TextSize;
 use vfs::FileId;
+
+/// Collect lowercased BSL identifier token texts from source text.
+pub fn collect_identifier_names(content: &str) -> HashSet<String> {
+    let tokens = lexer::tokenize(content);
+    let mut names = HashSet::new();
+    for token in &tokens {
+        if token.kind == lexer::TokenKind::Ident {
+            names.insert(token.text.as_str().fold_lower());
+        }
+    }
+    names
+}
 
 /// One deep eviction pass on the small sweep caps of every per-method
 /// chain — lowering, dataflow and diagnostics — then back to the interactive

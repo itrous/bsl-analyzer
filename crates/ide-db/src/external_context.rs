@@ -1,8 +1,8 @@
 //! Per-file context from the owner's published roots and source-backed configuration header.
 
 use crate::{metadata, vfs_helpers, RootDatabase, RootDatabaseImpl};
+use bsl_config::ExternalConfigurationOwner;
 use hir::{CompilationContextOrigin, FileCompilationContext};
-use project_model::ExternalConfigurationOwner;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -225,7 +225,7 @@ fn compilation_header<'db>(
 mod tests {
     use super::*;
     use base_db::{SourceDatabase, SourceRoot, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
-    use project_model::OwnerConfigurationRoot;
+    use bsl_config::OwnerConfigurationRoot;
     use vfs::{file_set::FileSet, VfsPath};
 
     #[test]

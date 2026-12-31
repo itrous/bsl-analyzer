@@ -118,7 +118,7 @@ fn for_each_reference_token_in_file<DB: RootDatabase>(
     let parse = db.parse(file_id);
     let root = parse.syntax_node();
     // Share one FileSymbolCtx across every occurrence in the file so per-file
-    // caches (`method_ranges`, `narrow_cache`, `shadowed_field_bases`, etc.)
+    // caches (`method_ranges`, `shadowed_field_bases`, etc.)
     // are computed once instead of rebuilt per token.
     let ctx = hir::FileSymbolCtx::new(db, file_id).without_binding_types();
 

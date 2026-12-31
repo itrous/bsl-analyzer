@@ -14,6 +14,9 @@ pub struct AnalysisContext<'a> {
     pub file_id: FileId,
     provider: &'a dyn ide_db::AnalysisProvider,
     compilation_context: OnceLock<Option<Arc<hir::FileCompilationContext>>>,
+    privileged_common_module_names_folded: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
+    unused_local_skip_names: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
+    module_member_shadow_scopes: OnceLock<Arc<hir::call_graph::ModuleMemberShadowScopes>>,
 }
 
 /// The whole-file view: [`AnalysisContext`] plus the file's positional
@@ -150,11 +153,61 @@ impl<'a> AnalysisContext<'a> {
         file_id: FileId,
         provider: &'a dyn ide_db::AnalysisProvider,
     ) -> Self {
-        Self { config, file_id, provider, compilation_context: OnceLock::new() }
+        Self {
+            config,
+            file_id,
+            provider,
+            compilation_context: OnceLock::new(),
+            privileged_common_module_names_folded: OnceLock::new(),
+            unused_local_skip_names: OnceLock::new(),
+            module_member_shadow_scopes: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn privileged_common_module_names_folded(&self) -> &rustc_hash::FxHashSet<String> {
+        self.privileged_common_module_names_folded
+            .get_or_init(|| self.provider.privileged_common_module_names_set(self.file_id))
+            .as_ref()
+    }
+
+    pub(crate) fn module_member_shadow_scopes(&self) -> &hir::call_graph::ModuleMemberShadowScopes {
+        self.module_member_shadow_scopes
+            .get_or_init(|| {
+                self.provider.module_member_shadow_scopes(hir::ModuleId::new(self.file_id))
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn resolve_qualified_exported_method(
+        &self,
+        module_name: &hir::Name,
+        method_name: &hir::Name,
+    ) -> bool {
+        self.provider.resolve_qualified_exported_method(self.file_id, module_name, method_name)
+    }
+
+    pub(crate) fn unused_local_skip_names(&self) -> &rustc_hash::FxHashSet<String> {
+        self.unused_local_skip_names
+            .get_or_init(|| self.provider.unused_local_skip_names(self.file_id))
+            .as_ref()
     }
 
     pub(crate) fn provider(&self) -> &'a dyn ide_db::AnalysisProvider {
         self.provider
+    }
+
+    pub fn platform_type_english_name(&self, type_name: &str) -> Option<&'static str> {
+        self.provider.platform_type_english_name(type_name)
+    }
+
+    pub fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
+        self.provider.global_function_is_thick_client_only(name)
+    }
+
+    /// The position-free declaration interface of this file's module.
+    pub fn module_interface(&self) -> Arc<hir::ModuleInterface> {
+        let module_id = hir::ModuleId::new(self.file_id);
+        self.query(|p| p.module_interface(module_id))
     }
 
     /// One declaration of this file's module, by key.
@@ -183,6 +236,26 @@ impl<'a> AnalysisContext<'a> {
         target: &hir::QualifiedName,
     ) -> hir::DocSeeTargetResolution {
         self.query(|p| p.resolve_doc_see_target(self.file_id, target))
+    }
+
+    pub fn resolve_doc_see_reference(
+        &self,
+        target: &hir::QualifiedName,
+        kind: hir::DocSeeTargetKind,
+    ) -> hir::DocSeeTargetResolution {
+        self.query(|p| p.resolve_doc_see_reference(self.file_id, target, kind))
+    }
+
+    pub fn resolve_inherited_method_docs(
+        &self,
+        method_id: hir::MethodId,
+        initial_link: &str,
+    ) -> hir::InheritedMethodDocs {
+        self.query(|p| p.resolve_inherited_method_docs(self.file_id, method_id, initial_link))
+    }
+
+    pub fn resolve_doc_type_name(&self, raw_name: &str) -> hir::DocTypeNameResolution {
+        self.query(|p| p.resolve_doc_type_name(self.file_id, raw_name))
     }
 
     /// The first module variable of this file's module named `name`.
@@ -271,9 +344,6 @@ impl<'a> AnalysisContext<'a> {
     pub fn kernel_type_is_fixed_structure(&self, id: hir::TypeId) -> bool {
         self.provider.kernel_type_is_fixed_structure(id)
     }
-    pub fn kernel_type_is_form_data_structure(&self, id: hir::TypeId) -> bool {
-        self.provider.kernel_type_is_form_data_structure(id)
-    }
     pub fn kernel_type_is_boolean(&self, id: hir::TypeId) -> bool {
         self.provider.kernel_type_is_boolean(id)
     }
@@ -287,6 +357,12 @@ impl<'a> AnalysisContext<'a> {
     pub fn min_platform_version(&self) -> Option<hir::PlatformVersion> {
         let value = self.provider.min_platform_version()?;
         hir::PlatformVersion::parse_release(&value)
+    }
+
+    /// The project's `target_platform_version`, as configured; `None` uses the bundled
+    /// catalog release.
+    pub fn target_platform_version(&self) -> Option<Arc<str>> {
+        self.provider.target_platform_version()
     }
 
     /// The compatibility mode the code compiles under; `None` when it hides
@@ -580,6 +656,15 @@ impl<'a> AnalysisContext<'a> {
 
     pub fn has_metadata_source_root(&self) -> bool {
         self.query(|p| p.has_metadata_source_root())
+    }
+
+    pub fn resolve_config_module_file(
+        &self,
+        config_root: &std::path::Path,
+        name: bsl_conventions::ConventionalName,
+    ) -> Option<vfs::FileId> {
+        let source_root_id = self.source_root_id();
+        self.query(|p| p.resolve_config_module_file(source_root_id, config_root, name))
     }
 
     pub fn resolve_vfs_path_ci(

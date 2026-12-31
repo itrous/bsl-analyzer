@@ -80,13 +80,10 @@ pub fn main_loop(connection: Connection) -> Result<()> {
             }
         }
     });
-    // Before any request can reach a platform lookup: the configured help source
-    // must serve the first answer, not a lazily fixed default.
-    let help_root =
-        workspace_root.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-    platform_help::bootstrap(early_config.as_ref(), &help_root);
-    let workspace_diagnostics_scope =
-        early_config.map(|config| config.features.workspace_diagnostics).unwrap_or_default();
+    let workspace_diagnostics_scope = early_config
+        .as_ref()
+        .map(|config| config.features.workspace_diagnostics)
+        .unwrap_or_default();
 
     let server_capabilities = server_capabilities(position_encoding, workspace_diagnostics_scope);
 
@@ -135,6 +132,8 @@ pub fn main_loop(connection: Connection) -> Result<()> {
         client_supports_workspace_diagnostic_refresh(&raw_capabilities);
     state.supports_semantic_tokens_refresh =
         client_supports_semantic_tokens_refresh(&initialize_params.capabilities);
+    state.supports_work_done_progress =
+        client_supports_work_done_progress(&initialize_params.capabilities);
 
     state.init_empty_source_root();
 
@@ -143,23 +142,7 @@ pub fn main_loop(connection: Connection) -> Result<()> {
         tracing::info!(?locale, "client supplied LSP locale");
     }
 
-    if let Some(ref root) = workspace_root {
-        if let Err(e) = state.set_workspace_root(root.clone()) {
-            state.show_error_message(format!(
-                "bsl-analyzer: invalid project, analysis unavailable: {e}"
-            ));
-            // Keep the readiness gate closed: this workspace was rejected, so no
-            // loader completion can establish a valid analysis substrate.
-            state.update_diagnostics_config();
-        }
-    } else {
-        tracing::warn!("No workspace root provided by client");
-        state.update_diagnostics_config();
-        // Without a workspace root no VFS loader runs, so no `Finished` event
-        // will ever flip this flag — mark the (empty) workspace as loaded or
-        // diagnostics would stay deferred forever.
-        state.vfs_done = true;
-    }
+    crate::help_bootstrap::load_beside_the_event_loop(&mut state, early_config, workspace_root);
 
     let loop_result = run_event_loop(&mut state, &connection.receiver);
     cancel_latency_requests_on_shutdown(&mut state);
@@ -294,7 +277,7 @@ fn run_shared_initialized(
     // Before any request can reach a platform lookup. The owner loads the help as it starts;
     // asking again here only confirms the active source.
     let workspace = workspace()?;
-    platform_help::bootstrap(early_config.as_ref(), &help_root);
+    crate::help_bootstrap::bootstrap_optional(early_config.as_ref(), &help_root);
     let mut state = GlobalState::new_shared(connection.sender.clone(), workspace.clone());
     #[cfg(test)]
     crate::metadata_rename::runtime::install_transaction_probe(&mut state, transaction_probe);
@@ -430,6 +413,10 @@ fn client_supports_workspace_diagnostic_refresh(raw_capabilities: &serde_json::V
     ["diagnostics", "diagnostic"]
         .iter()
         .any(|key| workspace[key]["refreshSupport"].as_bool().unwrap_or(false))
+}
+
+fn client_supports_work_done_progress(caps: &lsp_types::ClientCapabilities) -> bool {
+    caps.window.as_ref().and_then(|window| window.work_done_progress).unwrap_or(false)
 }
 
 pub fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
@@ -638,6 +625,7 @@ fn hold_shared_test_gate(variable: &str) {
 
 fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
     loop {
+        crate::help_bootstrap::flush_paused_workspace_open(state);
         flush_paused_load_finish(state)?;
         flush_paused_vfs_events(state)?;
         flush_paused_watch_only(state)?;
@@ -1286,6 +1274,19 @@ fn finish_metadata_rename_scan(state: &mut GlobalState) -> Result<()> {
     Ok(())
 }
 
+/// Documents opened during the load had their dependency preload and diagnostics
+/// deferred, and their semantic tokens declined; replay all three now that
+/// `vfs_done` is set.
+pub(crate) fn replay_documents_opened_during_the_load(state: &mut GlobalState) {
+    for uri in state.mem_docs.uris() {
+        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
+            crate::handlers::notification::preload_dependencies(state, file_id);
+        }
+        crate::handlers::notification::schedule_diagnostics(state, &uri);
+    }
+    state.request_semantic_tokens_refresh();
+}
+
 fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
     let finalize_start = std::time::Instant::now();
     tracing::info!("VFS loading complete");
@@ -1369,17 +1370,7 @@ fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
     // opened right after the load does not build the fold on its own worker.
     state.prime_foreign_handler_bindings();
 
-    // Documents opened during the load had their dependency
-    // preload and diagnostics deferred; replay both now that
-    // the source root and metadata substrate are complete.
-    for uri in state.mem_docs.uris() {
-        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
-            crate::handlers::notification::preload_dependencies(state, file_id);
-        }
-        crate::handlers::notification::schedule_diagnostics(state, &uri);
-    }
-
-    state.request_semantic_tokens_refresh();
+    replay_documents_opened_during_the_load(state);
     // Diagnostics for closed files only become available now; nudge a pull-capable
     // client to re-pull the open document (workspace pull stays unadvertised so a
     // long-poll client does not stall the open file behind a whole-workspace sweep).
@@ -1746,7 +1737,9 @@ fn flush_paused_view_config(state: &mut GlobalState) {
 }
 
 fn paused_work_pending(state: &GlobalState) -> bool {
-    !state.pending_paused_watch_only.is_empty()
+    state.pending_paused_workspace_open.is_some()
+        || state.pending_paused_exclusions_refresh
+        || !state.pending_paused_watch_only.is_empty()
         || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
         || (state.pending_paused_rescan && !state.metadata_rename.committing())
         || state.pending_paused_view_config
@@ -1884,6 +1877,9 @@ pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Ta
     use crate::global_state::Task;
 
     match task {
+        Task::PlatformHelpLoaded { workspace_root, initial_exclusions } => {
+            crate::help_bootstrap::open_workspace(state, workspace_root, initial_exclusions);
+        }
         Task::DiskReadCompleted { epoch, task, cancelled } => {
             let read = state.try_disk_read().ok();
             let current_view = matches!(&*task, Task::SharedWorkspaceSeedReady { .. })
@@ -3690,7 +3686,7 @@ mod build_stamp_tests {
     /// be in that answer too, not only in the one `main_loop` gives.
     #[test]
     fn a_shared_session_stamps_server_info_in_the_initialize_answer() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let handle = backend.workspace_handle();
         let (server, client) = lsp_server::Connection::memory();
         let session =
@@ -4168,11 +4164,10 @@ mod tests {
         assert!(state.pending_latency_retries.is_empty());
 
         loop {
-            if let Ok(Message::Response(response)) = client_receiver.try_recv() {
-                if response.id == id {
+            while let Ok(message) = client_receiver.try_recv() {
+                if let Some(response) = take_matching_response(message, &id) {
                     return response;
                 }
-                panic!("unexpected response {:?} while checking retry exhaustion", response.id);
             }
             let task = task_receiver
                 .recv_timeout(test_utils::wait::hang_guard(std::time::Duration::from_secs(10)))
@@ -9021,6 +9016,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9124,6 +9120,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9209,6 +9206,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9285,6 +9283,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9361,6 +9360,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9567,6 +9567,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9729,6 +9730,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9822,6 +9824,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -9890,7 +9893,7 @@ mod tests {
     /// already counts as loaded, so only the owner's state can decline it.
     #[test]
     fn a_shared_request_without_owner_analysis_is_declined() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let owner = backend.workspace_handle();
         assert!(!matches!(owner.request_analysis(), mcp_server::WorkspaceRead::Ready(_)));
         let (sender, receiver) = crossbeam_channel::unbounded();
@@ -9925,7 +9928,7 @@ mod tests {
     /// so the request is declined as not ready instead of failing on a missing file.
     #[test]
     fn a_view_less_shared_syntax_request_is_declined_while_not_ready() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.vfs_done = true;
@@ -10363,6 +10366,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk owner");
         let owner = backend.workspace_handle();
@@ -10499,6 +10503,7 @@ mod tests {
             root.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .expect("create disk-only owner for test workspace");
         let owner = backend.workspace_handle();
@@ -10538,7 +10543,7 @@ mod tests {
     /// waits in the client's channel.
     #[test]
     fn a_shared_session_answers_initialize_before_asking_for_its_owner() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let handle = backend.workspace_handle();
         let (server, client) = lsp_server::Connection::memory();
         let answers = client.receiver.clone();
@@ -10593,7 +10598,7 @@ mod tests {
     /// document is answered from its buffer. The input sends all three to one view.
     #[test]
     fn an_unseeded_shared_view_answers_only_its_open_documents() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         state.analysis_host.prepare_view();
@@ -10665,7 +10670,7 @@ mod tests {
     /// is a view-less shared session, where the cancellation reaches only the fallback store.
     #[test]
     fn a_reloaded_baseline_retries_view_less_shared_requests() {
-        let backend = mcp_server::SharedState::shared();
+        let backend = mcp_server::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let mut state = GlobalState::new_shared(sender, backend.workspace_handle());
         assert!(state.analysis_host.view().is_none());

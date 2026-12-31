@@ -1226,6 +1226,11 @@ fn the_documented_examples_load_as_they_stand() {
             super::overlay_schema::parse_overrides(block).is_ok(),
             "an example on the page is not a loadable overlay document:\n{block}"
         );
+        if let Err(error) = crate::system_enum_environments::SystemEnumEnvironments::parse(block) {
+            panic!(
+                "an example on the page has invalid system_enum_environment_corrections: {error}\n{block}"
+            );
+        }
         let entries = super::overlay_schema::parse_overrides(block).unwrap().len()
             + super::overlay_schema::parse_global_function_overrides(block).unwrap().len()
             + super::overlay_schema::parse_property_additions(block).unwrap().len()
@@ -1235,7 +1240,9 @@ fn the_documented_examples_load_as_they_stand() {
             + super::overlay_schema::parse_member_version_corrections(block).unwrap().len()
             + super::overlay_schema::parse_member_surface_attestations(block).unwrap().len()
             + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len()
-            + super::overlay_schema::call_value_effect_entries(block).unwrap().len();
+            + super::overlay_schema::call_value_effect_entries(block).unwrap().len()
+            + super::overlay_schema::system_enum_environment_entries(block).unwrap().len()
+            + crate::element_names::ElementNames::parse(block).unwrap().entry_count();
         assert!(entries > 0, "an example documents no section entry:\n{block}");
     }
 }
@@ -1924,7 +1931,7 @@ fn a_record_that_states_none_of_the_three_facts_is_refused() {
 
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing, result_follows_argument_text or is_optional"
     );
 }
 
@@ -2405,7 +2412,7 @@ fn a_record_whose_only_fact_is_result_follows_argument_text_false_is_refused() {
             .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing, result_follows_argument_text or is_optional"
     );
 }
 
@@ -2418,7 +2425,7 @@ fn a_record_stating_none_of_the_three_facts_is_refused_and_each_one_alone_is_acc
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing or result_follows_argument_text"
+        "overlay entry 0 changes nothing: it needs replacement_type_list, parameter_min_version, passing, result_follows_argument_text or is_optional"
     );
 
     let mut with_list = follows_text_record();
@@ -2429,6 +2436,45 @@ fn a_record_stating_none_of_the_three_facts_is_refused_and_each_one_alone_is_acc
         apply_global_function_parameter_overlays(&mut data, &global_function_overlay(entry))
             .unwrap();
     }
+}
+
+fn optional_record() -> Value {
+    let mut record = follows_text_record();
+    record.as_object_mut().unwrap().remove("result_follows_argument_text");
+    record["is_optional"] = json!(true);
+    record
+}
+
+#[test]
+fn a_record_carrying_only_is_optional_changes_the_flag_and_nothing_else() {
+    let mut data = passing_data();
+    let mut expected = data.clone();
+    expected["global_functions"][0]["parameters"][0]["is_optional"] = json!(true);
+
+    apply_global_function_parameter_overlays(
+        &mut data,
+        &global_function_overlay(optional_record()),
+    )
+    .unwrap();
+
+    assert_eq!(data, expected);
+}
+
+#[test]
+fn an_is_optional_that_the_call_variants_would_not_see_is_refused() {
+    let mut data = passing_data();
+    data["global_functions"][0]["variants"] = json!([{"variant_name": "1", "parameters": []}]);
+
+    let error = apply_global_function_parameter_overlays(
+        &mut data,
+        &global_function_overlay(optional_record()),
+    )
+    .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "overlay target InputString has call variants, is_optional does not reach them"
+    );
 }
 
 #[test]

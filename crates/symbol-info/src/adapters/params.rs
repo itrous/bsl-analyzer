@@ -1,8 +1,7 @@
 use bsl_platform::{
     ConstructorDocs as PlatformConstructorDocs, MethodDocs as PlatformMethodDocs, MethodParam,
 };
-use hir::{MethodDocs as UserMethodDocs, Param, ParameterDoc};
-use hir_def::docs::TypeDoc;
+use hir::{MethodDocs as UserMethodDocs, Param, ParameterDoc, TypeDoc};
 use smol_str::SmolStr;
 
 use crate::domain::{SignatureParam, TypeRef};

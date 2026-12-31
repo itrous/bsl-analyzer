@@ -33,7 +33,12 @@ async fn serve(server: McpServer) -> Client {
 }
 
 async fn session(gate: &ToolGate) -> Client {
-    serve(McpServer::with_gate(McpProfile::Reference, SharedState::reference(None), gate)).await
+    serve(McpServer::with_gate(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+        gate,
+    ))
+    .await
 }
 
 /// Copy the checked-in metadata fixture into a scratch dir, so derived caches never land in
@@ -59,7 +64,9 @@ fn stage_workspace() -> TempDir {
 }
 
 async fn workspace_session(root: &Path, gate: &ToolGate) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     serve(McpServer::with_gate(McpProfile::Workspace, state, gate)).await
 }
 
@@ -154,7 +161,10 @@ async fn enabling_a_default_tool_changes_nothing() {
 /// teeth with the first opt-in tool, and it is not counted as a live check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_construction_applies_the_declared_gate() {
-    let plain = McpServer::new(McpProfile::Reference, SharedState::reference(None));
+    let plain = McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    );
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     tokio::spawn(serve_stream(plain, server_io));
     let client: Client = ().serve(client_io).await.expect("reference session initialized");

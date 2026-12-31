@@ -236,7 +236,7 @@ fn controls() -> Vec<(String, ReplyKind)> {
     ];
     for (query, _) in &controls {
         assert!(!parser::parse_sdbl(query).has_errors());
-        assert!(super::first_member_is_select(query));
+        assert!(ide::snippet::first_sdbl_member_is_select(query));
     }
     controls
 }
@@ -247,7 +247,7 @@ async fn sdk_package_error_and_corrected_short_controls_preserve_terminal_server
     let mut stub =
         HttpStub::new(controls.iter().map(|(query, kind)| Reply::new(query, *kind)).collect())
             .await;
-    let sdk = Sdk::new(&stub, SharedState::shared()).await;
+    let sdk = Sdk::new(&stub, SharedState::shared(bsl_platform::ProcessPlatform::instance())).await;
     for (index, (query, reply)) in controls.into_iter().enumerate() {
         let result = tokio::time::timeout(GUARD, sdk.client().call_tool(arguments(&query)))
             .await
@@ -283,7 +283,7 @@ async fn sdk_query_http_timeout_is_terminal_without_retry_or_claimed_remote_roll
         Reply::new(HEALTHY, ReplyKind::Success),
     ])
     .await;
-    let sdk = Sdk::new(&stub, SharedState::shared()).await;
+    let sdk = Sdk::new(&stub, SharedState::shared(bsl_platform::ProcessPlatform::instance())).await;
     let handle = sdk
         .client()
         .peer()
@@ -322,7 +322,7 @@ async fn sdk_query_http_timeout_is_terminal_without_retry_or_claimed_remote_roll
 #[tokio::test]
 async fn sdk_query_malformed_response_reports_decode_phase_without_retry() {
     let stub = HttpStub::new(vec![Reply::new(HEALTHY, ReplyKind::InvalidJson)]).await;
-    let sdk = Sdk::new(&stub, SharedState::shared()).await;
+    let sdk = Sdk::new(&stub, SharedState::shared(bsl_platform::ProcessPlatform::instance())).await;
     let result =
         tokio::time::timeout(GUARD, sdk.client().call_tool(arguments(HEALTHY))).await.unwrap();
     let error = server_error(result.unwrap_err());
@@ -342,7 +342,7 @@ async fn sdk_query_cancel_is_terminal_without_retry_and_preserves_sibling_sessio
         Reply::new(HEALTHY, ReplyKind::Success),
     ])
     .await;
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let sdk = Sdk::new(&stub, state.clone()).await;
     let sibling = Sdk::new(&stub, state).await;
     let handle = sdk
@@ -387,7 +387,7 @@ async fn sdk_query_cancel_is_terminal_without_retry_and_preserves_sibling_sessio
 #[tokio::test]
 async fn sdk_missing_query_reports_admission_phase_before_http() {
     let stub = HttpStub::new(Vec::new()).await;
-    let sdk = Sdk::new(&stub, SharedState::shared()).await;
+    let sdk = Sdk::new(&stub, SharedState::shared(bsl_platform::ProcessPlatform::instance())).await;
     let params = CallToolRequestParams::new("query").with_arguments(
         json!({"action": "execute", "connection": "stub"}).as_object().unwrap().clone(),
     );
@@ -407,7 +407,7 @@ async fn sdk_missing_query_reports_admission_phase_before_http() {
 #[tokio::test]
 async fn sdk_first_member_refusal_finishes_before_http() {
     let stub = HttpStub::new(Vec::new()).await;
-    let sdk = Sdk::new(&stub, SharedState::shared()).await;
+    let sdk = Sdk::new(&stub, SharedState::shared(bsl_platform::ProcessPlatform::instance())).await;
     let result =
         tokio::time::timeout(GUARD, sdk.client().call_tool(arguments("УНИЧТОЖИТЬ Временная")))
             .await

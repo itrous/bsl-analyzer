@@ -3,6 +3,7 @@ pub mod callback_description;
 pub mod capability;
 mod db;
 pub mod deprecation;
+mod element_names;
 mod global_catalog;
 pub mod help;
 mod parameter_series;
@@ -10,6 +11,7 @@ mod platform_variants;
 pub mod security;
 mod snapshot;
 pub mod standard_mdo_attributes;
+mod system_enum_environments;
 mod types;
 
 mod overlays;
@@ -22,6 +24,7 @@ mod generated {
 }
 
 pub use standard_mdo_attributes::{
+    is_placeholder_property_name, standard_attribute_english_alias_matches,
     standard_attributes_for, AttrValueKind, MdoTemplateKind, ObjectView, PresenceCondition,
     StandardAttrSpec, StandardKind,
 };
@@ -35,11 +38,7 @@ pub use callback_description::{
 };
 pub use db::{
     docs_gap_synthesized_member_types, find_prefixed_method, find_prefixed_methods,
-    global_function_query, global_member_method_query, global_property_query,
-    manager_methods_query, method_display_names, platform_constructors_query,
-    platform_method_query, platform_property_query, platform_type_query, prefixed_method_query,
-    type_methods_query, type_properties_query, MethodLookupInput, PlatformData, PlatformDataInner,
-    PrefixedMethodLookupInput, TypeNameInput, GLOBAL_CONTEXT_OWNER,
+    method_display_names, PlatformData, PlatformDataInner, GLOBAL_CONTEXT_OWNER,
     LEGACY_GLOBAL_FUNCTION_EN_ALIASES,
 };
 pub use global_catalog::{
@@ -48,9 +47,10 @@ pub use global_catalog::{
     PlatformVersionParseError,
 };
 pub use help::{
-    active_platform_help_request, install_platform_help, is_url_like, redact_url, InstallOutcome,
-    PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest, PlatformHelpSourceKind,
-    PlatformHelpStatus, RestartRequired, BUNDLED_PLATFORM_VERSION, CORPUS_ENV,
+    active_platform_help_request, install_platform_help, install_platform_help_with, is_url_like,
+    redact_url, InstallOutcome, PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest,
+    PlatformHelpSourceKind, PlatformHelpStatus, RestartRequired, BUNDLED_PLATFORM_VERSION,
+    CORPUS_ENV,
 };
 pub use parameter_series::ParameterSeries;
 pub use platform_variants::{is_abstract_platform_family, is_platform_type_variant_of};
@@ -59,6 +59,28 @@ pub use snapshot::{
     PlatformSnapshot, SnapshotDecodeError,
 };
 pub use types::*;
+
+/// Capability witness that the carried snapshot is the process-wide bootstrapped
+/// [`PlatformDataInner::instance`]. Entrypoints obtain it once after bootstrap and inject it
+/// into runtime layers whose semantic and cache substrates share the process snapshot, making
+/// cross-layer snapshot drift unrepresentable.
+#[derive(Clone, Copy)]
+pub struct ProcessPlatform(&'static PlatformDataInner);
+
+impl ProcessPlatform {
+    /// Obtain the active process-wide platform snapshot (entrypoint / test boundary only).
+    pub fn instance() -> Self {
+        Self(PlatformDataInner::instance())
+    }
+
+    pub fn as_data(self) -> &'static PlatformDataInner {
+        self.0
+    }
+
+    pub fn snapshot_fingerprint(self) -> u64 {
+        self.0.snapshot_fingerprint()
+    }
+}
 
 pub fn split_type_alternatives(raw: &str) -> Vec<&str> {
     raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).collect()

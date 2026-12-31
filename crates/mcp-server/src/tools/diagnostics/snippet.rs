@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use ide::{DiagnosticCode, SeverityBucket, TextRange};
 use serde_json::{json, Value};
-use syntax::{SyntaxKind, TextSize};
+use syntax::TextSize;
 use vfs::FileId;
 
 use super::{
@@ -142,7 +142,7 @@ impl SnippetRequest {
             ));
         }
         let code_kind = code_kind.unwrap_or_else(|| {
-            if crate::tools::check_executor::has_module_syntax(&code) || declares_variables(&code) {
+            if ide::snippet::has_module_syntax(&code) || ide::snippet::declares_variables(&code) {
                 CodeKind::Module
             } else {
                 CodeKind::Statements
@@ -285,7 +285,7 @@ pub(crate) fn plan(
     };
 
     let host_text = analysis.file_text(file_id);
-    let mut insert_at = insertion_offset(&host_text);
+    let mut insert_at = ide::snippet::insertion_offset(&host_text);
     if request.code_kind == CodeKind::Module && insert_at > 0 {
         if host_text[insert_at..].starts_with("\r\n") {
             insert_at += 2;
@@ -313,7 +313,7 @@ pub(crate) fn plan(
         }
         CodeKind::Statements => {
             let name = wrapper_name(&host_text, &request.code);
-            let returns_value = returns_value(&request.code);
+            let returns_value = ide::snippet::returns_value(&request.code);
             let (keyword, end_keyword) = if returns_value {
                 ("Функция", "КонецФункции")
             } else {
@@ -349,10 +349,8 @@ pub(crate) fn plan(
     // module code having no wrapper line to stop it. The text after the snippet is the host
     // tail shifted by the insertion, so the host's own errors there move by the same amount.
     let shift = offset(wrapper_end - insert_at);
-    let host_parse_errors = parser::parse(&host_text)
-        .errors()
-        .iter()
-        .map(|error| error.range().start())
+    let host_parse_errors = ide::snippet::parse_error_starts(&host_text)
+        .into_iter()
         .filter(|start| usize::from(*start) >= insert_at)
         .map(|start| start + shift)
         .collect();
@@ -407,6 +405,7 @@ pub(crate) fn findings(
     let mut count_capped = false;
     let mut structure_omitted = 0usize;
     let mut structure_omitted_codes = std::collections::BTreeSet::new();
+    let line_index = line_index::LineIndex::new(code);
 
     for diag in diagnostics {
         let Some(range) =
@@ -420,7 +419,7 @@ pub(crate) fn findings(
             continue;
         }
         let local = ide::Diagnostic { range, ..diag };
-        let out = local.to_output(code);
+        let out = local.to_output_with_index(code, &line_index);
         if !filters.codes.is_empty() && !filters.codes.iter().any(|c| c == &out.code) {
             continue;
         }
@@ -601,46 +600,6 @@ fn default_host(
     best.map(|(_, path, file_id)| (file_id, path))
 }
 
-/// Where the snippet goes: right after the host's last method, so the methods before it
-/// keep their offsets and a main-program section after it stays last. A host without
-/// methods takes it after its module variables, or at the very start.
-fn insertion_offset(host: &str) -> usize {
-    let root = parser::parse(host).syntax_node();
-    let inside_method = |node: &syntax::SyntaxNode| {
-        node.ancestors()
-            .skip(1)
-            .any(|a| matches!(a.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
-    };
-    let last_method = root
-        .descendants()
-        .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
-        .filter(|n| !inside_method(n))
-        .map(|n| n.text_range().end())
-        .max();
-    let last_variable = || {
-        root.descendants()
-            .filter(|n| n.kind() == SyntaxKind::VAR_DEF && !inside_method(n))
-            .map(|n| n.text_range().end())
-            .max()
-    };
-    last_method.or_else(last_variable).map(usize::from).unwrap_or(0)
-}
-
-/// Whether the text declares module variables: `has_module_syntax` sees methods and
-/// directives only, and a variable section is module code too.
-fn declares_variables(code: &str) -> bool {
-    parser::parse(code).syntax_node().descendants().any(|n| n.kind() == SyntaxKind::VAR_DEF)
-}
-
-/// Whether the statements return a value, which a procedure cannot.
-fn returns_value(code: &str) -> bool {
-    parser::parse(code)
-        .syntax_node()
-        .descendants()
-        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
-        .any(|n| n.children().next().is_some())
-}
-
 fn wrapper_name(host: &str, code: &str) -> String {
     let taken = |name: &str| {
         let name = name.to_lowercase();
@@ -672,17 +631,17 @@ mod tests {
     #[test]
     fn insertion_goes_after_the_last_method() {
         let host = "Перем А;\nПроцедура П1()\nКонецПроцедуры\n\nА = 1;\n";
-        let at = insertion_offset(host);
+        let at = ide::snippet::insertion_offset(host);
         assert_eq!(&host[..at], "Перем А;\nПроцедура П1()\nКонецПроцедуры");
-        assert_eq!(insertion_offset("Перем А;\nА = 1;\n"), "Перем А;".len());
-        assert_eq!(insertion_offset("А = 1;\n"), 0);
+        assert_eq!(ide::snippet::insertion_offset("Перем А;\nА = 1;\n"), "Перем А;".len());
+        assert_eq!(ide::snippet::insertion_offset("А = 1;\n"), 0);
     }
 
     #[test]
     fn a_returned_value_needs_a_function() {
-        assert!(returns_value("Если Истина Тогда\n Возврат 1;\nКонецЕсли;"));
-        assert!(!returns_value("Возврат;"));
-        assert!(!returns_value("А = 1;"));
+        assert!(ide::snippet::returns_value("Если Истина Тогда\n Возврат 1;\nКонецЕсли;"));
+        assert!(!ide::snippet::returns_value("Возврат;"));
+        assert!(!ide::snippet::returns_value("А = 1;"));
     }
 
     #[test]

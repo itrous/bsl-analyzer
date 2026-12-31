@@ -280,4 +280,81 @@ mod tests {
               severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn a_comment_inside_a_condition_does_not_change_it() {
+        let code = r#"
+Процедура Тест(А, Б)
+	Если А = "Да" // первое
+		И Б Тогда
+		В = 1;
+	ИначеЕсли А = "Да" И Б Тогда
+		В = 2;
+	ИначеЕсли А = "ДА" И Б Тогда
+		В = 3;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 6:12..6:24
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn multiline_string_pipe_lines_and_comments_in_conditions() {
+        let code = r#"
+Процедура Тест(Х)
+	Если Х = "А
+// пояснение
+|Б" Тогда
+		Р = 1;
+	ИначеЕсли Х = "А
+|Б" Тогда
+		Р = 2;
+	ИначеЕсли Х = "А
+|
+|Б" Тогда
+		Р = 3;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 7:12..8:4
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn date_whitespace_and_unicode_case_folding_match_in_conditions() {
+        let code = r#"
+Процедура Тест(Д, AΣ)
+	Если Д = '20240101 120000' Тогда
+		Р = 1;
+	ИначеЕсли Д = '20240101120000' Тогда
+		Р = 2;
+	ИначеЕсли AΣ = Falſe Тогда
+		Р = 3;
+	ИначеЕсли aσ = False Тогда
+		Р = 4;
+	КонецЕсли;
+КонецПроцедуры
+"#;
+        check(
+            code,
+            expect![[r#"
+            IfElseDuplicatedCondition @ 5:12..5:32
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 1)
+              severity: Warning
+            IfElseDuplicatedCondition @ 9:12..9:22
+              message: Дублированное условие в конструкции 'Если...Тогда...ИначеЕсли' (уже использовано в позиции 3)
+              severity: Warning"#]],
+        );
+    }
 }

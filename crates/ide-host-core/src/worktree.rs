@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base_db::{SourceDatabase, SourceRoot, SourceRootId, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
-use ide_db::metadata::{MetadataListingSnapshot, WorkspaceConfigsSnapshot};
+use ide_db::metadata::MetadataListingSnapshot;
 use project_model::WorktreeProject;
 use vfs::{FileId, FileSet, Vfs, VfsPath};
 
@@ -63,7 +63,7 @@ impl WorktreeBackend {
         // Preserve the owner's spelling for unchanged metadata listing keys, even
         // when that host registered a symlinked root under its declared name.
         let mut configs = if base.configs.paths.is_empty() {
-            WorkspaceConfigsSnapshot::from_project(&view.project).canonicalized()
+            crate::workspace_configs_from_project(&view.project).canonicalized()
         } else {
             base.configs.clone()
         };
@@ -184,7 +184,7 @@ impl SourceReader {
         let mut common = Vec::new();
         let exclusions = view.project.source_exclusions();
         for (_, declared, canonical) in
-            WorkspaceConfigsSnapshot::from_project(&view.project).prepared_roots()
+            crate::workspace_configs_from_project(&view.project).prepared_roots()
         {
             if view.replacements.iter().any(|r| r.relative_path(&canonical).is_some()) {
                 continue;

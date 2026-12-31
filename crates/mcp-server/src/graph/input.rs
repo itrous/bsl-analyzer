@@ -124,7 +124,7 @@ impl ProjectSnapshot {
         Self {
             workspace_root: project.root.clone(),
             scan_roots,
-            configs: ide::WorkspaceConfigsSnapshot::from_project(project).canonicalized(),
+            configs: ide_host_core::workspace_configs_from_project(project).canonicalized(),
             portable_topology,
             search_roots: Some(search_roots),
             excluded: excluded.to_vec(),
@@ -1035,12 +1035,21 @@ mod external_owner_inputs_tests {
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
         assert_eq!(universe.files.len(), 1, "owner dependencies have no graph subject FileIds");
         assert!(!project.scan_roots.contains(&root.join("legacy")));
-        let original = scan::fingerprint_of_project(&universe.stats, &project).unwrap();
+        let original = scan::fingerprint_of_project(
+            &universe.stats,
+            &project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
         test_support::seed_cache(root, original);
         {
             let cached = crate::graph_query::GraphDb::open(&cache.graph_db_path()).unwrap();
             assert_eq!(cached.freshness_token().unwrap().1, original);
-            assert!(scan::graph_matches_live_project_strict(&cached, &project));
+            assert!(scan::graph_matches_live_project_strict(
+                &cached,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint()
+            ));
         }
         let graph = GraphState::for_workspace(root.to_path_buf());
         graph.ensure_loading();
@@ -1065,7 +1074,12 @@ mod external_owner_inputs_tests {
         let library = root.join("legacy/CommonModules/OwnerLibrary/Ext/Module.bsl");
         fs::write(&library, "Функция Значение() Экспорт\nВозврат 2;\nКонецФункции").unwrap();
         let changed_project = ProjectSnapshot::load_excluding(root, &excluded);
-        let changed = scan::fingerprint_of_project(&universe.stats, &changed_project).unwrap();
+        let changed = scan::fingerprint_of_project(
+            &universe.stats,
+            &changed_project,
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+        )
+        .unwrap();
         assert_eq!(
             changed.topology, original.topology,
             "dependency bytes are not topology choices"
@@ -1097,6 +1111,7 @@ mod external_owner_inputs_tests {
         let changed_xml = scan::fingerprint_of_project(
             &universe.stats,
             &ProjectSnapshot::load_excluding(root, &excluded),
+            bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
         )
         .unwrap();
         assert_eq!(changed_xml.topology, original.topology);

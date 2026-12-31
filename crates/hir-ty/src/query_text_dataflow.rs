@@ -25,7 +25,9 @@ use crate::query_text_dataflow_state::{
 use crate::query_text_executed::{as_method_call, is_any_of};
 
 pub(crate) use crate::query_text_executed::refine_query_at_use_site;
-pub use crate::query_text_executed::{executed_query_texts, ExecutedQueryText};
+pub use crate::query_text_executed::{
+    executed_query_texts, executed_query_texts_effective, ExecutedQueryText,
+};
 
 /// How a tracked byte span inside a query string literal matches a `СтрЗаменить` search needle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1877,10 +1879,11 @@ impl QueryFlowCtx<'_> {
                             return AbsVal::default();
                         }
                         let const_str = src.text.const_str.as_deref().map(|s| {
+                            use stdx::case::CaseExt as _;
                             let folded = if is_any_of(name, &["ВРег", "Upper"]) {
-                                s.to_uppercase()
+                                s.fold_upper()
                             } else if is_any_of(name, &["НРег", "Lower"]) {
-                                s.to_lowercase()
+                                s.fold_lower()
                             } else if is_any_of(name, &["СокрЛ", "TrimL"]) {
                                 s.trim_start().to_owned()
                             } else if is_any_of(name, &["СокрП", "TrimR"]) {

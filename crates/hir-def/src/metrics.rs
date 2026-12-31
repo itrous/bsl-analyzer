@@ -1,4 +1,5 @@
 use crate::hir::{BinaryOp, Expr, ExprIdx, IfStmt, Stmt, StmtIdx};
+use crate::preproc_condition::PreprocCondition;
 use crate::{Body, ExprId, IdConversion, StmtId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +10,8 @@ pub struct ConditionMetrics {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HirMethodMetrics {
+    /// Cognitive Complexity by the SonarSource specification (appendix B), without the
+    /// increment for recursion: a single body does not show it.
     pub cognitive: u32,
     pub max_nesting: u32,
     pub if_conditions: Vec<ConditionMetrics>,
@@ -102,7 +105,7 @@ impl MetricsVisitor {
                 let loop_body = loop_body.clone();
                 self.with_nesting_stmt(stmt_id, |this| {
                     this.cognitive += 1 + nesting;
-                    this.visit_expr(body, condition);
+                    this.visit_expr(body, condition, nesting);
                     for &child in loop_body.iter() {
                         this.visit_stmt(body, child, nesting + 1);
                     }
@@ -115,8 +118,8 @@ impl MetricsVisitor {
                 let loop_body = loop_body.clone();
                 self.with_nesting_stmt(stmt_id, |this| {
                     this.cognitive += 1 + nesting;
-                    this.count_extras_only(body, from);
-                    this.count_extras_only(body, to);
+                    this.visit_expr(body, from, nesting);
+                    this.visit_expr(body, to, nesting);
                     for &child in loop_body.iter() {
                         this.visit_stmt(body, child, nesting + 1);
                     }
@@ -128,7 +131,7 @@ impl MetricsVisitor {
                 let loop_body = loop_body.clone();
                 self.with_nesting_stmt(stmt_id, |this| {
                     this.cognitive += 1 + nesting;
-                    this.count_extras_only(body, collection);
+                    this.visit_expr(body, collection, nesting);
                     for &child in loop_body.iter() {
                         this.visit_stmt(body, child, nesting + 1);
                     }
@@ -153,35 +156,39 @@ impl MetricsVisitor {
                 self.cognitive += 1;
             }
 
-            Stmt::Expr(expr) => self.visit_expr(body, *expr),
+            Stmt::Expr(expr) => self.visit_expr(body, *expr, nesting),
             Stmt::Assign { target, value } => {
-                self.count_extras_only(body, *target);
-                self.visit_expr(body, *value);
+                self.visit_expr(body, *target, nesting);
+                self.visit_expr(body, *value, nesting);
             }
             Stmt::Return { value: Some(v) } | Stmt::Raise { value: Some(v) } => {
-                self.visit_expr(body, *v);
+                self.visit_expr(body, *v, nesting);
             }
-            Stmt::Execute { expr } => self.visit_expr(body, *expr),
+            Stmt::Execute { expr } => self.visit_expr(body, *expr, nesting),
             Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
-                self.visit_expr(body, *event);
-                self.visit_expr(body, *handler);
+                self.visit_expr(body, *event, nesting);
+                self.visit_expr(body, *handler, nesting);
             }
 
             Stmt::PreprocIf(preproc) => {
-                self.cognitive += 1 + nesting;
+                self.cognitive += 1 + nesting + preproc_condition_sequences(&preproc.condition);
                 for &child in preproc.then_branch.iter() {
                     self.visit_stmt(body, child, nesting + 1);
                 }
-                for (_cond_range, _directive_range, elsif_body) in preproc.elsif_branches.iter() {
-                    self.cognitive += 1;
+                for (i, (_cond_range, _directive_range, elsif_body)) in
+                    preproc.elsif_branches.iter().enumerate()
+                {
+                    let cond_seq =
+                        preproc.elsif_conditions.get(i).map_or(0, preproc_condition_sequences);
+                    self.cognitive += 1 + cond_seq;
                     for &child in elsif_body.iter() {
-                        self.visit_stmt(body, child, nesting + 2);
+                        self.visit_stmt(body, child, nesting + 1);
                     }
                 }
                 if let Some(ref else_body) = preproc.else_branch {
                     self.cognitive += 1;
                     for &child in else_body.iter() {
-                        self.visit_stmt(body, child, nesting + 2);
+                        self.visit_stmt(body, child, nesting + 1);
                     }
                 }
             }
@@ -198,7 +205,7 @@ impl MetricsVisitor {
     fn visit_if(&mut self, body: &Body, if_stmt: &IfStmt, nesting: u32) {
         self.cognitive += 1 + nesting;
         self.note_condition(body, if_stmt.condition);
-        self.visit_expr(body, if_stmt.condition);
+        self.visit_expr(body, if_stmt.condition, nesting);
 
         for &child in if_stmt.then_branch.iter() {
             self.visit_stmt(body, child, nesting + 1);
@@ -207,122 +214,74 @@ impl MetricsVisitor {
         for (elsif_cond, elsif_body) in if_stmt.elsif_branches.iter() {
             self.cognitive += 1;
             self.note_condition(body, *elsif_cond);
-            self.visit_expr(body, *elsif_cond);
+            self.visit_expr(body, *elsif_cond, nesting);
             for &child in elsif_body.iter() {
-                self.visit_stmt(body, child, nesting + 2);
+                self.visit_stmt(body, child, nesting + 1);
             }
         }
 
         if let Some(ref else_body) = if_stmt.else_branch {
             self.cognitive += 1;
             for &child in else_body.iter() {
-                self.visit_stmt(body, child, nesting + 2);
+                self.visit_stmt(body, child, nesting + 1);
             }
         }
     }
 
-    fn visit_expr(&mut self, body: &Body, expr_id: ExprIdx) {
+    fn visit_expr(&mut self, body: &Body, expr_id: ExprIdx, nesting: u32) {
         let is_recovered = body.is_recovered(ExprId::from_idx(expr_id));
         match body.expr_idx(expr_id) {
             Expr::Ternary { condition, then_expr, else_expr } => {
-                self.cognitive += 1;
+                self.cognitive += 1 + nesting;
                 if !is_recovered {
                     self.ternary_count += 1;
                 }
-                self.visit_expr(body, *condition);
-                self.visit_expr(body, *then_expr);
-                self.visit_expr(body, *else_expr);
+                self.visit_expr(body, *condition, nesting);
+                self.visit_expr(body, *then_expr, nesting + 1);
+                self.visit_expr(body, *else_expr, nesting + 1);
             }
-            Expr::BinaryOp { lhs, rhs, op } => {
-                if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    self.cognitive += 1;
-                    if !is_recovered {
-                        self.boolean_ops_count += 1;
-                    }
+            Expr::BinaryOp { op: BinaryOp::And | BinaryOp::Or, .. } => {
+                let mut chain = LogicalChain::default();
+                chain.collect(body, expr_id);
+                self.cognitive += chain.sequences();
+                self.boolean_ops_count += chain.written_ops;
+                for operand in chain.operands {
+                    self.visit_expr(body, operand, nesting);
                 }
-                self.visit_expr(body, *lhs);
-                self.visit_expr(body, *rhs);
             }
-            Expr::UnaryOp { expr, .. } => self.visit_expr(body, *expr),
+            Expr::BinaryOp { lhs, rhs, .. } => {
+                self.visit_expr(body, *lhs, nesting);
+                self.visit_expr(body, *rhs, nesting);
+            }
+            Expr::UnaryOp { expr, .. } => self.visit_expr(body, *expr, nesting),
             Expr::Call { callee, args } => {
-                self.visit_expr(body, *callee);
+                self.visit_expr(body, *callee, nesting);
                 for &arg in args.iter() {
-                    self.visit_expr(body, arg);
+                    self.visit_expr(body, arg, nesting);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                self.visit_expr(body, *receiver);
+                self.visit_expr(body, *receiver, nesting);
                 for &arg in args.iter() {
-                    self.visit_expr(body, arg);
+                    self.visit_expr(body, arg, nesting);
                 }
             }
             Expr::Index { base, index } => {
-                self.visit_expr(body, *base);
-                self.visit_expr(body, *index);
+                self.visit_expr(body, *base, nesting);
+                self.visit_expr(body, *index, nesting);
             }
-            Expr::Field { base, .. } => self.visit_expr(body, *base),
+            Expr::Field { base, .. } => self.visit_expr(body, *base, nesting),
             Expr::New { args, .. } => {
                 for &arg in args.iter() {
-                    self.visit_expr(body, arg);
+                    self.visit_expr(body, arg, nesting);
                 }
             }
             Expr::Array(items) => {
                 for &item in items.iter() {
-                    self.visit_expr(body, item);
+                    self.visit_expr(body, item, nesting);
                 }
             }
-            Expr::Await { expr } => self.visit_expr(body, *expr),
-            Expr::Missing | Expr::Literal(_) | Expr::Path(_) => {}
-        }
-    }
-
-    fn count_extras_only(&mut self, body: &Body, expr_id: ExprIdx) {
-        let is_recovered = body.is_recovered(ExprId::from_idx(expr_id));
-        match body.expr_idx(expr_id) {
-            Expr::Ternary { condition, then_expr, else_expr } => {
-                if !is_recovered {
-                    self.ternary_count += 1;
-                }
-                self.count_extras_only(body, *condition);
-                self.count_extras_only(body, *then_expr);
-                self.count_extras_only(body, *else_expr);
-            }
-            Expr::BinaryOp { lhs, rhs, op } => {
-                if matches!(op, BinaryOp::And | BinaryOp::Or) && !is_recovered {
-                    self.boolean_ops_count += 1;
-                }
-                self.count_extras_only(body, *lhs);
-                self.count_extras_only(body, *rhs);
-            }
-            Expr::UnaryOp { expr, .. } => self.count_extras_only(body, *expr),
-            Expr::Call { callee, args } => {
-                self.count_extras_only(body, *callee);
-                for &arg in args.iter() {
-                    self.count_extras_only(body, arg);
-                }
-            }
-            Expr::MethodCall { receiver, args, .. } => {
-                self.count_extras_only(body, *receiver);
-                for &arg in args.iter() {
-                    self.count_extras_only(body, arg);
-                }
-            }
-            Expr::Index { base, index } => {
-                self.count_extras_only(body, *base);
-                self.count_extras_only(body, *index);
-            }
-            Expr::Field { base, .. } => self.count_extras_only(body, *base),
-            Expr::New { args, .. } => {
-                for &arg in args.iter() {
-                    self.count_extras_only(body, arg);
-                }
-            }
-            Expr::Array(items) => {
-                for &item in items.iter() {
-                    self.count_extras_only(body, item);
-                }
-            }
-            Expr::Await { expr } => self.count_extras_only(body, *expr),
+            Expr::Await { expr } => self.visit_expr(body, *expr, nesting),
             Expr::Missing | Expr::Literal(_) | Expr::Path(_) => {}
         }
     }
@@ -333,6 +292,79 @@ impl MetricsVisitor {
             condition: ExprId::from_idx(condition),
             logical_op_count: count,
         });
+    }
+}
+
+/// `И` / `ИЛИ` joined without anything else between them, read from left to right. A `НЕ (…)`, a
+/// comparison or a call holding its own `И` starts a chain of its own.
+#[derive(Default)]
+struct LogicalChain {
+    ops: Vec<BinaryOp>,
+    operands: Vec<ExprIdx>,
+    /// The operators the source really has, without those of a recovered expression.
+    written_ops: u32,
+}
+
+impl LogicalChain {
+    fn collect(&mut self, body: &Body, expr_id: ExprIdx) {
+        let Expr::BinaryOp { lhs, rhs, op: op @ (BinaryOp::And | BinaryOp::Or) } =
+            body.expr_idx(expr_id)
+        else {
+            self.operands.push(expr_id);
+            return;
+        };
+        self.collect(body, *lhs);
+        self.ops.push(*op);
+        if !body.is_recovered(ExprId::from_idx(expr_id)) {
+            self.written_ops += 1;
+        }
+        self.collect(body, *rhs);
+    }
+
+    /// Runs of the same operator: `А И Б И В` is one, `А И Б ИЛИ В` is two.
+    fn sequences(&self) -> u32 {
+        logical_sequences(&self.ops)
+    }
+}
+
+fn logical_sequences(ops: &[BinaryOp]) -> u32 {
+    if ops.is_empty() {
+        return 0;
+    }
+    1 + ops.windows(2).filter(|pair| pair[0] != pair[1]).count() as u32
+}
+
+fn preproc_condition_sequences(cond: &PreprocCondition) -> u32 {
+    fn collect<'a>(
+        cond: &'a PreprocCondition,
+        ops: &mut Vec<BinaryOp>,
+        operands: &mut Vec<&'a PreprocCondition>,
+    ) {
+        match cond {
+            PreprocCondition::And(lhs, rhs) => {
+                collect(lhs, ops, operands);
+                ops.push(BinaryOp::And);
+                collect(rhs, ops, operands);
+            }
+            PreprocCondition::Or(lhs, rhs) => {
+                collect(lhs, ops, operands);
+                ops.push(BinaryOp::Or);
+                collect(rhs, ops, operands);
+            }
+            _ => operands.push(cond),
+        }
+    }
+
+    match cond {
+        PreprocCondition::And(_, _) | PreprocCondition::Or(_, _) => {
+            let mut ops = Vec::new();
+            let mut operands = Vec::new();
+            collect(cond, &mut ops, &mut operands);
+            logical_sequences(&ops)
+                + operands.into_iter().map(preproc_condition_sequences).sum::<u32>()
+        }
+        PreprocCondition::Not(inner) => preproc_condition_sequences(inner),
+        PreprocCondition::Symbol(_) | PreprocCondition::Unknown => 0,
     }
 }
 
@@ -595,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn for_bounds_and_collection_extras_do_not_leak_into_cognitive() {
+    fn a_ternary_counts_wherever_it_is_written() {
         let body = parse_and_lower(
             r#"
 Процедура Тест()
@@ -606,12 +638,7 @@ mod tests {
 "#,
         );
         let m = compute_hir_metrics(&body);
-        assert_eq!(
-            m.cognitive, 1,
-            "cognitive must stay at the ForEach decision point — ternary in \
-             collection must not leak in, got {}",
-            m.cognitive
-        );
+        assert_eq!(m.cognitive, 2, "the loop and the ternary in its header");
         assert_eq!(
             m.ternary_count, 1,
             "ternary in ForEach collection must contribute to cyclomatic extras, got {}",
@@ -620,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn assign_target_extras_do_not_leak_into_cognitive() {
+    fn a_ternary_in_an_assign_target_counts() {
         let body = parse_and_lower(
             r#"
 Процедура Тест()
@@ -629,7 +656,7 @@ mod tests {
 "#,
         );
         let m = compute_hir_metrics(&body);
-        assert_eq!(m.cognitive, 0, "ternary in assign target must not bump cognitive");
+        assert_eq!(m.cognitive, 1, "the specification makes no exception for the place");
         assert_eq!(m.ternary_count, 1, "ternary in assign target must contribute to extras");
     }
 
@@ -664,5 +691,88 @@ mod tests {
 "#,
         );
         assert_eq!(compute_hir_metrics(&body), HirMethodMetrics::default());
+    }
+
+    fn cognitive(statements: &str) -> u32 {
+        let code = format!("Процедура Тест()\n{statements}\nКонецПроцедуры\n");
+        compute_hir_metrics(&parse_and_lower(&code)).cognitive
+    }
+
+    /// The examples of the specification, "Sequences of logical operators".
+    #[test]
+    fn a_sequence_of_like_operators_counts_once() {
+        for (condition, sequences) in [
+            ("А И Б", 1),
+            ("А И Б И В И Г", 1),
+            ("А ИЛИ Б ИЛИ В ИЛИ Г", 1),
+            ("А ИЛИ Б И В ИЛИ Г", 3),
+            ("А И Б И В ИЛИ Г ИЛИ Д И Е", 3),
+            ("А И НЕ (Б И В)", 2),
+            ("А И (Б И В)", 1),
+            ("А И Ф(Б И В)", 2),
+        ] {
+            let code = format!("Если {condition} Тогда\nКонецЕсли;");
+            assert_eq!(cognitive(&code), 1 + sequences, "{condition}");
+            assert_eq!(cognitive(&format!("Х = {condition};")), sequences, "{condition}");
+        }
+    }
+
+    /// The example of the specification, "Increment for nested flow-break structures".
+    #[test]
+    fn the_nesting_example_of_the_specification() {
+        let code = "Попытка
+            Если А Тогда
+                Для Сч = 0 По 9 Цикл
+                    Пока Б Цикл
+                    КонецЦикла;
+                КонецЦикла;
+            КонецЕсли;
+        Исключение
+            Если Б Тогда
+            КонецЕсли;
+        КонецПопытки;";
+        assert_eq!(cognitive(code), 9);
+    }
+
+    #[test]
+    fn every_branch_of_a_chain_nests_its_body_one_level() {
+        for branch in ["Если А Тогда", "Если А Тогда\nИначеЕсли Б Тогда", "Если А Тогда\nИначе"]
+        {
+            let chain = cognitive(&format!("{branch}\nКонецЕсли;"));
+            let nested = cognitive(&format!("{branch}\nПока В Цикл\nКонецЦикла;\nКонецЕсли;"));
+            assert_eq!(nested - chain, 2, "{branch}");
+        }
+        let preproc =
+            "#Если Сервер Тогда\n#ИначеЕсли Клиент Тогда\nПока В Цикл\nКонецЦикла;\n#КонецЕсли";
+        assert_eq!(cognitive(preproc), 1 + 1 + 2);
+    }
+
+    #[test]
+    fn preproc_conditions_count_logical_sequences() {
+        assert_eq!(
+            cognitive(
+                "#Если Сервер Тогда\n\
+                 #ИначеЕсли ТонкийКлиент ИЛИ ВебКлиент Тогда\n\
+                 Пока В Цикл\nКонецЦикла;\n\
+                 #КонецЕсли"
+            ),
+            1 + 1 + 1 + 2
+        );
+        assert_eq!(
+            cognitive("#Если Сервер ИЛИ ТонкийКлиент ИЛИ ВебКлиент Тогда\n#КонецЕсли"),
+            1 + 1
+        );
+        assert_eq!(
+            cognitive("#Если Сервер И НЕ (ТонкийКлиент ИЛИ ВебКлиент) Тогда\n#КонецЕсли"),
+            1 + 2
+        );
+        assert_eq!(cognitive("#If Server Or ThinClient And WebClient Then\n#EndIf"), 1 + 2);
+    }
+
+    #[test]
+    fn a_ternary_is_a_nesting_structure() {
+        assert_eq!(cognitive("Х = ?(А, ?(Б, 1, 2), 3);"), 1 + 2);
+        assert_eq!(cognitive("Х = ?(?(А, Б, В), 1, 2);"), 1 + 1);
+        assert_eq!(cognitive("Пока А Цикл\nХ = ?(Б, 1, 2);\nКонецЦикла;"), 1 + 2);
     }
 }

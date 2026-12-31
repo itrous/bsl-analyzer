@@ -1150,6 +1150,12 @@ fn validate_live_context_cancellable(
     cancelled: Option<&AtomicBool>,
 ) -> Result<()> {
     let cancel_ptr = cancelled.map(|flag| flag as *const AtomicBool as usize);
+    let mut watched_roots = vec![project.root.clone()];
+    watched_roots.extend(project.source_roots());
+    watched_roots.extend(project.config.extends_chain().iter().cloned());
+    watched_roots.extend(
+        roots.iter().flat_map(|root| [root.source_path.clone(), root.canonical_path.clone()]),
+    );
     let _cancel = cancel_ptr.map(|ptr| {
         stdx::read_gate::with_thread_cancel(move || {
             // SAFETY: the flag outlives this guard on the same worker stack.
@@ -1157,7 +1163,7 @@ fn validate_live_context_cancellable(
             // Cancellation interrupts a pause wait, but must not fail ordinary
             // context checks when no pause is in force (a commit may legitimately
             // cancel and roll back after writes begin).
-            cancelled && stdx::read_gate::any_paused()
+            cancelled && watched_roots.iter().any(|root| stdx::read_gate::is_paused_tree(root))
         })
     });
     let live = capture_selected_context(project, shared_project)?;
@@ -2073,7 +2079,7 @@ mod tests {
         assert_eq!(project.external_paths().len(), 1);
         assert_eq!(project.external_configuration_owners().len(), 1);
         assert!(project.external_configuration_owners()[0].1.proven_root().is_some());
-        let configurations = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+        let configurations = ide_host_core::workspace_configs_from_project(&project);
         assert!(configurations.is_external(configurations.owner_of_path(&consumer).unwrap()));
         fixture
             .state
@@ -2465,6 +2471,7 @@ mod tests {
             fixture.source.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .unwrap();
         let owner = backend.workspace_handle();
@@ -2804,6 +2811,7 @@ mod tests {
             fixture.source.path().to_path_buf(),
             cache,
             None,
+            bsl_platform::ProcessPlatform::instance(),
         )
         .unwrap();
         let owner = backend.workspace_handle();
@@ -3453,6 +3461,7 @@ mod tests {
                             root.clone(),
                             cache,
                             None,
+                            bsl_platform::ProcessPlatform::instance(),
                         )?);
                     Ok(backend.as_ref().unwrap().workspace_handle())
                 },

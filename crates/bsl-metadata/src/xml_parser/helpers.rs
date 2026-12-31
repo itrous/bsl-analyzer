@@ -48,6 +48,40 @@ pub(crate) fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option
     find_child(node, tag).and_then(|n| n.text())
 }
 
+/// First child element with `tag` in the same XML namespace as `node`,
+/// ignoring foreign-namespace elements with the same local name.
+pub(crate) fn same_ns_find_child<'a>(
+    node: roxmltree::Node<'a, 'a>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    node.children().find(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == node.tag_name().namespace()
+            && n.tag_name().name() == tag
+    })
+}
+
+/// Text of the first child element with `tag` in the same XML namespace as `node`,
+/// ignoring foreign-namespace elements with the same local name.
+pub(crate) fn same_ns_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    same_ns_find_child(node, tag).and_then(|n| n.text())
+}
+
+pub(crate) fn parse_designer_document_posting(
+    props: roxmltree::Node<'_, '_>,
+) -> Option<crate::DocumentPosting> {
+    same_ns_child_text(props, "Posting").and_then(crate::DocumentPosting::parse)
+}
+
+pub(crate) fn parse_edt_document_posting(
+    root: roxmltree::Node<'_, '_>,
+    use_default: bool,
+) -> Option<crate::DocumentPosting> {
+    edt_child_text_or_default(root, "posting", use_default, "Allow")
+        .as_deref()
+        .and_then(crate::DocumentPosting::parse)
+}
+
 pub(crate) fn edt_find_child<'a>(
     node: roxmltree::Node<'a, 'a>,
     tag: &str,

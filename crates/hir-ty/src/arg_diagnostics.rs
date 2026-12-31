@@ -138,7 +138,7 @@ fn body_arg_diagnostics(
 
     // Narrowing is asked for once per body, and only once a call passes a
     // bare name as an argument — the only shape narrowing can refine.
-    let mut narrow: Option<Option<(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>> = None;
+    let mut narrow: Option<Option<Arc<NarrowSolution>>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
     // The guard callees a declaration takes over from the platform, and visible module-level
     // `Перем` names, asked once per body.
@@ -164,13 +164,10 @@ fn body_arg_diagnostics(
                         dead_stmts.iter().map(|s| s.to_idx()).collect();
                     crate::infer::module_variable_names(db, file_id, body, &dead_set).call_mutable
                 });
-                narrow = Some(db.narrow(file_id, owner).map(|result| {
-                    let index = crate::narrow::NarrowExprIndex::build(body, result.cfg());
-                    (result, index)
-                }));
+                narrow = Some(db.narrow(file_id, owner));
             }
         }
-        let narrow_pair = narrow.as_ref().and_then(|n| n.as_ref());
+        let narrow_solution = narrow.as_ref().and_then(|n| n.as_deref());
         let empty_set = FxHashSet::default();
         let shadowed_ref = shadowed_guards.as_ref().unwrap_or(&empty_set);
         let module_vars_ref = module_vars.as_ref().unwrap_or(&empty_set);
@@ -183,7 +180,7 @@ fn body_arg_diagnostics(
                 narrow_arg(
                     db,
                     narrowing_enabled,
-                    narrow_pair,
+                    narrow_solution,
                     body,
                     *arg_id,
                     base,
@@ -223,7 +220,7 @@ fn body_arg_diagnostics(
 fn narrow_arg(
     db: &dyn HirDatabase,
     narrowing_enabled: bool,
-    narrow: Option<&(Arc<NarrowSolution>, crate::narrow::NarrowExprIndex)>,
+    narrow: Option<&NarrowSolution>,
     body: &Body,
     expr_id: ExprId,
     base: TypeId,
@@ -237,14 +234,14 @@ fn narrow_arg(
     let Expr::Path(name) = body.expr(expr_id) else {
         return base;
     };
-    let narrow_solution = narrow.map(|(result, _)| result.as_ref());
     let mut rebound = |name: &Name, within: ExprIdx| {
-        values.rebound_within(expr_id, name, within, module_vars, shadowed_guards, narrow_solution)
+        values.rebound_within(expr_id, name, within, module_vars, shadowed_guards, narrow)
     };
     let mut guard_shadowed =
         |callee: &Name| crate::narrow::is_guard_callee_shadowed(shadowed_guards, callee);
     match narrow {
-        Some((result, index)) => {
+        Some(result) => {
+            let index = result.expr_index();
             if index.is_unreachable(result, expr_id.to_idx()) {
                 return base;
             }

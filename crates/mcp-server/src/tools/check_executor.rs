@@ -57,7 +57,7 @@ pub(crate) async fn check(
             None,
         ));
     }
-    if input_kind == InputKind::Snippet && has_module_syntax(code) {
+    if input_kind == InputKind::Snippet && ide::snippet::has_module_syntax(code) {
         return Ok(caller_failure(
             &new_request(connection, code, profile, input_kind, module_type, context),
             "context_required",
@@ -814,19 +814,6 @@ fn request_id() -> String {
     format!("{}-{sequence}", std::process::id())
 }
 
-pub(crate) fn has_module_syntax(code: &str) -> bool {
-    let root = parser::parse(code).syntax_node();
-    root.descendants().any(|node| {
-        matches!(
-            node.kind(),
-            syntax::SyntaxKind::PROCEDURE_DEF
-                | syntax::SyntaxKind::FUNCTION_DEF
-                | syntax::SyntaxKind::ANNOTATION
-                | syntax::SyntaxKind::COMPILER_DIRECTIVE
-        )
-    })
-}
-
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -842,10 +829,10 @@ mod tests {
 
     #[test]
     fn ast_preflight_ignores_words_inside_strings_and_comments() {
-        assert!(!has_module_syntax("Текст = \"Процедура &НаСервере\"; // Функция"));
-        assert!(has_module_syntax("Процедура Проверка() КонецПроцедуры"));
-        assert!(has_module_syntax("Функция Проверка() Возврат Истина; КонецФункции"));
-        assert!(has_module_syntax("&НаКлиенте"));
+        assert!(!ide::snippet::has_module_syntax("Текст = \"Процедура &НаСервере\"; // Функция"));
+        assert!(ide::snippet::has_module_syntax("Процедура Проверка() КонецПроцедуры"));
+        assert!(ide::snippet::has_module_syntax("Функция Проверка() Возврат Истина; КонецФункции"));
+        assert!(ide::snippet::has_module_syntax("&НаКлиенте"));
     }
 
     #[test]
@@ -1031,7 +1018,7 @@ if mode == 'exit1': sys.exit(1)
     ) -> Result<CallToolResult, McpError> {
         let client =
             with_http.then(|| onec_client::Client::new("unsupported+route://no-network", "", ""));
-        let mut state = crate::SharedState::shared();
+        let mut state = crate::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.add_onec_connection(
             "route-test".to_owned(),
             crate::state::OnecConnection::with_optional_http(client, false, profile),

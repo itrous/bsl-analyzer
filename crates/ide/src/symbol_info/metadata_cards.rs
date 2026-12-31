@@ -2,7 +2,7 @@
 //! platform/metadata type formatting.
 
 use bsl_metadata::{AttributeType, MdoType};
-use hir::{kernel_type_label, root_metadata_ref_type};
+use hir::{kernel_type_label, root_metadata_ref_type, HirDatabase};
 use ide_db::base_db::Locale;
 use ide_db::RootDatabaseImpl;
 
@@ -10,13 +10,13 @@ use super::{
     name_eq, SymbolContainer, SymbolInfoCard, SymbolInfoRequest, SymbolMember, SymbolTypeVariant,
 };
 
-fn format_attr_type(attr_type: &AttributeType, locale: Locale) -> String {
+fn format_attr_type(db: &dyn HirDatabase, attr_type: &AttributeType, locale: Locale) -> String {
     match attr_type {
         AttributeType::Composite { types } if !types.is_empty() => {
-            types.iter().map(|ty| format_attr_type(ty, locale)).collect::<Vec<_>>().join(" | ")
+            types.iter().map(|ty| format_attr_type(db, ty, locale)).collect::<Vec<_>>().join(" | ")
         }
         AttributeType::PlatformNamed(name) if locale == Locale::En => {
-            translate_type_name_to_en(name)
+            translate_type_name_to_en(db, name)
         }
         other => other.format_for_locale(locale == Locale::En),
     }
@@ -30,8 +30,12 @@ pub(super) fn static_metadata_member(
     attr_type: &AttributeType,
     locale: Locale,
 ) -> SymbolMember {
-    let mut member =
-        SymbolMember::metadata(name, kind, member_kind, Some(format_attr_type(attr_type, locale)));
+    let mut member = SymbolMember::metadata(
+        name,
+        kind,
+        member_kind,
+        Some(format_attr_type(db, attr_type, locale)),
+    );
     member.type_variants = static_type_variants(db, attr_type, locale);
     member
 }
@@ -71,7 +75,7 @@ pub(super) fn static_type_variants(
     };
     let resolution = if technical_name.is_some() { "static" } else { "unresolved" };
     vec![SymbolTypeVariant {
-        presentation: format_attr_type(attr_type, locale),
+        presentation: format_attr_type(db, attr_type, locale),
         technical_name,
         resolution,
         reason: (resolution == "unresolved").then(|| "static_type_unresolved".to_string()),
@@ -110,7 +114,7 @@ pub(super) fn object_card(
         members.push(SymbolMember::metadata(ts.name(), "ТабличнаяЧасть", "tabular_section", None));
     }
     if mdo_type == MdoType::Constant {
-        let constant_ty = register_member_type(obj.constant_type.as_ref(), "", req.locale);
+        let constant_ty = register_member_type(db, obj.constant_type.as_ref(), "", req.locale);
         card.return_type = constant_ty.clone();
         card.signature = Some(match constant_ty {
             Some(ty) => format!("{}.{}: {ty}", mdo_type.russian_name(), obj.name),
@@ -199,16 +203,15 @@ fn register_member_card(
         reg.dimensions()
             .iter()
             .find(|d| name_eq(d.name(), member))
-            .map(|d| ("Измерение", register_member_type(d.attr_type(), d.type_str(), locale)))
+            .map(|d| ("Измерение", register_member_type(db, d.attr_type(), d.type_str(), locale)))
             .or_else(|| {
-                reg.resources()
-                    .iter()
-                    .find(|r| name_eq(r.name(), member))
-                    .map(|r| ("Ресурс", register_member_type(r.attr_type(), r.type_str(), locale)))
+                reg.resources().iter().find(|r| name_eq(r.name(), member)).map(|r| {
+                    ("Ресурс", register_member_type(db, r.attr_type(), r.type_str(), locale))
+                })
             })
             .or_else(|| {
                 reg.attributes().iter().find(|a| name_eq(a.name(), member)).map(|a| {
-                    ("Реквизит", register_member_type(a.attr_type(), a.type_str(), locale))
+                    ("Реквизит", register_member_type(db, a.attr_type(), a.type_str(), locale))
                 })
             })?;
     let mut card = SymbolInfoCard::empty(symbol.to_string(), "attribute");
@@ -222,12 +225,13 @@ fn register_member_card(
 }
 
 pub(super) fn register_member_type(
+    db: &dyn HirDatabase,
     attr_type: Option<&bsl_metadata::AttributeType>,
     type_str: &str,
     locale: Locale,
 ) -> Option<String> {
     match attr_type {
-        Some(ty) => Some(format_attr_type(ty, locale)),
+        Some(ty) => Some(format_attr_type(db, ty, locale)),
         None => (!type_str.is_empty()).then(|| type_str.to_string()),
     }
 }
@@ -246,7 +250,7 @@ fn register_symbol_member(
                 name,
                 kind,
                 "attribute",
-                register_member_type(None, type_str, locale),
+                register_member_type(db, None, type_str, locale),
             )
         },
         |attr_type| static_metadata_member(db, name, kind, "attribute", attr_type, locale),
@@ -268,7 +272,7 @@ pub(super) fn attribute_card(
 
     if let Some(attr) = obj.attributes.iter().find(|a| name_eq(&a.name, member)) {
         let mut card = SymbolInfoCard::empty(symbol.to_string(), "attribute");
-        card.return_type = Some(format_attr_type(&attr.attr_type, locale));
+        card.return_type = Some(format_attr_type(db, &attr.attr_type, locale));
         card.container = Some(SymbolContainer {
             kind: mdo_type.russian_name().to_string(),
             name: obj.name.clone(),
@@ -306,7 +310,7 @@ pub(super) fn attribute_card(
     None
 }
 
-fn translate_type_name_to_en(raw: &str) -> String {
+fn translate_type_name_to_en(db: &dyn HirDatabase, raw: &str) -> String {
     let translate_part = |part: &str| -> String {
         let trimmed = part.trim();
         match trimmed.to_lowercase().as_str() {
@@ -320,7 +324,8 @@ fn translate_type_name_to_en(raw: &str) -> String {
             "тип" => "Type".to_string(),
             "двоичныеданные" => "BinaryData".to_string(),
             "уникальныйидентификатор" => "UUID".to_string(),
-            _ => bsl_platform::PlatformDataInner::instance()
+            _ => db
+                .platform_data()
                 .get_type(trimmed)
                 .filter(|pt| !pt.english_name.is_empty())
                 .map(|pt| pt.english_name.to_string())
@@ -330,7 +335,11 @@ fn translate_type_name_to_en(raw: &str) -> String {
     raw.split(',').map(translate_part).collect::<Vec<_>>().join(", ")
 }
 
-pub(super) fn join_type_refs(returns: &[symbol_info::TypeRef], locale: Locale) -> String {
+pub(super) fn join_type_refs(
+    db: &dyn HirDatabase,
+    returns: &[symbol_info::TypeRef],
+    locale: Locale,
+) -> String {
     returns
         .iter()
         .map(|t| match locale {
@@ -340,7 +349,7 @@ pub(super) fn join_type_refs(returns: &[symbol_info::TypeRef], locale: Locale) -
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| translate_type_name_to_en(t.russian.as_str())),
+                .unwrap_or_else(|| translate_type_name_to_en(db, t.russian.as_str())),
         })
         .collect::<Vec<_>>()
         .join(" | ")

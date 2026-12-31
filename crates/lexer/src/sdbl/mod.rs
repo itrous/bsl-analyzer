@@ -6,13 +6,13 @@
 //! vocabulary at a time. Each re-derived group carries a `CLEAN-ROOM`
 //! banner naming the attestation document that records its sources.
 //!
-//! - Slice 3b — metadata-object table vocabulary and the `Error`
-//!   fallback: `docs/legal/sdbl-clean-room-slice3b.md`.
-//! - Slice 4 — query-function vocabulary:
+//! - Metadata-object table vocabulary and the `Error` fallback:
+//!   `docs/legal/sdbl-clean-room-slice3b.md`.
+//! - Query-function vocabulary:
 //!   `docs/legal/sdbl-clean-room-slice4.md`.
-//! - Slice 5 — virtual tables and external data sources:
+//! - Virtual tables and external data sources:
 //!   `docs/legal/sdbl-clean-room-slice5.md`.
-//! - Slice 1-addendum — the query-extension brace pair:
+//! - Query-extension brace pair:
 //!   `docs/legal/sdbl-clean-room-slice1-addendum.md`.
 //!
 //! Nothing awaits re-derivation any more, and no `LEGACY` banner
@@ -49,7 +49,7 @@ pub enum SdblTokenKind {
     RParen,
 
     // ===================================================================
-    // CLEAN-ROOM Slice 1-addendum — query-extension brace pair
+    // CLEAN-ROOM — query-extension brace pair
     //
     // Braces are not part of the query language. They come from the
     // data-composition extension of it, whose canonical article —
@@ -344,7 +344,7 @@ pub enum SdblTokenKind {
     PeriodHalfYear,
 
     // ===================================================================
-    // CLEAN-ROOM Slice 4 — query-function vocabulary
+    // CLEAN-ROOM — query-function vocabulary
     //
     // The functions of the query language: aggregate, date, string,
     // mathematical, and the type/presentation group. Every spelling
@@ -727,7 +727,7 @@ pub enum SdblTokenKind {
     FnUUID,
 
     // ===================================================================
-    // CLEAN-ROOM Slice 3b — metadata-object table vocabulary
+    // CLEAN-ROOM — metadata-object table vocabulary
     //
     // Table roots that name a metadata object as a query data source.
     // Every spelling below is the bilingual headline of an article in
@@ -878,7 +878,7 @@ pub enum SdblTokenKind {
     MdoFilterCriterion,
 
     // ===================================================================
-    // CLEAN-ROOM Slice 5 — virtual tables and external data sources
+    // CLEAN-ROOM — virtual tables and external data sources
     //
     // A virtual table is computed when the query runs rather than
     // stored, and is named by a suffix appended to a real table's
@@ -927,10 +927,9 @@ pub enum SdblTokenKind {
     /// `ExternalDataSource.<Имя внешнего источника данных>` — the root
     /// of every external-source path.
     ///
-    /// Deferred here by Slice 3b, which owns the other table roots,
-    /// because an external-source path is only complete once it
-    /// continues through [`SdblTokenKind::VtTable`] or
-    /// [`SdblTokenKind::VtCube`].
+    /// Grouped with the virtual-table tokens rather than the other table roots,
+    /// because an external-source path is only complete once it continues
+    /// through [`SdblTokenKind::VtTable`] or [`SdblTokenKind::VtCube`].
     #[regex(r"(?i)внешнийисточникданных|(?i)externaldatasource")]
     MdoExternalDataSource,
 
@@ -1072,7 +1071,7 @@ pub enum SdblTokenKind {
     VtChanges,
 
     // ===================================================================
-    // CLEAN-ROOM Slice 3b — lexer error fallback
+    // CLEAN-ROOM — lexer error fallback
     //
     // Attestation: `docs/legal/sdbl-clean-room-slice3b.md`.
     // ===================================================================

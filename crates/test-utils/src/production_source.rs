@@ -30,6 +30,25 @@ pub fn production_source(source: &str) -> String {
     out.replace("\r\n", "\n")
 }
 
+/// All `//` and `/* ... */` comments in `source` paired with their starting byte offset
+/// (ignoring comment-like sequences inside string, raw-string, and char literals).
+pub fn comments_with_offsets(source: &str) -> Vec<(usize, &str)> {
+    let b = source.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if let Some(next) = skip_trivia(b, i) {
+            if b[i..].starts_with(b"//") || b[i..].starts_with(b"/*") {
+                out.push((i, &source[i..next]));
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Advance past one comment or literal starting at `i`; `None` when `i` starts plain code.
 ///
 /// Braces and semicolons only bound an element when they are code. A `"{"` in a message, a
@@ -37,6 +56,9 @@ pub fn production_source(source: &str) -> String {
 /// (`&'a str`) opens no literal at all — telling those apart is what keeps the boundary walk
 /// honest.
 fn skip_trivia(b: &[u8], i: usize) -> Option<usize> {
+    if i >= b.len() {
+        return None;
+    }
     if b[i..].starts_with(b"//") {
         let mut j = i + 2;
         while j < b.len() && b[j] != b'\n' {
@@ -98,14 +120,19 @@ fn skip_trivia(b: &[u8], i: usize) -> Option<usize> {
             return Some((j + 1).min(b.len()));
         }
         // One character then a closing quote is a literal; anything else is a lifetime, which
-        // never closes and must not swallow the code after it.
-        let mut k = j;
-        while k < b.len() && (b[k] & 0xC0) == 0x80 {
-            k += 1;
-        }
-        k = (k + 1).min(b.len());
-        if k < b.len() && b[k] == b'\'' {
-            return Some(k + 1);
+        // never closes and must not swallow the code after it. Lead byte gives UTF-8 width in O(1).
+        if let Some(&lead) = b.get(j) {
+            let width = match lead {
+                0x00..=0x7F => 1,
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return None,
+            };
+            let k = j + width;
+            if k < b.len() && b[k] == b'\'' {
+                return Some(k + 1);
+            }
         }
         return None;
     }

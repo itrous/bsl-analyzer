@@ -623,13 +623,7 @@ fn run_deps_bench_index(
             .enumerate()
             .map(|(idx, (path, _))| {
                 let content = std::fs::read_to_string(path).unwrap_or_default();
-                let tokens = lexer::tokenize(&content);
-                let mut names: HashSet<String> = HashSet::new();
-                for t in &tokens {
-                    if t.kind == lexer::TokenKind::Ident {
-                        names.insert(t.text.as_str().to_lowercase());
-                    }
-                }
+                let names = ide::collect_identifier_names(&content);
                 (idx as u32, names)
             })
             .collect()

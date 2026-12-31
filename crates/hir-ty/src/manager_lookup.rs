@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use bsl_metadata::{MdoType, MetadataObject, ModuleType};
-use bsl_types::builders::Builders;
+use bsl_metadata::{MdoType, MetadataObject};
+use bsl_types::builders::{Builders, FixedConfigCtx};
+use bsl_types::facet::ManagerFacet;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, MetadataKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::Name;
 
+use crate::field_enum::{FieldInfo, FieldOrigin};
 use crate::object_resolver::ObjectResolver;
-use crate::this_object::FixedConfigCtx;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerMemberInfo {
@@ -35,6 +35,27 @@ fn lookup_manager_field_inner(
         Manager { mdo: MdoType, name: String, config_id: ConfigId },
         Other,
     }
+    let receiver = crate::this_object::coerce_to_metadata_ref_id(db, receiver).unwrap_or(receiver);
+    if let TypeKind::Union(arms) = db.lookup_type(receiver) {
+        let live: Vec<TypeId> = arms
+            .iter()
+            .copied()
+            .filter(|t| !matches!(db.lookup_type(*t), TypeKind::Undefined | TypeKind::Null))
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let mut tys = Vec::with_capacity(live.len());
+        for arm in live {
+            tys.push(lookup_manager_field_inner(db, resolver, arm, member)?.ty);
+        }
+        let ty = if tys.iter().any(|t| matches!(db.lookup_type(*t), TypeKind::Unknown)) {
+            db.unknown()
+        } else {
+            db.union(tys)
+        };
+        return Some(ManagerMemberInfo { ty });
+    }
     let shape = match db.lookup_type(receiver) {
         TypeKind::ManagerCollection(kind) => Shape::Collection(*kind),
         TypeKind::ObjectManager(facet) => Shape::Manager {
@@ -48,14 +69,8 @@ fn lookup_manager_field_inner(
         Shape::Collection(kind) => promote_collection_member(db, resolver, kind, member),
         Shape::Manager { mdo, name, config_id } => {
             lookup_predefined(db, resolver, mdo, &name, member, &config_id).or_else(|| {
-                resolver
-                    .has_effective_module_variable(
-                        ModuleType::ManagerModule,
-                        mdo,
-                        &name,
-                        member.as_str(),
-                    )
-                    .then(|| ManagerMemberInfo { ty: db.unknown() })
+                crate::member_enum::module_variable_field(db, resolver, receiver, member)
+                    .map(|field| ManagerMemberInfo { ty: field.ty })
             })
         }
         Shape::Other => None,
@@ -114,7 +129,7 @@ fn promote_collection_member(
             .then(|| ManagerMemberInfo { ty: db.platform_object("Цвет".to_string()) });
     }
     collection_member_exists(resolver, kind, mdo_name.as_str()).then(|| ManagerMemberInfo {
-        ty: db.object_manager(kind, mdo_name.as_str().to_string(), &RootConfigCtx),
+        ty: db.object_manager(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT),
     })
 }
 
@@ -157,6 +172,34 @@ pub(crate) fn lookup_predefined(
         let cfg = FixedConfigCtx(config_id.clone());
         ManagerMemberInfo { ty: db.metadata_ref(ref_kind, owner_name.to_string(), &cfg) }
     })
+}
+
+/// Every member [`lookup_predefined`] answers to on this manager.
+pub(crate) fn predefined_fields(
+    db: &dyn TypeKernelDb,
+    resolver: &dyn ObjectResolver,
+    manager: &ManagerFacet,
+) -> Vec<FieldInfo> {
+    let Some(ref_kind) = predefined_ref_kind_for(manager.mdo) else { return Vec::new() };
+    let Some(mdo) = find_mdo(resolver, manager.mdo, &manager.name) else { return Vec::new() };
+    let names: Vec<(&String, &Option<String>)> = if manager.mdo == MdoType::Enum {
+        mdo.enum_values.iter().map(|value| (&value.name, &value.name_en)).collect()
+    } else {
+        mdo.predefined_items.iter().map(|item| (&item.name, &item.name_en)).collect()
+    };
+    let cfg = FixedConfigCtx(manager.config_id.clone());
+    let ty = db.metadata_ref(ref_kind, manager.name.clone(), &cfg);
+    names
+        .into_iter()
+        .map(|(name, name_en)| FieldInfo {
+            name: Name::new(name),
+            name_en: name_en.as_deref().map(Name::new),
+            ty,
+            value_ty: None,
+            is_readonly: true,
+            origin: FieldOrigin::PredefinedValue,
+        })
+        .collect()
 }
 
 /// Whether a field read on `receiver` can only name what [`lookup_predefined`]
@@ -224,7 +267,7 @@ mod tests {
     use bsl_config::VisibleConfig;
     use bsl_metadata::metadata_object::{EnumValue, PredefinedItem};
     use bsl_metadata::Configuration;
-    use bsl_types::testing::InMemoryDb;
+    use bsl_types::testing::{InMemoryDb, RootConfigCtx};
 
     use crate::object_resolver::ConfigsObjectResolver;
 
@@ -306,7 +349,7 @@ mod tests {
         .expect("ManagerCollection(Catalog).Валюты must promote when MDO exists");
         assert_eq!(
             info.ty,
-            db.object_manager(MdoType::Catalog, "Валюты".to_string(), &RootConfigCtx)
+            db.object_manager(MdoType::Catalog, "Валюты".to_string(), &FixedConfigCtx::ROOT)
         );
     }
 
@@ -370,6 +413,93 @@ mod tests {
             info.ty,
             db.metadata_ref(MetadataKind::EnumRef, "Состояния".to_string(), &RootConfigCtx)
         );
+    }
+
+    #[test]
+    fn a_manager_lists_the_values_its_lookup_answers_to() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(enum_mdo("Состояния", vec!["Активен", "Закрыт"]));
+        config.add_metadata_object(catalog("Валюты", vec!["Рубль"]));
+        let configs = wrap(config);
+        let resolver = ConfigsObjectResolver(&configs);
+        let db = InMemoryDb::new();
+
+        for (mdo_type, owner, expected) in [
+            (MdoType::Enum, "Состояния", vec!["Активен", "Закрыт"]),
+            (MdoType::Catalog, "Валюты", vec!["Рубль"]),
+            (MdoType::Document, "Заказ", Vec::new()),
+        ] {
+            let manager = db.object_manager(mdo_type, owner.to_string(), &RootConfigCtx);
+            let fields = crate::enumerate_fields(&db, &resolver, manager);
+            let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+            assert_eq!(names, expected);
+            for field in &fields {
+                assert_eq!(field.origin, FieldOrigin::PredefinedValue);
+                let found = lookup_manager_field(&db, &configs, manager, &field.name);
+                assert_eq!(found.map(|info| info.ty), Some(field.ty));
+            }
+        }
+
+        // A nullable union with one live manager arm lists and resolves the same member.
+        let enum_manager =
+            db.object_manager(MdoType::Enum, "Состояния".to_string(), &RootConfigCtx);
+        let nullable = db.union(vec![enum_manager, db.undefined()]);
+        let active = Name::new("Активен");
+        assert!(crate::enumerate_fields(&db, &resolver, nullable)
+            .iter()
+            .any(|field| field.name == active));
+        assert_eq!(
+            lookup_manager_field(&db, &configs, nullable, &active).map(|info| info.ty),
+            Some(db.metadata_ref(MetadataKind::EnumRef, "Состояния".to_string(), &RootConfigCtx)),
+        );
+    }
+
+    #[test]
+    fn union_of_managers_merges_same_name_predefined_fields_case_insensitively() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(enum_mdo("A", vec!["Активен"]));
+        config.add_metadata_object(enum_mdo("B", vec!["АКТИВЕН"]));
+        let configs = wrap(config);
+        let resolver = ConfigsObjectResolver(&configs);
+        let db = InMemoryDb::new();
+        let union = db.union(vec![
+            db.object_manager(MdoType::Enum, "A".to_string(), &RootConfigCtx),
+            db.object_manager(MdoType::Enum, "B".to_string(), &RootConfigCtx),
+        ]);
+        let expected_ty = db.union(vec![
+            db.metadata_ref(MetadataKind::EnumRef, "A".to_string(), &RootConfigCtx),
+            db.metadata_ref(MetadataKind::EnumRef, "B".to_string(), &RootConfigCtx),
+        ]);
+
+        let fields = crate::enumerate_fields(&db, &resolver, union);
+        assert_eq!(fields.len(), 1, "case-insensitive duplicate must collapse: {fields:?}");
+        assert_eq!(fields[0].ty, expected_ty);
+        assert_eq!(
+            lookup_manager_field(&db, &configs, union, &Name::new("Активен")).map(|info| info.ty),
+            Some(expected_ty),
+        );
+    }
+
+    #[test]
+    fn union_field_merging_does_not_intern_intermediate_prefixes() {
+        let db = InMemoryDb::new();
+        let mut config = Configuration::new("Test");
+        let mut managers = Vec::new();
+        let mut refs = Vec::new();
+        for name in ["A", "B", "C", "D", "E", "F", "G", "H"] {
+            config.add_metadata_object(enum_mdo(name, vec!["Да"]));
+            managers.push(db.object_manager(MdoType::Enum, name.to_string(), &RootConfigCtx));
+            refs.push(db.metadata_ref(MetadataKind::EnumRef, name.to_string(), &RootConfigCtx));
+        }
+        let configs = wrap(config);
+        let union = db.union(managers);
+        let expected = db.union(refs);
+        let before = db.len();
+
+        let fields = crate::enumerate_fields(&db, &ConfigsObjectResolver(&configs), union);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].ty, expected);
+        assert_eq!(db.len(), before, "must not intern intermediate prefix unions");
     }
 
     #[test]

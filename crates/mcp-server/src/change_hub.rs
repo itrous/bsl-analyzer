@@ -1,6 +1,6 @@
 //! Daemon-owned filesystem change hub.
 //!
-//! One [`notify`] watcher covers the workspace root recursively and folds raw
+//! One [`vfs_notify::raw::RawWatcher`] covers the workspace root recursively and folds raw
 //! events into a bounded, typed accumulator keyed by canonical path. Consumers
 //! (search today; diagnostics and graph later) each register a cursor and pull
 //! the drift they have not yet seen, so a slow or restarting sink never
@@ -20,16 +20,13 @@
 //! exact paths — and asks about health through its own cursor rather than through
 //! a shared verdict somebody else's silence would spoil.
 
-use notify::{
-    Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
-    Watcher,
-};
 use project_model::{ExcludedPaths, PathScope, Spellings};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
+use vfs_notify::raw::{self as watch_backend, Event, EventKind, RawWatcher, RecursiveMode};
 use walkdir::WalkDir;
 
 /// Default capacity, counted in *undrained* in-flight distinct paths. Beyond this
@@ -189,7 +186,7 @@ struct ActiveWalkError {
 type WalkErrorSlot = Arc<Mutex<Option<ActiveWalkError>>>;
 
 struct Watch {
-    backend: RecommendedWatcher,
+    backend: RawWatcher,
     seams: Option<WatchRefusal>,
     /// The user's `[source].exclude`, shared with [`HubInner`] so a rescope reaches the
     /// backend door too.
@@ -210,7 +207,7 @@ struct Watch {
 
 impl Watch {
     fn new(
-        backend: RecommendedWatcher,
+        backend: RawWatcher,
         seams: Option<WatchRefusal>,
         inner: &HubInner,
         walk_error: WalkErrorSlot,
@@ -226,7 +223,7 @@ impl Watch {
         }
     }
 
-    fn watch_backend(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+    fn watch_backend(&mut self, path: &Path, mode: RecursiveMode) -> watch_backend::Result<()> {
         self.backend.watch(path, mode)?;
         #[cfg(target_os = "macos")]
         {
@@ -236,7 +233,7 @@ impl Watch {
         Ok(())
     }
 
-    fn unwatch_backend(&mut self, path: &Path) -> notify::Result<()> {
+    fn unwatch_backend(&mut self, path: &Path) -> watch_backend::Result<()> {
         #[cfg(target_os = "macos")]
         if let Some((old_canon, _)) = self.armed_canonical.remove(path) {
             // Checked BEFORE unwatching: if another live registration shares this
@@ -289,7 +286,7 @@ impl Watch {
     /// that cannot be listed — fails the whole registration: a narrowed watch with a
     /// branch missing would claim coverage of a subtree nothing watches, so it is
     /// reported the way any failed arm is, and retried from there.
-    fn arm(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+    fn arm(&mut self, path: &Path, mode: RecursiveMode) -> watch_backend::Result<()> {
         let excluded = self.user_excluded.read().unwrap_or_else(PoisonError::into_inner).clone();
         self.arm_within(path, mode, &excluded, &mut Vec::new())
     }
@@ -302,9 +299,9 @@ impl Watch {
         mode: RecursiveMode,
         excluded: &ExcludedPaths,
         visited: &mut Vec<PathBuf>,
-    ) -> notify::Result<()> {
+    ) -> watch_backend::Result<()> {
         if self.seams.as_ref().is_some_and(|seams| (seams.refuses)(path)) {
-            return Err(notify::Error::generic("the watch of this path is refused"));
+            return Err(watch_backend::Error::generic("the watch of this path is refused"));
         }
         if excluded.is_excluded_resolved(path) {
             return Ok(());
@@ -336,7 +333,9 @@ impl Watch {
                         }
                     }
                 }
-                Err(error) => failure = Some(notify::Error::io(error).add_path(path.to_path_buf())),
+                Err(error) => {
+                    failure = Some(watch_backend::Error::io(error).add_path(path.to_path_buf()))
+                }
             }
             if let Some(error) = failure {
                 // All or nothing: the caller records no registration for a failed arm,
@@ -375,7 +374,7 @@ impl Watch {
         result?;
         if let Some((failed_path, message)) = reported {
             let _ = self.unwatch_backend(path);
-            return Err(notify::Error::generic(&message).add_path(failed_path));
+            return Err(watch_backend::Error::generic(&message).add_path(failed_path));
         }
         Ok(())
     }
@@ -403,7 +402,7 @@ impl Watch {
     /// Drop a registration. Announced to the seam but never gated by it: a refusal makes a
     /// watch fail, and un-watching what was never armed is the backend's own no-op to
     /// report. A narrowed registration takes the children armed in its place with it.
-    fn disarm(&mut self, path: &Path) -> notify::Result<()> {
+    fn disarm(&mut self, path: &Path) -> watch_backend::Result<()> {
         if let Some(seams) = self.seams.as_ref() {
             (seams.disarmed)(path);
         }
@@ -1657,11 +1656,11 @@ impl HubInner {
     /// never held across filesystem I/O: every path is stat'd (and new subtrees
     /// walked) before the lock is taken.
     #[cfg(test)]
-    fn ingest_event(&self, res: Result<Event, notify::Error>) -> Vec<PathBuf> {
+    fn ingest_event(&self, res: Result<Event, watch_backend::Error>) -> Vec<PathBuf> {
         self.ingest_event_targets(res).into_iter().filter(|t| t.recursive).map(|t| t.path).collect()
     }
 
-    fn ingest_event_targets(&self, res: Result<Event, notify::Error>) -> Vec<WatchTarget> {
+    fn ingest_event_targets(&self, res: Result<Event, watch_backend::Error>) -> Vec<WatchTarget> {
         let Ok(_disk_read) = self.disk_gate.try_read() else {
             self.defer_disk_classification();
             return Vec::new();
@@ -1707,7 +1706,7 @@ impl HubInner {
 
         let may_have_dir_appeared = matches!(
             event.kind,
-            EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            EventKind::Create(_) | EventKind::Modify(watch_backend::event::ModifyKind::Name(_))
         );
         let scope = self.scope();
         for path in event.paths.iter().filter(|path| scope.is_excluded(path)) {
@@ -1983,7 +1982,7 @@ impl HubInner {
             event.kind,
             EventKind::Create(_)
                 | EventKind::Remove(_)
-                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                | EventKind::Modify(watch_backend::event::ModifyKind::Name(_))
         ) {
             for path in &event.paths {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
@@ -2088,7 +2087,7 @@ impl HubInner {
                     let may_have_appeared = matches!(
                         event.kind,
                         EventKind::Create(_)
-                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            | EventKind::Modify(watch_backend::event::ModifyKind::Name(_))
                     );
                     if may_have_appeared && scope.may_walk(path) {
                         if let Ok(meta) = std::fs::metadata(path) {
@@ -2413,7 +2412,7 @@ impl HubInner {
     /// may miss further changes. Ask consumers to reconcile (recoverable, like a
     /// runtime error) rather than silently going blind. Entries stay: what is
     /// already tracked is still valid; only the un-watched subtree is at risk.
-    fn note_rewatch_failed(&self, dir: &Path, error: &notify::Error) {
+    fn note_rewatch_failed(&self, dir: &Path, error: &watch_backend::Error) {
         tracing::warn!(
             ?dir,
             "change hub could not extend watch to new subtree; drift there may be missed: {error}"
@@ -2801,7 +2800,7 @@ fn classify_path(path: &Path) -> Option<(PathBuf, ChangeKind)> {
 /// one thread that owns the watcher — no cross-thread watcher mutation, no second
 /// hub identity for the (many, clonable) handle holders to migrate to.
 enum HubMsg {
-    Event(Result<Event, notify::Error>),
+    Event(Result<Event, watch_backend::Error>),
     /// Declare the watch set (see [`WorkspaceChangeHub::rearm_with_epoch`]). `ack` fires once the
     /// declaration is applied; it carries whether EVERY desired target is actually armed
     /// (partial coverage must surface to the caller, not read as success). What the
@@ -2952,7 +2951,7 @@ impl WorkspaceChangeHub {
         if !self.inner.scope().may_record(path) {
             return false;
         }
-        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+        let event = Event::new(EventKind::Modify(watch_backend::event::ModifyKind::Any))
             .add_path(path.to_path_buf());
         match self.control().try_send(HubMsg::Event(Ok(event))) {
             Ok(()) => true,
@@ -4106,7 +4105,7 @@ impl WorkspaceChangeHub {
     }
 
     #[cfg(test)]
-    fn ingest_for_test(&self, res: Result<Event, notify::Error>) {
+    fn ingest_for_test(&self, res: Result<Event, watch_backend::Error>) {
         // Re-watch requests are the caller's job; tests that need real subtree
         // watching drive the live watcher through `start` instead.
         let _rewatch = self.inner.ingest_event(res);
@@ -4124,7 +4123,7 @@ impl WorkspaceChangeHub {
     #[cfg(test)]
     pub(crate) fn deliver_vanished_for_test(&self, path: &Path) {
         self.ingest_for_test(Ok(Event {
-            kind: EventKind::Remove(notify::event::RemoveKind::Folder),
+            kind: EventKind::Remove(watch_backend::event::RemoveKind::Folder),
             paths: vec![path.to_path_buf()],
             attrs: Default::default(),
         }));
@@ -4139,8 +4138,8 @@ impl WorkspaceChangeHub {
     #[cfg(test)]
     pub(crate) fn deliver_modified_for_test(&self, path: &Path) {
         self.ingest_for_test(Ok(Event {
-            kind: EventKind::Modify(notify::event::ModifyKind::Data(
-                notify::event::DataChange::Content,
+            kind: EventKind::Modify(watch_backend::event::ModifyKind::Data(
+                watch_backend::event::DataChange::Content,
             )),
             paths: vec![path.to_path_buf()],
             attrs: Default::default(),
@@ -4151,7 +4150,7 @@ impl WorkspaceChangeHub {
     /// cursor then listening shares the one window that opens.
     #[cfg(test)]
     pub(crate) fn deliver_backend_error_for_test(&self) {
-        self.ingest_for_test(Err(notify::Error::generic("the backend lost its stream")));
+        self.ingest_for_test(Err(watch_backend::Error::generic("the backend lost its stream")));
     }
 
     /// Number of registered cursors. Used by tests to wait deterministically for a
@@ -4224,7 +4223,8 @@ impl WorkspaceChangeHub {
     /// exercise the state transition directly.
     #[cfg(test)]
     fn trigger_rewatch_failure_for_test(&self) {
-        self.inner.note_rewatch_failed(Path::new("/unwatchable"), &notify::Error::generic("test"));
+        self.inner
+            .note_rewatch_failed(Path::new("/unwatchable"), &watch_backend::Error::generic("test"));
     }
 }
 
@@ -6024,18 +6024,6 @@ fn poll_once(inner: &HubInner, poller: &mut Poller, declared: &[WatchTarget]) {
     inner.note_poll(poller);
 }
 
-/// The events a workspace watcher asks for. The default set also reports every file and
-/// directory being opened on Linux, so reading the workspace, the watcher's own walk
-/// included, would fill the queue with events nobody uses. Symlink traversal is disabled
-/// in notify so unwatching a symlink door under any recursive ancestor releases its
-/// descriptors immediately and recursive walks never enter excluded symlink targets;
-/// symlink doors in watched trees are discovered and armed explicitly as `Incidental`.
-pub(crate) fn watcher_config() -> NotifyConfig {
-    NotifyConfig::default()
-        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
-        .with_follow_symlinks(false)
-}
-
 /// Resolved directories already traversed from the enclosing declared scan root down to
 /// `dir` (inclusive), stopping at the scan root boundary, any excluded hole, or a `..`
 /// traversal component. Used when walking from an incidental nested door; a declared root
@@ -6211,8 +6199,8 @@ fn run_hub_thread(
     let callback_inner = Arc::clone(&inner);
     let walk_error: WalkErrorSlot = Arc::new(Mutex::new(None));
     let callback_walk_error = Arc::clone(&walk_error);
-    let watcher = RecommendedWatcher::new(
-        move |res: notify::Result<Event>| {
+    let watcher = RawWatcher::new(
+        move |res: watch_backend::Result<Event>| {
             if let Err(ref err) = res {
                 let mut active = callback_walk_error.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(active) = active.as_mut() {
@@ -6236,7 +6224,7 @@ fn run_hub_thread(
                 callback_inner.channel_overflow.store(true, Ordering::Relaxed);
             }
         },
-        watcher_config(),
+        watch_backend::default_config(),
     );
 
     let mut watcher = match watcher {
@@ -6368,7 +6356,7 @@ fn run_hub_thread(
                         }
                         if matches!(
                             event.kind,
-                            EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            EventKind::Modify(watch_backend::event::ModifyKind::Name(_))
                                 | EventKind::Remove(_)
                         ) {
                             for ev_path in &event.paths {
@@ -6395,7 +6383,7 @@ fn run_hub_thread(
                     Ok(event)
                         if matches!(
                             event.kind,
-                            EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            EventKind::Modify(watch_backend::event::ModifyKind::Name(_))
                         )
                 );
                 let mut pending_targets: std::collections::VecDeque<WatchTarget> =
@@ -7755,9 +7743,10 @@ mod tests {
         let mut writer = gate.begin_write(Duration::from_secs(1), &|| false).unwrap();
         writer.mark_writing();
         std::fs::remove_file(&path).unwrap();
-        hub.inner
-            .ingest_event(Ok(Event::new(EventKind::Remove(notify::event::RemoveKind::File))
-                .add_path(path.clone())));
+        hub.inner.ingest_event(Ok(Event::new(EventKind::Remove(
+            watch_backend::event::RemoveKind::File,
+        ))
+        .add_path(path.clone())));
         let generation = hub.generation();
         for _ in 0..3 {
             assert!(hub.notify_path_changed(&path));
@@ -7768,9 +7757,10 @@ mod tests {
         assert!(pending.entries.is_empty(), "an intermediate removal must not be classified");
         std::fs::write(&path, "terminal").unwrap();
         writer.finish();
-        hub.inner.ingest_event(Ok(
-            Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path)
-        ));
+        hub.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Modify(watch_backend::event::ModifyKind::Any)).add_path(path)
+            ));
         assert!(hub
             .materialize(cursor)
             .entries
@@ -7806,7 +7796,7 @@ mod tests {
 
     use super::test_support::*;
     use super::*;
-    use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
+    use watch_backend::event::{CreateKind, EventKind, ModifyKind, RemoveKind};
 
     /// A manual hub is armed on the coverage it was given, with no thread to wait for, and takes
     /// facts only from its caller: a named path arrives in a batch of its own, the sequence moves
@@ -7872,11 +7862,14 @@ mod tests {
         );
     }
 
-    fn change_event(kind: EventKind, path: PathBuf) -> Result<Event, notify::Error> {
+    fn change_event(kind: EventKind, path: PathBuf) -> Result<Event, watch_backend::Error> {
         Ok(Event { kind, paths: vec![path], attrs: Default::default() })
     }
 
-    fn event_with_paths(kind: EventKind, paths: Vec<PathBuf>) -> Result<Event, notify::Error> {
+    fn event_with_paths(
+        kind: EventKind,
+        paths: Vec<PathBuf>,
+    ) -> Result<Event, watch_backend::Error> {
         Ok(Event { kind, paths, attrs: Default::default() })
     }
 
@@ -8983,13 +8976,15 @@ mod tests {
             EventKind::Create(CreateKind::File),
             EventKind::Modify(ModifyKind::Any),
             EventKind::Remove(RemoveKind::File),
-            EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)),
+            EventKind::Access(watch_backend::event::AccessKind::Close(
+                watch_backend::event::AccessMode::Write,
+            )),
         ] {
             let project = nested_project();
             let hub = project.hub();
             let notice = Event::new(kind)
                 .add_path(project.workspace.join("vendor"))
-                .set_flag(notify::event::Flag::Rescan);
+                .set_flag(watch_backend::event::Flag::Rescan);
             hub.ingest_for_test(Ok(notice));
 
             assert_eq!(
@@ -9181,7 +9176,7 @@ mod tests {
 
         let walks_before = subtree_walks();
         let rewatch = hub.inner.ingest_event(change_event(
-            EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::To)),
+            EventKind::Modify(ModifyKind::Name(watch_backend::event::RenameMode::To)),
             landed.clone(),
         ));
 
@@ -9206,8 +9201,8 @@ mod tests {
         std::fs::write(dir.join("Module.bsl"), "Процедура П() КонецПроцедуры").unwrap();
 
         for kind in [
-            ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
-            ModifyKind::Data(notify::event::DataChange::Any),
+            ModifyKind::Metadata(watch_backend::event::MetadataKind::Permissions),
+            ModifyKind::Data(watch_backend::event::DataChange::Any),
             ModifyKind::Any,
             ModifyKind::Other,
         ] {
@@ -9236,7 +9231,7 @@ mod tests {
 
         let walks_before = subtree_walks();
         let rewatch = hub.inner.ingest_event(event_with_paths(
-            EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)),
+            EventKind::Modify(ModifyKind::Name(watch_backend::event::RenameMode::Both)),
             vec![gone.clone(), landed],
         ));
 
@@ -10105,7 +10100,7 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
-        hub.ingest_for_test(Err(notify::Error::generic("boom")));
+        hub.ingest_for_test(Err(watch_backend::Error::generic("boom")));
         assert_eq!(hub.health(), Health::Degraded(DegradeReason::RuntimeError));
     }
 
@@ -10129,7 +10124,7 @@ mod tests {
 
     #[test]
     fn access_events_are_ignored_without_degrading() {
-        use notify::event::AccessKind;
+        use watch_backend::event::AccessKind;
         let dir = stdx::test_temp::tempdir().unwrap();
         let hub = WorkspaceChangeHub::start(vec![dir.path().to_path_buf()]);
         assert!(hub.wait_until_watching());
@@ -12294,7 +12289,7 @@ mod tests {
 
         hub.ingest_for_test(Ok(Event::new(EventKind::Other)
             .add_path(cache.join("writer.lease"))
-            .set_flag(notify::event::Flag::Rescan)));
+            .set_flag(watch_backend::event::Flag::Rescan)));
 
         assert!(hub.notifications() > before, "a rescan notice woke nobody");
         assert!(
@@ -13289,7 +13284,7 @@ mod tests {
         );
         assert!(hub.wait_until_watching());
 
-        hub.ingest_for_test(Err(notify::Error::generic("the stream is gone")));
+        hub.ingest_for_test(Err(watch_backend::Error::generic("the stream is gone")));
         assert_eq!(hub.health(), Health::Degraded(DegradeReason::RuntimeError));
 
         assert!(hub.tick_now(), "the periodic check runs");
@@ -14217,7 +14212,7 @@ mod tests {
         let brand_new_dest = root2.join("brand_new_ext");
         std::fs::rename(&staged_brand_new, &brand_new_dest).unwrap();
         hub2.ingest_for_test(change_event(
-            EventKind::Create(notify::event::CreateKind::Folder),
+            EventKind::Create(watch_backend::event::CreateKind::Folder),
             brand_new_dest,
         ));
         let drained_brand_new = hub2.drain(cursor_brand_new);
@@ -14303,7 +14298,7 @@ mod tests {
             "polling fallback must report creation of empty priority cfe/ dir"
         );
         hub.ingest_for_test(change_event(
-            EventKind::Create(notify::event::CreateKind::Folder),
+            EventKind::Create(watch_backend::event::CreateKind::Folder),
             cfe_dir,
         ));
         assert!(
@@ -14566,7 +14561,7 @@ mod tests {
         let cursor9 = hub9.subscribe();
         let _ = hub9.drain(cursor9);
         hub9.ingest_for_test(change_event(
-            EventKind::Create(notify::event::CreateKind::Folder),
+            EventKind::Create(watch_backend::event::CreateKind::Folder),
             root9.join("src"),
         ));
         assert!(
@@ -14599,7 +14594,7 @@ mod tests {
         let _ = hub9b.drain(cursor9b);
         std::fs::create_dir_all(root9b.join("epf/P/Tool")).unwrap();
         hub9b.ingest_for_test(change_event(
-            EventKind::Create(notify::event::CreateKind::Folder),
+            EventKind::Create(watch_backend::event::CreateKind::Folder),
             root9b.join("epf/P/Tool"),
         ));
         let drained9b = hub9b.drain(cursor9b);
@@ -15271,7 +15266,7 @@ mod tests {
             ExcludedPaths::default(),
         );
         let event_rewatch = manual.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(ws.join("d/next"))));
         assert!(
@@ -15549,7 +15544,7 @@ mod tests {
             std::os::unix::fs::symlink("..", incoming.join("back")).unwrap();
 
             let rewatch = hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-                notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+                watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
             ))
             .add_path(incoming.clone())));
             assert!(
@@ -15663,9 +15658,9 @@ mod tests {
         let cursor = hub.drain(hub.subscribe()).cursor;
         std::fs::create_dir(&incoming).unwrap();
         std::os::unix::fs::symlink(cache.join("ext"), &alias).unwrap();
-        hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
+        hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
+        ))
         .add_path(incoming)));
         assert!(
             hub.materialize(cursor).entries.iter().any(|e| e.raw == alias.join("Module.bsl")),
@@ -15688,7 +15683,7 @@ mod tests {
         assert!(hub2.inner.scope().may_walk(&ext2));
         let cursor2 = hub2.drain(hub2.subscribe()).cursor;
         hub2.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(incoming2)));
         assert!(
@@ -15726,7 +15721,7 @@ mod tests {
         std::os::unix::fs::symlink(&cache, incoming.join("cache")).unwrap();
         let dirs = hub
             .inner
-            .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
                 .add_path(incoming.clone())));
         assert!(
             !dirs.contains(&incoming.join("cache/out/deep")),
@@ -15767,7 +15762,7 @@ mod tests {
         let dirs2 = hub2
             .inner
             .ingest_event(Ok(
-                Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(inc2)
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(inc2)
             ));
         assert!(
             dirs2.contains(&alias2.join("door")),
@@ -15778,7 +15773,7 @@ mod tests {
         let file2 = alias2.join("door/New.bsl");
         std::fs::write(&file2, "x").unwrap();
         hub2.inner
-            .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
                 .add_path(file2.clone())));
         assert!(
             hub2.materialize(cursor2).entries.iter().any(|e| e.raw == file2),
@@ -15807,7 +15802,7 @@ mod tests {
         std::os::unix::fs::symlink(&cache1, &link1).unwrap();
         let dirs1 = hub1
             .inner
-            .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
                 .add_path(link1.clone())));
         assert!(
             !dirs1.contains(&link1) && !dirs1.contains(&link1.join("out")),
@@ -15829,9 +15824,10 @@ mod tests {
             ExcludedPaths::default(),
         );
         let create = |p: &Path| {
-            hub2.inner
-                .ingest_event(Ok(Event::new(EventKind::Create(notify::event::CreateKind::Any))
-                    .add_path(p.to_path_buf())))
+            hub2.inner.ingest_event(Ok(Event::new(EventKind::Create(
+                watch_backend::event::CreateKind::Any,
+            ))
+            .add_path(p.to_path_buf())))
         };
         std::fs::remove_dir(&ext2).unwrap();
         std::fs::create_dir(&new2).unwrap();
@@ -15870,7 +15866,7 @@ mod tests {
         std::fs::create_dir(&inc3).unwrap();
         std::os::unix::fs::symlink(&cache3, inc3.join("link")).unwrap();
         let dirs3 = hub3.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(inc3)));
         assert!(
@@ -15902,7 +15898,7 @@ mod tests {
         std::os::unix::fs::symlink(&p4, cache4.join("link")).unwrap();
         std::os::unix::fs::symlink("..", p4.join("ext/up")).unwrap();
         let dirs4 = hub4.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(inc4)));
         assert!(
@@ -15931,7 +15927,7 @@ mod tests {
         let dirs5 = h5
             .inner
             .ingest_event(Ok(
-                Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(i5)
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(i5)
             ));
         assert!(
             h5.materialize(c5).entries.is_empty() && !dirs5.contains(&r5),
@@ -15961,9 +15957,9 @@ mod tests {
         std::fs::create_dir_all(&k6).unwrap();
         std::os::unix::fs::symlink(&p6, k6.join("link")).unwrap();
         assert!(a6.is_dir());
-        h6.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
+        h6.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
+        ))
         .add_path(i6)));
         assert!(
             h6.materialize(c6).entries.iter().any(|e| e.canonical == f6),
@@ -15995,17 +15991,18 @@ mod tests {
         let c7 = h7.drain(h7.subscribe()).cursor;
         std::fs::remove_file(&a7).unwrap();
         std::fs::write(&f7, "x").unwrap();
-        h7.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f7.clone())
-        ));
+        h7.inner
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
+                .add_path(f7.clone())));
         assert!(
             h7.materialize(c7).entries.is_empty(),
             "user exclusion bound via a transiently unlinked alias must still reject files"
         );
         std::fs::create_dir_all(&e7b).unwrap();
-        h7.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(e7b)
-        ));
+        h7.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(e7b)
+            ));
         assert!(
             !h7.inner.scope().may_record(&f7),
             "refreshing scope for a sibling alias must keep user exclusion bindings for absent aliases"
@@ -16023,9 +16020,10 @@ mod tests {
         );
         let c8 = h8.drain(h8.subscribe()).cursor;
         assert!(h8.inner.scope().is_excluded(&f8));
-        h8.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(w8)
-        ));
+        h8.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(w8)
+            ));
         assert!(
             h8.materialize(c8).entries.is_empty(),
             "soft-excluded regular file must be skipped during arriving directory walk"
@@ -16062,9 +16060,9 @@ mod tests {
         let f9 = b9.join("M.bsl");
         let c9 = h9.drain(h9.subscribe()).cursor;
         std::fs::write(&f9, "x").unwrap();
-        h9.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f9.clone())
-        ));
+        h9.inner
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
+                .add_path(f9.clone())));
         assert!(
             h9.inner.scope().may_walk(&b9)
                 && h9.materialize(c9).entries.iter().any(|e| e.canonical == f9),
@@ -16094,9 +16092,9 @@ mod tests {
         std::fs::create_dir_all(&i10).unwrap();
         std::os::unix::fs::symlink(p10.join("ext"), &k10).unwrap();
         assert!(a10.is_dir());
-        h10.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
+        h10.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
+        ))
         .add_path(i10)));
         assert!(
             h10.materialize(c10).entries.iter().any(|e| e.canonical == f10),
@@ -16122,15 +16120,17 @@ mod tests {
         assert!(h12.inner.scope().is_excluded(&f12));
         std::fs::remove_file(&a12).unwrap();
         std::fs::create_dir(&g12).unwrap();
-        h12.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(g12)
-        ));
+        h12.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(g12)
+            ));
         std::os::unix::fs::symlink(&r12, &a12).unwrap();
         let c12 = h12.drain(h12.subscribe()).cursor;
         std::fs::write(&f12, "x").unwrap();
-        h12.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f12)
-        ));
+        h12.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(f12)
+            ));
         assert!(
             h12.materialize(c12).entries.is_empty(),
             "restored alias must retain soft exclusion on its nested cache"
@@ -16156,9 +16156,10 @@ mod tests {
         std::os::unix::fs::symlink(&k13, &v13).unwrap();
         let f13 = k13.join("writer.lease");
         std::fs::write(&f13, "x").unwrap();
-        h13.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(f13)
-        ));
+        h13.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Create(watch_backend::event::CreateKind::Any)).add_path(f13)
+            ));
         assert!(
             h13.materialize(c13).entries.is_empty(),
             "old target of an absent alias redirected into a soft exclusion must stay excluded"
@@ -16179,17 +16180,18 @@ mod tests {
         );
         let c14 = h14.drain(h14.subscribe()).cursor;
         std::os::unix::fs::symlink(&l14, &k14).unwrap();
-        h14.inner.ingest_event(Ok(
-            Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(k14.clone())
-        ));
+        h14.inner
+            .ingest_event(Ok(Event::new(EventKind::Create(watch_backend::event::CreateKind::Any))
+                .add_path(k14.clone())));
         std::fs::write(&f14, "new").unwrap();
-        h14.inner.ingest_event(Ok(
-            Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(f14.clone())
-        ));
+        h14.inner
+            .ingest_event(Ok(Event::new(EventKind::Modify(watch_backend::event::ModifyKind::Any))
+                .add_path(f14.clone())));
         std::fs::remove_file(&k14).unwrap();
-        h14.inner.ingest_event(Ok(
-            Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(k14)
-        ));
+        h14.inner
+            .ingest_event(Ok(
+                Event::new(EventKind::Remove(watch_backend::event::RemoveKind::Any)).add_path(k14)
+            ));
         let b14 = h14.materialize(c14);
         assert!(
             b14.rescan_required || b14.entries.iter().any(|e| e.canonical == f14),
@@ -16211,10 +16213,10 @@ mod tests {
         let c15 = h15.drain(h15.subscribe()).cursor;
         assert!(h15.inner.scope().is_excluded(&d15));
         std::fs::remove_dir(&d15).unwrap();
-        h15.inner
-            .ingest_event(Ok(
-                Event::new(EventKind::Remove(notify::event::RemoveKind::Folder)).add_path(d15)
-            ));
+        h15.inner.ingest_event(Ok(Event::new(EventKind::Remove(
+            watch_backend::event::RemoveKind::Folder,
+        ))
+        .add_path(d15)));
         assert!(
             h15.materialize(c15).entries.is_empty(),
             "removing the target of a soft-excluded symlink must not emit a source removal"
@@ -16238,9 +16240,9 @@ mod tests {
         let c16 = h16.drain(h16.subscribe()).cursor;
         std::fs::create_dir_all(&k16).unwrap();
         std::fs::write(&f16, "x").unwrap();
-        h16.inner.ingest_event(Ok(Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::To,
-        )))
+        h16.inner.ingest_event(Ok(Event::new(EventKind::Modify(
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
+        ))
         .add_path(i16)));
         assert!(
             h16.materialize(c16).entries.iter().any(|e| e.canonical == f16),
@@ -16269,7 +16271,7 @@ mod tests {
         std::os::unix::fs::symlink("../..", incoming.join("up")).unwrap();
 
         let dirs = hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(incoming.clone())));
         assert!(
@@ -16426,7 +16428,7 @@ mod tests {
 
         std::fs::rename(&staging, &cache).unwrap();
         let rewatch = hub.inner.ingest_event(Ok(Event::new(EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+            watch_backend::event::ModifyKind::Name(watch_backend::event::RenameMode::To),
         ))
         .add_path(cache.clone())));
         let expected = carved.join("Module.bsl");

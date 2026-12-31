@@ -143,7 +143,7 @@ fn may_become_procedure<DB: RootDatabase>(db: &DB, file_id: FileId, method: &Syn
     let Some(function) = FunctionDef::cast(method.clone()) else {
         return false;
     };
-    if function.export_keyword().is_some() || returns_value(method) {
+    if function.export_keyword().is_some() || crate::snippet::node_returns_value(method) {
         return false;
     }
     let Some(name) = function.name() else {
@@ -200,14 +200,6 @@ fn runs_dynamic_code(root: &SyntaxNode) -> bool {
         }),
         _ => false,
     })
-}
-
-/// A bare `Возврат;` holds only tokens; `Возврат <выражение>;` holds the expression node.
-fn returns_value(method: &SyntaxNode) -> bool {
-    method
-        .descendants()
-        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
-        .any(|ret| ret.children().next().is_some())
 }
 
 /// The reference is the callee of a call standing alone as a statement (`Имя(...);`), whose

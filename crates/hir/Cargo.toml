@@ -21,9 +21,9 @@ rustc-hash.workspace = true
 tracing.workspace = true
 cfg.workspace = true
 dataflow.workspace = true
-parser.workspace = true
 
 [dev-dependencies]
+bsl-types = { workspace = true, features = ["test-support"] }
 expect-test.workspace = true
 ide-db.workspace = true
 base-db.workspace = true

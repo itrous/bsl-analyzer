@@ -4,7 +4,10 @@ use crate::tabular_section::{TabularSection, TabularSectionAttribute};
 use std::str::FromStr;
 
 use super::helpers::{
-    child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid, parse_xml,
+    child_text, child_u32, edt_child_text, edt_child_text_or_default, edt_extension_node,
+    edt_extension_prop_active, find_child, find_mdo_element, is_edt_mdclass_root,
+    parse_designer_document_posting, parse_edt_document_posting, parse_uuid, parse_xml,
+    same_ns_child_text, same_ns_find_child,
 };
 use super::standard_attributes::{
     add_standard_attributes_from_spec, parse_code_series, MdoProperties,
@@ -112,7 +115,7 @@ pub(crate) fn parse_metadata_object_xml_with_options(
         }
     }
 
-    let props_node = find_child(mdo_node, "Properties")
+    let props_node = same_ns_find_child(mdo_node, "Properties")
         .ok_or_else(|| MetadataError::InvalidFormat("No Properties element found".to_string()))?;
 
     let properties = MdoProperties::from_node(props_node);
@@ -249,6 +252,12 @@ pub(crate) fn parse_metadata_object_xml_with_options(
     }
     if mdo_type == MdoType::Document {
         mdo.set_register_records(parse_register_records(props_node));
+        mdo.posting = parse_designer_document_posting(props_node);
+        mdo.real_time_posting = same_ns_child_text(props_node, "RealTimePosting")
+            .and_then(crate::DocumentPosting::parse);
+        mdo.register_records_writing =
+            same_ns_child_text(props_node, "RegisterRecordsWritingOnPost")
+                .and_then(crate::RegisterRecordsWriting::parse);
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(child_u32(props_node, "MaxExtDimensionCount"));
@@ -326,39 +335,42 @@ fn build_ext_dimension_types_section(
 /// depend on calculation types, which the caller already gated on.
 fn build_calculation_type_dependency_sections(chart_name: &str) -> Vec<TabularSection> {
     let nil_uuid = uuid::Uuid::nil();
-    [
-        ("ВытесняющиеВидыРасчета", "DisplacingCalculationTypes"),
-        ("ВедущиеВидыРасчета", "LeadingCalculationTypes"),
-        ("БазовыеВидыРасчета", "BaseCalculationTypes"),
-    ]
-    .into_iter()
-    .map(|(name, name_en)| {
-        let mut section = TabularSection::new(nil_uuid, name);
-        section.set_name_en(Some(name_en.to_string()));
+    crate::CALCULATION_TYPE_DEPENDENCY_SECTIONS
+        .iter()
+        .copied()
+        .map(|(name, name_en)| {
+            let mut section = TabularSection::new(nil_uuid, name);
+            section.set_name_en(Some(name_en.to_string()));
 
-        let mut column = TabularSectionAttribute::new(
-            nil_uuid,
-            "ВидРасчета",
-            AttributeType::Ref {
-                mdo_type: MdoType::ChartOfCalculationTypes,
-                name: chart_name.to_string(),
-            },
-        );
-        column.set_name_en(Some("CalculationType".to_string()));
-        section.set_attributes(vec![column]);
-        section
-    })
-    .collect()
+            let mut column = TabularSectionAttribute::new(
+                nil_uuid,
+                "ВидРасчета",
+                AttributeType::Ref {
+                    mdo_type: MdoType::ChartOfCalculationTypes,
+                    name: chart_name.to_string(),
+                },
+            );
+            column.set_name_en(Some("CalculationType".to_string()));
+            section.set_attributes(vec![column]);
+            section
+        })
+        .collect()
 }
 
 fn parse_register_records(props_node: roxmltree::Node<'_, '_>) -> Vec<(MdoType, String)> {
-    let Some(records_node) = find_child(props_node, "RegisterRecords") else {
+    const XR_NS: &str = "http://v8.1c.ru/8.3/xcf/readable";
+    let Some(records_node) = same_ns_find_child(props_node, "RegisterRecords") else {
         return Vec::new();
     };
 
     records_node
         .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "Item")
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().name() == "Item"
+                && (n.tag_name().namespace() == records_node.tag_name().namespace()
+                    || n.tag_name().namespace() == Some(XR_NS))
+        })
         .filter_map(|item| {
             let raw = item.text()?.trim();
             let (prefix, name) = raw.split_once('.')?;
@@ -627,7 +639,11 @@ fn parse_edt_metadata_object_node(
     if mdo_type == MdoType::Document {
         let records: Vec<(MdoType, String)> = root
             .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "registerRecords")
+            .filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace().is_none()
+                    && n.tag_name().name() == "registerRecords"
+            })
             .filter_map(|item| {
                 let raw = item.text()?.trim();
                 let (prefix, name) = raw.split_once('.')?;
@@ -639,6 +655,18 @@ fn parse_edt_metadata_object_node(
             })
             .collect();
         mdo.set_register_records(records);
+        let ext_node = edt_extension_node(root);
+        let posting_active = properties.object_belonging == crate::ObjectBelonging::Own
+            || edt_extension_prop_active(ext_node, "posting");
+        mdo.posting = parse_edt_document_posting(root, posting_active);
+        let real_time_ext_active = properties.object_belonging == crate::ObjectBelonging::Adopted
+            && edt_extension_prop_active(ext_node, "realTimePosting");
+        mdo.real_time_posting =
+            edt_child_text_or_default(root, "realTimePosting", real_time_ext_active, "Allow")
+                .as_deref()
+                .and_then(crate::DocumentPosting::parse);
+        mdo.register_records_writing = edt_child_text(root, "registerRecordsWritingOnPost")
+            .and_then(crate::RegisterRecordsWriting::parse);
     }
     if mdo_type == MdoType::ChartOfAccounts {
         mdo.set_max_ext_dimension_count(

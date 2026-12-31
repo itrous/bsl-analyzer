@@ -113,10 +113,15 @@ async fn session(server: McpServer) -> Client {
 /// document example does not say which launch it came from.
 async fn published_schemas() -> BTreeMap<String, Value> {
     let ws = stage_fixture();
-    let state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let gate = ToolGate::for_launch(McpProfile::Workspace, &["references".to_owned()]);
     let workspace = McpServer::with_gate(McpProfile::Workspace, state, &gate);
-    let reference = McpServer::new(McpProfile::Reference, SharedState::reference(None));
+    let reference = McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    );
 
     let mut schemas = BTreeMap::new();
     for server in [workspace, reference] {

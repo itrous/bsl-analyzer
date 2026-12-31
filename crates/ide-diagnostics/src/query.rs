@@ -1,4 +1,4 @@
-use crate::slab::{self, OwnedBlock, SLAB_DIAGNOSTICS};
+use crate::slab::{self, Block, SLAB_DIAGNOSTICS};
 use crate::{
     body, normalize_diagnostics, scope_gate, AnalysisContext, BodyContext, Diagnostic,
     DiagnosticCode, DiagnosticTag, DiagnosticsCompleteness, DiagnosticsConfig, DiagnosticsContext,
@@ -179,8 +179,14 @@ pub fn method_line_diagnostics_query<'db>(
         } else {
             method_description_lines_query(db, method).clone()
         };
-    let owned = OwnedBlock::new(&slab_value.text);
-    let block = owned.block(&described, slab_value.leading);
+    let tokens = parser::line_tokens(&slab_value.text);
+    let block = Block {
+        text: &slab_value.text,
+        tokens: &tokens,
+        line_index: &slab_value.line_index,
+        description_lines: &described,
+        leading: slab_value.leading,
+    };
     Arc::new(slab::check_block_all(&analysis, &block))
 }
 

@@ -594,7 +594,7 @@ mod tests {
             use crate::{McpProfile, McpServer, SharedState};
 
             fn reference_server() -> McpServer {
-                McpServer::new(McpProfile::Reference, SharedState::reference(None))
+                McpServer::new(McpProfile::Reference, SharedState::reference(None, bsl_platform::ProcessPlatform::instance()))
             }
 
             async fn connect_within(key: &BackendKey, budget: Duration) -> TokioStream {

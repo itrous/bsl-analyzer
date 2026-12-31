@@ -75,6 +75,30 @@ impl LineIndex {
         }
     }
 
+    /// Line index for the sub-slice covering `first_line..=last_line` (inclusive,
+    /// 0-based), matching `LineIndex::new` on that slice without rescanning its bytes.
+    pub fn slice_lines(&self, first_line: u32, last_line: u32) -> Self {
+        let start = self.line_start(first_line);
+        let end = self.try_line_start(last_line + 1).unwrap_or(self.len);
+        let nl_start = (first_line as usize).min(self.newlines.len());
+        let nl_end = ((last_line as usize) + 1).min(self.newlines.len());
+        let newlines: Box<[TextSize]> =
+            self.newlines[nl_start..nl_end].iter().map(|&offset| offset - start).collect();
+
+        let slice_line_nums = |lines: &[u32], min_line: u32| -> Box<[u32]> {
+            let from = lines.partition_point(|&line| line < min_line);
+            let to = lines.partition_point(|&line| line <= last_line);
+            lines[from..to].iter().map(|&line| line - first_line).collect()
+        };
+        let lone_cr_lines = slice_line_nums(&self.lone_cr_lines, first_line);
+        // Line 0 of the slice starts at byte 0 and therefore cannot have a preceding `\r`
+        // inside the slice to form `\r\r\n`.
+        let cr_crlf_tail_lines =
+            slice_line_nums(&self.cr_crlf_tail_lines, first_line.saturating_add(1));
+
+        Self { newlines, lone_cr_lines, cr_crlf_tail_lines, len: end - start }
+    }
+
     #[inline]
     pub fn len_lines(&self) -> u32 {
         (self.newlines.len() + 1) as u32
@@ -735,6 +759,33 @@ mod tests {
                 utf16_col,
                 recovered
             );
+        }
+    }
+
+    #[test]
+    fn slice_lines_matches_fresh_line_index_across_all_line_endings() {
+        for text in [
+            "",
+            "single line",
+            "a\nb\nc\n",
+            "a\r\nb\rc\r\r\nd\r\r\r\ne",
+            "Процедура А()\r\r\n\r\r\n\tХ = 1;\rКонецПроцедуры\n",
+        ] {
+            let full = LineIndex::new(text);
+            let total = full.len_lines();
+            for first in 0..total {
+                for last in first..total {
+                    let start: usize = full.line_start(first).into();
+                    let end: usize =
+                        full.try_line_start(last + 1).unwrap_or(full.text_len()).into();
+                    let expected = LineIndex::new(&text[start..end]);
+                    assert_eq!(
+                        full.slice_lines(first, last),
+                        expected,
+                        "mismatch for {text:?} lines {first}..={last}"
+                    );
+                }
+            }
         }
     }
 }

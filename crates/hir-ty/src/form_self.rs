@@ -1,7 +1,6 @@
 use bsl_metadata::{AttributeType, Form, MdoType, ModuleType, PlatformValueType};
 use bsl_platform::PlatformDataInner;
-use bsl_types::builders::Builders;
-use bsl_types::testing::RootConfigCtx;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use hir_def::resolver::Resolver;
 use hir_def::Name;
 
@@ -358,7 +357,8 @@ pub(crate) fn ordinary_form_surface_owns_name(
     if let Some((mdo_type, owner_name)) = ordinary_form_owner(form) {
         if let Some(kind) = hir_def::ty::MetadataKind::object_kind_for(mdo_type) {
             let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-            let receiver = db.metadata_ref(kind, owner_name.as_str().to_string(), &RootConfigCtx);
+            let receiver =
+                db.metadata_ref(kind, owner_name.as_str().to_string(), &FixedConfigCtx::ROOT);
             if crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some() {
                 return true;
             }
@@ -376,7 +376,8 @@ pub(crate) fn ordinary_form_surface_owns_name(
             .is_some(),
         OrdinaryFormReadMain::Register { kind, name: register } => {
             let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-            let receiver = db.metadata_ref(kind, register.as_str().to_string(), &RootConfigCtx);
+            let receiver =
+                db.metadata_ref(kind, register.as_str().to_string(), &FixedConfigCtx::ROOT);
             crate::field_lookup::lookup_field(db, &obj_resolver, receiver, name).is_some()
         }
     }
@@ -394,6 +395,7 @@ mod tests {
             name: "Объект".to_string(),
             attr_type,
             is_main: true,
+            is_object: true,
             columns: vec![],
             additional_columns: vec![],
         });

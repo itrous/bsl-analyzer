@@ -27,6 +27,7 @@ use bsl_metadata::MdoType;
 mod catalog;
 mod dynamic_calls;
 mod handler_edges;
+mod idle_handlers;
 pub use catalog::project_workspace_catalog_edges;
 pub use handler_edges::{
     project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
@@ -34,7 +35,7 @@ pub use handler_edges::{
     UnresolvedMetadataHandler,
 };
 
-use dynamic_calls::{extract_dynamic_calls, extract_missing_common_module_refs};
+use dynamic_calls::{extract_dynamic_calls, extract_scoped_unresolved_refs};
 use vfs::FileId;
 
 use crate::{
@@ -133,11 +134,11 @@ impl GraphIndex {
     /// only the read-only extraction is parallelised.
     pub fn add_batch<DB: ConfigsDatabase + Clone + Send>(
         &mut self,
-        pool: &rayon::ThreadPool,
+        executor: &impl BatchExecutor,
         db: &DB,
         batch: &[ModuleId],
     ) {
-        let extracted = parallel_per_module(pool, db, batch, |db, module| {
+        let extracted = parallel_per_module(executor, db, batch, |db, module| {
             (module, Self::extract_module_data(db, module))
         });
         for (module, (all, module_dispatch, unread, extension)) in extracted {
@@ -153,11 +154,11 @@ impl GraphIndex {
     /// `batch` order for deferred pair resolution against the completed index.
     pub fn add_batch_extracting_pair_intents<DB: ConfigsDatabase + Clone + Send>(
         &mut self,
-        pool: &rayon::ThreadPool,
+        executor: &impl BatchExecutor,
         db: &DB,
         batch: &[ModuleId],
     ) -> Vec<(ModuleId, crate::call_graph::ModuleCallSummary)> {
-        extract_batch_index_and_pair_intents(pool, db, batch)
+        extract_batch_index_and_pair_intents(executor, db, batch)
             .into_iter()
             .map(|extraction| self.insert_extraction(extraction))
             .collect()
@@ -705,12 +706,12 @@ pub fn resolve_summary_via_index(
 /// each module's pairs are already sorted, so the output is deterministic
 /// regardless of completion order.
 pub fn project_batch_method_call_pairs<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     index: &GraphIndex,
     batch: &[ModuleId],
 ) -> Vec<MethodCallPair> {
-    let per_module = parallel_per_module(pool, db, batch, |db, module| {
+    let per_module = parallel_per_module(executor, db, batch, |db, module| {
         let summary = resolve_module_summary_via_index(db, module, index);
         resolved_summary_method_pairs(&summary)
     });
@@ -733,12 +734,12 @@ pub fn project_batch_method_call_pairs<DB: ConfigsDatabase + Clone + Send>(
 /// base build were already screened by the build gate, so screening the
 /// reprojected batch is sufficient. The error names the offending module.
 pub fn project_batch_method_call_pairs_checked<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     index: &GraphIndex,
     batch: &[ModuleId],
 ) -> Result<Vec<MethodCallPair>, ModuleId> {
-    let per_module = parallel_per_module(pool, db, batch, |db, module| {
+    let per_module = parallel_per_module(executor, db, batch, |db, module| {
         let summary = db.module_call_summary(module);
         if summary.notify_projection_incomplete {
             return (module, true, Vec::new());
@@ -777,11 +778,11 @@ pub struct ModuleIndexExtraction {
 /// pool/database while another batch's extraction is in flight elsewhere, because
 /// it touches no shared index state.
 pub fn extract_batch_index_and_pair_intents<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
 ) -> Vec<ModuleIndexExtraction> {
-    parallel_per_module(pool, db, batch, |db, module| {
+    parallel_per_module(executor, db, batch, |db, module| {
         let (entries, module_dispatch, unread, extension) =
             GraphIndex::extract_module_data(db, module);
         let pair_intents = db.module_call_summary(module).method_pair_subset();
@@ -796,7 +797,7 @@ pub fn extract_batch_index_and_pair_intents<DB: ConfigsDatabase + Clone + Send>(
 /// `db` (module index, config metadata) — never module texts — so the database
 /// only needs every file registered, not loaded.
 pub fn project_method_pairs_from_intents<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     index: &GraphIndex,
     intents: &[(ModuleId, crate::call_graph::ModuleCallSummary)],
@@ -804,7 +805,7 @@ pub fn project_method_pairs_from_intents<DB: ConfigsDatabase + Clone + Send>(
     let warm: Vec<ModuleId> = intents.iter().map(|&(module, _)| module).collect();
     // No text is loaded here, so there is no size to order by.
     parallel_per_item(
-        pool,
+        executor,
         db,
         intents,
         &warm,
@@ -981,22 +982,26 @@ pub fn extract_unresolved_refs(
     summary: &crate::call_graph::ModuleCallSummary,
     index: &GraphIndex,
 ) -> Vec<(ModuleId, String)> {
-    use crate::call_graph::CallTarget;
+    use crate::call_graph::{CallTarget, NotifyTarget};
 
     let resolver = Resolver::with_workspace_scope(module);
     let mut out = Vec::new();
+    let mut push = |candidates: crate::resolver::CommonModuleCandidates, name: &Name| {
+        let candidates = candidates.reflagged(|m| index.is_unread(m));
+        let targets = reference_targets(&candidates, |m| index.find_method(m, name));
+        if targets.is_empty() {
+            return;
+        }
+        let lower = stdx::case::fold_lower_per_char(name.as_str());
+        for target in targets {
+            out.push((target, lower.clone()));
+        }
+    };
     for edge in &summary.call_edges {
         match &edge.target {
             CallTarget::QualifiedModule { module_name, method_name } => {
-                if let Ok(candidates) = resolver
-                    .locate_common_module_candidates(db, module_name)
-                    .map(|c| c.reflagged(|m| index.is_unread(m)))
-                {
-                    for target in
-                        reference_targets(&candidates, |m| index.find_method(m, method_name))
-                    {
-                        out.push((target, method_name.as_str().fold_lower()));
-                    }
+                if let Ok(c) = resolver.locate_common_module_candidates(db, module_name) {
+                    push(c, method_name);
                 }
             }
             CallTarget::ManagerAccess {
@@ -1005,40 +1010,23 @@ pub fn extract_unresolved_refs(
                 method_name: Some(method_name),
                 ..
             } => {
-                if let Ok(candidates) = resolver
-                    .locate_manager_module(db, *manager_type, object_name)
-                    .map(|c| c.reflagged(|m| index.is_unread(m)))
-                {
-                    // An unread manager module is tracked unconditionally, for the same
-                    // reason as an unread common-module body: its surface is unknown, so
-                    // becoming readable can add the method, and without the reference the
-                    // caller is never reprojected.
-                    for target in
-                        reference_targets(&candidates, |m| index.find_method(m, method_name))
-                    {
-                        out.push((target, method_name.as_str().fold_lower()));
-                    }
+                // An unread manager module is tracked unconditionally, like an unread common module.
+                if let Ok(c) = resolver.locate_manager_module(db, *manager_type, object_name) {
+                    push(c, method_name);
                 }
             }
             _ => {}
         }
     }
-    // A `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` whose handler is currently
-    // missing or non-exported: record it so that exporting/adding the method later
-    // triggers an incremental reproject of the callback edge. `ЭтотОбъект` and idle
-    // handlers target the current module and are already covered by the module's own
-    // `module_call_summary` invalidation.
+    // `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` missing/non-exported handlers; `ЭтотОбъект`
+    // is covered by the module's own summary, and global idle handlers use folded scopes.
     for reg in &summary.notify_regs {
-        if let crate::call_graph::NotifyTarget::Module(module_name) = &reg.target {
-            if let Ok(candidates) = resolver
-                .locate_common_module_candidates(db, module_name)
-                .map(|c| c.reflagged(|m| index.is_unread(m)))
-            {
-                for target in
-                    reference_targets(&candidates, |m| index.find_method(m, &reg.callback_name))
-                {
-                    out.push((target, reg.callback_name.as_str().fold_lower()));
-                }
+        if reg.callback_name.as_str().is_empty() || reg.callback_name.as_str().contains('\0') {
+            continue;
+        }
+        if let NotifyTarget::Module(module_name) = &reg.target {
+            if let Ok(c) = resolver.locate_common_module_candidates(db, module_name) {
+                push(c, &reg.callback_name);
             }
         }
     }
@@ -1167,15 +1155,15 @@ impl GraphBuildState {
 /// get a different first-seen spelling. This combined helper is for callers that
 /// process one batch in isolation and accept that per-batch ordering.
 pub fn project_batch_edges<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     index: &GraphIndex,
     state: &mut GraphBuildState,
 ) -> Vec<WorkspaceCallEdge> {
     let mut edges =
-        project_batch_call_edges(pool, db, batch, index, state, &Default::default()).edges;
-    edges.extend(project_batch_query_edges(pool, db, batch, state));
+        project_batch_call_edges(executor, db, batch, index, state, &Default::default()).edges;
+    edges.extend(project_batch_query_edges(executor, db, batch, state));
     edges
 }
 
@@ -1196,19 +1184,19 @@ impl BatchQueryRefs {
 /// after every batch's call pass preserves the exact global Pass-2-then-Pass-3
 /// canonicalization order without lowering the workspace's bodies a second time.
 pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     index: &GraphIndex,
     state: &mut GraphBuildState,
     reuse: &NotifyProjectionReuse,
 ) -> (BatchCallProjection, BatchQueryRefs) {
-    let results: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
+    let results: Vec<_> = parallel_per_module(executor, db, batch, |db, module| {
         let raw = summary_for_edge_projection(db, module, reuse);
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
         (
@@ -1285,7 +1273,7 @@ pub fn project_collected_batch_query_edges(
 /// recomputed in this phase's fresh database. An empty map is correct everywhere but
 /// a build that screened its modules.
 pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     index: &GraphIndex,
@@ -1298,12 +1286,12 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
     // the canonicalization deterministic. The unresolved-call refs are gathered in the
     // same parallel pass from the resolved summary (a memo hit), so the index upkeep
     // adds no extra body lowering; edge projection is unchanged → edge output is identical.
-    let results: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
+    let results: Vec<_> = parallel_per_module(executor, db, batch, |db, module| {
         let raw = summary_for_edge_projection(db, module, reuse);
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         (
             resolved,
@@ -1363,12 +1351,12 @@ pub struct BatchNotifyScreen {
 }
 
 pub fn screen_batch_notify_projection<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
 ) -> BatchNotifyScreen {
     let screened: Vec<Option<NotifyProjection>> =
-        parallel_per_module(pool, db, batch, |db, module| {
+        parallel_per_module(executor, db, batch, |db, module| {
             db.unwind_if_revision_cancelled();
             screen_module_notify_projection(db, module)
         });
@@ -1406,19 +1394,69 @@ fn screen_module_notify_projection(
     })
 }
 
-/// Keep a reverse reference for a qualified call only when its common-module
-/// receiver is declared by metadata but currently has no usable source body.
-/// `CallTarget::QualifiedModule` is produced by semantic call lowering, so this
-/// does not infer receivers from arbitrary field chains or source text.
-/// Run `f` for every module in `batch` in parallel on `pool`, returning the results
+/// Execution port for per-item batch work in [`GraphIndex`] and batch projection
+/// helpers. Keeps thread-pool scheduling (`rayon`) outside the semantic `hir-def`
+/// crate so callers supply their own isolated pool or a serial runner.
+pub trait BatchExecutor {
+    /// Run `f(seed, item)` for every item, returning results in `items` order.
+    /// Items are prioritized largest-first according to `size`; parallel runners
+    /// clone `seed` per worker while serial runners borrow `seed` on the calling
+    /// thread (avoiding a Salsa handle switch inside an active `attach`).
+    fn map_in_order_largest_first<S, T, R>(
+        &self,
+        seed: &S,
+        items: &[T],
+        size: impl Fn(&T) -> usize,
+        f: impl Fn(&S, &T) -> R + Sync + Send,
+    ) -> Vec<R>
+    where
+        S: Clone + Send,
+        T: Sync,
+        R: Send;
+}
+
+/// Indices into `items` ordered largest-first by `size`, breaking ties by
+/// original index so greedy schedulers and serial runners share one ordering.
+pub fn largest_first_order<T>(items: &[T], size: impl Fn(&T) -> usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let sizes: Vec<usize> = items.iter().map(size).collect();
+    order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then(a.cmp(&b)));
+    order
+}
+
+/// Single-threaded [`BatchExecutor`] that runs items largest-first on the calling
+/// thread and returns results in `items` order.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SerialBatchExecutor;
+
+impl BatchExecutor for SerialBatchExecutor {
+    fn map_in_order_largest_first<S, T, R>(
+        &self,
+        seed: &S,
+        items: &[T],
+        size: impl Fn(&T) -> usize,
+        f: impl Fn(&S, &T) -> R + Sync + Send,
+    ) -> Vec<R>
+    where
+        S: Clone + Send,
+        T: Sync,
+        R: Send,
+    {
+        let order = largest_first_order(items, size);
+        let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+        for index in order {
+            results[index] = Some(f(seed, &items[index]));
+        }
+        results.into_iter().map(|result| result.expect("every item ran once")).collect()
+    }
+}
+
+/// Run `f` for every module in `batch` through `executor`, returning the results
 /// in `batch` order. The database is `Send` but not `Sync` (a per-handle query
-/// stack), so each rayon job works on its own cheap `db` clone — the clones share
-/// the underlying memo storage. The work runs on the caller-supplied `pool`, never
-/// the global one, so concurrent builds (each with its own pool and database) never
-/// share a worker thread — Salsa attaches at most one database to any thread, and a
-/// salsa query that itself parallelises (e.g. metadata loading) stays on this pool.
+/// stack), so each job works on its own cheap `db` clone — the clones share
+/// the underlying memo storage.
 fn parallel_per_module<DB, R, F>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     f: F,
@@ -1429,9 +1467,9 @@ where
     F: Fn(&DB, ModuleId) -> R + Sync + Send,
 {
     // A module's cost is roughly its text: the largest go first so the batch does
-    // not end with one big module running alone while the pool idles.
+    // not end with one big module running alone while workers idle.
     parallel_per_item(
-        pool,
+        executor,
         db,
         batch,
         batch,
@@ -1440,66 +1478,16 @@ where
     )
 }
 
-/// Run `f(seed, item)` for every item on `pool`, with the results in `items` order
-/// however the items were scheduled. Each job gets its own clone of `seed`. The
-/// items run largest first by `size`, every worker taking the next-largest from one
-/// cursor — a greedy longest-first schedule, which a split-and-steal `par_iter` over
-/// a sorted list would not give (it hands each worker a contiguous run of the list).
-pub fn map_in_order_largest_first<S, T, R>(
-    pool: &rayon::ThreadPool,
-    seed: S,
-    items: &[T],
-    size: impl Fn(&T) -> usize,
-    f: impl Fn(&mut S, &T) -> R + Sync + Send,
-) -> Vec<R>
-where
-    S: Clone + Send,
-    T: Sync,
-    R: Send,
-{
-    use rayon::prelude::*;
-
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    let sizes: Vec<usize> = items.iter().map(size).collect();
-    order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then(a.cmp(&b)));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let jobs = pool.current_num_threads().clamp(1, items.len().max(1));
-    let parts: Vec<Vec<(usize, R)>> = pool.install(|| {
-        (0..jobs)
-            .into_par_iter()
-            .with_max_len(1)
-            .map_with(seed, |seed, _| {
-                let mut done = Vec::new();
-                loop {
-                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&index) = order.get(at) else { break };
-                    done.push((index, f(seed, &items[index])));
-                }
-                done
-            })
-            .collect()
-    });
-    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
-    for (index, result) in parts.into_iter().flatten() {
-        results[index] = Some(result);
-    }
-    results.into_iter().map(|result| result.expect("every item ran once")).collect()
-}
-
 #[cfg(test)]
-mod map_in_order_tests {
-    use super::map_in_order_largest_first;
+mod serial_batch_executor_tests {
+    use super::{BatchExecutor, SerialBatchExecutor};
 
-    /// One worker makes the schedule observable: it runs the items largest first,
-    /// yet the results come back in the items' own order.
     #[test]
-    fn results_are_in_item_order_while_work_runs_largest_first() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    fn serial_executor_runs_largest_first_and_returns_in_item_order() {
         let items = [1usize, 100, 10, 1000];
         let ran = std::sync::Mutex::new(Vec::new());
-        let results = map_in_order_largest_first(
-            &pool,
-            (),
+        let results = SerialBatchExecutor.map_in_order_largest_first(
+            &(),
             &items,
             |&size| size,
             |(), &size| {
@@ -1510,14 +1498,6 @@ mod map_in_order_tests {
         assert_eq!(results, vec![2, 200, 20, 2000]);
         assert_eq!(ran.into_inner().unwrap(), vec![1000, 100, 10, 1]);
     }
-
-    #[test]
-    fn every_item_runs_once_on_a_wide_pool() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
-        let items: Vec<usize> = (0..1000).map(|i| (i * 7919) % 97).collect();
-        let results = map_in_order_largest_first(&pool, 0u8, &items, |&s| s, |_, &s| s + 1);
-        assert_eq!(results, items.iter().map(|s| s + 1).collect::<Vec<_>>());
-    }
 }
 
 /// The generic core of [`parallel_per_module`]: run `f` over arbitrary
@@ -1525,7 +1505,7 @@ mod map_in_order_tests {
 /// so the pre-pool warm-up can seed the configuration loader for every root they
 /// reach (see the comment below).
 fn parallel_per_item<DB, T, R, F>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     items: &[T],
     warm: &[ModuleId],
@@ -1540,12 +1520,12 @@ where
 {
     // Warm the configuration loader ONCE on THIS thread before the parallel region.
     // `bsl_metadata::load_from_directory` (reached through the lru-cached
-    // `load_configuration` query) fans out over its own `rayon::scope`; if it ran
-    // inside a parallel job, a free worker could steal a sibling job — carrying a
+    // `load_configuration` query) fans out over its own nested parallel scope; if it
+    // ran inside a parallel job, a free worker could steal a sibling job — carrying a
     // different `db` clone — into that scope and attach a second database to a thread
     // mid-query, which Salsa forbids. The clones share the `Zalsa`, so the per-module
     // jobs below find the loader cached and never open a nested scope; their own
-    // per-file metadata/visibility work runs in the pool. It is the only internally
+    // per-file metadata/visibility work runs in the executor. It is the only internally
     // parallel query the build reaches (no type inference), so this warm-up closes
     // the window.
     //
@@ -1559,12 +1539,12 @@ where
         db.warm_config_roots(warm);
     }
 
-    map_in_order_largest_first(pool, db.clone(), items, size, |db, item| {
+    executor.map_in_order_largest_first(db, items, size, |db, item| {
         // Mark the job so internally-parallel entry points (the metadata loader)
         // can detect that the warm-up above failed to keep them off this pool,
         // instead of deadlocking silently.
         let _guard = stdx::par_guard::enter_no_nested_parallelism();
-        f(&*db, item)
+        f(db, item)
     })
 }
 
@@ -1573,7 +1553,7 @@ where
 /// `state`, so query-only metadata objects inherit the spelling the fold's Pass 3
 /// would give them (call sites win first, exactly as in the fold).
 pub fn project_batch_query_edges<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     state: &mut GraphBuildState,
@@ -1581,7 +1561,7 @@ pub fn project_batch_query_edges<DB: ConfigsDatabase + Clone + Send>(
     // Collect each module's query reads from its SDBL HIR in parallel (read-only),
     // then project edges sequentially in `batch` order so the shared
     // canonicalization/dedup matches the fold byte-for-byte.
-    let collected: Vec<_> = parallel_per_module(pool, db, batch, |db, module| {
+    let collected: Vec<_> = parallel_per_module(executor, db, batch, |db, module| {
         crate::queries::collect_module_query_refs(db, module)
     });
 
@@ -1652,14 +1632,14 @@ struct CollectedBinding {
 /// nodes/edges untouched (form structure comes from form XML, so any form-structure
 /// change is a metadata drift that already forces a full rebuild).
 pub fn project_batch_form_edges<DB: ConfigsDatabase + Clone + Send>(
-    pool: &rayon::ThreadPool,
+    executor: &impl BatchExecutor,
     db: &DB,
     batch: &[ModuleId],
     paths: &FxHashMap<FileId, String>,
     state: &mut GraphBuildState,
 ) -> Vec<WorkspaceCallEdge> {
     let collected: Vec<Option<CollectedForm>> =
-        parallel_per_module(pool, db, batch, |db, module| {
+        parallel_per_module(executor, db, batch, |db, module| {
             let path = paths.get(&module.file_id)?;
             let key = crate::module_index::parse_form_module_path(path)?;
             let metadata = db.module_metadata(module);
@@ -2304,8 +2284,7 @@ fn strip_root<'a>(abs: &'a str, root: &str) -> Option<&'a str> {
     let (abs, root) = (without_windows_prefix(abs), without_windows_prefix(root));
     let mut rest = abs.chars();
     for expected in root.chars() {
-        let found = rest.next()?;
-        if !found.to_lowercase().eq(expected.to_lowercase()) {
+        if stdx::case::fold_case(rest.next()?) != stdx::case::fold_case(expected) {
             return None;
         }
     }

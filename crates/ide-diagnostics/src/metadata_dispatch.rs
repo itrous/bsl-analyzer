@@ -14,7 +14,9 @@ pub(crate) const METADATA_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::ExportVariables,
     DiagnosticCode::SameMetadataObjectAndChildNames,
     DiagnosticCode::DenyIncompleteValues,
+    DiagnosticCode::DocumentRealTimePostingOfCalculations,
     DiagnosticCode::ForbiddenMetadataName,
+    DiagnosticCode::DocumentWritesModifiedRegisterRecords,
     DiagnosticCode::MetadataObjectNameLength,
     DiagnosticCode::MissingFormEventHandler,
     DiagnosticCode::OrdinaryFormDialogUnread,
@@ -79,7 +81,17 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
 
     diagnostics.extend(handlers::deny_incomplete_values::from_metadata(metadata_ref, ctx));
 
+    diagnostics.extend(handlers::document_real_time_posting_of_calculations::from_metadata(
+        metadata_ref,
+        ctx,
+    ));
+
     diagnostics.extend(handlers::forbidden_metadata_name::from_metadata(metadata_ref, ctx));
+
+    diagnostics.extend(handlers::document_writes_modified_register_records::from_metadata(
+        metadata_ref,
+        ctx,
+    ));
 
     diagnostics.extend(handlers::metadata_object_name_length::from_metadata(metadata_ref, ctx));
 

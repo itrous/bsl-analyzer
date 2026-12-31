@@ -66,7 +66,8 @@ fn copy_fixture_into(dst: &Path) {
 async fn workspace_client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid workspace project"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project"),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));
@@ -336,7 +337,9 @@ fn stage_two_roots_sharing_a_path() -> (TempDir, TempDir) {
 
 /// A workspace server with the opt-in `references` tool enabled, as `--enable-tool` does.
 async fn client_with_references(root: &Path) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let gate = ToolGate::for_launch(McpProfile::Workspace, &["references".to_owned()]);
     let server = McpServer::with_gate(McpProfile::Workspace, state, &gate);
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);

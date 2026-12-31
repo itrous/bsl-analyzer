@@ -200,98 +200,9 @@ fn trailing_dot_range(refs: &SyntaxNode) -> Option<TextRange> {
 }
 
 pub fn extract_sdbl_with_corrections(node: &SyntaxNode) -> Option<(String, Vec<(usize, usize)>)> {
-    let mut result = String::new();
-    let mut corrections = Vec::new();
-    let mut tokens = node.children_with_tokens().filter_map(|it| it.into_token());
-
-    let first_token = tokens.next()?;
-
-    match first_token.kind() {
-        SyntaxKind::STRING => {
-            let text = first_token.text();
-            if text.len() < 2 {
-                return None;
-            }
-            let inner = &text[1..text.len() - 1];
-
-            let mut pos = 0;
-            let mut chars = inner.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '"' && chars.peek() == Some(&'"') {
-                    chars.next();
-                    result.push('"');
-                    corrections.push((pos, 1));
-                    pos += 1;
-                } else {
-                    result.push(ch);
-                    pos += ch.len_utf8();
-                }
-            }
-        }
-        SyntaxKind::STRING_START => {
-            let text = first_token.text();
-            if text.is_empty() {
-                return None;
-            }
-
-            let first_line = &text[1..];
-            let mut pos = 0;
-            let mut chars = first_line.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '"' && chars.peek() == Some(&'"') {
-                    chars.next();
-                    result.push('"');
-                    corrections.push((pos, 1));
-                    pos += 1;
-                } else {
-                    result.push(ch);
-                    pos += ch.len_utf8();
-                }
-            }
-
-            for token in tokens {
-                match token.kind() {
-                    SyntaxKind::NEWLINE => {
-                        result.push('\n');
-                        pos += 1;
-                    }
-                    SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL => {
-                        let text = token.text();
-                        let content = if let Some(c) = text.strip_prefix('|') {
-                            if token.kind() == SyntaxKind::STRING_TAIL {
-                                c.strip_suffix('"').unwrap_or(c)
-                            } else {
-                                c
-                            }
-                        } else {
-                            text
-                        };
-
-                        let mut chars = content.chars().peekable();
-                        while let Some(ch) = chars.next() {
-                            if ch == '"' && chars.peek() == Some(&'"') {
-                                chars.next();
-                                result.push('"');
-                                corrections.push((pos, 1));
-                                pos += 1;
-                            } else {
-                                result.push(ch);
-                                pos += ch.len_utf8();
-                            }
-                        }
-
-                        if token.kind() == SyntaxKind::STRING_TAIL {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => return None,
-    }
-
-    Some((result, corrections))
+    let mut sink = CorrectionsOnlySink::default();
+    push_literal_text(&mut sink, node, node.text_range().start())?;
+    Some((sink.text, sink.quote_corrections))
 }
 
 /// Where one piece of the active text lies in the literal: `text_len` bytes of
@@ -399,7 +310,40 @@ pub fn extract_torn_literal(literal: &SyntaxNode) -> Option<(String, LiteralText
         return None;
     }
     let mut builder = TornLiteralBuilder::default();
-    push_literal_text(&mut builder, literal, literal.text_range().start()).then(|| builder.finish())
+    push_literal_text(&mut builder, literal, literal.text_range().start())?;
+    Some(builder.finish())
+}
+
+/// Decoded SDBL query text together with either quote corrections (single-segment
+/// LF/CRLF literal) or an explicit [`LiteralTextMap`].
+#[derive(Debug)]
+pub struct ExtractedSdblLiteral {
+    pub text: String,
+    pub quote_corrections: Vec<(usize, usize)>,
+    pub literal_map: Option<LiteralTextMap>,
+}
+
+/// Extracts SDBL query text from a string `LITERAL` node.
+///
+/// Returns an explicit [`LiteralTextMap`] whenever the literal uses constructs that
+/// `map_range_query_to_literal` does not model (extension directives, adjacent segments,
+/// multiline recovery closing with `STRING`, or standalone CR line breaks); otherwise
+/// returns `quote_corrections` with `None` without building a character map.
+pub fn extract_sdbl_literal(literal: &SyntaxNode) -> Option<ExtractedSdblLiteral> {
+    let mut sink = CorrectionsOnlySink::default();
+    let scan = push_literal_text(&mut sink, literal, literal.text_range().start())?;
+    if scan.needs_map {
+        let mut builder = TornLiteralBuilder::default();
+        push_literal_text(&mut builder, literal, literal.text_range().start())?;
+        let (text, map) = builder.finish();
+        Some(ExtractedSdblLiteral { text, quote_corrections: Vec::new(), literal_map: Some(map) })
+    } else {
+        Some(ExtractedSdblLiteral {
+            text: sink.text,
+            quote_corrections: sink.quote_corrections,
+            literal_map: None,
+        })
+    }
 }
 
 /// One operand of a constant string concatenation: a string literal, or a
@@ -429,9 +373,7 @@ pub fn extract_concatenated_text(pieces: &[ConcatPiece]) -> Option<(String, Lite
     for piece in pieces {
         match piece {
             ConcatPiece::Literal(literal) => {
-                if !push_literal_text(&mut builder, literal, base) {
-                    return None;
-                }
+                push_literal_text(&mut builder, literal, base)?;
             }
             ConcatPiece::Char(ch, range) => {
                 let start = u32::from(range.start()).saturating_sub(u32::from(base));
@@ -443,70 +385,194 @@ pub fn extract_concatenated_text(pieces: &[ConcatPiece]) -> Option<(String, Lite
     Some(builder.finish())
 }
 
-/// Appends the active text of one string literal to `builder`, its positions
-/// relative to `base`. `false` when the node holds no string.
+/// Decodes the active text of a BSL string `LITERAL` node (single-line,
+/// multiline, adjacent segments, and extension-torn literals) using the same
+/// token rules as [`extract_torn_literal`] and [`extract_concatenated_text`].
+pub fn extract_string_literal(literal: &SyntaxNode) -> Option<String> {
+    let mut sink = TextOnlySink(String::new());
+    push_literal_text(&mut sink, literal, literal.text_range().start()).map(|_| sink.0)
+}
+
+struct LiteralScan {
+    needs_map: bool,
+}
+
+/// Appends the active text of one string literal to `sink`, its positions
+/// relative to `base`. `None` when the node holds no string.
 fn push_literal_text(
-    builder: &mut TornLiteralBuilder,
+    sink: &mut impl LiteralSink,
     literal: &SyntaxNode,
     base: TextSize,
-) -> bool {
+) -> Option<LiteralScan> {
     let relative = |offset: TextSize| u32::from(offset - base);
-    let mut started = false;
-    let mut line_break_start = None;
+    let mut segments = 0usize;
+    let mut needs_map = false;
+    let mut open_multiline = false;
+    let mut skip_directive_newline = false;
+    let mut pending_break: Option<(u32, u32)> = None;
+    let mut deferred_break: Option<(u32, u32)> = None;
+    let mut directive_break_start: Option<u32> = None;
+    let mut cr_before_nl: Option<u32> = None;
 
-    for child in literal.children_with_tokens() {
+    let mut children = literal.children_with_tokens().peekable();
+    while let Some(child) = children.next() {
         let token = match child {
             NodeOrToken::Node(_) => {
-                line_break_start = None;
+                needs_map = true;
+                if let Some(prev) = pending_break.take() {
+                    deferred_break.get_or_insert(prev);
+                }
+                directive_break_start = None;
+                cr_before_nl = None;
+                skip_directive_newline = true;
                 continue;
             }
             NodeOrToken::Token(token) => token,
         };
         let start = relative(token.text_range().start());
         match token.kind() {
-            SyntaxKind::STRING if !started => {
+            SyntaxKind::STRING if !open_multiline => {
                 let text = token.text();
-                let content = text[1..].strip_suffix('"').unwrap_or(&text[1..]);
-                builder.push_content(content, start + 1);
-                return true;
+                if text.len() < 2 {
+                    return None;
+                }
+                let content = &text[1..text.len() - 1];
+                sink.push_content(content, start + 1);
+                sink.set_content_end(start + 1 + content.len() as u32);
+                segments += 1;
+                if segments > 1 {
+                    needs_map = true;
+                }
+                skip_directive_newline = false;
             }
-            SyntaxKind::STRING_START if !started => {
-                started = true;
-                builder.push_content(&token.text()[1..], start + 1);
-            }
-            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if started => {
+            SyntaxKind::STRING if open_multiline => {
+                // `string_continuation_tail` accepts `STRING` as closing a multiline literal
+                // without `|`; keep the opening quote so `"а\n"б"` stays distinct from `"а"`
+                // and `"а\n|б"`.
+                needs_map = true;
+                if let Some((b_start, _)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, start - b_start);
+                } else if deferred_break.take().is_some() {
+                    let b_start = directive_break_start.take().unwrap_or(start);
+                    sink.push_unit('\n', b_start, start - b_start);
+                }
+                directive_break_start = None;
+                cr_before_nl = None;
                 let text = token.text();
-                let break_start = line_break_start.take().unwrap_or(start);
-                builder.push_unit('\n', break_start, start + 1 - break_start);
+                let content = text.strip_suffix('"').unwrap_or(text);
+                sink.push_content(content, start);
+                sink.set_content_end(start + content.len() as u32);
+                open_multiline = false;
+                skip_directive_newline = false;
+            }
+            SyntaxKind::STRING_START if !open_multiline => {
+                let text = token.text();
+                if text.is_empty() {
+                    return None;
+                }
                 let content = &text[1..];
+                open_multiline = true;
+                segments += 1;
+                if segments > 1 {
+                    needs_map = true;
+                }
+                skip_directive_newline = false;
+                sink.push_content(content, start + 1);
+                sink.set_content_end(start + 1 + content.len() as u32);
+            }
+            SyntaxKind::STRING_PART | SyntaxKind::STRING_TAIL if open_multiline => {
+                let text = token.text();
+                let content = text.strip_prefix('|').unwrap_or(text);
+                let prefix_len = (text.len() - content.len()) as u32;
+                if let Some((b_start, _)) = pending_break.take() {
+                    sink.push_unit('\n', b_start, start + prefix_len - b_start);
+                } else if deferred_break.take().is_some() {
+                    let b_start = directive_break_start.take().unwrap_or(start);
+                    sink.push_unit('\n', b_start, (start + prefix_len - b_start).max(1));
+                }
+                directive_break_start = None;
+                cr_before_nl = None;
                 let content = if token.kind() == SyntaxKind::STRING_TAIL {
                     content.strip_suffix('"').unwrap_or(content)
                 } else {
                     content
                 };
-                builder.push_content(content, start + 1);
+                sink.push_content(content, start + prefix_len);
+                sink.set_content_end(start + prefix_len + content.len() as u32);
                 if token.kind() == SyntaxKind::STRING_TAIL {
-                    break;
+                    open_multiline = false;
+                }
+                skip_directive_newline = false;
+            }
+            SyntaxKind::NEWLINE if open_multiline => {
+                let b_start = cr_before_nl.take().unwrap_or(start);
+                let b_len = start + u32::from(token.text_range().len()) - b_start;
+                if skip_directive_newline {
+                    skip_directive_newline = false;
+                    if deferred_break.is_some() {
+                        directive_break_start = Some(b_start);
+                    }
+                } else if let Some((prev_start, prev_len)) = pending_break.replace((b_start, b_len))
+                {
+                    sink.push_unit('\n', prev_start, prev_len);
                 }
             }
-            SyntaxKind::NEWLINE => line_break_start = Some(start),
-            SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => line_break_start = None,
-            kind if kind.is_trivia() => {}
+            SyntaxKind::WHITESPACE if open_multiline => {
+                cr_before_nl = None;
+                let next_is_newline = matches!(
+                    children.peek(),
+                    Some(NodeOrToken::Token(next)) if next.kind() == SyntaxKind::NEWLINE
+                );
+                let bytes = token.text().as_bytes();
+                let limit = if next_is_newline && bytes.last() == Some(&b'\r') {
+                    cr_before_nl = Some(start + (bytes.len() - 1) as u32);
+                    bytes.len() - 1
+                } else {
+                    bytes.len()
+                };
+                for (i, &b) in bytes[..limit].iter().enumerate() {
+                    if b == b'\r' {
+                        needs_map = true;
+                        let cr_start = start + i as u32;
+                        if skip_directive_newline {
+                            skip_directive_newline = false;
+                            if deferred_break.is_some() {
+                                directive_break_start = Some(cr_start);
+                            }
+                        } else if let Some((prev_start, prev_len)) =
+                            pending_break.replace((cr_start, 1))
+                        {
+                            sink.push_unit('\n', prev_start, prev_len);
+                        }
+                    }
+                }
+            }
+            SyntaxKind::PRE_INSERT | SyntaxKind::PRE_END_INSERT => {
+                needs_map = true;
+                if let Some(prev) = pending_break.take() {
+                    deferred_break.get_or_insert(prev);
+                }
+                directive_break_start = None;
+                cr_before_nl = None;
+                skip_directive_newline = true;
+            }
+            kind if kind.is_trivia() => {
+                cr_before_nl = None;
+            }
             _ => break,
         }
     }
 
-    started
+    if let Some((b_start, b_len)) = pending_break.take().or_else(|| deferred_break.take()) {
+        sink.push_unit('\n', b_start, b_len);
+    }
+
+    (segments > 0).then_some(LiteralScan { needs_map })
 }
 
-#[derive(Default)]
-struct TornLiteralBuilder {
-    text: String,
-    units: Vec<MapUnit>,
-    content_end: u32,
-}
+trait LiteralSink {
+    fn push_unit(&mut self, ch: char, literal_start: u32, literal_len: u32);
 
-impl TornLiteralBuilder {
     fn push_content(&mut self, content: &str, literal_start: u32) {
         let mut chars = content.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
@@ -518,9 +584,42 @@ impl TornLiteralBuilder {
                 self.push_unit(ch, at, ch.len_utf8() as u32);
             }
         }
-        self.content_end = literal_start + content.len() as u32;
     }
 
+    fn set_content_end(&mut self, _end: u32) {}
+}
+
+struct TextOnlySink(String);
+
+impl LiteralSink for TextOnlySink {
+    fn push_unit(&mut self, ch: char, _literal_start: u32, _literal_len: u32) {
+        self.0.push(ch);
+    }
+}
+
+#[derive(Default)]
+struct CorrectionsOnlySink {
+    text: String,
+    quote_corrections: Vec<(usize, usize)>,
+}
+
+impl LiteralSink for CorrectionsOnlySink {
+    fn push_unit(&mut self, ch: char, _literal_start: u32, literal_len: u32) {
+        if ch == '"' && literal_len == 2 {
+            self.quote_corrections.push((self.text.len(), 1));
+        }
+        self.text.push(ch);
+    }
+}
+
+#[derive(Default)]
+struct TornLiteralBuilder {
+    text: String,
+    units: Vec<MapUnit>,
+    content_end: u32,
+}
+
+impl LiteralSink for TornLiteralBuilder {
     fn push_unit(&mut self, ch: char, literal_start: u32, literal_len: u32) {
         let text_start = self.text.len() as u32;
         self.text.push(ch);
@@ -533,6 +632,12 @@ impl TornLiteralBuilder {
         self.content_end = literal_start + literal_len;
     }
 
+    fn set_content_end(&mut self, end: u32) {
+        self.content_end = end;
+    }
+}
+
+impl TornLiteralBuilder {
     fn finish(self) -> (String, LiteralTextMap) {
         let text_len = self.text.len() as u32;
         (self.text, LiteralTextMap { units: self.units, text_len, content_end: self.content_end })

@@ -52,26 +52,33 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     // A suppressed execution is no ground for any caller, so it is cut before reachability. A
     // suppressed call is another matter: the finalizer hides that finding alone, and its callee
     // stays a ground for the other callers.
-    let suppressions = SuppressionLookup::new(
-        &ctx.parse().syntax_node(),
-        &ctx.file_text(),
-        ctx.config.bslls_suppression_compat,
-    );
-    let active: FxHashSet<QueryCallKey> = infer
-        .query_facts_by_body
-        .iter()
-        .flat_map(|(&owner, facts)| {
-            facts
-                .executions
-                .iter()
-                .map(move |execution| QueryCallKey { owner, call: execution.call })
-        })
-        .filter(|site| {
-            site_range(site).is_some_and(|range| !suppressions.is_suppressed(range.start(), code))
-        })
-        .collect();
+    let suppressions = SuppressionLookup::of(ctx);
+    let mut active: FxHashSet<QueryCallKey> = FxHashSet::default();
+    let mut suppressed: FxHashSet<QueryCallKey> = FxHashSet::default();
+    for (&owner, facts) in &infer.query_facts_by_body {
+        for execution in &facts.executions {
+            let site = QueryCallKey { owner, call: execution.call };
+            let Some(range) = site_range(&site) else { continue };
+            if suppressions.is_suppressed(range.start(), code) {
+                suppressed.insert(site);
+            } else {
+                active.insert(site);
+            }
+        }
+    }
 
-    query_in_loop_candidates(&infer.query_facts_by_body, &active)
+    let mut candidates = query_in_loop_candidates(&infer.query_facts_by_body, &active);
+    if !suppressed.is_empty() {
+        // The execution's own finding goes on to the finalizer, which hides and counts it.
+        candidates.extend(
+            query_in_loop_candidates(&infer.query_facts_by_body, &suppressed)
+                .into_iter()
+                .filter(|candidate| !matches!(candidate, QueryInLoopCandidate::LocalCall { .. })),
+        );
+    }
+
+    let item_tree = ctx.item_tree();
+    candidates
         .into_iter()
         .filter_map(|candidate| {
             let (site, finding_code, message) = match candidate {
@@ -80,7 +87,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                     (site, code, REGISTER_READ_MESSAGE.to_string())
                 }
                 QueryInLoopCandidate::LocalCall { site, target } => {
-                    let name = ctx.interface_method(target)?.name.clone();
+                    let name = item_tree.method(target.local_id)?.name().clone();
                     (
                         site,
                         local_call_code,

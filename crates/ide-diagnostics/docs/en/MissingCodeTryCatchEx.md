@@ -35,11 +35,25 @@ recognized by name: a record-or-notify verb together with an error, log, or
 event noun — `ЗаписатьОшибкуВЖурналРегистрации`,
 `ДобавитьСообщениеДляЖурналаРегистрации`, `СообщитьОбОшибке`,
 `ЗаписатьСобытиеПодсистемы`, `WriteErrorToLog`, `AddMessageForEventLog`,
-`LogError`, `ShowWarning`, etc. English names are split into words
+`LogError`, `ShowWarning`, etc. `MessageToUser` (`СообщитьПользователю`) counts
+only under the library modules that export it: `Common`, `CommonClient`,
+`CommonClientServer` (as well as legacy `CommonUse`, `CommonUseClient`,
+`CommonUseClientServer`) for `MessageToUser`, and `ОбщегоНазначения`,
+`ОбщегоНазначенияКлиент`, `ОбщегоНазначенияКлиентСервер` for
+`СообщитьПользователю`. A method of that name on another object, a
+cross-language combination, or a procedure of the module itself is not
+reporting. English names are split into words
 (`WriteErrorToLog` → write, error, to, log) and the verb and the noun must be
 whole words, so `log` inside `Catalog` or `Dialog` does not count; `log` is a
-verb only as the first word (`LogError`, not `ReadEventLog`). The callee body
-is not read: the decision depends only on the name. Pure formatters
+verb only as the first word (`LogError`, not `ReadEventLog`).
+
+A project procedure with any other name counts as logging when it, or a procedure
+it calls, writes to the event log: through `WriteLogEvent` or the library method
+`AddMessageForEventLog`. A write inside its own `Except` does not count: it tells
+of another error. When the procedure cannot be found, the diagnostic stays and
+its message says that logging is not confirmed.
+
+Pure formatters
 (`ПодробноеПредставлениеОшибки`, `ErrorDescription`) do not count as
 reporting: a block that only formats the error stays "silent".
 

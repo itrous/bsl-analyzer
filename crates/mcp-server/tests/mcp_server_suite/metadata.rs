@@ -98,7 +98,9 @@ fn stage_workspace_with_metadata_union() -> TempDir {
 }
 
 async fn workspace_client(root: &Path) -> Client {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     workspace_client_with_state(state).await
 }
 
@@ -277,7 +279,9 @@ async fn tools_list_publishes_the_mode_dependent_object_type_contract() {
 async fn source_and_auto_without_connection_keep_form_on_the_source_path() {
     let ws = stage_workspace();
     let live = RejectingLiveService::start().await;
-    let mut state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace");
+    let mut state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace");
     state.add_onec_connection(
         "live".into(),
         OnecConnection::new(onec_client::Client::new(&live.url, "", ""), false),
@@ -358,7 +362,9 @@ async fn documented_source_object_example_returns_the_parsed_union_over_mcp() {
 async fn infobase_and_auto_with_connection_pass_object_type_through_once() {
     let ws = stage_workspace();
     let live = RejectingLiveService::start().await;
-    let mut state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace");
+    let mut state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace");
     state.add_onec_connection(
         "live".into(),
         OnecConnection::new(onec_client::Client::new(&live.url, "", ""), false),
@@ -395,7 +401,9 @@ async fn infobase_and_auto_with_connection_pass_object_type_through_once() {
 async fn live_metadata_object_and_tree_obey_the_combined_output_budget() {
     let ws = stage_workspace();
     let live = RespondingLiveService::start().await;
-    let mut state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace");
+    let mut state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace");
     state.add_onec_connection(
         "live".into(),
         OnecConnection::new(onec_client::Client::new(&live.url, "", ""), false),

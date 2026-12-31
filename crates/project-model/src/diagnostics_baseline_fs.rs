@@ -251,6 +251,14 @@ fn open_regular_file(
     Ok(file)
 }
 
+impl bsl_config::BaselineFileReader for ManagedBaselineDirectory {
+    type File = std::fs::File;
+
+    fn open_file(&self, path: &str) -> io::Result<Self::File> {
+        ManagedBaselineDirectory::open_file(self, path)
+    }
+}
+
 fn read_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true);

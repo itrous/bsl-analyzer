@@ -43,7 +43,10 @@ async fn initialized_session(
     shutdown: &CancellationToken,
 ) -> (RunningService<RoleClient, ()>, JoinHandle<anyhow::Result<()>>) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    );
     let task = tokio::spawn(serve_stream_with_shutdown(server, server_io, shutdown.clone()));
     let client = tokio::time::timeout(SHUTDOWN_TIMEOUT, ().serve(client_io))
         .await
@@ -91,7 +94,10 @@ async fn session_finished(task: JoinHandle<anyhow::Result<()>>) {
 
 #[tokio::test]
 async fn cancelled_query_execute_does_not_start_native_request() {
-    let server = McpServer::new(McpProfile::Workspace, SharedState::shared());
+    let server = McpServer::new(
+        McpProfile::Workspace,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    );
     let cancel = CancellationToken::new();
     cancel.cancel();
     let params = serde_json::from_value(serde_json::json!({
@@ -135,7 +141,11 @@ async fn cancelled_query_execute_finishes_its_handler_without_retry() {
         "current".to_owned(),
         OnecConnection::new(onec_client::Client::new(&url, "", ""), false),
     );
-    let server = McpServer::new(McpProfile::Workspace, SharedState::shared()).for_session(config);
+    let server = McpServer::new(
+        McpProfile::Workspace,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    )
+    .for_session(config);
     let cancel = CancellationToken::new();
     let cancellation = tokio::spawn({
         let cancel = cancel.clone();
@@ -233,8 +243,12 @@ async fn shared_backend_sessions_keep_tool_gates_and_native_dispatch_local() {
     let workspace = stdx::test_temp::tempdir().unwrap();
     std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
     let cache = crate::WorkspaceCacheLayout::from_root(workspace.path().join("cache"));
-    let state = SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
-        .expect("valid workspace owner");
+    let state = SharedState::workspace_with_cache(
+        workspace.path().to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("valid workspace owner");
     let backend = McpServer::new(McpProfile::Workspace, state);
     let native_a = mock_native_service("native-a").await;
     let native_b = mock_native_service("native-b").await;
@@ -331,7 +345,10 @@ async fn shared_backend_sessions_keep_tool_gates_and_native_dispatch_local() {
 async fn stream_shutdown_closes_uninitialized_transport() {
     let shutdown = CancellationToken::new();
     let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    );
     let task = tokio::spawn(serve_stream_with_shutdown(server, server_io, shutdown.clone()));
     tokio::task::yield_now().await;
 
@@ -350,7 +367,10 @@ async fn silent_mcp_initialization_has_a_deadline_and_preserves_another_client()
     let shutdown = CancellationToken::new();
     let (healthy, healthy_task) = initialized_session(&shutdown).await;
     let (mut silent, stream) = tokio::io::duplex(4096);
-    let server = McpServer::new(McpProfile::Reference, SharedState::shared());
+    let server = McpServer::new(
+        McpProfile::Reference,
+        SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+    );
     tokio::time::pause();
     let task = tokio::spawn(serve_stream_with_shutdown(server, stream, shutdown.clone()));
     tokio::task::yield_now().await;
@@ -373,7 +393,7 @@ async fn silent_mcp_initialization_has_a_deadline_and_preserves_another_client()
 #[tokio::test]
 async fn workspace_cache_scope_stops_all_session_transports() {
     let daemon_shutdown = CancellationToken::new();
-    let state = SharedState::shared();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let server = McpServer::new(McpProfile::Reference, state.clone());
     let first = server.clone();
     let second = server;
@@ -450,8 +470,12 @@ async fn legacy_workspace_warning_stays_out_of_repeated_mcp_tool_responses() {
     )
     .unwrap();
     let cache = crate::cache::WorkspaceCacheLayout::from_root(workspace.path().join("cache"));
-    let state = SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
-        .expect("legacy extension project bootstraps");
+    let state = SharedState::workspace_with_cache(
+        workspace.path().to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("legacy extension project bootstraps");
 
     let shutdown = CancellationToken::new();
     let (client, task) =
@@ -518,8 +542,12 @@ async fn legacy_scope_change_retires_mcp_stream_and_reconnects_with_explicit_cac
     )
     .expect("legacy cache scope resolves");
     let old_layout = old_cache.root().to_path_buf();
-    let old_state = SharedState::workspace_with_cache(root.clone(), old_cache)
-        .expect("legacy workspace boots under its frozen cache scope");
+    let old_state = SharedState::workspace_with_cache(
+        root.clone(),
+        old_cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("legacy workspace boots under its frozen cache scope");
     let old_stop = old_state.scope_transport_stop();
     let old_shutdown = CancellationToken::new();
     let (old_client, old_task) =
@@ -569,8 +597,12 @@ async fn legacy_scope_change_retires_mcp_stream_and_reconnects_with_explicit_cac
     )
     .expect("InfoBase cache scope resolves");
     assert_ne!(explicit_cache.root(), old_layout, "scope changes the frozen cache layout");
-    let explicit_state = SharedState::workspace_with_cache(root, explicit_cache)
-        .expect("new workspace boots with the explicit cache scope");
+    let explicit_state = SharedState::workspace_with_cache(
+        root,
+        explicit_cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("new workspace boots with the explicit cache scope");
     let explicit_shutdown = CancellationToken::new();
     let (explicit_client, explicit_task) = initialized_workspace_session(
         explicit_state.clone(),
@@ -613,8 +645,12 @@ async fn workspace_catalog_schema_and_platform_calls_do_not_build_resident_or_gr
     )
     .expect("owned workspace cache resolves");
     let (state, held) = crate::graph::test_support::holding_the_first_build(|| {
-        SharedState::workspace_with_cache(workspace.path().to_path_buf(), cache)
-            .expect("workspace state initializes")
+        SharedState::workspace_with_cache(
+            workspace.path().to_path_buf(),
+            cache,
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("workspace state initializes")
     });
     assert!(held.holds_unconsulted(), "first graph publication is held at startup");
 
@@ -709,7 +745,7 @@ async fn workspace_catalog_schema_and_platform_calls_do_not_build_resident_or_gr
     .expect("platform syntax card finishes within the shutdown budget")
     .expect("platform syntax card answers over rmcp");
     let platform = platform.structured_content.expect("platform card has structured content");
-    assert_eq!(platform["schema_version"], "2");
+    assert_eq!(platform["schema_version"], "3");
     assert_eq!(platform["kind"], "type");
     assert_eq!(platform["name"], "Массив");
     assert_eq!(platform["english_name"], "Array");
@@ -769,8 +805,12 @@ async fn workspace_references_cancel_unwinds_first_walk_span_before_a_writer() {
         None,
     )
     .expect("owned cache layout resolves");
-    let state = SharedState::workspace_with_cache(root.to_path_buf(), cache)
-        .expect("workspace resident initializes");
+    let state = SharedState::workspace_with_cache(
+        root.to_path_buf(),
+        cache,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .expect("workspace resident initializes");
     let first_shutdown = CancellationToken::new();
     let sibling_shutdown = CancellationToken::new();
     let _cleanup = WorkspaceStreamCleanup {
@@ -1028,7 +1068,7 @@ async fn wire_cancel_before_epf_delegate_has_no_http_or_response() -> anyhow::Re
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
-    let mut state = SharedState::shared();
+    let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     state.add_onec_connection(
         "bp30_exchange_work".to_owned(),
         OnecConnection::with_optional_http(

@@ -19,8 +19,9 @@ use super::diagnostics::{
     is_global_begin_transaction_call, is_global_commit_transaction_call,
     is_global_rollback_transaction_call, is_inside_try_body,
 };
-use super::expr::{exprs_are_equal, lower_expr_node};
+use super::expr::lower_expr_node;
 use super::preproc::lower_preproc_if;
+use super::utils::{comparable_tokens, exprs_are_equal};
 use super::LoweringCtx;
 
 fn find_if_then_range(if_stmt: &SyntaxNode) -> TextRange {
@@ -72,31 +73,6 @@ fn find_else_range(else_clause: &SyntaxNode) -> TextRange {
     else_clause.text_range()
 }
 
-fn normalize_condition(condition: &str) -> String {
-    let mut result = String::new();
-    let mut in_string = false;
-
-    for ch in condition.chars() {
-        if ch == '"' {
-            in_string = !in_string;
-            result.push(ch);
-            continue;
-        }
-
-        if ch.is_whitespace() && !in_string {
-            continue;
-        }
-
-        if in_string {
-            result.push(ch);
-        } else {
-            result.push(ch.to_lowercase().next().unwrap_or(ch));
-        }
-    }
-
-    result
-}
-
 fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxNode]) {
     if condition_nodes.len() < 2 {
         return;
@@ -104,15 +80,13 @@ fn check_duplicated_conditions(ctx: &mut LoweringCtx, condition_nodes: &[SyntaxN
 
     use std::collections::HashMap;
 
-    let mut condition_map: HashMap<String, Vec<(usize, &SyntaxNode)>> = HashMap::new();
+    let mut condition_map: HashMap<Vec<String>, Vec<(usize, &SyntaxNode)>> = HashMap::new();
 
     for (i, node) in condition_nodes.iter().enumerate() {
-        let text = node.text().to_string();
-        let normalized = normalize_condition(&text);
-        condition_map.entry(normalized).or_default().push((i, node));
+        condition_map.entry(comparable_tokens(node)).or_default().push((i, node));
     }
 
-    for (_normalized_text, occurrences) in condition_map {
+    for (_tokens, occurrences) in condition_map {
         if occurrences.len() > 1 {
             for (_idx, node) in occurrences.iter().skip(1) {
                 let range = node.text_range();
@@ -483,7 +457,7 @@ pub(crate) fn lower_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stm
         return None;
     };
     let stmt_id = ctx.alloc_stmt(stmt, range);
-    if node.kind() == SyntaxKind::RAISE_STMT && node.children().nth(1).is_some() {
+    if node.kind() == SyntaxKind::RAISE_STMT && active_children(node).nth(1).is_some() {
         ctx.opaque_raises.push(stmt_id);
     }
     Some(stmt_id)
@@ -548,7 +522,7 @@ fn lower_assign_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let value_node = children.next()?;
     let value = lower_expr_node(ctx, &value_node);
 
-    if exprs_are_equal(&ctx.body, target, value) {
+    if exprs_are_equal(ctx, target, value) {
         ctx.emit(BodyDiagnostic::SelfAssign { range: node.text_range() });
     }
 
@@ -988,13 +962,17 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
         .find(|n| n.kind() == SyntaxKind::EXCEPT_CLAUSE)
         .and_then(|except_clause| {
             except_clause.children().find(|n| n.kind() == SyntaxKind::STMT_LIST).map(|n| {
-                ctx.in_except_block = true;
-                ctx.except_has_raise = n.descendants().any(|d| d.kind() == SyntaxKind::RAISE_STMT);
+                let except_has_raise = except_block_has_raise(&n);
+                // Вложенная `Попытка` стоит внутри внешнего `Исключение`: после неё
+                // продолжается внешний обработчик.
+                let outer_in_except = std::mem::replace(&mut ctx.in_except_block, true);
+                let outer_has_raise =
+                    std::mem::replace(&mut ctx.except_has_raise, except_has_raise);
 
                 let stmts = lower_stmt_list(ctx, &n).into_boxed_slice();
 
-                ctx.in_except_block = false;
-                ctx.except_has_raise = false;
+                ctx.in_except_block = outer_in_except;
+                ctx.except_has_raise = outer_has_raise;
 
                 stmts
             })
@@ -1004,8 +982,52 @@ fn lower_try_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     Some(Stmt::Try { body, except })
 }
 
+/// Whether this `Исключение` block itself contains an active `ВызватьИсключение`,
+/// excluding statements inside nested `Попытка ... Исключение` blocks and removed
+/// extension directives.
+fn except_block_has_raise(stmt_list: &SyntaxNode) -> bool {
+    let mut stack: Vec<SyntaxNode> = active_children(stmt_list).collect();
+    while let Some(child) = stack.pop() {
+        match child.kind() {
+            SyntaxKind::RAISE_STMT => return true,
+            SyntaxKind::TRY_STMT => {}
+            SyntaxKind::PRE_INSERT_DIR => {
+                if opaque_insert_has_raise(&child) {
+                    return true;
+                }
+            }
+            _ => stack.extend(active_children(&child)),
+        }
+    }
+    false
+}
+
+/// Scans raw tokens of a standalone `#Вставка ... #КонецВставки` region for an
+/// unnested `ВызватьИсключение` / `Raise` statement, ignoring member accesses
+/// and nested `Попытка ... КонецПопытки` blocks.
+fn opaque_insert_has_raise(node: &SyntaxNode) -> bool {
+    let mut try_depth = 0usize;
+    let mut prev_sig: Option<SyntaxKind> = None;
+    for token in node.descendants_with_tokens().filter_map(|el| el.into_token()) {
+        let kind = token.kind();
+        if kind.is_trivia() {
+            continue;
+        }
+        if prev_sig != Some(SyntaxKind::DOT) {
+            match kind {
+                SyntaxKind::KW_TRY => try_depth += 1,
+                SyntaxKind::KW_END_TRY => try_depth = try_depth.saturating_sub(1),
+                SyntaxKind::KW_RAISE if try_depth == 0 => return true,
+                _ => {}
+            }
+        }
+        prev_sig = Some(kind);
+    }
+    false
+}
+
 fn lower_raise_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
-    let value = node.children().next().map(|n| lower_expr_node(ctx, &n));
+    let value = active_children(node).next().map(|n| lower_expr_node(ctx, &n));
     Some(Stmt::Raise { value })
 }
 
@@ -1042,7 +1064,7 @@ pub(super) fn label_name_token(node: &SyntaxNode) -> Option<syntax::SyntaxToken>
 }
 
 fn lower_execute_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
-    if !ctx.is_client_only {
+    if !ctx.is_client_only_at(node.text_range()) {
         let range = node.text_range();
         ctx.emit(BodyDiagnostic::ExecuteExternalCode { range });
     }

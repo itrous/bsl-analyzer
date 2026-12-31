@@ -16,7 +16,10 @@ const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::DocCommentDescriptionEndsOnDot,
     DiagnosticCode::DocCommentFieldInDescriptionSuggestion,
     DiagnosticCode::DocCommentFieldName,
+    DiagnosticCode::DocCommentFieldType,
     DiagnosticCode::DocCommentParameterInDescriptionSuggestion,
+    DiagnosticCode::DocCommentRefLink,
+    DiagnosticCode::DocCommentType,
     DiagnosticCode::DocCommentUseMinus,
     DiagnosticCode::ExecuteExternalCode,
     DiagnosticCode::ExternalAppStarting,
@@ -105,6 +108,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (
         DiagnosticCode::MisplacedLoopControl,
         "structural keyword-context diagnostic (Прервать/Продолжить вне цикла); no platform identifier lookup",
+    ),
+    (
+        DiagnosticCode::AwaitOutsideAsync,
+        "structural keyword-context diagnostic (Ждать без Асинх); no platform identifier lookup",
     ),
     (DiagnosticCode::CodeBlockBeforeSub, "module layout diagnostic"),
     (DiagnosticCode::CodeOutOfRegion, "region placement diagnostic"),
@@ -269,6 +276,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "metadata handler-name resolution; requires service metadata fixture",
     ),
     (
+        DiagnosticCode::LockForUpdateWithoutTotalsSplitting,
+        "needs register metadata; RU/EN coverage lives in the handler tests",
+    ),
+    (
         DiagnosticCode::ObjectModifiedInOnWrite,
         "identifier-aware (handler name, ЭтотОбъект/ThisObject, attribute name_en) but needs object metadata, which the plain-source fixture cannot supply; the English path is covered by the handler unit tests",
     ),
@@ -319,7 +330,9 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::CommonModuleNameServerCall, "metadata CommonModule naming policy"),
     (DiagnosticCode::CommonModuleNameWords, "metadata CommonModule naming policy"),
     (DiagnosticCode::DenyIncompleteValues, "metadata register dimension policy"),
+    (DiagnosticCode::DocumentRealTimePostingOfCalculations, "metadata document posting policy"),
     (DiagnosticCode::ForbiddenMetadataName, "metadata object naming policy"),
+    (DiagnosticCode::DocumentWritesModifiedRegisterRecords, "metadata document posting policy"),
     (DiagnosticCode::MetadataObjectNameLength, "metadata object length policy"),
     (DiagnosticCode::MissingCommonModuleMethod, "retired code, never emitted"),
     (
@@ -329,6 +342,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (DiagnosticCode::MissingFormEventHandler, "form metadata handler-name resolution"),
     (DiagnosticCode::OrdinaryAppSupport, "configuration compatibility diagnostic"),
     (DiagnosticCode::OrdinaryFormDialogUnread, "rejected form sidecar diagnostic; needs form metadata"),
+    (DiagnosticCode::OrdinaryFormsInManagedApplication, "configuration property diagnostic"),
     (
         DiagnosticCode::PrivilegedModuleMethodCall,
         "metadata/cross-module call diagnostic; requires privileged module fixture",
@@ -475,6 +489,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (
         DiagnosticCode::UnknownQueryFunction,
         "SDBL function vocabulary check; the message names the misspelled function by design",
+    ),
+    (
+        DiagnosticCode::ChainedInPredicateInQuery,
+        "SDBL predicate structure; RU/EN coverage lives in the handler tests",
     ),
     (
         DiagnosticCode::InvalidVirtualTableParameters,
@@ -987,12 +1005,45 @@ EndProcedure"#,
 Procedure Test()
 EndProcedure"#,
     ),
+    (
+        DiagnosticCode::DocCommentRefLink,
+        r#"// См. MissingTarget
+Процедура Тест()
+КонецПроцедуры"#,
+        r#"// See MissingTarget
+Procedure Test()
+EndProcedure"#,
+    ),
+    (
+        DiagnosticCode::DocCommentType,
+        r#"// Параметры:
+//  А - UnknownCustomType - описание.
+Процедура Тест(А)
+КонецПроцедуры"#,
+        r#"// Parameters:
+//  A - UnknownCustomType - description.
+Procedure Test(A)
+EndProcedure"#,
+    ),
+    (
+        DiagnosticCode::DocCommentFieldType,
+        r#"// Параметры:
+//  А - Структура:
+//   * FieldA
+Процедура Тест(А)
+КонецПроцедуры"#,
+        r#"// Parameters:
+//  A - Structure:
+//   * FieldA
+Procedure Test(A)
+EndProcedure"#,
+    ),
 ];
 
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 250, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 259, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

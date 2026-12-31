@@ -125,7 +125,12 @@ async fn superseded_daemon_lifecycle() {
 
     let old_server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace_with_cache(root.clone(), cache.clone()).unwrap(),
+        SharedState::workspace_with_cache(
+            root.clone(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap(),
     );
     let old_client = client(old_server.clone()).await;
     let old_revision = wait_current_graph(&old_client, None).await;
@@ -148,7 +153,12 @@ async fn superseded_daemon_lifecycle() {
     write_workspace(&root, 200);
     let new_server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace_with_cache(root.clone(), cache.clone()).unwrap(),
+        SharedState::workspace_with_cache(
+            root.clone(),
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap(),
     );
     let new_client = client(new_server.clone()).await;
 
@@ -220,7 +230,12 @@ async fn superseded_daemon_lifecycle() {
     let before_third = stamp(&cache.graph_db_path());
     let third_server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace_with_cache(root, cache.clone()).unwrap(),
+        SharedState::workspace_with_cache(
+            root,
+            cache.clone(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap(),
     );
     let third_client = client(third_server.clone()).await;
     assert_eq!(wait_current_graph(&third_client, None).await, new_revision);

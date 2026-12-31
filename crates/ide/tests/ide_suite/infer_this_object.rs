@@ -203,3 +203,35 @@ fn infer_this_object_resolves_in_task_object_module() {
         "ЭтотОбъект.Комментарий in TaskObject must coerce to MetadataRef and resolve to String",
     );
 }
+
+fn client_common_module_path() -> PathBuf {
+    designer_fixture_path().join("CommonModules/КлиентскийОбщийМодуль/Ext/Module.bsl")
+}
+
+#[test]
+fn infer_this_object_in_client_common_module_is_the_module_itself() {
+    for name in ["ЭтотОбъект", "ThisObject"] {
+        let text = format!("Процедура Тест() Экспорт\n    Контекст = {name};\nКонецПроцедуры\n");
+        let (db, file_id) = setup_at(client_common_module_path(), &text);
+        let ty = var_ty(&db, file_id, "контекст").expect("the receiver is typed");
+        assert!(
+            matches!(
+                db.lookup_type(ty),
+                TypeKind::CommonModule(module) if module.name.as_str() == "КлиентскийОбщийМодуль"
+            ),
+            "{name}: got {:?}",
+            db.lookup_type(ty)
+        );
+    }
+}
+
+#[test]
+fn infer_this_object_in_client_common_module_yields_to_a_local() {
+    let text = "Процедура Тест() Экспорт\n    ЭтотОбъект = 1;\n    Контекст = ЭтотОбъект;\nКонецПроцедуры\n";
+    let (db, file_id) = setup_at(client_common_module_path(), text);
+    let ty = var_ty(&db, file_id, "контекст");
+    assert!(
+        !ty.is_some_and(|ty| matches!(db.lookup_type(ty), TypeKind::CommonModule(_))),
+        "an assigned local owns the name"
+    );
+}

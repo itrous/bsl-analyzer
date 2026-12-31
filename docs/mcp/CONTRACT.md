@@ -30,7 +30,7 @@ uri: bsl-analyzer://contract
 
 ```jsonc
 {
-  "contract_version": "3.15",
+  "contract_version": "3.18",
   "build_version": "0.2.80",
   "mcp": {
     "profiles": {
@@ -92,7 +92,7 @@ uri: bsl-analyzer://contract
             "name": "format",
             "required": false,
             "takes_value": true,
-            "values": ["console", "jsonl"],
+            "values": ["console", "jsonl", "json"],
             "default": ["console"]
           }
         ]
@@ -266,6 +266,19 @@ assert major == "3" and int(minor) >= 2
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
 
+В контракте `3.18` аргумент `analyze --format` принимает значение `json` как синоним `jsonl`:
+вывод тот же, по одному JSON-событию в строке.
+
+В контракте `3.17` в CLI-поверхность команды `analyze` добавлен флаг `--sarif-suppressed`:
+отчёт SARIF содержит и находки, скрытые директивами в коде, с полем `suppressions`.
+
+В контракте `3.16` ответ `syntax_help` со `status="not_found"` получает поле `unresolved`:
+параметр запроса, который ни к чему не ведёт. `type_name` означает неизвестный тип, `name` вместе
+с `type_name` означает, что тип известен, а такого метода или свойства у него нет, `reference_id`
+означает устаревший или неверный идентификатор. `syntax_help` публикует
+`output_schema_version`/`schema_version` `"3"`. Находки `search_docs` из внешнего baseline
+несут `reference_id`, `owner`, `name`, `english_name` и `description`, как остальные находки
+справки; версия ответа не изменилась.
 В контракте `3.15` обогащающие чтения готового графа в `symbol_info`, `graph(action="resolve")`
 и `references` ждут свободный дескриптор до двух секунд вместо немедленного отказа и, если
 дескрипторы остались заняты, сообщают `graph_busy` в `freshness.completeness.reasons` (вместе с

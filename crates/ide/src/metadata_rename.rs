@@ -3311,12 +3311,10 @@ mod tests {
         let owner_root = fixture_path("/rename/owner");
         snapshot.external_owners.push((
             1,
-            project_model::ExternalConfigurationOwner::Selected(
-                project_model::OwnerConfigurationRoot {
-                    path: owner_root.clone(),
-                    canonical_path: owner_root,
-                },
-            ),
+            bsl_config::ExternalConfigurationOwner::Selected(bsl_config::OwnerConfigurationRoot {
+                path: owner_root.clone(),
+                canonical_path: owner_root,
+            }),
         ));
         db.set_workspace_configs_snapshot(snapshot);
         let manifest_text = db.file_text(manifest).to_string();

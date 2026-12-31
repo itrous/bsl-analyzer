@@ -11,12 +11,12 @@ stdx.workspace = true
 smol_str = { workspace = true }
 rustc-hash = { workspace = true }
 once_cell = { workspace = true }
-salsa = { workspace = true }
 serde_json = { workspace = true }
 blake3 = "1.8"
 
 [build-dependencies]
 serde_json = { workspace = true }
+stdx.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }

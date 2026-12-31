@@ -1,4 +1,4 @@
-use syntax::SyntaxKind;
+use syntax::{SyntaxKind, SyntaxNode, TextSize};
 
 use super::FormattingConfig;
 
@@ -88,36 +88,108 @@ pub(super) fn forbids_space_before_paren(prev_kind: SyntaxKind) -> bool {
     )
 }
 
-pub(super) fn is_likely_unary(kind: SyntaxKind, prev_kind: Option<SyntaxKind>) -> bool {
-    if !matches!(kind, SyntaxKind::MINUS | SyntaxKind::PLUS) {
-        return false;
-    }
+/// Tokens whose trailing space is governed by a boolean `FormattingConfig` option
+/// (`space_after_comma`, `space_around_assignment`, `space_around_binary_ops`).
+pub(super) fn is_configurable_space_after(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::COMMA
+            | SyntaxKind::EQ
+            | SyntaxKind::PLUS
+            | SyntaxKind::MINUS
+            | SyntaxKind::STAR
+            | SyntaxKind::SLASH
+            | SyntaxKind::PERCENT
+            | SyntaxKind::LT
+            | SyntaxKind::LE
+            | SyntaxKind::GT
+            | SyntaxKind::GE
+            | SyntaxKind::NEQ
+    )
+}
 
-    match prev_kind {
-        None => true,
-        Some(prev) => {
-            matches!(
-                prev,
-                SyntaxKind::L_PAREN
-                    | SyntaxKind::L_BRACKET
-                    | SyntaxKind::COMMA
-                    | SyntaxKind::EQ
-                    | SyntaxKind::PLUS
-                    | SyntaxKind::MINUS
-                    | SyntaxKind::STAR
-                    | SyntaxKind::SLASH
-                    | SyntaxKind::LT
-                    | SyntaxKind::LE
-                    | SyntaxKind::GT
-                    | SyntaxKind::GE
-                    | SyntaxKind::NEQ
-                    | SyntaxKind::KW_RETURN
-                    | SyntaxKind::KW_AND
-                    | SyntaxKind::KW_OR
-                    | SyntaxKind::KW_NOT
-            )
-        }
+/// Opaque extension/preprocessor containers whose interior tokens are not parsed into
+/// expression nodes (`#Вставка`, `#Удаление`, and unread `#Если` branches).
+pub(super) fn is_opaque_directive(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignRole {
+    Binary,
+    Unary,
+    /// shortcut: opaque extension/preprocessor blocks (`#Вставка`/`#Удаление`/`PRE_TORN_IF_PART`),
+    /// torn expression tails starting a `CALL_STMT`, and inline `ERROR` recovery nodes lack a
+    /// complete expression tree; preserve existing spacing around the sign instead of guessing.
+    Ambiguous,
+}
+
+/// Classifies `+`/`-` purely from the CST parent built by the parser in O(1) per sign.
+pub(super) fn classify_sign(
+    kind: SyntaxKind,
+    parent: &SyntaxNode,
+    sign_start: TextSize,
+    crossed_stmt_boundary: bool,
+    prev_kind: Option<SyntaxKind>,
+) -> Option<SignRole> {
+    if !matches!(kind, SyntaxKind::PLUS | SyntaxKind::MINUS) {
+        return None;
     }
+    Some(match parent.kind() {
+        // Binary `+`/`-` in parsed expressions always sit directly under `BINARY_EXPR`.
+        SyntaxKind::BINARY_EXPR => SignRole::Binary,
+        // Signed literals in annotations (`&Аннотация(-1)`) sit directly under `ANNOTATION_PARAM`.
+        SyntaxKind::ANNOTATION_PARAM => SignRole::Unary,
+        // Unary `+`/`-` in parsed expressions sit directly under `EXPR` (the parser builds
+        // `UNARY_EXPR` only for `Не`/`Not`). Stop climbing as soon as an ancestor starts before
+        // `sign_start` so chained binary expressions stay O(1) per sign.
+        SyntaxKind::EXPR => {
+            let mut at_call_start = false;
+            let mut at_error_start = false;
+            for anc in
+                parent.ancestors().skip(1).take_while(|anc| anc.text_range().start() == sign_start)
+            {
+                match anc.kind() {
+                    SyntaxKind::CALL_STMT => {
+                        at_call_start = true;
+                        break;
+                    }
+                    SyntaxKind::ERROR => {
+                        at_error_start = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if at_call_start {
+                SignRole::Ambiguous
+            } else if at_error_start {
+                let starts_after_stmt_boundary = crossed_stmt_boundary
+                    && matches!(
+                        prev_kind,
+                        Some(
+                            SyntaxKind::SEMICOLON
+                                | SyntaxKind::KW_THEN
+                                | SyntaxKind::KW_ELSE
+                                | SyntaxKind::KW_DO
+                                | SyntaxKind::KW_EXCEPT
+                                | SyntaxKind::KW_TRY
+                        )
+                    );
+                if starts_after_stmt_boundary {
+                    SignRole::Unary
+                } else {
+                    SignRole::Ambiguous
+                }
+            } else {
+                SignRole::Unary
+            }
+        }
+        _ => SignRole::Ambiguous,
+    })
 }
 
 #[cfg(test)]

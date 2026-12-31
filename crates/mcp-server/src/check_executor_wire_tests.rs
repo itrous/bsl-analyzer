@@ -21,7 +21,7 @@ async fn cancelled_check_has_no_wire_response_after_cleanup() -> anyhow::Result<
     )?;
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
 
-    let mut state = crate::SharedState::shared();
+    let mut state = crate::SharedState::shared(bsl_platform::ProcessPlatform::instance());
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let profile = crate::CheckExecutorProfile {
         program,

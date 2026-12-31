@@ -107,7 +107,10 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::DocCommentDescriptionEndsOnDot => &[453],
         DiagnosticCode::DocCommentFieldInDescriptionSuggestion => &[453],
         DiagnosticCode::DocCommentFieldName => &[453],
+        DiagnosticCode::DocCommentFieldType => &[453],
         DiagnosticCode::DocCommentParameterInDescriptionSuggestion => &[453],
+        DiagnosticCode::DocCommentRefLink => &[453],
+        DiagnosticCode::DocCommentType => &[453],
         DiagnosticCode::DocCommentUseMinus => &[453],
         DiagnosticCode::LinkPartCommentSpace => &[453],
         // Проверяемое требование — std640 «Параметры процедур и функций»; остальные поясняют контекст.
@@ -131,6 +134,8 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MissingTempStorageDeletion => &[642, 487],
         DiagnosticCode::MissingTemporaryFileDeletion => &[542],
         DiagnosticCode::MisplacedLoopControl => &[],
+        DiagnosticCode::LockForUpdateWithoutTotalsSplitting => &[664, 663],
+        DiagnosticCode::AwaitOutsideAsync => &[],
         DiagnosticCode::ObjectModifiedInOnWrite => &[465, 464],
         DiagnosticCode::PostingWhileDataExchangeLoading => &[],
         DiagnosticCode::StructureKeyIsNotIdentifier => &[],
@@ -216,7 +221,9 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::CommonModuleNameWords => &[469],
         DiagnosticCode::CommonModuleVariables => &[],
         DiagnosticCode::DenyIncompleteValues => &[],
+        DiagnosticCode::DocumentRealTimePostingOfCalculations => &[],
         DiagnosticCode::ForbiddenMetadataName => &[474],
+        DiagnosticCode::DocumentWritesModifiedRegisterRecords => &[450],
         DiagnosticCode::MetadataObjectNameLength => &[474],
         DiagnosticCode::MissingCommonModuleMethod => &[],
         DiagnosticCode::MissingEventSubscriptionHandler => &[],
@@ -224,6 +231,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::MissingNotifyHandler => &[],
         DiagnosticCode::OrdinaryAppSupport => &[467],
         DiagnosticCode::OrdinaryFormDialogUnread => &[],
+        DiagnosticCode::OrdinaryFormsInManagedApplication => &[],
         DiagnosticCode::PrivilegedModuleMethodCall => &[],
         DiagnosticCode::ProtectedModule => &[],
         DiagnosticCode::RedundantAccessToObject => &[],
@@ -264,6 +272,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::DuplicateAliasInQuery => &[],
         DiagnosticCode::UnavailableAliasInQuery => &[],
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => &[412],
+        DiagnosticCode::ChainedInPredicateInQuery => &[],
         DiagnosticCode::FullOuterJoinQuery => &[435],
         DiagnosticCode::IncorrectUseLikeInQuery => &[726],
         DiagnosticCode::JoinWithSubQuery => &[655],
@@ -466,7 +475,8 @@ mod tests {
             fixes: Vec::new(),
         };
         assert!(!diag.message.contains("v8std.ru"), "суффикс просочился в Diagnostic");
-        let out = diag.to_output("А = 1;");
+        let line_index = line_index::LineIndex::new("А = 1;");
+        let out = diag.to_output_with_index("А = 1;", &line_index);
         assert!(!out.message.contains("v8std.ru"), "суффикс просочился в DiagnosticOutput");
         assert!(
             message_with_standards(diag.code, &diag.message).contains("v8std.ru"),

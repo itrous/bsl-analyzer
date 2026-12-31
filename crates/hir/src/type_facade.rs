@@ -1,8 +1,7 @@
 use bsl_metadata::{Form, FormElement, MdoType};
-use bsl_platform::{PlatformData, PlatformMethod};
+use bsl_platform::{PlatformDataInner, PlatformMethod};
 use bsl_types::builders::Builders;
 use bsl_types::display::{display_name as kernel_display, PlainDisplayCtx};
-use bsl_types::facet::FormDataFacet;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{Projection, TypeId, TypeKind};
 use hir_def::configs::ConfigsDatabase;
@@ -12,7 +11,8 @@ use hir_ty::lower::type_string::lower_return_type_string_typeid;
 use hir_ty::method_lookup::platform_type_key_id;
 use hir_ty::{
     enumerate_fields, is_assignable, is_ref_ty, lookup_field, lookup_manager_field, lookup_method,
-    platform_methods_for_manager, platform_methods_for_metadata_kind, FieldInfo, FieldOrigin,
+    lower_platform_metadata_return_type, platform_methods_for_manager,
+    platform_methods_for_metadata_kind, FieldInfo, FieldOrigin,
 };
 use std::sync::{Arc, OnceLock};
 use stdx::case::CaseExt;
@@ -36,70 +36,132 @@ pub enum PlatformNameKind {
     Property,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct PlatformNameEntry<'a> {
     pub kind: PlatformNameKind,
     pub name: &'a str,
     pub english_name: &'a str,
+    property: Option<&'a bsl_platform::PlatformProperty>,
+    platform: &'a PlatformDataInner,
     type_name: &'a str,
 }
+
+impl std::fmt::Debug for PlatformNameEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformNameEntry")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("english_name", &self.english_name)
+            .field("property", &self.property)
+            .field("type_name", &self.type_name)
+            .finish()
+    }
+}
+
+impl PartialEq for PlatformNameEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.name == other.name
+            && self.english_name == other.english_name
+            && self.property == other.property
+            && self.type_name == other.type_name
+            && std::ptr::eq(self.platform, other.platform)
+    }
+}
+
+impl Eq for PlatformNameEntry<'_> {}
 
 impl<'a> PlatformNameEntry<'a> {
     /// The owning type's display name. Resolved on demand: most consumers filter entries by
     /// name first, and the owner is only worth a type lookup for the ones that survive.
     pub fn owner(&self) -> Option<&'a str> {
-        platform_owner_display(PlatformData::instance(), self.type_name)
+        platform_owner_display(self.platform, self.type_name)
+    }
+
+    /// Additional English spellings accepted by the platform alongside [`Self::english_name`].
+    pub fn english_aliases(&self) -> impl Iterator<Item = &'a str> {
+        self.property.into_iter().flat_map(|prop| prop.english_aliases.iter().map(|s| s.as_str()))
     }
 }
 
-static PLATFORM_NAME_ENTRIES: OnceLock<Vec<PlatformNameEntry<'static>>> = OnceLock::new();
+static PRIMARY_PLATFORM_NAME_ENTRIES: OnceLock<(usize, &'static [PlatformNameEntry<'static>])> =
+    OnceLock::new();
+static EXTRA_PLATFORM_NAME_ENTRIES: OnceLock<
+    std::sync::Mutex<rustc_hash::FxHashMap<usize, &'static [PlatformNameEntry<'static>]>>,
+> = OnceLock::new();
 
-/// Whether the process-wide platform data currently serves a help snapshot.
-pub fn platform_help_available() -> bool {
-    PlatformData::instance().help_origin().is_some()
+fn build_platform_name_entries<'a>(
+    platform: &'a bsl_platform::PlatformDataInner,
+) -> Vec<PlatformNameEntry<'a>> {
+    let mut entries = Vec::with_capacity(
+        platform.all_global_functions().len()
+            + platform.all_types().len()
+            + platform.all_methods().len()
+            + platform.all_properties().len(),
+    );
+
+    entries.extend(platform.all_global_functions().iter().map(|function| PlatformNameEntry {
+        kind: PlatformNameKind::GlobalFunction,
+        name: &function.name,
+        english_name: &function.english_name,
+        property: None,
+        platform,
+        type_name: "",
+    }));
+    entries.extend(platform.all_types().iter().map(|ty| PlatformNameEntry {
+        kind: PlatformNameKind::Type,
+        name: &ty.name,
+        english_name: &ty.english_name,
+        property: None,
+        platform,
+        type_name: "",
+    }));
+    entries.extend(platform.all_methods().iter().map(|method| PlatformNameEntry {
+        kind: PlatformNameKind::Method,
+        name: &method.name,
+        english_name: &method.english_name,
+        property: None,
+        platform,
+        type_name: &method.type_name,
+    }));
+    entries.extend(platform.all_properties().iter().map(|property| PlatformNameEntry {
+        kind: PlatformNameKind::Property,
+        name: &property.name,
+        english_name: &property.english_name,
+        property: Some(property),
+        platform,
+        type_name: &property.type_name,
+    }));
+    entries
 }
 
-/// The platform name surface exposed to IDE consumers through the HIR facade. The platform
-/// snapshot is fixed for the process, so the surface is built once.
-pub fn platform_name_entries() -> &'static [PlatformNameEntry<'static>] {
-    PLATFORM_NAME_ENTRIES.get_or_init(|| {
-        let platform = PlatformData::instance();
-        let mut entries = Vec::with_capacity(
-            platform.all_global_functions().len()
-                + platform.all_types().len()
-                + platform.all_methods().len()
-                + platform.all_properties().len(),
-        );
-
-        entries.extend(platform.all_global_functions().iter().map(|function| PlatformNameEntry {
-            kind: PlatformNameKind::GlobalFunction,
-            name: &function.name,
-            english_name: &function.english_name,
-            type_name: "",
-        }));
-        entries.extend(platform.all_types().iter().map(|ty| PlatformNameEntry {
-            kind: PlatformNameKind::Type,
-            name: &ty.name,
-            english_name: &ty.english_name,
-            type_name: "",
-        }));
-        entries.extend(platform.all_methods().iter().map(|method| PlatformNameEntry {
-            kind: PlatformNameKind::Method,
-            name: &method.name,
-            english_name: &method.english_name,
-            type_name: &method.type_name,
-        }));
-        entries.extend(platform.all_properties().iter().map(|property| PlatformNameEntry {
-            kind: PlatformNameKind::Property,
-            name: &property.name,
-            english_name: &property.english_name,
-            type_name: &property.type_name,
-        }));
-        entries
-    })
+/// Whether `platform` currently serves a help snapshot.
+pub fn platform_help_available(platform: &bsl_platform::PlatformDataInner) -> bool {
+    platform.help_origin().is_some()
 }
 
-fn platform_owner_display<'a>(platform: &'a PlatformData, type_name: &'a str) -> Option<&'a str> {
+/// The platform name surface exposed to IDE consumers through the HIR facade. Cached once
+/// per `&'static PlatformDataInner` snapshot (lock-free for the primary snapshot, synchronized
+/// fallback for additional snapshots) so entries stay pointer-stable.
+pub fn platform_name_entries(
+    platform: &'static bsl_platform::PlatformDataInner,
+) -> &'static [PlatformNameEntry<'static>] {
+    let key = platform as *const bsl_platform::PlatformDataInner as usize;
+    let &(primary_key, primary_entries) = PRIMARY_PLATFORM_NAME_ENTRIES
+        .get_or_init(|| (key, Box::leak(build_platform_name_entries(platform).into_boxed_slice())));
+    if primary_key == key {
+        return primary_entries;
+    }
+    let cache = EXTRA_PLATFORM_NAME_ENTRIES.get_or_init(Default::default);
+    let mut map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Box::leak(build_platform_name_entries(platform).into_boxed_slice()))
+}
+
+fn platform_owner_display<'a>(
+    platform: &'a PlatformDataInner,
+    type_name: &'a str,
+) -> Option<&'a str> {
     if type_name.is_empty() {
         None
     } else {
@@ -119,6 +181,8 @@ pub enum HirFieldOrigin {
     RegisterResource,
     RegisterAttribute,
     MetadataReference,
+    PredefinedValue,
+    ModuleVariable,
     PlatformProperty,
 }
 
@@ -135,6 +199,8 @@ impl From<FieldOrigin> for HirFieldOrigin {
             FieldOrigin::RegisterResource => Self::RegisterResource,
             FieldOrigin::RegisterAttribute => Self::RegisterAttribute,
             FieldOrigin::MetadataReference => Self::MetadataReference,
+            FieldOrigin::PredefinedValue => Self::PredefinedValue,
+            FieldOrigin::ModuleVariable => Self::ModuleVariable,
             FieldOrigin::PlatformProperty { .. } => Self::PlatformProperty,
         }
     }
@@ -197,50 +263,7 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
             }
             _ => return None,
         };
-        let mdo_type = match kind {
-            MetadataKind::CatalogRef | MetadataKind::CatalogObject => MdoType::Catalog,
-            MetadataKind::DocumentRef | MetadataKind::DocumentObject => MdoType::Document,
-            MetadataKind::EnumRef => MdoType::Enum,
-            MetadataKind::TaskRef | MetadataKind::TaskObject => MdoType::Task,
-            MetadataKind::BusinessProcessRef | MetadataKind::BusinessProcessObject => {
-                MdoType::BusinessProcess
-            }
-            MetadataKind::DataProcessorObject => MdoType::DataProcessor,
-            MetadataKind::ReportObject => MdoType::Report,
-            MetadataKind::ExternalDataProcessorObject => MdoType::ExternalDataProcessor,
-            MetadataKind::ExternalReportObject => MdoType::ExternalReport,
-            MetadataKind::ExchangePlanRef | MetadataKind::ExchangePlanObject => {
-                MdoType::ExchangePlan
-            }
-            MetadataKind::ChartOfAccountsRef | MetadataKind::ChartOfAccountsObject => {
-                MdoType::ChartOfAccounts
-            }
-            MetadataKind::ChartOfCharacteristicTypesRef
-            | MetadataKind::ChartOfCharacteristicTypesObject => MdoType::ChartOfCharacteristicTypes,
-            MetadataKind::ChartOfCalculationTypesRef
-            | MetadataKind::ChartOfCalculationTypesObject => MdoType::ChartOfCalculationTypes,
-            MetadataKind::InformationRegisterRef => MdoType::InformationRegister,
-            MetadataKind::AccumulationRegisterRef => MdoType::AccumulationRegister,
-            MetadataKind::AccountingRegisterRef => MdoType::AccountingRegister,
-            MetadataKind::CalculationRegisterRef => MdoType::CalculationRegister,
-            MetadataKind::InformationRegisterRecordManager
-            | MetadataKind::InformationRegisterRecordSet
-            | MetadataKind::InformationRegisterRecord
-            | MetadataKind::AccumulationRegisterRecordSet
-            | MetadataKind::AccumulationRegisterRecord
-            | MetadataKind::AccountingRegisterRecordSet
-            | MetadataKind::AccountingRegisterRecord
-            | MetadataKind::CalculationRegisterRecordSet
-            | MetadataKind::CalculationRegisterRecord
-            | MetadataKind::ConstantValueManager
-            | MetadataKind::QueueMessage
-            | MetadataKind::RegisterDimension { .. }
-            | MetadataKind::RegisterResource { .. }
-            | MetadataKind::RegisterAttribute { .. }
-            | MetadataKind::RegisterFilter { .. }
-            | MetadataKind::TabularSection { .. }
-            | MetadataKind::TabularSectionRow { .. } => return None,
-        };
+        let mdo_type = kind.ref_mdo_type().or_else(|| kind.object_mdo_type())?;
 
         let id = self.db.object_manager_with_config(mdo_type, name, config_id);
         Some(Self::from_id(self.db, self.file_id, id))
@@ -269,50 +292,6 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         let obj_resolver = hir_ty::DbObjectResolver::new(self.db, self.file_id);
         lookup_field(self.db, &obj_resolver, self.id, field_name).is_some()
             || lookup_manager_field(self.db, &obj_resolver, self.id, field_name).is_some()
-    }
-
-    pub fn methods(&self) -> Vec<Method> {
-        if let TypeKind::FormControl { kind, .. } = self.kind() {
-            let chain = hir_def::ty::form_control_platform_type_chain(*kind);
-            let mut methods: Vec<Method> = Vec::new();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for type_name in chain.iter().rev() {
-                for m in PlatformData::instance().get_type_methods(type_name) {
-                    let dto = method_dto_from_platform(self.db, m);
-                    if seen.insert(dto.name.as_str().fold_lower()) {
-                        methods.push(dto);
-                    }
-                }
-            }
-            return methods;
-        }
-
-        let metadata_kind = match self.kind() {
-            TypeKind::MetadataRef(facet) => Some(facet.kind),
-            TypeKind::MetadataObject(facet) => Some(facet.kind),
-            _ => None,
-        };
-        if let Some(kind) = metadata_kind {
-            return platform_methods_for_metadata_kind(kind)
-                .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
-                .collect();
-        }
-        if let TypeKind::ObjectManager(facet) = self.kind() {
-            return platform_methods_for_manager(facet.mdo)
-                .iter()
-                .map(|method| method_dto_from_platform(self.db, method))
-                .collect();
-        }
-
-        let Some(type_key) = platform_type_key_id(self.db, self.id) else {
-            return Vec::new();
-        };
-        PlatformData::instance()
-            .get_type_methods(&type_key)
-            .into_iter()
-            .map(|m| method_dto_from_platform(self.db, m))
-            .collect()
     }
 
     pub fn fields(&self) -> Vec<Field> {
@@ -359,15 +338,91 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
     }
 }
 
+impl<'db, DB: hir_ty::db::HirDatabase> Type<'db, DB> {
+    pub fn methods(&self) -> Vec<Method> {
+        if let TypeKind::FormControl { kind, .. } = self.kind() {
+            let chain = hir_def::ty::form_control_platform_type_chain(*kind);
+            let mut methods: Vec<Method> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for type_name in chain.iter().rev() {
+                for m in self.db.platform_data().get_type_methods(type_name) {
+                    let dto = self.method_dto(m);
+                    if seen.insert(dto.name.as_str().fold_lower()) {
+                        methods.push(dto);
+                    }
+                }
+            }
+            return methods;
+        }
+
+        let metadata_owner = match self.kind() {
+            TypeKind::MetadataRef(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
+            TypeKind::MetadataObject(facet) => Some((facet.kind, Name::new(facet.name.as_str()))),
+            _ => None,
+        };
+        if let Some((kind, owner_name)) = metadata_owner {
+            let mdo_type = kind.owner_mdo_type();
+            return platform_methods_for_metadata_kind(kind)
+                .iter()
+                .map(|method| self.metadata_method_dto(method, mdo_type, &owner_name))
+                .collect();
+        }
+        if let TypeKind::ObjectManager(facet) = self.kind() {
+            let owner_name = Name::new(facet.name.as_str());
+            return platform_methods_for_manager(facet.mdo)
+                .iter()
+                .map(|method| self.metadata_method_dto(method, facet.mdo, &owner_name))
+                .collect();
+        }
+
+        let Some(type_key) = platform_type_key_id(self.db, self.id) else {
+            return Vec::new();
+        };
+        self.db
+            .platform_data()
+            .get_type_methods(&type_key)
+            .into_iter()
+            .map(|m| self.method_dto(m))
+            .collect()
+    }
+
+    /// Lowers a metadata/manager method directly against its owner without re-scanning the
+    /// prefixed platform catalog for every method on the receiver.
+    fn metadata_method_dto(
+        &self,
+        method: &PlatformMethod,
+        mdo_type: MdoType,
+        owner_name: &Name,
+    ) -> Method {
+        let return_ty = method
+            .return_type
+            .as_deref()
+            .map(|raw| lower_platform_metadata_return_type(self.db, raw, mdo_type, owner_name));
+        method_dto_with_return(method, return_ty)
+    }
+
+    /// The result type comes from the lookup [`Self::method_return_type`] uses so receiver-
+    /// specific rewrites (such as typed arrays or query projections) match across both surfaces.
+    fn method_dto(&self, method: &PlatformMethod) -> Method {
+        let mut dto = method_dto_from_platform(self.db, method);
+        if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
+            // A procedure is looked up as returning `Undefined`; listed, it returns nothing.
+            let returns = method.return_type.is_some() || info.return_ty != self.db.undefined();
+            dto.return_ty = returns.then_some(info.return_ty);
+        }
+        dto
+    }
+}
+
 pub fn root_metadata_object_type(
     db: &dyn TypeKernelDb,
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     let kind = MetadataKind::object_kind_for(mdo_type)?;
-    Some(db.metadata_object(kind, name.to_string(), &RootConfigCtx))
+    Some(db.metadata_object(kind, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn root_metadata_ref_type(
@@ -375,10 +430,10 @@ pub fn root_metadata_ref_type(
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     let kind = MetadataKind::ref_kind_for(mdo_type)?;
-    Some(db.metadata_ref(kind, name.to_string(), &RootConfigCtx))
+    Some(db.metadata_ref(kind, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn root_object_manager_type(
@@ -386,10 +441,10 @@ pub fn root_object_manager_type(
     mdo_type: MdoType,
     name: &str,
 ) -> Option<TypeId> {
-    use bsl_types::testing::RootConfigCtx;
+    use bsl_types::builders::FixedConfigCtx;
 
     mdo_type.manager_type_prefix()?;
-    Some(db.object_manager(mdo_type, name.to_string(), &RootConfigCtx))
+    Some(db.object_manager(mdo_type, name.to_string(), &FixedConfigCtx::ROOT))
 }
 
 pub fn kernel_type_label(
@@ -445,17 +500,6 @@ pub fn kernel_type_is_fixed_structure(db: &dyn TypeKernelDb, id: TypeId) -> bool
         if object.name.fold_lower() == "фиксированнаяструктура"
             || object.name.eq_ignore_ascii_case("FixedStructure"))
 }
-/// Whether the type is the data of a form's object attribute (`ДанныеФормыСтруктура`, with or
-/// without a collection); a union is not, even one made only of such types.
-pub fn kernel_type_is_form_data_structure(db: &dyn TypeKernelDb, id: TypeId) -> bool {
-    matches!(
-        db.lookup_type(id),
-        TypeKind::FormData {
-            kind: FormDataFacet::Structure | FormDataFacet::StructureWithCollection,
-            ..
-        }
-    )
-}
 
 /// Whether the type is exactly `Boolean`; a union that merely contains it is not.
 pub fn kernel_type_is_boolean(db: &dyn TypeKernelDb, id: TypeId) -> bool {
@@ -463,9 +507,13 @@ pub fn kernel_type_is_boolean(db: &dyn TypeKernelDb, id: TypeId) -> bool {
 }
 
 /// Whether the type is a reference to a metadata object (a catalog item, a document and the
-/// like), known by kind or only by object kind; a union is not.
+/// like), known by kind or only by object kind; a union is not, nor is a selection of objects.
 pub fn kernel_type_is_metadata_reference(db: &dyn TypeKernelDb, id: TypeId) -> bool {
-    matches!(db.lookup_type(id), TypeKind::MetadataRef(_) | TypeKind::AnyMetadataRef { .. })
+    match db.lookup_type(id) {
+        TypeKind::MetadataRef(facet) => !matches!(facet.kind, MetadataKind::Selection { .. }),
+        TypeKind::AnyMetadataRef { .. } => true,
+        _ => false,
+    }
 }
 
 fn field_from_info(info: FieldInfo) -> Field {
@@ -517,6 +565,11 @@ pub fn module_implicit_field_names(
 }
 
 fn method_dto_from_platform(db: &dyn TypeKernelDb, method: &PlatformMethod) -> Method {
+    let return_ty = method.return_type.as_ref().map(|ret| lower_return_type_string_typeid(db, ret));
+    method_dto_with_return(method, return_ty)
+}
+
+fn method_dto_with_return(method: &PlatformMethod, return_ty: Option<TypeId>) -> Method {
     // Имена берутся у каталога, а не у сырых полей: у шаблонных записей менеджера `name`
     // усечено до `&lt;Имя`, и карточка показала бы двадцать два одинаковых члена с этим
     // именем вместо `СоздатьЭлемент`, `СоздатьГруппу` и остальных.
@@ -524,7 +577,7 @@ fn method_dto_from_platform(db: &dyn TypeKernelDb, method: &PlatformMethod) -> M
     Method {
         name: Name::new(russian.as_str()),
         english_name: fallback_name(english.as_str(), russian.as_str()),
-        return_ty: method.return_type.as_ref().map(|ret| lower_return_type_string_typeid(db, ret)),
+        return_ty,
         params: method.parameters.clone(),
         env: Some(hir_def::execution_env::EnvFlags::from_platform_context(method.context.as_ref())),
     }
@@ -582,7 +635,8 @@ mod tests {
     use super::*;
     use bsl_config::ConfigId;
     use bsl_types::facet::{
-        ArgArity, FunctionFacet, FunctionOrigin, MdoRefFacet, ParamPassing, ParamSpec,
+        ArgArity, FormDataFacet, FunctionFacet, FunctionOrigin, MdoRefFacet, ParamPassing,
+        ParamSpec,
     };
     use bsl_types::testing::RootConfigCtx;
     use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
@@ -603,7 +657,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
     fn platform_name_entries_cover_every_kind_and_localize_owners() {
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         for kind in [
             PlatformNameKind::GlobalFunction,
             PlatformNameKind::Type,
@@ -628,7 +682,7 @@ mod tests {
     /// The name surface as it was built per call: the owner's display name resolved on the spot
     /// for every method and property.
     fn legacy_platform_name_entries() -> Vec<LegacyNameEntry<'static>> {
-        let platform = PlatformData::instance();
+        let platform = PlatformDataInner::instance();
         let mut entries = Vec::with_capacity(
             platform.all_global_functions().len()
                 + platform.all_types().len()
@@ -666,7 +720,7 @@ mod tests {
     #[test]
     fn name_entries_match_the_ones_built_with_every_owner_resolved() {
         let legacy = legacy_platform_name_entries();
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         assert!(!entries.is_empty(), "the built-in catalog is not empty");
         assert_eq!(entries.len(), legacy.len());
         for (position, (entry, legacy)) in entries.iter().zip(&legacy).enumerate() {
@@ -683,7 +737,7 @@ mod tests {
     #[test]
     fn owners_are_display_names_for_the_members_filed_under_an_english_type_name() {
         let legacy = legacy_platform_name_entries();
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         let localized_in_legacy = legacy
             .iter()
             .zip(entries)
@@ -703,7 +757,7 @@ mod tests {
     /// corpus: the built-in catalog lists every kind too, and shows owners by their Russian names.
     #[test]
     fn name_entries_cover_every_kind_and_localize_owners_on_the_built_in_catalog() {
-        let entries = platform_name_entries();
+        let entries = platform_name_entries(PlatformDataInner::instance());
         for kind in [
             PlatformNameKind::GlobalFunction,
             PlatformNameKind::Type,
@@ -720,7 +774,11 @@ mod tests {
 
     #[test]
     fn the_name_entries_are_built_once_per_process() {
-        assert_eq!(platform_name_entries().as_ptr(), platform_name_entries().as_ptr());
+        let platform = PlatformDataInner::instance();
+        assert_eq!(
+            platform_name_entries(platform).as_ptr(),
+            platform_name_entries(platform).as_ptr()
+        );
     }
 
     fn designer_fixture_path() -> PathBuf {
@@ -824,6 +882,15 @@ mod tests {
         assert_eq!(t.display_name(Locale::En), "Number");
         assert_eq!(t.display_name(Locale::Ru), "Число");
         assert_eq!(t.canonical_name(), "Number");
+    }
+
+    #[test]
+    fn a_selection_is_not_a_metadata_reference() {
+        let (db, _) = empty_db();
+        let selection = MetadataKind::Selection { parent: MdoType::Catalog };
+        assert!(!kernel_type_is_metadata_reference(&db, metadata_ref(&db, selection, "X")));
+        let reference = metadata_ref(&db, MetadataKind::CatalogRef, "X");
+        assert!(kernel_type_is_metadata_reference(&db, reference));
     }
 
     #[test]
@@ -945,6 +1012,60 @@ mod tests {
         assert!(t(&db, file_id, db.number(None, None)).methods().is_empty());
     }
 
+    /// The invariant of the two surfaces: a listed method and the same method looked up by
+    /// name return one type, `СправочникОбъект.X` and not a nameless `СправочникОбъект`.
+    #[test]
+    fn listed_methods_return_what_the_lookup_by_name_returns() {
+        let (db, file_id) = empty_db();
+        let manager =
+            |mdo_type| db.object_manager_with_config(mdo_type, "X".to_string(), ConfigId::Root);
+        let receivers = [
+            manager(MdoType::Catalog),
+            manager(MdoType::Document),
+            manager(MdoType::Enum),
+            manager(MdoType::InformationRegister),
+            manager(MdoType::ChartOfAccounts),
+            metadata_ref(&db, MetadataKind::CatalogRef, "X"),
+            metadata_ref(&db, MetadataKind::CatalogObject, "X"),
+            metadata_ref(&db, MetadataKind::DocumentObject, "X"),
+            metadata_ref(&db, MetadataKind::InformationRegisterRecordSet, "X"),
+            db.array(None),
+        ];
+        for receiver in receivers {
+            let receiver = t(&db, file_id, receiver);
+            let methods = receiver.methods();
+            assert!(!methods.is_empty(), "no methods on {:?}", receiver.kind());
+            for method in methods {
+                assert_eq!(
+                    method.return_ty.unwrap_or_else(|| db.undefined()),
+                    receiver.method_return_type(&method.name).id(),
+                    "{:?}.{}",
+                    receiver.kind(),
+                    method.name,
+                );
+            }
+        }
+
+        let catalog = t(&db, file_id, manager(MdoType::Catalog));
+        let create = catalog
+            .methods()
+            .into_iter()
+            .find(|method| method.name.as_str() == "СоздатьЭлемент")
+            .expect("the built-in catalog lists СоздатьЭлемент");
+        assert_eq!(create.return_ty, Some(metadata_ref(&db, MetadataKind::CatalogObject, "X")));
+
+        let record_set =
+            t(&db, file_id, metadata_ref(&db, MetadataKind::InformationRegisterRecordSet, "X"));
+        let total = record_set
+            .methods()
+            .into_iter()
+            .find(|method| method.name.as_str() == "Итог")
+            .expect("the built-in record set lists Итог");
+        let expected_total = db.union(vec![db.number(None, None), db.undefined()]);
+        assert_eq!(total.return_ty, Some(expected_total));
+        assert_eq!(record_set.method_return_type(&total.name).id(), expected_total);
+    }
+
     #[test]
     fn fields_empty_without_configuration() {
         let (db, file_id) = empty_db();
@@ -976,6 +1097,7 @@ mod tests {
             &RootConfigCtx,
         );
         let fields = Type::from_id(&db, file_id, id).fields();
+        assert!(Type::from_id(&db, file_id, id).has_field(&Name::new("Реквизит2")));
         assert!(
             fields.iter().any(|f| f.name == Name::new("Реквизит2")),
             "MetadataObject receiver must surface MDO custom attributes; got {:?}",
@@ -1038,6 +1160,58 @@ mod tests {
             .expect("object module must expose owner MDO attributes as bare identifiers");
 
         assert_eq!(attr.ty, db.string(None, false));
+    }
+
+    /// An exported variable is a member of the object, but neither a bare name of its owner's
+    /// attributes nor a member of the form data that mirrors the object.
+    #[test]
+    fn an_exported_module_variable_belongs_to_the_object_alone() {
+        let config_path = designer_fixture_path();
+        let module_path = config_path.join("DataProcessors/ТестоваяОбработка/Ext/ObjectModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;");
+        let attribute = Name::new("АдресСайта");
+        let variable = Name::new("Флаг");
+        let owner = "ТестоваяОбработка";
+
+        let form_data = db.mk_form_data(
+            FormDataFacet::Structure,
+            Some(MdoRefFacet::new(MdoType::DataProcessor, owner.to_string())),
+        );
+        for (receiver, has_variable) in [
+            (metadata_ref(&db, MetadataKind::DataProcessorObject, owner), true),
+            (form_data, false),
+        ] {
+            let receiver = t(&db, file_id, receiver);
+            let fields = receiver.fields();
+            for (name, expected) in [(&attribute, true), (&variable, has_variable)] {
+                let listed = fields.iter().any(|field| field.name.eq_ignore_case(name));
+                assert_eq!(listed, expected, "{name} listed on {:?}", receiver.kind());
+                assert_eq!(receiver.has_field(name), expected, "{name} on {:?}", receiver.kind());
+            }
+        }
+
+        let implicit = module_implicit_fields(&db, file_id);
+        assert!(implicit.iter().any(|field| field.name == attribute));
+        assert!(implicit.iter().all(|field| field.name != variable));
+    }
+
+    #[test]
+    fn an_exported_variable_of_a_record_set_module_is_listed_and_found() {
+        let config_path = designer_fixture_path();
+        let module_path =
+            config_path.join("InformationRegisters/РегистрСведений1/Ext/RecordSetModule.bsl");
+        let (mut db, file_id) = db_at_with_configuration(module_path, config_path);
+        db.set_file_text(file_id, "Перем Флаг Экспорт;\nПерем Скрытая;");
+
+        let kind = MetadataKind::InformationRegisterRecordSet;
+        let record_set = t(&db, file_id, metadata_ref(&db, kind, "РегистрСведений1"));
+        let fields = record_set.fields();
+        for (name, expected) in [("Флаг", true), ("Скрытая", false)] {
+            let name = Name::new(name);
+            assert_eq!(fields.iter().any(|field| field.name == name), expected, "{name}");
+            assert_eq!(record_set.has_field(&name), expected, "{name}");
+        }
     }
 
     #[test]

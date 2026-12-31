@@ -20,6 +20,8 @@ CopyFile(FilePath, OtherFilePath);                      // review required
 MoveFile(FilePath, OtherFilePath);                      // review required
 DeleteFiles(FilePath);                                  // review required
 CreateDirectory(DirectoryName);                         // review required
+
+Stream = FileStreams.OpenForRead(FilePath);             // review required
 ```
 
 ## Sources

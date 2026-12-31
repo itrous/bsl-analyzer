@@ -5,7 +5,6 @@ use intern::NormName;
 use la_arena::Arena;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
-use stdx::case::CaseExt;
 use syntax::SyntaxNode;
 use text_size::TextRange;
 
@@ -834,10 +833,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    IncorrectUseOfStrTemplate {
-        range: R,
-    },
-
     OneStatementPerLine {
         range: R,
     },
@@ -1121,9 +1116,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::IfElseIfEndsWithElse { range } => {
                 BodyDiagnostic::IfElseIfEndsWithElse { range: f(range) }
             }
-            BodyDiagnostic::IncorrectUseOfStrTemplate { range } => {
-                BodyDiagnostic::IncorrectUseOfStrTemplate { range: f(range) }
-            }
             BodyDiagnostic::OneStatementPerLine { range } => {
                 BodyDiagnostic::OneStatementPerLine { range: f(range) }
             }
@@ -1331,42 +1323,7 @@ pub enum ManagerType {
 
 impl ManagerType {
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.fold_lower();
-        match lower.as_str() {
-            "документы" | "documents" => Some(Self::Documents),
-            "справочники" | "catalogs" => Some(Self::Catalogs),
-            "обработки" | "dataprocessors" => Some(Self::DataProcessors),
-            "отчёты" | "отчеты" | "reports" => Some(Self::Reports),
-            "регистрысведений" | "informationregisters" => {
-                Some(Self::InformationRegisters)
-            }
-            "регистрынакопления" | "accumulationregisters" => {
-                Some(Self::AccumulationRegisters)
-            }
-            "регистрыбухгалтерии" | "accountingregisters" => {
-                Some(Self::AccountingRegisters)
-            }
-            "регистрырасчёта" | "регистрырасчета" | "calculationregisters" => {
-                Some(Self::CalculationRegisters)
-            }
-            "планывидовхарактеристик" | "chartsofcharacteristictypes" => {
-                Some(Self::ChartsOfCharacteristicTypes)
-            }
-            "планысчетов" | "chartsofaccounts" => Some(Self::ChartsOfAccounts),
-            "планывидоврасчёта" | "планывидоврасчета" | "chartsofcalculationtypes" => {
-                Some(Self::ChartsOfCalculationTypes)
-            }
-            "бизнеспроцессы" | "businessprocesses" => Some(Self::BusinessProcesses),
-            "задачи" | "tasks" => Some(Self::Tasks),
-            "перечисления" | "enums" => Some(Self::Enums),
-            "планыобмена" | "exchangeplans" => Some(Self::ExchangePlans),
-            "внешниеисточникиданных" | "externaldatasources" => {
-                Some(Self::ExternalDataSources)
-            }
-            "константы" | "constants" => Some(Self::Constants),
-            "очереди" | "queues" => Some(Self::Queues),
-            _ => None,
-        }
+        bsl_metadata::module_path::collection_directory(name).and_then(Self::from_mdo_type)
     }
 
     /// Whether this manager addresses a register (accumulation / information /
@@ -1479,7 +1436,6 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::MissingSemicolon { range } => *range,
             BodyDiagnostic::IfElseDuplicatedCondition { range, .. } => *range,
             BodyDiagnostic::IfElseIfEndsWithElse { range } => *range,
-            BodyDiagnostic::IncorrectUseOfStrTemplate { range } => *range,
             BodyDiagnostic::OneStatementPerLine { range } => *range,
             BodyDiagnostic::OSUsersMethod { range } => *range,
             BodyDiagnostic::ProcedureReturnsValue { range } => *range,
@@ -1518,6 +1474,18 @@ impl<R: Copy> BodyDiagnostic<R> {
 /// node is re-rooted, so the result's positions are method-relative.
 pub fn lower_method(method_node: &SyntaxNode, is_function: bool) -> LowerResult {
     lower::lower_method(method_node, is_function)
+}
+
+/// Parse and lower an isolated expression snippet by wrapping it in a synthetic
+/// procedure assigning `target_var = <expr_text>;`. Returns `None` if the
+/// wrapped source fails to produce a procedure node.
+pub fn lower_expr_text(expr_text: &str, target_var: &str) -> Option<Arc<Body>> {
+    let src =
+        format!("Процедура __подсказкатипа__()\n{target_var} = {expr_text};\nКонецПроцедуры\n");
+    let parse = parser::parse(&src);
+    let root = parse.syntax_node();
+    let method = root.descendants().find(|n| n.kind() == syntax::SyntaxKind::PROCEDURE_DEF)?;
+    Some(lower::lower_method(&method, false).body)
 }
 
 pub fn lower_method_with_externals(
