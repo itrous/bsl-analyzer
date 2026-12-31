@@ -10,6 +10,7 @@
 //! and takes effect after a restart.
 
 pub mod external;
+pub mod identity;
 pub mod installed;
 pub mod package;
 
@@ -19,6 +20,7 @@ use bsl_platform::{
     install_platform_help_with, InstallOutcome, PlatformData, PlatformHelp, PlatformHelpOrigin,
     PlatformHelpRequest, PlatformHelpSourceKind, PlatformSnapshot,
 };
+pub use identity::{output_paths_for_config, prime_external_cache, source_identity_fingerprint};
 pub use installed::LoadContext;
 use project_model::{PlatformHelpSelection, ProjectConfig};
 

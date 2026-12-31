@@ -638,7 +638,7 @@ fn analyze_salsa(
         &mut project,
     )?;
 
-    bsl_analyzer::help_bootstrap::bootstrap_for_config(&proj_config, &project_root);
+    bsl_analyzer::help_bootstrap::bootstrap_optional(Some(&proj_config), &project_root);
 
     let scope = build_scope(&source_dir, &scope_args, proj_config.analysis.diff_base.as_deref())?;
     let author_filter =

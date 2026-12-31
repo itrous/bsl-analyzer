@@ -277,7 +277,7 @@ fn run_shared_initialized(
     // Before any request can reach a platform lookup. The owner loads the help as it starts;
     // asking again here only confirms the active source.
     let workspace = workspace()?;
-    platform_help::bootstrap(early_config.as_ref(), &help_root);
+    crate::help_bootstrap::bootstrap_optional(early_config.as_ref(), &help_root);
     let mut state = GlobalState::new_shared(connection.sender.clone(), workspace.clone());
     #[cfg(test)]
     crate::metadata_rename::runtime::install_transaction_probe(&mut state, transaction_probe);
