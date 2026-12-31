@@ -907,6 +907,12 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 
+    let multi_overload_reconciled = multi_overload_prefix
+        .replace("Число - индекс.", "Строка, СправочникСсылка.НетТакогоСправочника - индекс.");
+    assert!(!hir::file_arg_diagnostics(&setup(&multi_overload_reconciled), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
     // Cyclic reaching definitions that revisit an in-progress cycle member from a sibling branch
     // before an open call terminates the root must not falsely cache that cycle member as closed.
     let cyclic_open_walk = "Перем Буфер;

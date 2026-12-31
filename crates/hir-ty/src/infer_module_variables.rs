@@ -52,15 +52,13 @@ type OpenKey = (ExprId, bool, bool);
 
 /// Tarjan-SCC memoised walk state for [`InferenceContext::value_may_be_open`].
 ///
-/// Every closed strongly connected component (`my_low == my_disc` with `open == false`) is
-/// popped from `scc_stack` directly into `known_closed` even if an enclosing root later finds
-/// an open source, while vertices still on `scc_stack` preserve cyclic dependencies accurately
-/// and keep every DFS strictly linear.
+/// `disc` holds only vertices currently on `scc_stack`, so every closed SCC is popped
+/// straight into `known_closed` and removed from `disc`, and `finish_root(true)` drains
+/// only the active stack in O(|scc_stack|) time without scanning map capacity.
 pub(super) struct OpenWalk {
     known_open: FxHashSet<OpenKey>,
     known_closed: FxHashSet<OpenKey>,
     disc: FxHashMap<OpenKey, usize>,
-    on_stack: FxHashSet<OpenKey>,
     scc_stack: Vec<OpenKey>,
     next_disc: usize,
     low: usize,
@@ -72,7 +70,6 @@ impl Default for OpenWalk {
             known_open: FxHashSet::default(),
             known_closed: FxHashSet::default(),
             disc: FxHashMap::default(),
-            on_stack: FxHashSet::default(),
             scc_stack: Vec::new(),
             next_disc: 0,
             low: usize::MAX,
@@ -89,15 +86,12 @@ impl OpenWalk {
             return Err(false);
         }
         if let Some(&d) = self.disc.get(&key) {
-            if self.on_stack.contains(&key) {
-                self.low = self.low.min(d);
-            }
+            self.low = self.low.min(d);
             return Err(false);
         }
         let my_disc = self.next_disc;
         self.next_disc += 1;
         self.disc.insert(key, my_disc);
-        self.on_stack.insert(key);
         self.scc_stack.push(key);
         let prev_low = self.low;
         self.low = my_disc;
@@ -111,7 +105,7 @@ impl OpenWalk {
             self.known_open.insert(key);
         } else if my_low == my_disc {
             while let Some(member) = self.scc_stack.pop() {
-                self.on_stack.remove(&member);
+                self.disc.remove(&member);
                 self.known_closed.insert(member);
                 if member == key {
                     break;
@@ -122,11 +116,12 @@ impl OpenWalk {
 
     pub(super) fn finish_root(&mut self, open: bool) {
         if open {
-            self.disc.clear();
-            self.on_stack.clear();
-            self.scc_stack.clear();
-            self.next_disc = 0;
+            while let Some(member) = self.scc_stack.pop() {
+                self.disc.remove(&member);
+            }
         }
+        debug_assert!(self.scc_stack.is_empty() && self.disc.is_empty());
+        self.next_disc = 0;
         self.low = usize::MAX;
     }
 }
@@ -780,8 +775,14 @@ impl InferenceContext<'_> {
         };
         targets.is_empty()
             || targets.iter().any(|&method| {
-                crate::method_resolution::documented_deciding_return(self.db, method)
-                    != Some(walked)
+                self.effective_local_return(method).is_some()
+                    || !crate::method_resolution::documented_return_decides(self.db, method)
+                    || self.db.interface_method(method).is_none_or(|decl| {
+                        let sig = crate::method_resolution::materialise_signature_enriched(
+                            self.db, method, &decl,
+                        );
+                        self.documented_return(method, sig.ret) != walked
+                    })
             })
     }
 
@@ -829,5 +830,65 @@ impl InferenceContext<'_> {
             }
             _ => false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExprId, OpenKey, OpenWalk};
+
+    fn key(idx: u32) -> OpenKey {
+        (ExprId::from_raw(idx.into()), false, false)
+    }
+
+    #[test]
+    fn open_walk_disc_stays_empty_across_closed_and_open_roots() {
+        let mut walk = OpenWalk::default();
+        for i in 0..8192u32 {
+            let k = key(i);
+            let frame = walk.enter(k).expect("fresh closed node");
+            walk.leave(k, frame, false);
+            walk.finish_root(false);
+        }
+        assert!(walk.disc.is_empty());
+        assert_eq!(walk.known_closed.len(), 8192);
+        for i in 8192..16384u32 {
+            let k = key(i);
+            let frame = walk.enter(k).expect("fresh open node");
+            walk.leave(k, frame, true);
+            walk.finish_root(true);
+        }
+        assert!(walk.disc.is_empty());
+        assert!(walk.scc_stack.is_empty());
+        assert_eq!(walk.known_open.len(), 8192);
+    }
+
+    #[test]
+    fn open_walk_does_not_close_cycle_member_before_open_exit() {
+        // Cycle B <-> C with an open edge B -> D: after visiting root A -> B -> C -> B,
+        // C must not be cached in known_closed when B subsequently hits open D.
+        let mut walk = OpenWalk::default();
+        let (a, b, c, d) = (key(0), key(1), key(2), key(3));
+
+        let fa = walk.enter(a).unwrap();
+        let fb = walk.enter(b).unwrap();
+        let fc = walk.enter(c).unwrap();
+        assert_eq!(walk.enter(b), Err(false));
+        walk.leave(c, fc, false);
+        let fd = walk.enter(d).unwrap();
+        walk.leave(d, fd, true);
+        walk.leave(b, fb, true);
+        walk.leave(a, fa, true);
+        walk.finish_root(true);
+
+        assert!(!walk.known_closed.contains(&c));
+        assert!(walk.known_open.contains(&b));
+        assert!(walk.disc.is_empty());
+
+        let fc2 = walk.enter(c).expect("c was not prematurely closed");
+        assert_eq!(walk.enter(b), Err(true));
+        walk.leave(c, fc2, true);
+        walk.finish_root(true);
+        assert!(walk.known_open.contains(&c));
     }
 }
