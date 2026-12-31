@@ -1405,6 +1405,10 @@ impl QueryFlowCtx<'_> {
                 Expr::Literal(Literal::String(raw)) => raw.as_str(),
                 _ => self.lit_query_texts[lit_idx],
             };
+            let mut non_verbatim_lits = BitSet::default();
+            if raw_text != self.lit_query_texts[lit_idx] {
+                non_verbatim_lits.insert(lit_idx);
+            }
             let const_str = (raw_text.len() <= MAX_CONST_STR_BYTES).then(|| Arc::from(raw_text));
             return AbsVal {
                 text: LitOrigin {
@@ -1412,6 +1416,7 @@ impl QueryFlowCtx<'_> {
                     templated: BitSet::default(),
                     whole_lits: whole_lits.clone(),
                     modified_lits: BitSet::default(),
+                    non_verbatim_lits,
                     rewritten_branch_lits: BitSet::default(),
                     const_str,
                     must_string: true,
@@ -1640,6 +1645,7 @@ impl QueryFlowCtx<'_> {
                 let mut whole_lits = BitSet::default();
                 let mut non_target_whole_lits = BitSet::default();
                 let mut modified_lits = BitSet::default();
+                let mut non_verbatim_lits = BitSet::default();
                 let mut rewritten_branch_lits = BitSet::default();
                 let mut must_string = true;
                 let mut const_acc: Option<String> = Some(String::new());
@@ -1647,6 +1653,7 @@ impl QueryFlowCtx<'_> {
                     spans.union_in_place(&val.text.spans);
                     templated.union_in_place(&val.text.templated);
                     modified_lits.union_in_place(&val.text.modified_lits);
+                    non_verbatim_lits.union_in_place(&val.text.non_verbatim_lits);
                     rewritten_branch_lits.union_in_place(&val.text.rewritten_branch_lits);
                     let this_is_non_empty = val.text.const_str.as_deref() != Some("");
                     let has_other_non_empty = non_empty_count > usize::from(this_is_non_empty);
@@ -1654,6 +1661,9 @@ impl QueryFlowCtx<'_> {
                         body.expr_idx(term),
                         Expr::Literal(_) | Expr::BinaryOp { op: BinaryOp::Add, .. }
                     );
+                    if has_other_non_empty {
+                        non_verbatim_lits.union_in_place(&val.text.whole_lits);
+                    }
                     if has_other_non_empty && !is_initial_literal {
                         modified_lits.union_in_place(&val.text.whole_lits);
                     } else {
@@ -1677,6 +1687,7 @@ impl QueryFlowCtx<'_> {
                         templated,
                         whole_lits,
                         modified_lits,
+                        non_verbatim_lits,
                         rewritten_branch_lits,
                         const_str: const_acc.map(Arc::from),
                         must_string,
@@ -1904,12 +1915,15 @@ impl QueryFlowCtx<'_> {
                             };
                             Arc::from(folded)
                         });
+                        let mut non_verbatim_lits = src.text.non_verbatim_lits;
+                        non_verbatim_lits.union_in_place(&src.text.whole_lits);
                         return AbsVal {
                             text: LitOrigin {
                                 spans: src.text.spans,
                                 templated: src.text.templated,
                                 whole_lits: src.text.whole_lits,
                                 modified_lits: src.text.modified_lits,
+                                non_verbatim_lits,
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
                                 const_str,
                                 must_string: true,
@@ -1966,6 +1980,7 @@ impl QueryFlowCtx<'_> {
                                 templated: BitSet::default(),
                                 whole_lits,
                                 modified_lits,
+                                non_verbatim_lits: BitSet::default(),
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
                                 const_str: None,
                                 must_string: true,
@@ -2292,9 +2307,13 @@ impl QueryFlowCtx<'_> {
             for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
-                if cache.touches_span(item.lit_idx, query_text, item.span, |bytes| {
-                    self.charge_scan(bytes)
-                }) {
+                if cache.touches_span(
+                    item.lit_idx,
+                    query_text,
+                    item.span,
+                    src.text.is_verbatim_lit(item.lit_idx),
+                    |bytes| self.charge_scan(bytes),
+                ) {
                     if self.shared_key_items.contains(item_idx) {
                         touched_keys.insert((item.lit_idx, item.span.key_range));
                     }
@@ -2317,6 +2336,7 @@ impl QueryFlowCtx<'_> {
         let mut out_whole_lits = BitSet::default();
         let mut non_target_whole_lits = BitSet::default();
         let mut out_modified_lits = src.text.modified_lits;
+        let mut out_non_verbatim_lits = src.text.non_verbatim_lits;
         let mut out_rewritten_branch = src.text.rewritten_branch_lits;
         for lit_idx in src.text.whole_lits.iter() {
             let modified = match scan_cache.as_mut() {
@@ -2343,6 +2363,8 @@ impl QueryFlowCtx<'_> {
             out_whole_lits.union_in_place(&rep.text.whole_lits);
             non_target_whole_lits.union_in_place(&rep.non_target_whole_lits);
             out_modified_lits.union_in_place(&rep.text.modified_lits);
+            out_non_verbatim_lits.union_in_place(&rep.text.non_verbatim_lits);
+            out_non_verbatim_lits.union_in_place(&rep.text.whole_lits);
             out_rewritten_branch.union_in_place(&rep.text.rewritten_branch_lits);
         }
 
@@ -2352,6 +2374,7 @@ impl QueryFlowCtx<'_> {
                 templated,
                 whole_lits: out_whole_lits,
                 modified_lits: out_modified_lits,
+                non_verbatim_lits: out_non_verbatim_lits,
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: folded_const,
                 must_string: true,
@@ -2434,6 +2457,7 @@ impl QueryFlowCtx<'_> {
         let mut out_whole_lits = BitSet::default();
         let mut non_target_whole_lits = BitSet::default();
         let mut out_modified_lits = src.text.modified_lits;
+        let mut out_non_verbatim_lits = src.text.non_verbatim_lits;
         let mut out_rewritten_branch = src.text.rewritten_branch_lits;
         for lit_idx in src.text.whole_lits.iter() {
             let hay = src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
@@ -2452,6 +2476,8 @@ impl QueryFlowCtx<'_> {
             out_whole_lits.union_in_place(&v.whole_lits);
             non_target_whole_lits.union_in_place(&v_non_target);
             out_modified_lits.union_in_place(&v.modified_lits);
+            out_non_verbatim_lits.union_in_place(&v.non_verbatim_lits);
+            out_non_verbatim_lits.union_in_place(&v.whole_lits);
             out_rewritten_branch.union_in_place(&v.rewritten_branch_lits);
         }
 
@@ -2461,6 +2487,7 @@ impl QueryFlowCtx<'_> {
                 templated,
                 whole_lits: out_whole_lits,
                 modified_lits: out_modified_lits,
+                non_verbatim_lits: out_non_verbatim_lits,
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: None,
                 must_string: true,
@@ -2628,7 +2655,23 @@ mod tests {
         src_const: Option<&str>,
         needle: &str,
     ) -> bool {
-        StrReplaceScanCache::new(src_const, needle).touches_span(0, query_text, span, |_| true)
+        touches_span_with_verbatim(query_text, span, src_const, needle, false)
+    }
+
+    fn touches_span_with_verbatim(
+        query_text: &str,
+        span: TrackedQuerySpan,
+        src_const: Option<&str>,
+        needle: &str,
+        lit_is_verbatim: bool,
+    ) -> bool {
+        StrReplaceScanCache::new(src_const, needle).touches_span(
+            0,
+            query_text,
+            span,
+            lit_is_verbatim,
+            |_| true,
+        )
     }
 
     #[test]
@@ -2706,7 +2749,7 @@ mod tests {
         let mut charged = 0usize;
         let mut cache = StrReplaceScanCache::new(None, "&П00");
         for _ in 0..25 {
-            assert!(!cache.touches_span(0, &q, span, |b| {
+            assert!(!cache.touches_span(0, &q, span, true, |b| {
                 charged += b;
                 true
             }));
@@ -2720,7 +2763,8 @@ mod tests {
         assert!(touches_span(&q, span, None, "Товары КАК"));
 
         // Non-overlapping left-to-right semantics: `PDF F` consumes the alias `F`, so `F F`
-        // never crosses into `FOR UPDATE`, both directly and inside a concatenated string.
+        // never crosses into `FOR UPDATE`, both directly, inside a concatenated string, and
+        // when joined with another unmodified literal (`const_str == None`, `lit_is_verbatim`).
         let pdf_q = "SELECT * FROM Catalog.PDF F FOR UPDATE Catalog.PDF";
         let for_range = (pdf_q.find("FOR UPDATE").unwrap() as u32, pdf_q.len() as u32);
         let for_span = TrackedQuerySpan {
@@ -2731,15 +2775,16 @@ mod tests {
         assert!(!touches_span(pdf_q, for_span, Some(pdf_q), "F F"));
         let prefixed = format!("// header\n{pdf_q}");
         assert!(!touches_span(pdf_q, for_span, Some(&prefixed), "F F"));
-        // When `src_const` is unknown (earlier dynamic edit), prefix alignment is unknown so
-        // an overlapping `F F` straddling `FOR UPDATE` must be treated as touching the span.
-        assert!(touches_span(pdf_q, for_span, None, "F F"));
+        assert!(!touches_span_with_verbatim(pdf_q, for_span, None, "F F", true));
+        // When `src_const` is unknown and the literal was previously altered, prefix alignment
+        // is unknown so an overlapping `F F` straddling `FOR UPDATE` touches the span.
+        assert!(touches_span_with_verbatim(pdf_q, for_span, None, "F F", false));
 
         // Sharing `StrReplaceScanCache` between Overlap spans and `lit_contains_needle` scans
-        // a large literal at most once per `СтрЗаменить`.
+        // a large verbatim literal at most once per `СтрЗаменить`.
         let mut combined_charged = 0usize;
         let mut shared_cache = StrReplaceScanCache::new(None, "&П00");
-        assert!(!shared_cache.touches_span(0, &q, span, |b| {
+        assert!(!shared_cache.touches_span(0, &q, span, true, |b| {
             combined_charged += b;
             true
         }));

@@ -139,6 +139,7 @@ pub(crate) struct LitOrigin {
     pub(crate) templated: BitSet,
     pub(crate) whole_lits: BitSet,
     pub(crate) modified_lits: BitSet,
+    pub(crate) non_verbatim_lits: BitSet,
     pub(crate) rewritten_branch_lits: BitSet,
     pub(crate) const_str: Option<Arc<str>>,
     pub(crate) must_string: bool,
@@ -152,16 +153,24 @@ impl LitOrigin {
             templated: BitSet::default(),
             whole_lits: BitSet::default(),
             modified_lits: BitSet::default(),
+            non_verbatim_lits: BitSet::default(),
             rewritten_branch_lits: BitSet::default(),
             const_str,
             must_string: true,
         }
     }
 
+    pub(crate) fn is_verbatim_lit(&self, lit_idx: usize) -> bool {
+        self.whole_lits.contains(lit_idx)
+            && !self.modified_lits.contains(lit_idx)
+            && !self.non_verbatim_lits.contains(lit_idx)
+    }
+
     pub(crate) fn strip_for_invalidation(&mut self) -> bool {
         self.spans = BitSet::default();
         self.templated = BitSet::default();
         self.modified_lits = BitSet::default();
+        self.non_verbatim_lits = BitSet::default();
         self.const_str = None;
         self.must_string = false;
         !self.whole_lits.is_empty()
@@ -184,6 +193,7 @@ impl LitOrigin {
             .saturating_add(self.templated.word_len())
             .saturating_add(self.whole_lits.word_len())
             .saturating_add(self.modified_lits.word_len())
+            .saturating_add(self.non_verbatim_lits.word_len())
             .saturating_add(self.rewritten_branch_lits.word_len())
             .saturating_add(usize::from(self.const_str.is_some()))
     }
@@ -193,6 +203,7 @@ impl LitOrigin {
         self.templated.union_in_place(&other.templated);
         self.whole_lits.union_in_place(&other.whole_lits);
         self.modified_lits.union_in_place(&other.modified_lits);
+        self.non_verbatim_lits.union_in_place(&other.non_verbatim_lits);
         self.rewritten_branch_lits.union_in_place(&other.rewritten_branch_lits);
         if self.const_str != other.const_str {
             self.const_str = None;
