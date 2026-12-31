@@ -313,6 +313,41 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         many_branch_aliases.push_str(&format!("Если Ф{i} Тогда\nКопия{i} = Кэш;\nКонецЕсли;\n"));
     }
     assert_eq!(reported("Ф1, Ф2, Ф3, Ф4, Ф5", &many_branch_aliases), 0);
+
+    // An alias created only on a branch without the read does not invalidate the read's owner.
+    let alias_on_other_branch = "Если Флаг Тогда\n\
+                                 Копия = Новый Массив(1);\n\
+                                 Д = ПолучитьИзВременногоХранилища(Кэш[0]);\n\
+                                 Иначе\nКопия = Кэш;\nКонецЕсли;\n\
+                                 Копия[0] = Другой;";
+    assert_eq!(reported("Флаг, Другой", alias_on_other_branch), 0);
+
+    // An alias valid only on a branch with a different kept owner does not invalidate the other
+    // branch's owner.
+    let alias_on_different_owner_branch = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                           Если Флаг Тогда\nКопия = Кэш;\nАдресСхемы = Адрес;\n\
+                                           Иначе\nКопия = Новый Массив(1);\nКэш[0] = Адрес;\n\
+                                           КонецЕсли;\n\
+                                           Копия[0] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Другой", alias_on_different_owner_branch), 0);
+
+    // Weak overwrite via a conditional parent alias does not erase a surviving saved child alias.
+    let weak_overwrite_keeps_child_alias = "Копия = Кэш.Влож;\n\
+                                            Если Флаг Тогда\nРабочий = Кэш;\n\
+                                            Иначе\nРабочий = Новый Структура(\"Влож\");\nКонецЕсли;\n\
+                                            Рабочий.Влож = Новый Структура(\"Адрес\", Запасной);\n\
+                                            Д = ПолучитьИзВременногоХранилища(Кэш.Влож.Адрес);\n\
+                                            Копия.Адрес = Другой;";
+    assert_eq!(reported("Флаг, Запасной, Другой", weak_overwrite_keeps_child_alias), 1);
+
+    // Copying a key after a branch join preserves exact tracking inside each branch's kept set.
+    let key_copy_after_branch_join = "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                      Если Флаг Тогда\nКэш[Номер] = Адрес;\n\
+                                      Иначе\nАдресСхемы = Адрес;\nКонецЕсли;\n\
+                                      Старый = Номер;\n\
+                                      Номер = Номер + 1;\n\
+                                      Кэш[Старый] = Другой;";
+    assert_eq!(reported("Адрес, Флаг, Номер, Другой", key_copy_after_branch_join), 1);
 }
 
 #[test]
@@ -372,6 +407,15 @@ fn transitive_object_copies_and_indexed_collection_updates_are_tracked() {
                                   Номер = Номер + 1;\n\
                                   Кэш[Старый] = Другой;";
     assert_eq!(reported("Номер, Другой", overwrite_via_key_copy), 1);
+    // Shared DAG nodes in self-indexed copies complete quickly without exponential re-walks.
+    let slot = |name: &str| (0..4).fold(name.to_owned(), |s, _| format!("{s}[{s}]"));
+    let pair = format!(
+        "{} = Б;\nБ = Новый Соответствие;\n{} = Кэш;\nКэш = Новый Соответствие;\n",
+        slot("Кэш"),
+        slot("Б"),
+    );
+    let shared_dag = format!("Д = ПолучитьИзВременногоХранилища(Б);\n{}", pair.repeat(5));
+    assert_eq!(reported("Б", &shared_dag), 1);
 }
 
 #[test]
@@ -418,6 +462,28 @@ fn put_to_existing_address_returns_that_address() {
         "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(1));\n\
                               Возврат ПоместитьВоВременноеХранилище(1);";
     assert_eq!(reported("", inline_put_no_addr), 1);
+
+    // ValueIsFilled does not prove an untyped argument is a temp-storage address rather than UUID.
+    let filled_uuid_param = "Если ЗначениеЗаполнено(ИдФормы) Тогда\n\
+                             Адрес1 = ПоместитьВоВременноеХранилище(1, ИдФормы);\n\
+                             Адрес2 = ПоместитьВоВременноеХранилище(2, ИдФормы);\n\
+                             Д = ПолучитьИзВременногоХранилища(Адрес1);\n\
+                             УдалитьИзВременногоХранилища(Адрес2);\n\
+                             КонецЕсли;";
+    assert_eq!(reported("ИдФормы", filled_uuid_param), 1);
+
+    // Conditional read followed by returning or storing Put(value, address) closes that read.
+    let conditional_read_then_return_put = "Если Флаг Тогда\n\
+                                            Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                            КонецЕсли;\n\
+                                            Возврат ПоместитьВоВременноеХранилище(1, Адрес);";
+    assert_eq!(reported("Адрес, Флаг", conditional_read_then_return_put), 0);
+
+    let conditional_read_then_store_put = "Если Флаг Тогда\n\
+                                           Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                                           КонецЕсли;\n\
+                                           АдресСхемы = ПоместитьВоВременноеХранилище(1, Адрес);";
+    assert_eq!(reported("Адрес, Флаг", conditional_read_then_store_put), 0);
 
     // Identical inline Put expressions in Read and Release refer to the same address.
     let inline_put = "Д = ПолучитьИзВременногоХранилища(ПоместитьВоВременноеХранилище(Значение, Адрес));\n\

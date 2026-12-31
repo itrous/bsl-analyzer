@@ -20,6 +20,9 @@ use crate::{DataflowSolver, Lattice, Transfer};
 /// Maximum distinct kept-owner alternatives tracked per open read across joined branches.
 const MAX_KEPT_PATHS: usize = 16;
 
+type AliasSet = BTreeSet<(Place, Place)>;
+type KeptPaths = BTreeMap<BTreeSet<Place>, AliasSet>;
+
 /// What a call does with the address in one of its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressCall {
@@ -92,25 +95,191 @@ pub fn unreleased_reads(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Addresses(Option<Held>);
 
-/// Tracking state of one open read across all paths reaching the current point.
+fn alias_pair(a: Place, b: Place) -> (Place, Place) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn add_may_pair(aliases: &mut AliasSet, a: Place, b: Place) {
+    if a != b {
+        aliases.insert(alias_pair(a, b));
+    }
+}
+
+fn group_in(same: &[BTreeSet<Place>], place: Place) -> BTreeSet<Place> {
+    same.iter()
+        .find(|group| group.contains(&place))
+        .cloned()
+        .unwrap_or_else(|| BTreeSet::from([place]))
+}
+
+fn may_group_in(aliases: &AliasSet, place: Place) -> BTreeSet<Place> {
+    let mut group = BTreeSet::from([place]);
+    for &(a, b) in aliases {
+        if a == place {
+            group.insert(b);
+        } else if b == place {
+            group.insert(a);
+        }
+    }
+    group
+}
+
+fn container_aliases_memo(
+    place: Place,
+    places: &Places,
+    lookup: &impl Fn(Place) -> BTreeSet<Place>,
+    memo: &mut FxHashMap<Place, BTreeSet<Place>>,
+) -> BTreeSet<Place> {
+    if let Some(cached) = memo.get(&place) {
+        return cached.clone();
+    }
+    let mut aliases = lookup(place);
+    aliases.insert(place);
+    let shape = places.shape(place);
+    if shape.head.starts_with('.') {
+        if let [object] = shape.parts[..] {
+            let obj_aliases = container_aliases_memo(object, places, lookup, memo);
+            for alias in obj_aliases {
+                aliases.extend(places.renamed(place, object, alias));
+            }
+        }
+    } else if shape.head == "[]" {
+        if let [object, index] = shape.parts[..] {
+            let obj_aliases = container_aliases_memo(object, places, lookup, memo);
+            let idx_aliases = container_aliases_memo(index, places, lookup, memo);
+            for &obj_alias in &obj_aliases {
+                for &idx_alias in &idx_aliases {
+                    if let Some(&aliased) = places
+                        .numbers
+                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
+                    {
+                        aliases.insert(aliased);
+                    }
+                }
+            }
+        }
+    }
+    memo.insert(place, aliases.clone());
+    aliases
+}
+
+fn slot_aliases_with(
+    place: Place,
+    places: &Places,
+    lookup: &impl Fn(Place) -> BTreeSet<Place>,
+) -> BTreeSet<Place> {
+    let mut aliases = BTreeSet::from([place]);
+    let shape = places.shape(place);
+    let mut memo = FxHashMap::default();
+    if shape.head.starts_with('.') {
+        if let [object] = shape.parts[..] {
+            for alias in container_aliases_memo(object, places, lookup, &mut memo) {
+                aliases.extend(places.renamed(place, object, alias));
+            }
+        }
+    } else if shape.head == "[]" {
+        if let [object, index] = shape.parts[..] {
+            let obj_aliases = container_aliases_memo(object, places, lookup, &mut memo);
+            let idx_aliases = container_aliases_memo(index, places, lookup, &mut memo);
+            for &obj_alias in &obj_aliases {
+                for &idx_alias in &idx_aliases {
+                    if let Some(&aliased) = places
+                        .numbers
+                        .get(&Shape { head: "[]".to_owned(), parts: vec![obj_alias, idx_alias] })
+                    {
+                        aliases.insert(aliased);
+                    }
+                }
+            }
+        }
+    }
+    aliases
+}
+
+struct AssignStep<'a> {
+    target: Place,
+    source: Option<Place>,
+    sources: &'a [Place],
+    must_targets: &'a [Place],
+    must_copies: &'a [(BTreeSet<Place>, BTreeSet<Place>)],
+}
+
+/// Updates a `may_alias` set for an assignment `target = source` (where `must_targets` are the
+/// definite write targets) and returns the `may_targets` that could be overwritten under this
+/// alias relation. Strong writes (`must_targets`) kill old may-aliases; weak writes (`may_targets`)
+/// leave existing may-aliases intact and add new possible aliases.
+fn update_may_alias(
+    may_alias: &mut AliasSet,
+    step: &AssignStep<'_>,
+    places: &Places,
+) -> Vec<Place> {
+    let may_targets: Vec<Place> =
+        slot_aliases_with(step.target, places, &|p| may_group_in(may_alias, p))
+            .into_iter()
+            .collect();
+    let may_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = step
+        .source
+        .map(|src| {
+            step.sources
+                .iter()
+                .filter_map(|&place| {
+                    let to_may: BTreeSet<Place> =
+                        may_targets.iter().filter_map(|&t| places.renamed(place, src, t)).collect();
+                    (!to_may.is_empty()).then(|| (may_group_in(may_alias, place), to_may))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let must_stays = |place: &Place| !places.mentions_any(*place, step.must_targets);
+    may_alias.retain(|&(a, b)| must_stays(&a) && must_stays(&b));
+    for (from_may, to_may) in may_copies {
+        let surviving: Vec<Place> = from_may.into_iter().filter(must_stays).collect();
+        for &t in &to_may {
+            for &f in &surviving {
+                add_may_pair(may_alias, f, t);
+            }
+        }
+        let to_vec: Vec<Place> = to_may.into_iter().collect();
+        for (i, &a) in to_vec.iter().enumerate() {
+            for &b in &to_vec[i + 1..] {
+                add_may_pair(may_alias, a, b);
+            }
+        }
+    }
+    may_targets
+}
+
+/// Tracking state of one open read across all paths where this read is currently open.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct OpenRead {
-    /// Places that hold this read's exact address on EVERY path (must-aliases).
+    /// Places that hold this read's exact address on EVERY path where this read is open.
     holders: BTreeSet<Place>,
-    /// Kept owners across reaching paths: `None` means some path has no kept owner (leaking);
-    /// `Some(paths)` means every path is kept by at least one place in some `s ∈ paths`.
-    kept_paths: Option<Vec<BTreeSet<Place>>>,
+    /// May-aliases valid on paths where this read is open (used to invalidate `holders`).
+    may_alias: AliasSet,
+    /// Kept owners across reaching paths where this read is open: `None` means some path has no
+    /// kept owner (leaking); `Some(paths)` maps each distinct kept-owner set to the may-aliases
+    /// observed on the paths carrying that kept-owner set.
+    kept_paths: Option<KeptPaths>,
 }
 
 impl OpenRead {
-    fn from_holders(holders: BTreeSet<Place>, kept_all: &BTreeSet<Place>, owned: bool) -> Self {
+    fn from_holders(
+        holders: BTreeSet<Place>,
+        may_alias: AliasSet,
+        kept_all: &BTreeSet<Place>,
+        owned: bool,
+    ) -> Self {
         let mut kept: BTreeSet<Place> =
             holders.iter().copied().filter(|p| kept_all.contains(p)).collect();
         if owned {
             kept.insert(EXTERNALLY_OWNED);
         }
-        let kept_paths = (!kept.is_empty()).then(|| vec![kept]);
-        Self { holders, kept_paths }
+        let kept_paths = (!kept.is_empty()).then(|| BTreeMap::from([(kept, may_alias.clone())]));
+        Self { holders, may_alias, kept_paths }
     }
 
     fn add_kept(&mut self, extra_kept: &BTreeSet<Place>) {
@@ -119,83 +288,147 @@ impl OpenRead {
         }
         match &mut self.kept_paths {
             Some(paths) => {
-                for set in paths.iter_mut() {
+                let mut next = KeptPaths::new();
+                for (mut set, aliases) in std::mem::take(paths) {
                     set.extend(extra_kept.iter().copied());
+                    next.entry(set)
+                        .and_modify(|existing| existing.extend(aliases.iter().copied()))
+                        .or_insert(aliases);
                 }
-                normalize_kept_paths(paths);
+                normalize_kept_paths(&mut next);
+                *paths = next;
             }
             None => {
-                self.kept_paths = Some(vec![extra_kept.clone()]);
+                self.kept_paths =
+                    Some(BTreeMap::from([(extra_kept.clone(), self.may_alias.clone())]));
             }
         }
     }
 
-    fn overwrite(
-        &mut self,
-        targets: &[Place],
-        places: &Places,
-        has_surviving_slot_alias: &impl Fn(Place, &BTreeSet<Place>) -> bool,
-    ) {
-        self.holders.retain(|place| !places.mentions_any(*place, targets));
+    fn overwrite_direct(&mut self, targets: &[Place], same: &[BTreeSet<Place>], places: &Places) {
+        let stays = |place: &Place| !places.mentions_any(*place, targets);
+        self.holders.retain(stays);
+        self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
         let Some(paths) = &mut self.kept_paths else { return };
-        for set in paths.iter_mut() {
-            let prev = std::mem::take(set);
-            for &place in &prev {
-                if !places.mentions_any(place, targets) {
-                    set.insert(place);
-                } else if !has_surviving_slot_alias(place, &prev) {
-                    if let Some(wildcard) = places.degrade_for_index_change(place, targets) {
-                        set.insert(wildcard);
-                    }
-                }
+        let mut next = KeptPaths::new();
+        for (set, mut aliases) in std::mem::take(paths) {
+            aliases.retain(|&(a, b)| stays(&a) && stays(&b));
+            let updated = overwrite_kept_set(&set, targets, same, places);
+            if updated.is_empty() {
+                self.kept_paths = None;
+                return;
             }
+            next.entry(updated)
+                .and_modify(|existing| existing.extend(aliases.iter().copied()))
+                .or_insert(aliases);
         }
-        if paths.iter().any(BTreeSet::is_empty) {
-            self.kept_paths = None;
-        } else {
-            normalize_kept_paths(paths);
+        normalize_kept_paths(&mut next);
+        *paths = next;
+    }
+
+    fn apply_assign(
+        &mut self,
+        step: &AssignStep<'_>,
+        same_before: &[BTreeSet<Place>],
+        places: &Places,
+    ) {
+        let holder_may_targets = update_may_alias(&mut self.may_alias, step, places);
+        self.holders.retain(|place| !places.mentions_any(*place, &holder_may_targets));
+
+        let Some(paths) = &mut self.kept_paths else { return };
+        let mut next = KeptPaths::new();
+        for (set, mut aliases) in std::mem::take(paths) {
+            let extra: BTreeSet<Place> = step
+                .must_copies
+                .iter()
+                .filter(|(from, _)| !from.is_disjoint(&set))
+                .flat_map(|(_, to)| to.iter().copied())
+                .filter(|p| places.kept.contains(p))
+                .collect();
+            let branch_may_targets = update_may_alias(&mut aliases, step, places);
+            let mut updated = overwrite_kept_set(&set, &branch_may_targets, same_before, places);
+            updated.extend(extra);
+            if updated.is_empty() {
+                self.kept_paths = None;
+                return;
+            }
+            next.entry(updated)
+                .and_modify(|existing| existing.extend(aliases.iter().copied()))
+                .or_insert(aliases);
         }
+        normalize_kept_paths(&mut next);
+        *paths = next;
     }
 
     fn join(&mut self, other: &Self) {
         self.holders.retain(|place| other.holders.contains(place));
+        self.may_alias.extend(other.may_alias.iter().copied());
         self.kept_paths = join_kept_paths(self.kept_paths.as_ref(), other.kept_paths.as_ref());
     }
 }
 
-/// Drops redundant supersets (keeping stricter subsets) and sorts for canonical lattice equality.
-fn normalize_kept_paths(paths: &mut Vec<BTreeSet<Place>>) {
-    paths.sort();
-    paths.dedup();
-    let mut minimal: Vec<BTreeSet<Place>> = Vec::with_capacity(paths.len());
-    for candidate in paths.drain(..) {
-        if minimal.iter().any(|existing| existing.is_subset(&candidate)) {
+fn overwrite_kept_set(
+    prev: &BTreeSet<Place>,
+    targets: &[Place],
+    same_before: &[BTreeSet<Place>],
+    places: &Places,
+) -> BTreeSet<Place> {
+    let mut next = BTreeSet::new();
+    for &place in prev {
+        if !places.mentions_any(place, targets) {
+            next.insert(place);
             continue;
         }
-        minimal.retain(|existing| !candidate.is_subset(existing));
-        minimal.push(candidate);
+        let has_surviving_alias = slot_aliases_with(place, places, &|p| group_in(same_before, p))
+            .into_iter()
+            .any(|alias| {
+                alias != place
+                    && prev.contains(&alias)
+                    && places.kept.contains(&alias)
+                    && !places.mentions_any(alias, targets)
+            });
+        if !has_surviving_alias {
+            if let Some(wildcard) = places.degrade_for_index_change(place, targets) {
+                next.insert(wildcard);
+            }
+        }
     }
-    minimal.sort();
-    *paths = minimal;
+    next
 }
 
-fn join_kept_paths(
-    left: Option<&Vec<BTreeSet<Place>>>,
-    right: Option<&Vec<BTreeSet<Place>>>,
-) -> Option<Vec<BTreeSet<Place>>> {
+/// Drops entries strictly dominated by a stricter entry (`k1 ⊂ k2` and `a2 ⊆ a1`).
+fn normalize_kept_paths(paths: &mut KeptPaths) {
+    let entries: Vec<(BTreeSet<Place>, AliasSet)> = std::mem::take(paths).into_iter().collect();
+    for (k, a) in &entries {
+        let dominated =
+            entries.iter().any(|(ok, oa)| ok.len() < k.len() && ok.is_subset(k) && a.is_subset(oa));
+        if !dominated {
+            paths.insert(k.clone(), a.clone());
+        }
+    }
+}
+
+fn join_kept_paths(left: Option<&KeptPaths>, right: Option<&KeptPaths>) -> Option<KeptPaths> {
     let (Some(l), Some(r)) = (left, right) else { return None };
     let mut combined = l.clone();
-    combined.extend(r.iter().cloned());
+    for (k, a) in r {
+        combined
+            .entry(k.clone())
+            .and_modify(|existing| existing.extend(a.iter().copied()))
+            .or_insert_with(|| a.clone());
+    }
     normalize_kept_paths(&mut combined);
     if combined.len() <= MAX_KEPT_PATHS {
         return Some(combined);
     }
-    // Past the cap, fall back to the intersection across all alternatives (monotone toward None).
-    let mut common = combined[0].clone();
-    for set in &combined[1..] {
-        common.retain(|place| set.contains(place));
+    // Past the cap, fall back to the intersection of kept owners paired with the union of aliases.
+    let mut iter = combined.into_iter();
+    let (mut common_kept, mut all_aliases) = iter.next()?;
+    for (k, a) in iter {
+        common_kept.retain(|place| k.contains(place));
+        all_aliases.extend(a);
     }
-    (!common.is_empty()).then(|| vec![common])
+    (!common_kept.is_empty()).then(|| BTreeMap::from([(common_kept, all_aliases)]))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,8 +436,8 @@ struct Held {
     /// Places that hold one value on EVERY path (must-aliases), two or more in a group.
     same: Vec<BTreeSet<Place>>,
     /// Symmetric pairs `(a, b)` with `a < b` that hold the same value on SOME path (may-aliases).
-    may_alias: BTreeSet<(Place, Place)>,
-    /// Unreleased reads with their must-holders and per-path kept owners.
+    may_alias: AliasSet,
+    /// Unreleased reads with their must-holders, per-read aliases, and per-path kept owners.
     open: BTreeMap<ExprIdx, OpenRead>,
     /// Places holding an address owned by an external platform object on every path.
     owned_places: BTreeSet<Place>,
@@ -219,23 +452,6 @@ struct Held {
 struct Checked {
     when_true: Vec<Place>,
     when_false: Vec<Place>,
-    known_when_true: Vec<Place>,
-    known_when_false: Vec<Place>,
-}
-
-fn alias_pair(a: Place, b: Place) -> (Place, Place) {
-    if a < b {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-fn group_in(same: &[BTreeSet<Place>], place: Place) -> BTreeSet<Place> {
-    same.iter()
-        .find(|group| group.contains(&place))
-        .cloned()
-        .unwrap_or_else(|| BTreeSet::from([place]))
 }
 
 impl Held {
@@ -243,102 +459,16 @@ impl Held {
         group_in(&self.same, place)
     }
 
-    fn may_group(&self, place: Place) -> BTreeSet<Place> {
-        let mut group = self.group(place);
-        for &(a, b) in &self.may_alias {
-            if a == place {
-                group.insert(b);
-            } else if b == place {
-                group.insert(a);
-            }
-        }
-        group
-    }
-
-    fn container_aliases_with(
-        place: Place,
-        places: &Places,
-        lookup: &impl Fn(Place) -> BTreeSet<Place>,
-    ) -> BTreeSet<Place> {
-        let mut aliases = lookup(place);
-        aliases.insert(place);
-        let shape = places.shape(place);
-        if shape.head.starts_with('.') {
-            if let [object] = shape.parts[..] {
-                for alias in Self::container_aliases_with(object, places, lookup) {
-                    aliases.extend(places.renamed(place, object, alias));
-                }
-            }
-        } else if shape.head == "[]" {
-            if let [object, index] = shape.parts[..] {
-                let obj_aliases = Self::container_aliases_with(object, places, lookup);
-                let idx_aliases = Self::container_aliases_with(index, places, lookup);
-                for &obj_alias in &obj_aliases {
-                    for &idx_alias in &idx_aliases {
-                        if let Some(&aliased) = places.numbers.get(&Shape {
-                            head: "[]".to_owned(),
-                            parts: vec![obj_alias, idx_alias],
-                        }) {
-                            aliases.insert(aliased);
-                        }
-                    }
-                }
-            }
-        }
-        aliases
-    }
-
-    fn slot_aliases_with(
-        place: Place,
-        places: &Places,
-        lookup: &impl Fn(Place) -> BTreeSet<Place>,
-    ) -> BTreeSet<Place> {
-        let mut aliases = BTreeSet::from([place]);
-        let shape = places.shape(place);
-        if shape.head.starts_with('.') {
-            if let [object] = shape.parts[..] {
-                for alias in Self::container_aliases_with(object, places, lookup) {
-                    aliases.extend(places.renamed(place, object, alias));
-                }
-            }
-        } else if shape.head == "[]" {
-            if let [object, index] = shape.parts[..] {
-                let obj_aliases = Self::container_aliases_with(object, places, lookup);
-                let idx_aliases = Self::container_aliases_with(index, places, lookup);
-                for &obj_alias in &obj_aliases {
-                    for &idx_alias in &idx_aliases {
-                        if let Some(&aliased) = places.numbers.get(&Shape {
-                            head: "[]".to_owned(),
-                            parts: vec![obj_alias, idx_alias],
-                        }) {
-                            aliases.insert(aliased);
-                        }
-                    }
-                }
-            }
-        }
-        aliases
-    }
-
     fn must_slot_aliases(&self, place: Place, places: &Places) -> BTreeSet<Place> {
-        Self::slot_aliases_with(place, places, &|p| self.group(p))
-    }
-
-    fn may_slot_aliases(&self, place: Place, places: &Places) -> BTreeSet<Place> {
-        Self::slot_aliases_with(place, places, &|p| self.may_group(p))
-    }
-
-    fn add_may_pair(&mut self, a: Place, b: Place) {
-        if a != b {
-            self.may_alias.insert(alias_pair(a, b));
-        }
+        slot_aliases_with(place, places, &|p| self.group(p))
     }
 
     fn read(&mut self, call: ExprIdx, place: Option<Place>, owned_field: bool, places: &Places) {
         let holders = place.map(|place| self.group(place)).unwrap_or_default();
         self.known_addresses.extend(holders.iter().copied());
         let owned = owned_field || holders.iter().any(|p| self.owned_places.contains(p));
-        let mut entry = OpenRead::from_holders(holders, &places.kept, owned);
+        let mut entry =
+            OpenRead::from_holders(holders, self.may_alias.clone(), &places.kept, owned);
         // A read repeated by a loop before its release answers for the earlier address too.
         if let Some(earlier) = self.open.get(&call) {
             entry.join(earlier);
@@ -350,21 +480,10 @@ impl Held {
         self.open.retain(|_, state| !state.holders.contains(&place));
     }
 
-    /// The places get new values, so whatever is named through them is another place now.
-    fn overwrite(&mut self, targets: &[Place], places: &Places) {
-        let same = &self.same;
-        let has_surviving_slot_alias = |place: Place, prev: &BTreeSet<Place>| {
-            Self::slot_aliases_with(place, places, &|p| group_in(same, p)).into_iter().any(
-                |alias| {
-                    alias != place
-                        && prev.contains(&alias)
-                        && places.kept.contains(&alias)
-                        && !places.mentions_any(alias, targets)
-                },
-            )
-        };
+    /// Strong overwrite of bare variables (such as a loop variable binding).
+    fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
         for state in self.open.values_mut() {
-            state.overwrite(targets, places, &has_surviving_slot_alias);
+            state.overwrite_direct(targets, &self.same, places);
         }
         let stays = |place: &Place| !places.mentions_any(*place, targets);
         for group in &mut self.same {
@@ -374,6 +493,22 @@ impl Held {
         self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
+    }
+
+    /// Updates global must/may state and every open read for an assignment `target = source`.
+    fn apply_assign(&mut self, step: &AssignStep<'_>, places: &Places) -> Vec<Place> {
+        for state in self.open.values_mut() {
+            state.apply_assign(step, &self.same, places);
+        }
+        let global_may_targets = update_may_alias(&mut self.may_alias, step, places);
+        let stays = |place: &Place| !places.mentions_any(*place, &global_may_targets);
+        for group in &mut self.same {
+            group.retain(stays);
+        }
+        self.same.retain(|group| group.len() > 1);
+        self.owned_places.retain(stays);
+        self.known_addresses.retain(stays);
+        global_may_targets
     }
 
     fn join(&mut self, other: &Held) {
@@ -455,9 +590,7 @@ impl AddressTransfer<'_> {
                     }
                 }
                 if let Some(AddressCall::Put(inner)) = self.calls.get(address) {
-                    if let Some(place) =
-                        self.place(*inner).filter(|p| held.known_addresses.contains(p))
-                    {
+                    if let Some(place) = self.place(*inner) {
                         held.release(place);
                     }
                 }
@@ -470,12 +603,48 @@ impl AddressTransfer<'_> {
         let Some(target) = self.place(target) else { return };
         let must_targets: Vec<Place> =
             held.must_slot_aliases(target, &self.places).into_iter().collect();
-        let may_targets: Vec<Place> =
-            held.may_slot_aliases(target, &self.places).into_iter().collect();
+
+        if let Some(AddressCall::Put(address)) = self.calls.get(&value) {
+            let addr_place = self.place(*address);
+            if let Some(addr_place) = addr_place {
+                if !held.known_addresses.contains(&addr_place) {
+                    // The 2nd argument is not proven to be a temp-storage address on every path,
+                    // so never equate it globally in `same`; still propagate it for reads where
+                    // it is already an open holder (and therefore proven to be an address on that
+                    // read's paths).
+                    let matching_reads: Vec<ExprIdx> = held
+                        .open
+                        .iter()
+                        .filter(|(_, state)| state.holders.contains(&addr_place))
+                        .map(|(&read, _)| read)
+                        .collect();
+                    let step = AssignStep {
+                        target,
+                        source: None,
+                        sources: &[],
+                        must_targets: &must_targets,
+                        must_copies: &[],
+                    };
+                    held.apply_assign(&step, &self.places);
+                    let extra_kept: BTreeSet<Place> = must_targets
+                        .iter()
+                        .copied()
+                        .filter(|p| self.places.kept.contains(p))
+                        .collect();
+                    for read in matching_reads {
+                        if let Some(state) = held.open.get_mut(&read) {
+                            state.holders.extend(must_targets.iter().copied());
+                            state.add_kept(&extra_kept);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
 
         let value_owned_field = self.is_owned_field(body, value);
         let source = match self.calls.get(&value) {
-            // Put with a proven temp-storage address overwrites in place and returns that address.
+            // Put with a globally proven temp-storage address overwrites in place and returns it.
             Some(AddressCall::Put(address)) => {
                 self.place(*address).filter(|p| held.known_addresses.contains(p))
             }
@@ -486,7 +655,14 @@ impl AddressTransfer<'_> {
             },
         };
         let Some(source) = source else {
-            held.overwrite(&may_targets, &self.places);
+            let step = AssignStep {
+                target,
+                source: None,
+                sources: &[],
+                must_targets: &must_targets,
+                must_copies: &[],
+            };
+            held.apply_assign(&step, &self.places);
             return;
         };
         if held.group(target).contains(&source) {
@@ -507,23 +683,17 @@ impl AddressTransfer<'_> {
             .filter(|&place| {
                 let through_target =
                     |&t: &Place| self.places.mentions(place, t) && !self.places.mentions(source, t);
-                !may_targets.iter().any(through_target)
+                !must_targets.iter().any(through_target)
             })
             .collect();
         let mut must_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = Vec::new();
-        let mut may_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)> = Vec::new();
-        for place in sources {
+        for &place in &sources {
             let must_to: BTreeSet<_> = must_targets
                 .iter()
                 .filter_map(|&t| self.places.renamed(place, source, t))
                 .collect();
             if !must_to.is_empty() {
                 must_copies.push((held.group(place), must_to));
-            }
-            let may_to: BTreeSet<_> =
-                may_targets.iter().filter_map(|&t| self.places.renamed(place, source, t)).collect();
-            if !may_to.is_empty() {
-                may_copies.push((held.may_group(place), may_to));
             }
         }
         let holding: Vec<(ExprIdx, BTreeSet<Place>)> = held
@@ -545,8 +715,14 @@ impl AddressTransfer<'_> {
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
 
-        // Kill every place that may have been overwritten, then generate facts for definite targets.
-        held.overwrite(&may_targets, &self.places);
+        let step = AssignStep {
+            target,
+            source: Some(source),
+            sources: &sources,
+            must_targets: &must_targets,
+            must_copies: &must_copies,
+        };
+        let global_may_targets = held.apply_assign(&step, &self.places);
         if source_is_owned {
             held.owned_places.extend(must_targets.iter().copied());
         }
@@ -556,7 +732,7 @@ impl AddressTransfer<'_> {
         }
         held.known_addresses.extend(known_copies);
 
-        let stays = |place: &Place| !self.places.mentions_any(*place, &may_targets);
+        let stays = |place: &Place| !self.places.mentions_any(*place, &global_may_targets);
         for (from, to) in must_copies {
             let mut group: BTreeSet<_> = from.into_iter().filter(stays).collect();
             group.extend(to);
@@ -572,20 +748,6 @@ impl AddressTransfer<'_> {
             }
         }
         held.same.sort();
-        for (from_may, to_may) in may_copies {
-            let surviving: Vec<Place> = from_may.into_iter().filter(stays).collect();
-            for &t in &to_may {
-                for &f in &surviving {
-                    held.add_may_pair(f, t);
-                }
-            }
-            let to_vec: Vec<Place> = to_may.into_iter().collect();
-            for (i, &a) in to_vec.iter().enumerate() {
-                for &b in &to_vec[i + 1..] {
-                    held.add_may_pair(a, b);
-                }
-            }
-        }
         for (read, to) in holding {
             let extra_kept: BTreeSet<Place> =
                 to.iter().copied().filter(|p| self.places.kept.contains(p)).collect();
@@ -598,46 +760,23 @@ impl AddressTransfer<'_> {
 
     fn checked(&self, body: &Body, condition: ExprIdx) -> Checked {
         if let Some(AddressCall::Check(address)) = self.calls.get(&condition) {
-            let places: Vec<Place> = self.place(*address).into_iter().collect();
-            return Checked {
-                when_false: places.clone(),
-                when_true: Vec::new(),
-                known_when_true: places,
-                known_when_false: Vec::new(),
-            };
+            let when_false = self.place(*address).into_iter().collect();
+            return Checked { when_false, when_true: Vec::new() };
         }
         match body.expr_idx(condition) {
             Expr::UnaryOp { expr, op: UnaryOp::Not } => {
-                let Checked { when_true, when_false, known_when_true, known_when_false } =
-                    self.checked(body, *expr);
-                Checked {
-                    when_true: when_false,
-                    when_false: when_true,
-                    known_when_true: known_when_false,
-                    known_when_false: known_when_true,
-                }
+                let Checked { when_true, when_false } = self.checked(body, *expr);
+                Checked { when_true: when_false, when_false: when_true }
             }
             Expr::BinaryOp { lhs, rhs, op: BinaryOp::And } => {
                 let (mut left, right) = (self.checked(body, *lhs), self.checked(body, *rhs));
                 left.when_true.extend(right.when_true);
-                left.known_when_true.extend(right.known_when_true);
-                Checked {
-                    when_true: left.when_true,
-                    when_false: Vec::new(),
-                    known_when_true: left.known_when_true,
-                    known_when_false: Vec::new(),
-                }
+                Checked { when_true: left.when_true, when_false: Vec::new() }
             }
             Expr::BinaryOp { lhs, rhs, op: BinaryOp::Or } => {
                 let (mut left, right) = (self.checked(body, *lhs), self.checked(body, *rhs));
                 left.when_false.extend(right.when_false);
-                left.known_when_false.extend(right.known_when_false);
-                Checked {
-                    when_true: Vec::new(),
-                    when_false: left.when_false,
-                    known_when_true: Vec::new(),
-                    known_when_false: left.known_when_false,
-                }
+                Checked { when_true: Vec::new(), when_false: left.when_false }
             }
             _ => Checked::default(),
         }
@@ -658,9 +797,7 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
                     held.release(place);
                 }
                 if let Some(AddressCall::Put(address)) = self.calls.get(value) {
-                    if let Some(place) =
-                        self.place(*address).filter(|p| held.known_addresses.contains(p))
-                    {
+                    if let Some(place) = self.place(*address) {
                         held.release(place);
                     }
                 }
@@ -687,18 +824,8 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
         if let Some(held) = &mut next.0 {
             let checked = std::mem::take(&mut held.checked);
             let nothing_to_release = match edge_kind {
-                CfgEdgeType::TrueBranch => {
-                    for place in checked.known_when_true {
-                        held.known_addresses.extend(held.group(place));
-                    }
-                    checked.when_true
-                }
-                CfgEdgeType::FalseBranch => {
-                    for place in checked.known_when_false {
-                        held.known_addresses.extend(held.group(place));
-                    }
-                    checked.when_false
-                }
+                CfgEdgeType::TrueBranch => checked.when_true,
+                CfgEdgeType::FalseBranch => checked.when_false,
                 _ => Vec::new(),
             };
             for place in nothing_to_release {
@@ -716,7 +843,7 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
             .filter_map(|head| self.places.numbers.get(&Shape { head, parts: Vec::new() }))
             .copied()
             .collect();
-        held.overwrite(&targets, &self.places);
+        held.overwrite_direct(&targets, &self.places);
     }
 }
 
