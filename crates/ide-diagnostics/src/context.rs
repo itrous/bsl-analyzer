@@ -352,12 +352,10 @@ impl<'a> AnalysisContext<'a> {
         self.provider.kernel_type_is_metadata_reference(id)
     }
 
-    pub fn resolve_register(
+    pub fn calculation_register_repeated_full_writes(
         &self,
-        mdo_type: bsl_metadata::MdoType,
-        name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        self.provider.resolve_register(self.file_id, mdo_type, name)
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        self.provider.calculation_register_repeated_full_writes(self.file_id)
     }
 
     /// The project's minimum platform release, parsed; `None` when unset or not a

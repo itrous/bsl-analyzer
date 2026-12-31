@@ -166,13 +166,11 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.resolve_metadata_object(file_id, mdo_type, name)
     }
 
-    fn resolve_register(
+    fn calculation_register_repeated_full_writes(
         &self,
         file_id: FileId,
-        mdo_type: bsl_metadata::MdoType,
-        name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        self.db.resolve_register(file_id, mdo_type, name)
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        hir::calculation_register_repeated_full_writes(self.db, file_id)
     }
 
     fn resolve_metadata_object_declared_name(

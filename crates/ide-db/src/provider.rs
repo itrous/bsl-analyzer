@@ -183,14 +183,13 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
-    /// The register counterpart of [`Self::resolve_metadata_object`].
-    fn resolve_register(
+    /// Repeated full writes of calculation register record sets with an action period in a
+    /// document's object module.
+    fn calculation_register_repeated_full_writes(
         &self,
         _file_id: FileId,
-        _mdo_type: bsl_metadata::MdoType,
-        _name: &str,
-    ) -> Option<Arc<bsl_metadata::Register>> {
-        None
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        Vec::new()
     }
 
     /// The declared metadata object/register name for `(mdo_type, name)` (matched

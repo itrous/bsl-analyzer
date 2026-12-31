@@ -152,6 +152,9 @@ fn the_kind_of_each_write_is_read_from_its_arguments() {
         ("Истина", true),
         (", Ложь", true),
         (", , Истина", true),
+        ("Истина, Ложь, Истина, Ложь", true),
+        ("Истина, Ложь, Истина, Истина", false),
+        ("Истина, Ложь, Истина, Не Отказ", false),
         (", Истина", false),
         (", , Ложь", false),
         ("Ложь", false),
@@ -186,9 +189,28 @@ fn stays_silent_when_the_period_may_have_to_be_recalculated() {
         "Выполнить(Код);",
         "Движения.Записать();",
         "Для Каждого Набор Из Движения Цикл Набор.Очистить(); КонецЦикла;",
+        "ОбщийМодуль.Положить(Движения.Начисления);\nДвижения.Начисления.Записать();\nОбщийМодуль.Пересчитать();\nДля Каждого Запись Из Движения.Начисления Цикл Запись.Результат = 1; КонецЦикла;",
     ] {
         silent(&posting(&format!("{FULL}{CALCULATE}{between}\n{FULL}")));
     }
+
+    // Mid-block exception inside `Попытка` carries the period change past the inner full write.
+    silent(&posting(&format!(
+        "{FULL}Попытка\nДвижения.Начисления[0].ПериодДействияКонец = Дата;\n\
+         Если Дата < ТекущаяДата() Тогда ВызватьИсключение \"Стоп\"; КонецЕсли;\n\
+         {FULL}Исключение\nКонецПопытки;\n{CALCULATE}{FULL}"
+    )));
+
+    // Exception raised inside a called helper after mutating the record set propagates to `Исключение`.
+    let raising_helper = format!(
+        "{}Процедура ИзменитьИУпасть(Набор)\nНабор[0].ПериодДействияКонец = Дата;\n\
+         Если Ошибка Тогда ВызватьИсключение \"Стоп\"; КонецЕсли;\n\
+         Набор.Записать();\nКонецПроцедуры\n",
+        posting(&format!(
+            "{FULL}Попытка\nИзменитьИУпасть(Движения.Начисления);\nИсключение\nКонецПопытки;\n{CALCULATE}{FULL}"
+        ))
+    );
+    silent(&raising_helper);
 }
 
 #[test]
@@ -220,6 +242,27 @@ fn a_shared_write_is_reported_only_when_every_caller_repeats_the_period() {
     // An exported method is also called from outside, where no write precedes it.
     let exported = write.replace("()\n", "() Экспорт\n");
     silent(&format!("{once}{exported}"));
+
+    // An exported helper taking the record set as a parameter may be called from outside
+    // with an unwritten record set even if every internal caller passed a calculated one.
+    let exported_param = format!(
+        "{}Процедура Сохранить(Набор) Экспорт\nНабор.Записать();\nКонецПроцедуры\n",
+        posting(&format!("{FULL}{CALCULATE}Сохранить(Движения.Начисления);"))
+    );
+    silent(&exported_param);
+}
+
+#[test]
+fn stays_silent_on_a_body_with_raw_extension_insert() {
+    let code = "Процедура ОбработкаПроведения(Отказ, Режим)\n\
+                \tДвижения.Начисления.Записать();\n\
+                #Вставка\n\
+                \tДвижения.Начисления[0].ПериодДействияКонец = КонецМесяца(Дата);\n\
+                #КонецВставки\n\
+                \tДля Каждого Запись Из Движения.Начисления Цикл Запись.Результат = 1; КонецЦикла;\n\
+                \tДвижения.Начисления.Записать();\n\
+                КонецПроцедуры\n";
+    silent(code);
 }
 
 #[test]

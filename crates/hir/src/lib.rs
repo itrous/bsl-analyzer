@@ -238,6 +238,9 @@ pub use hir_ty::arg_diagnostics::{
     file_arg_diagnostics, method_arg_diagnostics_query, module_code_arg_diagnostics_query,
     set_arg_diagnostics_lru_capacity,
 };
+pub use hir_ty::calc_register_write_flow::{
+    calculation_register_repeated_full_writes, RepeatedCalculationRegisterWrite,
+};
 pub use hir_ty::call_resolution::{
     BuiltinCallableId, CallCandidateSet, CallParam, CallParamMode, CallResolution, CallSelection,
     CallSignature, CandidateId, CandidateOrigin, CandidateProvenance, PlatformSignatureSlot,
