@@ -5,18 +5,16 @@ use bsl_metadata::{AttributeType, MdoType, MetadataObject, MetadataResolver, Reg
 use bsl_platform::{
     standard_attributes_for, MdoTemplateKind, ObjectView, PlatformData, StandardKind,
 };
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::DateComponent;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, MetadataReferenceKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::ty::MetadataKind;
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
 
 use crate::lower::TyLoweringContext;
 use crate::object_resolver::{MetadataResolution, ObjectResolver};
-use crate::this_object::FixedConfigCtx;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldOrigin {
@@ -393,14 +391,11 @@ fn enumerate_mdo_fields(
 
     for ts in &mdo.tabular_sections {
         let qualified = format!("{}.{}", mdo_name.as_str(), ts.name());
+        let cfg = FixedConfigCtx(config_id.clone());
         let info = FieldInfo {
             name: Name::new(ts.name()),
             name_en: ts.name_en().filter(|s| !s.is_empty()).map(Name::new),
-            ty: db.metadata_ref(
-                MetadataKind::TabularSection { parent: mdo_type },
-                qualified,
-                &RootConfigCtx,
-            ),
+            ty: db.metadata_ref(MetadataKind::TabularSection { parent: mdo_type }, qualified, &cfg),
             value_ty: None,
             is_readonly: false,
             origin: FieldOrigin::TabularSection,
@@ -450,13 +445,14 @@ fn enumerate_register_fields(
             std::collections::HashSet::with_capacity(cap * 2);
 
         if is_record_set_kind(kind) {
+            let cfg = FixedConfigCtx(config_id.clone());
             let info = FieldInfo {
                 name: Name::new("Отбор"),
                 name_en: Some(Name::new("Filter")),
                 ty: db.metadata_ref(
                     MetadataKind::RegisterFilter { parent },
                     register_name.as_str().to_string(),
-                    &RootConfigCtx,
+                    &cfg,
                 ),
                 value_ty: None,
                 is_readonly: true,
@@ -649,7 +645,7 @@ fn recorder_union_typeid(
     let docs: Vec<TypeId> = resolver
         .recorders_for_register(parent, register_name.as_str())
         .into_iter()
-        .map(|name| db.metadata_ref(MetadataKind::DocumentRef, name, &RootConfigCtx))
+        .map(|name| db.metadata_ref(MetadataKind::DocumentRef, name, &FixedConfigCtx::ROOT))
         .collect();
     if docs.is_empty() {
         None
@@ -991,7 +987,7 @@ pub(crate) fn register_part_typeid(
         None => db.metadata_ref(
             fallback_kind,
             format!("{}.{}", register_name.as_str(), part_name),
-            &RootConfigCtx,
+            &FixedConfigCtx::ROOT,
         ),
     }
 }
@@ -1159,7 +1155,7 @@ mod tests {
     fn metadata_ref(kind: MetadataKind, name: &str) -> TypeFixture {
         let name = Name::new(name);
         TypeFixture::new(format!("MetadataRef({kind:?}, {name})"), move |db| {
-            db.metadata_ref(kind, name.to_string(), &RootConfigCtx)
+            db.metadata_ref(kind, name.to_string(), &FixedConfigCtx::ROOT)
         })
     }
 

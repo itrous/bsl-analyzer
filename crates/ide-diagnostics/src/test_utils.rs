@@ -880,6 +880,16 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         hir::executed_query_texts(&self.db, method_id).into()
     }
 
+    fn executed_query_parameter_facts(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &std::sync::Arc<hir::Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        ide_db::SalsaProvider::new(&self.db, None)
+            .executed_query_parameter_facts(file_id, owner, body)
+    }
+
     fn query_literal_flow_facts(
         &self,
         file_id: vfs::FileId,

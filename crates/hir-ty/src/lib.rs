@@ -45,6 +45,7 @@ mod possible_writes;
 pub mod proc_signature;
 pub mod proc_signature_lookup;
 pub mod query_in_loop;
+pub mod query_param_flow;
 pub mod query_text_dataflow;
 mod query_text_dataflow_state;
 mod query_text_executed;

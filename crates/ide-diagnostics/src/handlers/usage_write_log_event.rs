@@ -908,4 +908,52 @@ EndProcedure
         );
         check(&code, expect![""]);
     }
+
+    #[test]
+    fn a_nested_try_does_not_end_the_outer_handler() {
+        let nested =
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n\t\t\tА = 1;\n\t\tКонецПопытки;\n";
+        let write = "\t\tЗаписьЖурналаРегистрации(\"Банк.Выгрузка\", УровеньЖурналаРегистрации.Ошибка, , Ссылка, \"Отказ\");\n";
+        let reported = |handler: &str| {
+            crate::test_utils::check_diagnostics_for(
+                &in_except(handler),
+                DiagnosticCode::UsageWriteLogEvent,
+            )
+            .len()
+        };
+        assert_eq!(reported(write), 1);
+        assert_eq!(reported(&format!("{nested}{write}")), 1);
+
+        // `ВызватьИсключение` inside a nested `Попытка` (either try-body or inner `Исключение`)
+        // does not suppress checking the outer `Исключение` handler.
+        let nested_try_raise =
+            "\t\tПопытка\n\t\t\tВызватьИсключение;\n\t\tИсключение\n\t\t\tА = 1;\n\t\tКонецПопытки;\n";
+        assert_eq!(reported(&format!("{nested_try_raise}{write}")), 1);
+
+        let nested_except_raise =
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n\t\t\tВызватьИсключение;\n\t\tКонецПопытки;\n";
+        assert_eq!(reported(&format!("{nested_except_raise}{write}")), 1);
+
+        // An outer `ВызватьИсключение` stays suppressed on the outer handler after a nested
+        // `Попытка`, while the inner handler without its own `ВызватьИсключение` is still checked.
+        let outer_raise_inner_write = format!(
+            "\t\tПопытка\n\t\t\tЗакрыть();\n\t\tИсключение\n{write}\t\tКонецПопытки;\n{write}\t\tВызватьИсключение;\n"
+        );
+        assert_eq!(reported(&outer_raise_inner_write), 1);
+
+        // A `ВызватьИсключение` removed by an extension directive does not suppress the handler.
+        let removed_raise =
+            format!("{write}\t\t#Удаление\n\t\tВызватьИсключение;\n\t\t#КонецУдаления\n");
+        assert_eq!(reported(&removed_raise), 1);
+
+        // A `ВызватьИсключение` inside a standalone `#Вставка` still suppresses the outer handler,
+        // while a non-raising `#Вставка` does not.
+        let inserted_raise =
+            format!("{nested}{write}\t\t#Вставка\n\t\tВызватьИсключение;\n\t\t#КонецВставки\n");
+        assert_eq!(reported(&inserted_raise), 0);
+
+        let inserted_plain =
+            format!("{nested}{write}\t\t#Вставка\n\t\tА = 1;\n\t\t#КонецВставки\n");
+        assert_eq!(reported(&inserted_plain), 1);
+    }
 }

@@ -1,11 +1,10 @@
 use base_db::FileIdInput;
 use bsl_platform::deprecation::{self, ElementKind, Lookup};
 use bsl_platform::{CallValueEffect, CallValueEffectTarget, MemberSurface, ParamPassing};
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{DateComponent, FormDataFacet, MdoRefFacet, ProjectionSource};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{ConfigId, Projection, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use cfg_types::{BindingId, IdConversion};
 use dataflow::catch_outcome::CallEffect;
 use hir_def::body::Body;
@@ -8584,11 +8583,12 @@ impl<'db> InferenceContext<'db> {
                         kind,
                         name
                     );
-                    return found(
-                        self.db.metadata_ref(kind, name.as_str().to_string(), &RootConfigCtx),
-                        BareNameOrigin::SelfName,
-                        all_env,
+                    let ty = self.db.metadata_ref(
+                        kind,
+                        name.as_str().to_string(),
+                        &FixedConfigCtx::ROOT,
                     );
+                    return found(ty, BareNameOrigin::SelfName, all_env);
                 }
             }
             if let Some((module, availability)) = crate::this_object::resolve_this_common_module(
@@ -8819,7 +8819,7 @@ impl<'db> InferenceContext<'db> {
                         self.db.object_manager(
                             mdo_type,
                             self_name.as_str().to_string(),
-                            &RootConfigCtx,
+                            &FixedConfigCtx::ROOT,
                         ),
                         BareNameOrigin::SelfName,
                         all_env,
@@ -9139,7 +9139,7 @@ impl<'db> InferenceContext<'db> {
                             let receiver = self.db.metadata_ref(
                                 kind,
                                 name.as_str().to_string(),
-                                &RootConfigCtx,
+                                &FixedConfigCtx::ROOT,
                             );
                             crate::field_enum::metadata_fields_open(
                                 self.db,
@@ -10503,7 +10503,7 @@ impl<'db> InferenceContext<'db> {
                     Some((kind, name)) => ImplicitSelfSurface::Receiver(self.db.metadata_ref(
                         kind,
                         name.as_str().to_string(),
-                        &RootConfigCtx,
+                        &FixedConfigCtx::ROOT,
                     )),
                     None => ImplicitSelfSurface::Unreadable,
                 }
@@ -10536,7 +10536,7 @@ impl<'db> InferenceContext<'db> {
                     Some(name) => ImplicitSelfSurface::Receiver(self.db.metadata_ref(
                         hir_def::ty::MetadataKind::ConstantValueManager,
                         name.as_str().to_string(),
-                        &RootConfigCtx,
+                        &FixedConfigCtx::ROOT,
                     )),
                     None => ImplicitSelfSurface::Unreadable,
                 }
@@ -10953,7 +10953,7 @@ impl<'db> InferenceContext<'db> {
                 return BareReceiverDispatch::Receiver(self.db.object_manager(
                     mdo_type,
                     self_name.as_str().to_string(),
-                    &RootConfigCtx,
+                    &FixedConfigCtx::ROOT,
                 ));
             }
         }
@@ -12525,7 +12525,7 @@ mod tests {
         let receiver_ty = db.metadata_ref(
             hir_def::ty::MetadataKind::CatalogRef,
             "Номенклатура".to_string(),
-            &RootConfigCtx,
+            &FixedConfigCtx::ROOT,
         );
         let field_name = Name::new("НесуществующееПоле");
 

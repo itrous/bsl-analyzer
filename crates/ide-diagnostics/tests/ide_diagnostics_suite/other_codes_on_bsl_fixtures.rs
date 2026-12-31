@@ -3,7 +3,8 @@
 //!
 //! Each line is `fixture | code | range | severity | tags | message`, sorted, over
 //! `file_diagnostics` with every rule enabled. The snapshot was taken on the revision before
-//! the rule changed and must not be rebased by the change that follows it.
+//! the rule changed and must not be rebased by the change that follows it. A rule added later
+//! puts its own lines in and leaves the others alone.
 
 use expect_test::{expect, Expect};
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
@@ -98,6 +99,10 @@ fn other_codes_on_the_bsl_fixtures_are_unchanged() {
         fields_from_joins_issue_768.bsl | MissingReturnedValueDescription | 50:9..50:22 | Warning | [] | Добавьте описание возвращаемого значения функции
         fields_from_joins_issue_768.bsl | MissingReturnedValueDescription | 63:9..63:30 | Warning | [] | Добавьте описание возвращаемого значения функции
         fields_from_joins_issue_773.bsl | CodeOutOfRegion | 2:11..2:21 | Hint | [] | Процедура находится вне области (#Область/#Region). Весь код модуля должен быть организован в области для лучшей структуры.
+        fields_from_joins_issue_773.bsl | QueryParameterNotSet | 13:22..13:29 | Warning | [] | Параметру запроса '&Начало' не задано значение до выполнения запроса
+        fields_from_joins_issue_773.bsl | QueryParameterNotSet | 13:32..13:38 | Warning | [] | Параметру запроса '&Конец' не задано значение до выполнения запроса
+        fields_from_joins_issue_773.bsl | QueryParameterNotSet | 29:21..29:29 | Warning | [] | Параметру запроса '&ТипыЦен' не задано значение до выполнения запроса
+        fields_from_joins_issue_773.bsl | QueryParameterNotSet | 56:38..56:43 | Warning | [] | Параметру запроса '&Дата' не задано значение до выполнения запроса
         query_parse_error_complex_valid.bsl | CodeOutOfRegion | 1:11..1:15 | Hint | [] | Процедура находится вне области (#Область/#Region). Весь код модуля должен быть организован в области для лучшей структуры.
         query_parse_error_complex_valid.bsl | DeprecatedPlatformApi | 90:36..90:47 | Warning | [Deprecated] | Используйте "ТекущаяДатаСеанса" вместо устаревшего "ТекущаяДата"
         query_parse_error_complex_valid.bsl | InvalidCharacterInFile | 29:3..29:67 | Warning | [] | Нужно исправить на правильный символ "-"

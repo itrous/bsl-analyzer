@@ -67,9 +67,11 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MissingReturnedValueDescription,
     DiagnosticCode::MissingParameterDescription,
     DiagnosticCode::PrivilegedModuleMethodCall,
+    DiagnosticCode::QueryParameterNotSet,
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnusedLocalVariable,
+    DiagnosticCode::AwaitOutsideAsync,
 ];
 
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
@@ -129,9 +131,11 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::missing_returned_value_description::check_body(ctx, &mut acc);
         handlers::missing_parameter_description::check_body(ctx, &mut acc);
         handlers::privileged_module_method_call::check_body(ctx, &mut acc);
+        handlers::query_parameter_not_set::check_body(ctx, &mut acc);
         handlers::query_parameter_source_without_into::check_body(ctx, &mut acc);
         handlers::query_totals_in_value_table_into::check_body(ctx, &mut acc);
         handlers::unused_local_variable::check_body(ctx, &mut acc);
+        handlers::await_outside_async::check_body(ctx, &mut acc);
     }
     acc
 }

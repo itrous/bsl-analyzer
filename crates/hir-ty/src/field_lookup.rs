@@ -1,11 +1,10 @@
 pub use crate::field_enum::FieldInfo;
 
 use bsl_metadata::MdoType;
-use bsl_types::builders::Builders;
+use bsl_types::builders::{Builders, FixedConfigCtx};
 use bsl_types::facet::{DescribedObject, DescribedPart, FormDataFacet};
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, MetadataReferenceKind, TypeId, TypeKind};
-use bsl_types::testing::RootConfigCtx;
 use hir_def::Name;
 
 use crate::field_enum::enumerate_fields_inner;
@@ -19,7 +18,7 @@ pub(crate) fn project_form_data_for_fields_id(db: &dyn TypeKernelDb, ty: TypeId)
         return None;
     }
     let object_kind = form_data_structure_kind(owner.mdo_type)?;
-    Some(db.metadata_ref(object_kind, owner.name.clone(), &RootConfigCtx))
+    Some(db.metadata_ref(object_kind, owner.name.clone(), &FixedConfigCtx::ROOT))
 }
 
 /// What a form-data structure over an object of this kind stands for. An

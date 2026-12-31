@@ -2,6 +2,7 @@ pub mod all_function_path_must_have_return;
 pub mod ambiguous_field_in_query;
 pub mod assign_alias_fields_in_query;
 pub mod at_client_at_server_form_method;
+pub mod await_outside_async;
 pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
 pub mod builtin_function_name_as_declaration;
@@ -173,6 +174,7 @@ pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
+pub mod query_parameter_not_set;
 pub mod query_parameter_source_forbidden_clause;
 pub mod query_parameter_source_without_into;
 pub mod query_parse_error;
@@ -434,6 +436,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::LockForUpdateWithoutTotalsSplitting => {
             Some(&lock_for_update_without_totals_splitting::METADATA)
         }
+        DiagnosticCode::AwaitOutsideAsync => Some(&await_outside_async::METADATA),
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)
@@ -572,6 +575,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryTotalsInValueTableInto => {
             Some(&query_totals_in_value_table_into::METADATA)
         }
+        DiagnosticCode::QueryParameterNotSet => Some(&query_parameter_not_set::METADATA),
         DiagnosticCode::AmbiguousFieldInQuery => Some(&ambiguous_field_in_query::METADATA),
         DiagnosticCode::DuplicateAliasInQuery => Some(&duplicate_alias_in_query::METADATA),
         DiagnosticCode::UnavailableAliasInQuery => Some(&unavailable_alias_in_query::METADATA),

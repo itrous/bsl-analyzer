@@ -196,6 +196,7 @@ fn bare_query_text_never_reports_execution_rules() {
     let execution_rules = [
         DiagnosticCode::QueryParameterSourceWithoutInto,
         DiagnosticCode::QueryTotalsInValueTableInto,
+        DiagnosticCode::QueryParameterNotSet,
     ];
     let query = "ВЫБРАТЬ Данные.Ключ КАК Ключ ИЗ &Данные КАК Данные";
 
