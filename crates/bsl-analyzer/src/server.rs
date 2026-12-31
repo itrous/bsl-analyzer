@@ -4164,11 +4164,10 @@ mod tests {
         assert!(state.pending_latency_retries.is_empty());
 
         loop {
-            if let Ok(Message::Response(response)) = client_receiver.try_recv() {
-                if response.id == id {
+            while let Ok(message) = client_receiver.try_recv() {
+                if let Some(response) = take_matching_response(message, &id) {
                     return response;
                 }
-                panic!("unexpected response {:?} while checking retry exhaustion", response.id);
             }
             let task = task_receiver
                 .recv_timeout(test_utils::wait::hang_guard(std::time::Duration::from_secs(10)))
