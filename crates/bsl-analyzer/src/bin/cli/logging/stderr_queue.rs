@@ -23,8 +23,6 @@ struct Entry {
     bytes: Vec<u8>,
     /// Non-zero when this entry is a synthetic drop notice reporting this many lost records.
     dropped_notice: u64,
-    /// Whether this notice carried a leading `\n` to separate it from a partial write.
-    leading_newline: bool,
 }
 
 #[derive(Default)]
@@ -35,23 +33,23 @@ struct State {
     dropped: u64,
     writing: bool,
     /// Set when the last write hit `WouldBlock`, so the writer parks instead of spinning on
-    /// repeated notice retries until new traffic arrives.
+    /// repeated notice retries until new traffic or the final flush arrives.
     write_blocked: bool,
-    /// Set when a partial write ended without a trailing `\n` before `WouldBlock`, so the next
-    /// drop notice starts on a fresh line instead of gluing onto the prefix.
+    /// Set when a partial write ended without a trailing `\n`, so the next record or drop notice
+    /// starts on a fresh line instead of gluing onto the partial prefix.
     needs_leading_newline: bool,
+    /// Set once every producer handle has been dropped so the writer thread exits after draining.
+    closed: bool,
 }
 
 impl State {
-    fn drop_notice_bytes(dropped: u64, leading_newline: bool) -> Vec<u8> {
-        let prefix = if leading_newline { "\n" } else { "" };
-        format!("{prefix}{dropped} log records dropped: the client was not reading stderr\n")
-            .into_bytes()
+    fn drop_notice_bytes(dropped: u64) -> Vec<u8> {
+        format!("{dropped} log records dropped: the client was not reading stderr\n").into_bytes()
     }
 
     fn pending_drop_notice_len(&self) -> usize {
         if self.dropped > 0 {
-            Self::drop_notice_bytes(self.dropped, self.needs_leading_newline).len()
+            Self::drop_notice_bytes(self.dropped).len()
         } else {
             0
         }
@@ -63,18 +61,13 @@ impl State {
     }
 
     fn append_record(&mut self, bytes: Vec<u8>) {
-        self.append(Entry { bytes, dropped_notice: 0, leading_newline: false });
+        self.append(Entry { bytes, dropped_notice: 0 });
     }
 
     fn append_drop_notice(&mut self) {
         let dropped = std::mem::take(&mut self.dropped);
         if dropped > 0 {
-            let leading_newline = std::mem::take(&mut self.needs_leading_newline);
-            self.append(Entry {
-                bytes: Self::drop_notice_bytes(dropped, leading_newline),
-                dropped_notice: dropped,
-                leading_newline,
-            });
+            self.append(Entry { bytes: Self::drop_notice_bytes(dropped), dropped_notice: dropped });
         }
     }
 
@@ -118,10 +111,25 @@ struct Shared {
     drained: Condvar,
 }
 
+struct QueueHandle(Arc<Shared>);
+
+impl Drop for QueueHandle {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.closed = true;
+        drop(state);
+        self.0.queued.notify_all();
+    }
+}
+
 #[derive(Clone)]
-pub struct StderrQueue(Arc<Shared>);
+pub struct StderrQueue(Arc<QueueHandle>);
 
 impl StderrQueue {
+    fn shared(&self) -> &Shared {
+        &self.0 .0
+    }
+
     pub(super) fn start() -> io::Result<Self> {
         Self::over(io::stderr(), QUEUE_BYTES)
     }
@@ -145,16 +153,20 @@ impl StderrQueue {
         std::thread::Builder::new()
             .name("stderr-writer".to_owned())
             .spawn(move || write_records(&worker, sink))?;
-        Ok(Self(shared))
+        Ok(Self(Arc::new(QueueHandle(shared))))
     }
 
     /// Append one record, or count it as dropped when the queue is full. A record larger than
     /// `limit` is truncated to `limit` bytes only when nothing else waits.
     pub fn push(&self, record: &[u8]) {
-        let mut state = self.0.state.lock();
+        if record.is_empty() {
+            return;
+        }
+        let shared = self.shared();
+        let mut state = shared.state.lock();
         if state.bytes > 0 {
             let needed = record.len().saturating_add(state.pending_drop_notice_len());
-            if state.bytes.saturating_add(needed) > self.0.limit {
+            if state.bytes.saturating_add(needed) > shared.limit {
                 state.dropped += 1;
                 return;
             }
@@ -165,26 +177,33 @@ impl StderrQueue {
             state.write_blocked = false;
             if state.dropped > 0 {
                 state.append_drop_notice();
-                if state.bytes.saturating_add(record.len()) <= self.0.limit {
+                if state.bytes.saturating_add(record.len()) <= shared.limit {
                     state.append_record(record.to_vec());
                 } else {
                     state.dropped += 1;
                 }
             } else {
-                state.append_record(truncate_record(record, self.0.limit));
+                state.append_record(truncate_record(record, shared.limit));
             }
         }
         drop(state);
-        self.0.queued.notify_one();
+        shared.queued.notify_one();
     }
 
     /// Wait for the queued text to leave, no longer than `wait`: a client that does not read
     /// must not hold the process. Returns whether everything was written.
     fn flush_within(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
-        let mut state = self.0.state.lock();
+        let shared = self.shared();
+        let mut state = shared.state.lock();
+        // Give a previously blocked drop notice one final delivery attempt in case the reader
+        // resumed without any new log records arriving before exit.
+        if state.write_blocked && state.dropped > 0 {
+            state.write_blocked = false;
+            shared.queued.notify_one();
+        }
         while !state.is_settled() {
-            if self.0.drained.wait_until(&mut state, deadline).timed_out() {
+            if shared.drained.wait_until(&mut state, deadline).timed_out() {
                 return state.is_drained();
             }
         }
@@ -207,27 +226,42 @@ impl Write for StderrQueue {
     }
 }
 
-/// Writes `buf` like `Write::write_all`, returning the last written byte on failure so the
-/// caller knows whether an incomplete line was left in `sink`.
-fn write_entry(sink: &mut impl Write, mut buf: &[u8]) -> Result<(), (io::Error, Option<u8>)> {
-    let mut last_byte = None;
+fn write_slice(
+    sink: &mut impl Write,
+    mut buf: &[u8],
+    last_byte: &mut Option<u8>,
+) -> io::Result<()> {
     while !buf.is_empty() {
         match sink.write(buf) {
             Ok(0) => {
-                return Err((
-                    io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"),
-                    last_byte,
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
                 ));
             }
             Ok(n) => {
-                last_byte = Some(buf[n - 1]);
+                *last_byte = Some(buf[n - 1]);
                 buf = &buf[n..];
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err((error, last_byte)),
+            Err(error) => return Err(error),
         }
     }
     Ok(())
+}
+
+/// Writes `buf` like `Write::write_all`, optionally prefixed with `\n`, returning the last
+/// written byte on failure so the caller knows whether an incomplete line was left in `sink`.
+fn write_entry(
+    sink: &mut impl Write,
+    leading_newline: bool,
+    buf: &[u8],
+) -> Result<(), (io::Error, Option<u8>)> {
+    let mut last_byte = None;
+    if leading_newline {
+        write_slice(sink, b"\n", &mut last_byte).map_err(|error| (error, last_byte))?;
+    }
+    write_slice(sink, buf, &mut last_byte).map_err(|error| (error, last_byte))
 }
 
 fn write_records(shared: &Shared, mut sink: impl Write) {
@@ -238,15 +272,19 @@ fn write_records(shared: &Shared, mut sink: impl Write) {
         }
         let Some(entry) = state.records.pop_front() else {
             shared.drained.notify_all();
+            if state.closed {
+                break;
+            }
             shared.queued.wait(&mut state);
             continue;
         };
+        let leading_newline = std::mem::take(&mut state.needs_leading_newline);
         state.writing = true;
         drop(state);
         // A closed stderr has no reader left to tell, and logging the failure would come back
         // here; a transient `WouldBlock` on a non-blocking descriptor is counted as dropped so
-        // the next write reports the loss without spinning the writer thread.
-        let write_result = write_entry(&mut sink, &entry.bytes);
+        // the next write or final flush reports the loss without spinning the writer thread.
+        let write_result = write_entry(&mut sink, leading_newline, &entry.bytes);
         state = shared.state.lock();
         state.writing = false;
         state.bytes -= entry.bytes.len();
@@ -257,18 +295,25 @@ fn write_records(shared: &Shared, mut sink: impl Write) {
                 state.write_blocked = true;
                 match last_byte {
                     Some(byte) => state.needs_leading_newline = byte != b'\n',
-                    None if entry.leading_newline => state.needs_leading_newline = true,
+                    None if leading_newline => state.needs_leading_newline = true,
                     None => {}
                 }
             }
-            Err(_) => {}
+            Err((_, last_byte)) => match last_byte {
+                Some(byte) => state.needs_leading_newline = byte != b'\n',
+                None if leading_newline => state.needs_leading_newline = true,
+                None => {}
+            },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
 
     use super::*;
 
@@ -319,7 +364,7 @@ mod tests {
         for _ in 0..1000 {
             queue.push(b"does not fit\n");
         }
-        assert!(queue.0.state.lock().bytes <= 16);
+        assert!(queue.shared().state.lock().bytes <= 16);
 
         // With the sender gone every later write of the sink finishes at once.
         drop(release);
@@ -349,7 +394,7 @@ mod tests {
             blocked(QUEUE_BYTES, &"x".repeat(QUEUE_BYTES - 1));
         queue.push(b"xx");
         queue.push(b"y");
-        assert!(queue.0.state.lock().bytes <= QUEUE_BYTES);
+        assert!(queue.shared().state.lock().bytes <= QUEUE_BYTES);
         drop(release);
         assert!(queue.flush_within(HANG_WATCHDOG));
         assert!(written
@@ -382,12 +427,12 @@ mod tests {
     #[test]
     fn a_transient_would_block_counts_as_dropped_and_surfaces_later() {
         struct FlakySink {
-            block_once: bool,
+            blocked: Arc<AtomicBool>,
             written: Arc<Mutex<Vec<u8>>>,
         }
         impl Write for FlakySink {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if std::mem::take(&mut self.block_once) {
+                if self.blocked.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 self.written.lock().extend_from_slice(bytes);
@@ -398,14 +443,16 @@ mod tests {
             }
         }
 
+        let blocked = Arc::new(AtomicBool::new(true));
         let written = Arc::new(Mutex::new(Vec::new()));
         let queue = StderrQueue::over(
-            FlakySink { block_once: true, written: written.clone() },
+            FlakySink { blocked: blocked.clone(), written: written.clone() },
             QUEUE_BYTES,
         )
         .unwrap();
         queue.push(b"first\n");
         assert!(!queue.flush_within(HANG_WATCHDOG));
+        blocked.store(false, Ordering::Release);
         queue.push(b"later\n");
         assert!(queue.flush_within(HANG_WATCHDOG));
         let text = String::from_utf8(written.lock().clone()).unwrap();
@@ -413,17 +460,96 @@ mod tests {
     }
 
     #[test]
+    fn a_final_flush_delivers_the_drop_notice_once_the_reader_resumes() {
+        struct FlakySink {
+            blocked: Arc<AtomicBool>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for FlakySink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.blocked.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.written.lock().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let blocked = Arc::new(AtomicBool::new(true));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let queue = StderrQueue::over(
+            FlakySink { blocked: blocked.clone(), written: written.clone() },
+            QUEUE_BYTES,
+        )
+        .unwrap();
+        queue.push(b"first\n");
+        assert!(!queue.flush_within(HANG_WATCHDOG));
+        blocked.store(false, Ordering::Release);
+        assert!(queue.flush_within(HANG_WATCHDOG));
+        let text = String::from_utf8(written.lock().clone()).unwrap();
+        assert_eq!(text, "1 log records dropped: the client was not reading stderr\n");
+    }
+
+    #[test]
     fn a_partial_write_before_would_block_separates_the_drop_notice_with_a_newline() {
         struct PartialSink {
-            step: u8,
+            wrote_prefix: bool,
+            blocked: Arc<AtomicBool>,
             written: Arc<Mutex<Vec<u8>>>,
         }
         impl Write for PartialSink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.wrote_prefix {
+                    self.wrote_prefix = true;
+                    self.written.lock().push(bytes[0]);
+                    return Ok(1);
+                }
+                if self.blocked.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.written.lock().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let blocked = Arc::new(AtomicBool::new(true));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let queue = StderrQueue::over(
+            PartialSink { wrote_prefix: false, blocked: blocked.clone(), written: written.clone() },
+            QUEUE_BYTES,
+        )
+        .unwrap();
+        queue.push(b"9first\n");
+        assert!(!queue.flush_within(HANG_WATCHDOG));
+        blocked.store(false, Ordering::Release);
+        queue.push(b"later\n");
+        assert!(queue.flush_within(HANG_WATCHDOG));
+        let text = String::from_utf8(written.lock().clone()).unwrap();
+        assert_eq!(text, "9\n1 log records dropped: the client was not reading stderr\nlater\n");
+    }
+
+    #[test]
+    fn a_partial_write_before_would_block_separates_an_already_queued_record() {
+        struct GatedPartialSink {
+            step: u8,
+            partial_done: Option<mpsc::Sender<()>>,
+            proceed: mpsc::Receiver<()>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for GatedPartialSink {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 match self.step {
                     0 => {
                         self.step = 1;
                         self.written.lock().push(bytes[0]);
+                        let _ = self.partial_done.take().map(|tx| tx.send(()));
+                        let _ = self.proceed.recv();
                         Ok(1)
                     }
                     1 => {
@@ -441,15 +567,68 @@ mod tests {
             }
         }
 
+        let (partial_tx, partial_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
         let written = Arc::new(Mutex::new(Vec::new()));
-        let queue =
-            StderrQueue::over(PartialSink { step: 0, written: written.clone() }, QUEUE_BYTES)
-                .unwrap();
+        let queue = StderrQueue::over(
+            GatedPartialSink {
+                step: 0,
+                partial_done: Some(partial_tx),
+                proceed: proceed_rx,
+                written: written.clone(),
+            },
+            QUEUE_BYTES,
+        )
+        .unwrap();
         queue.push(b"9first\n");
-        assert!(!queue.flush_within(HANG_WATCHDOG));
+        partial_rx.recv_timeout(HANG_WATCHDOG).expect("partial prefix written");
         queue.push(b"later\n");
+        drop(proceed_tx);
         assert!(queue.flush_within(HANG_WATCHDOG));
         let text = String::from_utf8(written.lock().clone()).unwrap();
-        assert_eq!(text, "9\n1 log records dropped: the client was not reading stderr\nlater\n");
+        assert_eq!(text, "9\nlater\n1 log records dropped: the client was not reading stderr\n");
+    }
+
+    #[test]
+    fn empty_records_are_ignored_without_growing_the_queue() {
+        let Blocked { queue, release, written } = blocked(16, "first\n");
+        for _ in 0..1000 {
+            queue.push(b"");
+        }
+        assert!(queue.shared().state.lock().records.is_empty());
+        assert_eq!(queue.shared().state.lock().dropped, 0);
+        drop(release);
+        assert!(queue.flush_within(HANG_WATCHDOG));
+        assert_eq!(*written.lock(), "first\n");
+    }
+
+    #[test]
+    fn dropping_the_last_queue_handle_stops_the_writer_thread() {
+        struct DropSignal(Option<mpsc::Sender<()>>);
+        impl Write for DropSignal {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let queue = StderrQueue::over(DropSignal(Some(stopped_tx)), QUEUE_BYTES).unwrap();
+        let clone = queue.clone();
+        drop(queue);
+        assert!(stopped_rx.try_recv().is_err(), "worker stopped while a clone was still alive");
+        drop(clone);
+        stopped_rx
+            .recv_timeout(HANG_WATCHDOG)
+            .expect("worker thread should exit after the last queue handle drops");
     }
 }

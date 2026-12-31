@@ -278,6 +278,37 @@ fn invalid_log_filter_ends_with_a_full_stderr() {
     assert_eq!(wait_for_exit(&mut child).code(), Some(1));
 }
 
+#[cfg(unix)]
+#[test]
+fn invalid_profile_filter_ends_with_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut child = serve(temp.path(), None)
+        .env("BSL_PROFILE", "*@bad")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_mcp_serve_cli_arg_ends_with_a_full_stderr() {
+    let temp = workspace();
+    let (_unread, stderr) = full_pipe();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .args(["mcp", "serve", "--mode", "nonexistent"])
+        .current_dir(temp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(2));
+}
+
 #[test]
 fn a_refused_start_names_its_reason() {
     let temp = workspace();

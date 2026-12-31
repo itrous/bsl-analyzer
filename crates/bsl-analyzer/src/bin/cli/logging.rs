@@ -127,16 +127,9 @@ pub fn start_logging(
                 }
                 return fallback;
             }
-            if client_stderr {
-                if let Some(path) = &log_file {
-                    let _ =
-                        bounded::BoundedLog::with_limit(path, true, limit).and_then(|mut file| {
-                            writeln!(file, "ERROR: Failed to setup logging: {error}")
-                        });
-                }
-                return Err(error);
+            if !client_stderr {
+                eprint!("{notice}");
             }
-            eprint!("{notice}");
             if let Some(path) = &log_file {
                 let _ = bounded::BoundedLog::with_limit(path, true, limit)
                     .and_then(|mut file| writeln!(file, "ERROR: Failed to setup logging: {error}"));
@@ -312,15 +305,17 @@ fn setup_logging(
     // A file log is appended to and bounded in place (keeping the inode): a restart keeps
     // the previous run's trail, concurrent processes sharing `BSL_LOG_FILE` follow the same
     // live file, and losing broker spawn candidates do not truncate or rename the winner's log.
+    // Open the file before starting the stderr writer thread so an unwritable path fails
+    // without spawning a throwaway thread.
+    let bounded_log = log_file
+        .as_ref()
+        .map(|file| bounded::BoundedLog::with_limit(file, true, log_file_limit(bounded_file)))
+        .transpose()?;
     // Every `mcp serve` with non-terminal stderr keeps a bounded queue ready for stderr logs,
     // JSON profiling, panics, and startup/exit errors even when `BSL_LOG_FILE` redirects text logs.
     let stderr = client_stderr.then(StderrQueue::start).transpose()?;
-    let writer: BoxMakeWriter = match &log_file {
-        Some(file) => BoxMakeWriter::new(Mutex::new(bounded::BoundedLog::with_limit(
-            file,
-            true,
-            log_file_limit(bounded_file),
-        )?)),
+    let writer: BoxMakeWriter = match bounded_log {
+        Some(file) => BoxMakeWriter::new(Mutex::new(file)),
         None => match stderr.clone() {
             Some(queue) => BoxMakeWriter::new(move || queue.clone()),
             None => BoxMakeWriter::new(io::stderr),
@@ -337,14 +332,11 @@ fn setup_logging(
     use tracing_subscriber::Layer;
     bsl_search::lifecycle::set_process_id(uuid::Uuid::new_v4().to_string());
     let (layer, guard) = journal::layer();
-    bsl_analyzer::tracing::Config {
-        writer,
-        json_writer,
-        filter,
-        profile_filter,
-        json_profile_filter,
-    }
-    .init_with_layer(layer.with_filter(journal::filter(&user_filter)))?;
+    bsl_analyzer::tracing::Config { writer, filter, profile_filter, json_profile_filter }
+        .init_with_layer_and_json_writer(
+            layer.with_filter(journal::filter(&user_filter)),
+            json_writer,
+        )?;
 
     Ok(LoggingGuard { _journal: guard, stderr: stderr.map(FlushOnDrop) })
 }
