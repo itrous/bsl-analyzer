@@ -50,19 +50,20 @@ impl OpenArgSuppressions {
 
 type OpenKey = (ExprId, bool, bool);
 
-/// Linear cycle-safe memoised walk state for [`InferenceContext::value_may_be_open`].
+/// Tarjan-SCC memoised walk state for [`InferenceContext::value_may_be_open`].
 ///
-/// Tracks the shallowest ancestor depth a subtree depended on via back-edges (`min_back`):
-/// a closed subtree whose back-edges never escape above itself is cached in `known_closed`
-/// immediately even when an enclosing root later turns out open, while back-edge-dependent
-/// nodes stay in `visited_back` for the current root DFS (linear time) and are promoted only
-/// when the root finishes closed.
+/// Every closed strongly connected component (`my_low == my_disc` with `open == false`) is
+/// popped from `scc_stack` directly into `known_closed` even if an enclosing root later finds
+/// an open source, while vertices still on `scc_stack` preserve cyclic dependencies accurately
+/// and keep every DFS strictly linear.
 pub(super) struct OpenWalk {
     known_open: FxHashSet<OpenKey>,
     known_closed: FxHashSet<OpenKey>,
-    stack_depth: FxHashMap<OpenKey, usize>,
-    visited_back: FxHashMap<OpenKey, usize>,
-    min_back: usize,
+    disc: FxHashMap<OpenKey, usize>,
+    on_stack: FxHashSet<OpenKey>,
+    scc_stack: Vec<OpenKey>,
+    next_disc: usize,
+    low: usize,
 }
 
 impl Default for OpenWalk {
@@ -70,9 +71,11 @@ impl Default for OpenWalk {
         Self {
             known_open: FxHashSet::default(),
             known_closed: FxHashSet::default(),
-            stack_depth: FxHashMap::default(),
-            visited_back: FxHashMap::default(),
-            min_back: usize::MAX,
+            disc: FxHashMap::default(),
+            on_stack: FxHashSet::default(),
+            scc_stack: Vec::new(),
+            next_disc: 0,
+            low: usize::MAX,
         }
     }
 }
@@ -85,46 +88,46 @@ impl OpenWalk {
         if self.known_closed.contains(&key) {
             return Err(false);
         }
-        if let Some(&depth) = self.stack_depth.get(&key) {
-            self.min_back = self.min_back.min(depth);
+        if let Some(&d) = self.disc.get(&key) {
+            if self.on_stack.contains(&key) {
+                self.low = self.low.min(d);
+            }
             return Err(false);
         }
-        if let Some(&dep_depth) = self.visited_back.get(&key) {
-            self.min_back = self.min_back.min(dep_depth);
-            return Err(false);
-        }
-        let my_depth = self.stack_depth.len() + 1;
-        self.stack_depth.insert(key, my_depth);
-        let prev_min_back = self.min_back;
-        self.min_back = usize::MAX;
-        Ok((my_depth, prev_min_back))
+        let my_disc = self.next_disc;
+        self.next_disc += 1;
+        self.disc.insert(key, my_disc);
+        self.on_stack.insert(key);
+        self.scc_stack.push(key);
+        let prev_low = self.low;
+        self.low = my_disc;
+        Ok((my_disc, prev_low))
     }
 
-    pub(super) fn leave(
-        &mut self,
-        key: OpenKey,
-        (my_depth, prev_min_back): (usize, usize),
-        open: bool,
-    ) {
-        self.stack_depth.remove(&key);
-        let sub_min_back = self.min_back;
-        self.min_back = prev_min_back.min(sub_min_back);
+    pub(super) fn leave(&mut self, key: OpenKey, (my_disc, prev_low): (usize, usize), open: bool) {
+        let my_low = self.low;
+        self.low = prev_low.min(my_low);
         if open {
             self.known_open.insert(key);
-        } else if sub_min_back >= my_depth {
-            self.known_closed.insert(key);
-        } else {
-            self.visited_back.insert(key, sub_min_back);
+        } else if my_low == my_disc {
+            while let Some(member) = self.scc_stack.pop() {
+                self.on_stack.remove(&member);
+                self.known_closed.insert(member);
+                if member == key {
+                    break;
+                }
+            }
         }
     }
 
     pub(super) fn finish_root(&mut self, open: bool) {
-        self.min_back = usize::MAX;
         if open {
-            self.visited_back.clear();
-        } else {
-            self.known_closed.extend(self.visited_back.drain().map(|(k, _)| k));
+            self.disc.clear();
+            self.on_stack.clear();
+            self.scc_stack.clear();
+            self.next_disc = 0;
         }
+        self.low = usize::MAX;
     }
 }
 
@@ -777,15 +780,8 @@ impl InferenceContext<'_> {
         };
         targets.is_empty()
             || targets.iter().any(|&method| {
-                !crate::method_resolution::documented_return_decides(self.db, method)
-                    || self.db.interface_method(method).is_none_or(|decl| {
-                        crate::method_resolution::materialise_signature(
-                            self.db,
-                            &decl,
-                            self.db.map_key_types_enabled(),
-                        )
-                        .ret != walked
-                    })
+                crate::method_resolution::documented_deciding_return(self.db, method)
+                    != Some(walked)
             })
     }
 

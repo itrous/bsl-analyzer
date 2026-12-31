@@ -780,6 +780,12 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 
+    let normalized_documented_prefix = documented_prefix_concat
+        .replace("Строка - префикс.", "Строка, СправочникСсылка.НетТакогоСправочника - префикс.");
+    assert!(hir::file_arg_diagnostics(&setup(&normalized_documented_prefix), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
     // First-argument-typed builtins (Макс/Мин) preserve openness of their first argument.
     let via_max = via_return
         .replace("Новый Массив", "\"строка\"")
@@ -898,6 +904,38 @@ fn lost_writes_suppress_arg_diagnostics_for_returned_values_receivers_and_arithm
 #КонецЕсли
 ";
     assert!(!hir::file_arg_diagnostics(&setup(multi_overload_prefix), TEXT_FILE)
+        .iter()
+        .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
+
+    // Cyclic reaching definitions that revisit an in-progress cycle member from a sibling branch
+    // before an open call terminates the root must not falsely cache that cycle member as closed.
+    let cyclic_open_walk = "Перем Буфер;
+Процедура Подготовить()
+	Буфер = Новый Массив;
+КонецПроцедуры
+Функция Дать(Знач Текстом, Знач Вход)
+	Если Текстом Тогда
+		Возврат \"код\";
+	КонецЕсли;
+	Возврат Вход;
+КонецФункции
+Процедура Читатель(Знач Флаг, Знач Второй) Экспорт
+	Подготовить();
+	Пред = \"а\";
+	Итог = \"а\";
+	Для Шаг = 1 По 4 Цикл
+		Копия = Пред;
+		Пред = ?(Флаг, Копия, Итог);
+		Индекс = Копия;
+		Итог = ?(Флаг, ?(Второй, Пред, Индекс), Дать(Ложь, 0));
+		Если Шаг >= 3 Тогда
+			Буфер.Вставить(Итог, 1);
+			Буфер.Вставить(Индекс, 2);
+		КонецЕсли;
+	КонецЦикла;
+КонецПроцедуры
+";
+    assert!(!hir::file_arg_diagnostics(&setup(cyclic_open_walk), TEXT_FILE)
         .iter()
         .any(|(_, diag)| matches!(diag, InferenceDiagnostic::TypeMismatch { .. })));
 }

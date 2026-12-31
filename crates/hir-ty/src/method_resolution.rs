@@ -537,32 +537,37 @@ fn drop_missing_documented_objects(
     }
 }
 
-/// Whether documentation on `method_id` decides its return type on its own.
+/// The normalized return type decided by documentation on `method_id`, or `None` when the body
+/// supplies the type instead.
 ///
 /// A documented return naming only metadata objects missing from the visible configuration is
 /// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
 /// that case the documentation does not close the result either.
+pub(crate) fn documented_deciding_return(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> Option<TypeId> {
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    if let Some(ret) = crate::doc_see::doc_see_signature_query(db, method_input).ret {
+        return Some(ret);
+    }
+    let method_symbol = db.interface_method(method_id)?;
+    let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
+    if ret == db.unknown() {
+        return None;
+    }
+    if mentions_metadata_ref(db, ret) {
+        return drop_missing_documented_objects(db, method_id.module.file_id, ret);
+    }
+    Some(ret)
+}
+
+/// Whether documentation on `method_id` decides its return type on its own.
 pub(crate) fn documented_return_decides(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,
 ) -> bool {
-    let method_input = hir_def::MethodIdInput::new(db, method_id);
-    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
-        return true;
-    }
-    let Some(method_symbol) = db.interface_method(method_id) else {
-        return false;
-    };
-    let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
-    if ret == db.unknown() {
-        return false;
-    }
-    if mentions_metadata_ref(db, ret)
-        && drop_missing_documented_objects(db, method_id.module.file_id, ret).is_none()
-    {
-        return false;
-    }
-    true
+    documented_deciding_return(db, method_id).is_some()
 }
 
 /// Whether a call's result may hold a value of no known type: the method's type comes from its
