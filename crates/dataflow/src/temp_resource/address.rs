@@ -83,7 +83,7 @@ pub fn unreleased_reads(
     let syntactic_count = places.shapes.len() as Place;
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
-    let relevant = places.relevant_places(body, &calls, syntactic_count);
+    let relevant = places.relevant_places(body, syntactic_count);
     let named_through = places.named_through();
     let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone() });
     let transfer = AddressTransfer { calls, places, named_through, provider };

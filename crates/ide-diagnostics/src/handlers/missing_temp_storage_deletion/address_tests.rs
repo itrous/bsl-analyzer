@@ -1074,6 +1074,104 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Copied state-index owners stay in compaction keys after the original index is cleared.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Кэш = Новый Массив(1);\n\
+                 Номер = 0;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Кэш[Номер] = Адрес;\n\
+                 Если Флаг Тогда\nНастройки = Номер;\nИначе\nАдресСхемы = Номер;\nКонецЕсли;\n\
+                 Номер = Неопределено;\n\
+                 {alias_choices}"
+            )
+        ),
+        0
+    );
+
+    // Correlated index writes to a field inside a local matrix stay separated during compaction.
+    assert_eq!(
+        reported(
+            "Таб, Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "ИндексА = 0;\nИндексБ = 1;\n\
+                 Д = ПолучитьИзВременногоХранилища(Таб[ИндексА][ИндексА].Адрес);\n\
+                 Если Флаг Тогда\nРяд = ИндексА;\nКол = ИндексБ;\n\
+                 Иначе\nРяд = ИндексБ;\nКол = ИндексА;\nКонецЕсли;\n\
+                 {alias_choices}\
+                 Таб[Ряд][Кол].Адрес = Неопределено;\n\
+                 УдалитьИзВременногоХранилища(Таб[ИндексА][ИндексА].Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Reusing a temporary variable to read a different field on state and a local container does
+    // not bridge identically named unobserved sibling fields on the local container.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Настройки = Новый Структура(\"Основной,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 {state_field_logs}\
+                 Пакет = Новый Структура(\"Основной,Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Рабочий = Настройки;\n\
+                 Сообщить(Рабочий.Основной);\n\
+                 Рабочий = Пакет;\n\
+                 Сообщить(Рабочий.Основной);\n\
+                 {both_kept}\n\
+                 {field_copies}\
+                 Е = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Assigning the same literal constant does not bridge an unrelated copy explosion into a
+    // multi-hop owner copy chain.
+    let matrix_zeroes: String = (1..=8).map(|i| format!("Таб[Ряд][Кол].Поле{i} = 0;\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес, Таб, Ряд, Кол",
+            &format!(
+                "Пакет = Новый Структура(\"Адрес,Счет\");\n\
+                 Пакет.Адрес = Адрес;\n\
+                 Пром = Пакет;\n\
+                 Рабочий = Пром;\n\
+                 Кэш = Рабочий;\n\
+                 Кэш.Счет = 0;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Т1 = Таб;\nТ2 = Таб;\nТ3 = Таб;\n\
+                 Р1 = Ряд;\nР2 = Ряд;\nР3 = Ряд;\n\
+                 К1 = Кол;\nК2 = Кол;\nК3 = Кол;\n\
+                 {matrix_zeroes}"
+            )
+        ),
+        0
+    );
+
+    // Branch-dependent kept container assigned before copying the outer container still survives
+    // compaction across unobserved sibling writes.
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Кэш = Новый Структура(\"Адрес\");\n\
+                 Настройки = Новый Структура(\"Адрес\");\n\
+                 Копия = Новый Структура(\"Узел\");\n\
+                 Пакет = Новый Структура(\"Вариант1,Вариант2,Вариант3,Вариант4\");\n\
+                 Если Флаг Тогда\nКопия.Узел = Кэш;\nИначе\nКопия.Узел = Настройки;\nКонецЕсли;\n\
+                 {field_copies}\
+                 Пакет = Копия;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Пакет.Узел.Адрес = Адрес;"
+            )
+        ),
+        0
+    );
 }
 
 #[test]

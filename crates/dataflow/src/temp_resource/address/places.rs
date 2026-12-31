@@ -1,7 +1,9 @@
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 
 use hir_def::body::Body;
 use hir_def::hir::{Expr, ExprIdx, Stmt};
+use hir_def::IdConversion;
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::CaseExt;
 
@@ -159,17 +161,30 @@ impl Places {
         edges
     }
 
-    fn connected_to_roots(
+    fn is_literal(&self, place: Place) -> bool {
+        self.shape(place).head.starts_with('=')
+    }
+
+    /// Breadth-first distance from kept places, temp-storage call arguments, and return values
+    /// across non-literal place/assignment edges. Equal literals (`0`, `""`, `Неопределено`) are
+    /// excluded from graph edges so unrelated code assigning the same constant cannot bridge into
+    /// owner copy chains.
+    fn root_distances(
         &self,
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
-    ) -> FxHashSet<Place> {
+    ) -> FxHashMap<Place, u32> {
         let mut adj: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
         for (idx, shape) in self.shapes.iter().enumerate() {
             let place = idx as Place;
+            if self.is_literal(place) {
+                continue;
+            }
             for &part in &shape.parts {
-                adj[place as usize].push(part);
-                adj[part as usize].push(place);
+                if !self.is_literal(part) {
+                    adj[place as usize].push(part);
+                    adj[part as usize].push(place);
+                }
             }
         }
         for (_, stmt) in body.stmts_iter() {
@@ -178,16 +193,18 @@ impl Places {
                     self.by_expr.get(target).copied().flatten(),
                     self.by_expr.get(value).copied().flatten(),
                 ) {
-                    adj[t as usize].push(v);
-                    adj[v as usize].push(t);
+                    if !self.is_literal(t) && !self.is_literal(v) {
+                        adj[t as usize].push(v);
+                        adj[v as usize].push(t);
+                    }
                 }
             }
         }
-        let mut connected = FxHashSet::default();
-        let mut worklist = Vec::new();
+        let mut dist = FxHashMap::default();
+        let mut queue = VecDeque::new();
         let mut seed = |place: Place| {
-            if connected.insert(place) {
-                worklist.push(place);
+            if !self.is_literal(place) && dist.insert(place, 0).is_none() {
+                queue.push_back(place);
             }
         };
         for &place in &self.kept {
@@ -212,26 +229,28 @@ impl Places {
                 }
             }
         }
-        while let Some(place) = worklist.pop() {
+        while let Some(place) = queue.pop_front() {
+            let next = dist[&place] + 1;
             for &neighbor in &adj[place as usize] {
-                if connected.insert(neighbor) {
-                    worklist.push(neighbor);
+                if let std::collections::hash_map::Entry::Vacant(slot) = dist.entry(neighbor) {
+                    slot.insert(next);
+                    queue.push_back(neighbor);
                 }
             }
         }
-        connected
+        dist
     }
 
     /// After `Копия = Настройки` a field named through one of them belongs to both, so an address
-    /// needs a place under the other name as well. Expands breadth-first over the component
-    /// connected to kept state and temp-storage operations (prioritizing edges touching kept
-    /// places) so unrelated copy chains cannot exhaust the synthesis budget before owner copies.
+    /// needs a place under the other name as well. Expands only the component connected to kept
+    /// state and temp-storage operations, ordered by seed distance then hop count so distant or
+    /// unrelated copy chains cannot exhaust the synthesis budget before owner copies.
     pub(super) fn add_fields_of_copies(
         &mut self,
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
     ) {
-        let connected = self.connected_to_roots(body, calls);
+        let dist = self.root_distances(body, calls);
         let addresses = calls.values().filter_map(|call| match *call {
             AddressCall::Read(address)
             | AddressCall::Release(address)
@@ -246,19 +265,20 @@ impl Places {
                 _ => None,
             })
             .flatten();
-        let mut named: Vec<Place> = addresses
-            .chain(assigned)
-            .filter_map(|expr| self.by_expr.get(&expr).copied().flatten())
-            .filter(|&place| connected.contains(&place) && self.is_field(place))
-            .collect();
-        named.sort_unstable();
-        named.dedup();
-        let mut named_set: FxHashSet<Place> = named.iter().copied().collect();
+        let mut named_set: FxHashSet<Place> = FxHashSet::default();
+        let mut heap: BinaryHeap<Reverse<(u32, u32, Place)>> = BinaryHeap::new();
+        for expr in addresses.chain(assigned) {
+            let Some(place) = self.by_expr.get(&expr).copied().flatten() else { continue };
+            let Some(&seed_dist) = dist.get(&place) else { continue };
+            if self.is_field(place) && named_set.insert(place) {
+                heap.push(Reverse((seed_dist, 0, place)));
+            }
+        }
 
         let mut copy_edges: Vec<(Place, Place)> = self
             .copy_edges(body)
             .into_iter()
-            .filter(|&(t, s)| connected.contains(&t) && connected.contains(&s))
+            .filter(|&(t, s)| dist.contains_key(&t) && dist.contains_key(&s))
             .collect();
         copy_edges.sort_unstable_by_key(|&(t, s)| {
             (!(self.kept.contains(&t) || self.kept.contains(&s)), t, s)
@@ -266,33 +286,25 @@ impl Places {
 
         let mut added = 0;
         let mut steps = 0;
-        loop {
-            let before = named.len();
+        while let Some(Reverse((seed_dist, hops, place))) = heap.pop() {
             for &(target, source) in &copy_edges {
-                for index in 0..before {
-                    let place = named[index];
-                    for (from, to) in [(target, source), (source, target)] {
-                        if place == from || !self.mentions(place, from) {
-                            continue;
-                        }
-                        let mut memo = FxHashMap::default();
-                        let Some(renamed) =
-                            self.add_renamed(place, from, to, &mut memo, &mut steps)
-                        else {
+                for (from, to) in [(target, source), (source, target)] {
+                    if place == from || !self.mentions(place, from) {
+                        continue;
+                    }
+                    let mut memo = FxHashMap::default();
+                    let Some(renamed) = self.add_renamed(place, from, to, &mut memo, &mut steps)
+                    else {
+                        return;
+                    };
+                    if named_set.insert(renamed) {
+                        heap.push(Reverse((seed_dist, hops + 1, renamed)));
+                        added += 1;
+                        if added >= COPIED_FIELDS_LIMIT {
                             return;
-                        };
-                        if named_set.insert(renamed) {
-                            named.push(renamed);
-                            added += 1;
-                            if added >= COPIED_FIELDS_LIMIT {
-                                return;
-                            }
                         }
                     }
                 }
-            }
-            if named.len() == before {
-                break;
             }
         }
     }
@@ -486,270 +498,92 @@ impl Places {
         }
     }
 
-    fn is_container_prefix(&self, mut place: Place, prefix: Place) -> bool {
-        loop {
-            let shape = self.shape(place);
-            if !(shape.head.starts_with('.') || shape.head == "[]" || shape.head == "[*]")
-                || shape.parts.is_empty()
-            {
-                return false;
-            }
-            let base = shape.parts[0];
-            if base == prefix {
-                return true;
-            }
-            place = base;
-        }
-    }
-
-    fn writes_may_be_kept(&self, target: Place, may_be_kept: &FxHashSet<Place>) -> bool {
-        if self.kept.contains(&target) {
-            return true;
-        }
-        let shape = self.shape(target);
-        (shape.head.starts_with('.') || shape.head == "[]")
-            && shape.parts.first().is_some_and(|base| may_be_kept.contains(base))
-    }
-
-    fn is_relevant_write(&self, mut place: Place, relevant: &BTreeSet<Place>) -> bool {
-        if relevant.contains(&place) {
-            return true;
-        }
-        loop {
-            let shape = self.shape(place);
-            if shape.head != "[]" || shape.parts.is_empty() {
-                return false;
-            }
-            let base = shape.parts[0];
-            if relevant.contains(&base) {
-                return true;
-            }
-            place = base;
-        }
-    }
-
-    /// Directed two-phase kept-object reachability: first backward (`flows_to_kept`) to find
-    /// local containers written into state, then forward (`may_be_kept`) to find places that can
-    /// hold a kept object. Avoids undirected merges across unrelated sources assigned to the same
-    /// temporary variable (`Рабочий = Настройки; Рабочий = Пакет`).
-    fn may_be_kept(
+    fn syntactic_parts_observed(
         &self,
-        copy_edges: &[(Place, Place)],
+        place: Place,
         syntactic_count: Place,
-    ) -> FxHashSet<Place> {
-        let mut children: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
-        for (idx, shape) in self.shapes.iter().enumerate() {
-            if (shape.head.starts_with('.') || shape.head == "[]" || shape.head == "[*]")
-                && !shape.parts.is_empty()
-            {
-                children[shape.parts[0] as usize].push(idx as Place);
+        observed: &BTreeSet<Place>,
+    ) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![place];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if cur < syntactic_count {
+                if !observed.contains(&cur) {
+                    return false;
+                }
+            } else {
+                stack.extend(&self.shape(cur).parts);
             }
         }
-        let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
-        let mut targets_of: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
-        for &(target, source) in copy_edges {
-            sources_of[target as usize].push(source);
-            targets_of[source as usize].push(target);
-        }
-
-        let mut flows_to_kept: FxHashSet<Place> =
-            self.kept.iter().copied().filter(|&p| p < syntactic_count).collect();
-        let mut worklist: Vec<Place> = flows_to_kept.iter().copied().collect();
-        while let Some(place) = worklist.pop() {
-            for &child in &children[place as usize] {
-                if flows_to_kept.insert(child) {
-                    worklist.push(child);
-                }
-            }
-            for &src in &sources_of[place as usize] {
-                if flows_to_kept.insert(src) {
-                    worklist.push(src);
-                }
-            }
-            for &(target, source) in copy_edges {
-                if place != target && self.mentions(place, target) {
-                    if let Some(renamed) = self.renamed(place, target, source) {
-                        if flows_to_kept.insert(renamed) {
-                            worklist.push(renamed);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut may_be_kept = flows_to_kept;
-        let mut written_kept: FxHashSet<Place> = FxHashSet::default();
-        let mut worklist: Vec<Place> = may_be_kept.iter().copied().collect();
-        let mut written_worklist: Vec<Place> = Vec::new();
-        while !worklist.is_empty() || !written_worklist.is_empty() {
-            while let Some(place) = worklist.pop() {
-                for &child in &children[place as usize] {
-                    if may_be_kept.insert(child) {
-                        worklist.push(child);
-                    }
-                }
-                for &dst in &targets_of[place as usize] {
-                    if may_be_kept.insert(dst) {
-                        worklist.push(dst);
-                    }
-                    if written_kept.insert(dst) {
-                        written_worklist.push(dst);
-                    }
-                }
-                for &(target, source) in copy_edges {
-                    if place != source && self.mentions(place, source) {
-                        if let Some(renamed) = self.renamed(place, source, target) {
-                            if may_be_kept.insert(renamed) {
-                                worklist.push(renamed);
-                            }
-                        }
-                    }
-                }
-            }
-            while let Some(place) = written_worklist.pop() {
-                for &(target, source) in copy_edges {
-                    if place != target && self.mentions(place, target) {
-                        if let Some(renamed) = self.renamed(place, target, source) {
-                            if written_kept.insert(renamed) {
-                                written_worklist.push(renamed);
-                            }
-                            if may_be_kept.insert(renamed) {
-                                worklist.push(renamed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        may_be_kept
+        true
     }
 
-    /// Places whose alias relations can affect container/index resolution, kept ownership, or
-    /// temp-storage operations: seeded from syntactic `kept` places, temp-storage calls, return
-    /// values, and writes into containers that may alias a kept object, then closed via exact
-    /// backward assignments and copy-edge renamings (plus kept wildcards).
+    /// Places that can be observed by any expression, state owner, or write-target base/index in
+    /// the body: every non-LHS expression, proper sub-parts of every assignment target, and
+    /// syntactic `kept` places, closed backward (`target -> source`) along copy edges and extended
+    /// to synthesized `kept` places whose syntactic parts are all observed. Unread write-only
+    /// locals and sibling fields are excluded without conflating unrelated structures or sources.
     /// Must be called after `add_fields_of_copies` and `add_kept_wildcards`.
-    pub(super) fn relevant_places(
-        &self,
-        body: &Body,
-        calls: &FxHashMap<ExprIdx, AddressCall>,
-        syntactic_count: Place,
-    ) -> BTreeSet<Place> {
-        let assign_edges: Vec<(Place, Option<Place>)> = body
+    pub(super) fn relevant_places(&self, body: &Body, syntactic_count: Place) -> BTreeSet<Place> {
+        let assign_targets: FxHashSet<ExprIdx> = body
             .stmts_iter()
-            .filter_map(|(_, stmt)| {
-                let Stmt::Assign { target, value } = stmt else { return None };
-                let target_place = self.by_expr.get(target).copied().flatten()?;
-                let value_place = self.by_expr.get(value).copied().flatten();
-                Some((target_place, value_place))
+            .filter_map(|(_, stmt)| match stmt {
+                Stmt::Assign { target, .. } => Some(*target),
+                _ => None,
             })
             .collect();
-        let copy_edges = self.copy_edges(body);
-        let may_be_kept = self.may_be_kept(&copy_edges, syntactic_count);
 
-        let mut relevant = BTreeSet::new();
+        let mut observed = BTreeSet::new();
+        for (expr_id, _) in body.exprs_iter() {
+            let expr = expr_id.to_idx();
+            let Some(place) = self.by_expr.get(&expr).copied().flatten() else { continue };
+            if assign_targets.contains(&expr) {
+                for &part in &self.shape(place).parts {
+                    self.insert_with_parts(part, &mut observed);
+                }
+            } else {
+                self.insert_with_parts(place, &mut observed);
+            }
+        }
         for &place in &self.kept {
             if place < syntactic_count {
-                self.insert_with_parts(place, &mut relevant);
-            }
-        }
-        for call in calls.values() {
-            let expr = match *call {
-                AddressCall::Read(e)
-                | AddressCall::Release(e)
-                | AddressCall::Put(e)
-                | AddressCall::Check { address: e, .. } => e,
-                AddressCall::Allocate => continue,
-            };
-            if let Some(Some(place)) = self.by_expr.get(&expr) {
-                self.insert_with_parts(*place, &mut relevant);
-            }
-        }
-        for (_, stmt) in body.stmts_iter() {
-            if let Stmt::Return { value: Some(value) } = stmt {
-                if let Some(Some(place)) = self.by_expr.get(value) {
-                    self.insert_with_parts(*place, &mut relevant);
-                }
-            }
-        }
-        for &(target, value) in &assign_edges {
-            if self.writes_may_be_kept(target, &may_be_kept) {
-                self.insert_with_parts(target, &mut relevant);
-                if let Some(v) = value {
-                    self.insert_with_parts(v, &mut relevant);
-                }
+                self.insert_with_parts(place, &mut observed);
             }
         }
 
-        let mut deref_bases: FxHashSet<Place> = FxHashSet::default();
-        for shape in &self.shapes[..syntactic_count as usize] {
-            if (shape.head.starts_with('.') || shape.head == "[]") && !shape.parts.is_empty() {
-                deref_bases.insert(shape.parts[0]);
-            }
-        }
+        let copy_edges = self.copy_edges(body);
         loop {
-            let before = deref_bases.len();
-            for &(target, value) in &assign_edges {
-                if deref_bases.contains(&target) {
-                    if let Some(v) = value {
-                        deref_bases.insert(v);
-                    }
-                }
-            }
-            let snapshot: Vec<Place> = deref_bases.iter().copied().collect();
-            for place in snapshot {
-                for &(a, b) in &copy_edges {
-                    for (from, to) in [(a, b), (b, a)] {
-                        if place != from && self.is_container_prefix(place, from) {
-                            if let Some(renamed) = self.renamed(place, from, to) {
-                                deref_bases.insert(renamed);
-                            }
-                        }
-                    }
-                }
-            }
-            if deref_bases.len() == before {
-                break;
-            }
-        }
-
-        loop {
-            let before = relevant.len();
-            for &(target, value) in &assign_edges {
-                if self.is_relevant_write(target, &relevant) {
-                    self.insert_with_parts(target, &mut relevant);
-                    if let Some(v) = value {
-                        self.insert_with_parts(v, &mut relevant);
-                    }
-                }
-            }
-            let snapshot: Vec<Place> = relevant.iter().copied().collect();
+            let before = observed.len();
+            let snapshot: Vec<Place> = observed.iter().copied().collect();
             for place in snapshot {
                 for &(target, source) in &copy_edges {
                     if place != target && self.mentions(place, target) {
                         if let Some(renamed) = self.renamed(place, target, source) {
-                            self.insert_with_parts(renamed, &mut relevant);
-                        }
-                    }
-                    if deref_bases.contains(&target) && self.is_container_prefix(place, source) {
-                        if let Some(renamed) = self.renamed(place, source, target) {
-                            self.insert_with_parts(renamed, &mut relevant);
+                            self.insert_with_parts(renamed, &mut observed);
                         }
                     }
                 }
             }
-            if relevant.len() == before {
+            if observed.len() == before {
                 break;
             }
         }
 
-        for place in syntactic_count..self.shapes.len() as Place {
-            let shape = self.shape(place);
-            if shape.head == "[*]" && shape.parts.iter().all(|p| relevant.contains(p)) {
-                relevant.insert(place);
-            }
+        let synthesized_kept: Vec<Place> = self
+            .kept
+            .iter()
+            .copied()
+            .filter(|&p| {
+                p >= syntactic_count && self.syntactic_parts_observed(p, syntactic_count, &observed)
+            })
+            .collect();
+        for place in synthesized_kept {
+            self.insert_with_parts(place, &mut observed);
         }
-        relevant
+        observed
     }
 
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {
