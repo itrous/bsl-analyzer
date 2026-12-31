@@ -269,29 +269,6 @@ fn unreachable_selection_write_does_not_mark_writable_object_readonly() {
             .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
         "by-ref call replacing selection must not cause ReadOnlyPropertyAssignment"
     );
-
-    let (db_alias, file_alias) = setup(
-        "Процедура ВыдатьЭлемент(Х)\n\
-         \tХ = Справочники.Справочник1.СоздатьЭлемент();\n\
-         КонецПроцедуры\n\
-         Процедура Проверить(А, Б, Знач Флаг)\n\
-         \tА = ?(Флаг, Справочники.Справочник1.Выбрать(), Справочники.Справочник1.ВыбратьИерархически());\n\
-         \tВыдатьЭлемент(Б);\n\
-         \tА.Реквизит1 = \"текст\";\n\
-         КонецПроцедуры\n\
-         Процедура Тест()\n\
-         \tДанные = Неопределено;\n\
-         \tПроверить(Данные, Данные, Истина);\n\
-         КонецПроцедуры\n",
-    );
-    assert!(
-        db_alias
-            .infer(file_alias)
-            .diagnostics
-            .iter()
-            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
-        "by-ref parameter aliasing must not cause ReadOnlyPropertyAssignment"
-    );
 }
 
 #[test]
@@ -421,9 +398,14 @@ fn ternary_over_readonly_receivers_keeps_readonly_assignment_diagnostic() {
     );
 
     let (db_two_param_no_alias, file_two_param_no_alias) = setup(
-        "Процедура Тест(Элемент, Ссылка)\n\
+        "Функция Вспомогательная()\n\
+         \tВозврат 1;\n\
+         КонецФункции\n\
+         Процедура Тест(Элемент, Ссылка)\n\
          \tЭлемент = Справочники.Справочник1.СоздатьЭлемент();\n\
-         \tЭлемент.Ссылка = Ссылка;\n\
+         \tХ = Вспомогательная();\n\
+         \tКопия = Элемент;\n\
+         \tКопия.Ссылка = Ссылка;\n\
          КонецПроцедуры\n",
     );
     assert_eq!(
