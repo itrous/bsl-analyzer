@@ -498,6 +498,8 @@ pub const NON_CORPUS_SINGLETONS: &[(&str, &str)] = &[
     ("НаборЗаписейРегистра", "RegisterRecordSet"),
     ("КонстантаМенеджерЗначения", "ConstantValueManager"),
     ("РеквизитФормыКоллекция", "FormAttributeCollection"),
+    // Asynchronous call result (absent from the help corpus `types` table).
+    ("Обещание", "Promise"),
 ];
 
 /// Tabular-section row spellings shared between `hir-def` and `hir-ty`.

@@ -159,6 +159,12 @@ fn the_built_in_corpus_holds_interface_facts_and_no_texts() {
                     problems.push(format!("{where_}.english_name is not a bare method name: {en}"));
                 }
             }
+            // `$String$Promise` and bare `Promise` are EDT model names, not platform names.
+            for field in ["return_type", "property_types", "parameters", "variants"] {
+                if let Some(value) = record.get(field) {
+                    check_no_edt_promise_names(&format!("{where_}.{field}"), value, &mut problems);
+                }
+            }
             if let Some(documentation) = record.get("documentation") {
                 only_keys(
                     &format!("{where_}.documentation"),
@@ -256,6 +262,74 @@ fn the_corrected_names_resolve_in_the_built_in_facts() {
     assert!(catalog.lookup("TruncateEventLog").is_some());
 }
 
+/// What the EDT model says otherwise than the platform help, and what it does not know yet.
+#[test]
+fn the_built_in_facts_keep_what_the_edt_model_loses() {
+    let data =
+        PlatformData::from_help(PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap());
+
+    let managers = data.get_constructors("МенеджерКриптографии");
+    assert!(
+        managers.iter().any(|c| c.parameters.iter().all(|parameter| parameter.is_optional)),
+        "`Новый МенеджерКриптографии` takes no arguments: {managers:?}"
+    );
+    let caption = data.get_global_function("УстановитьКраткийЗаголовокПриложения").unwrap();
+    assert!(caption.parameters[0].is_optional);
+
+    let input = data.get_global_function("ВвестиСтрокуАсинх").unwrap();
+    assert_eq!(input.return_type.as_deref(), Some("Обещание"));
+    let sign = data.get_method("ТокенДоступа", "ПодписатьАсинх").unwrap();
+    assert_eq!(sign.return_type.as_deref(), Some("Обещание"));
+    let secure_get =
+        data.get_method("МенеджерБезопасногоХранилища", "ПолучитьДанныеАсинх").unwrap();
+    assert_eq!(secure_get.return_type.as_deref(), Some("Обещание, Неопределено"));
+
+    let checksum = data.get_global_function("ПолучитьКонтрольнуюСуммуКонфигурации").unwrap();
+    assert_eq!(checksum.min_version.as_deref(), Some("8.5.4"));
+    assert!(data.get_type("МенеджерАктуализацииРазмещенияДвоичныхДанных").is_some());
+
+    let mut seen_props = std::collections::HashSet::new();
+    for prop in data.all_properties() {
+        assert!(
+            seen_props.insert((
+                prop.type_name.to_lowercase(),
+                prop.name.to_lowercase(),
+                prop.english_name.to_lowercase(),
+            )),
+            "duplicate property in built-in facts: {}.{} ({})",
+            prop.type_name,
+            prop.name,
+            prop.english_name
+        );
+    }
+}
+
+fn check_no_edt_promise_names(where_: &str, value: &Value, problems: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if text.contains('$')
+                || text.split([',', ';']).any(|token| token.trim().eq_ignore_ascii_case("Promise"))
+            {
+                problems.push(format!("{where_} carries an EDT name: {text}"));
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_no_edt_promise_names(&format!("{where_}[{idx}]"), item, problems);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(param_type) = map.get("param_type") {
+                check_no_edt_promise_names(&format!("{where_}.param_type"), param_type, problems);
+            }
+            if let Some(params) = map.get("parameters") {
+                check_no_edt_promise_names(&format!("{where_}.parameters"), params, problems);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The allow-list is what rejects a text: a record with a description must fail it.
 #[test]
 fn the_structural_check_rejects_a_description() {
@@ -279,25 +353,7 @@ fn the_structural_check_rejects_a_description() {
 fn runtime_hbk_8_5_4_corpus_loads_cleanly_with_shipped_overlays() {
     use bsl_platform::{PlatformHelpOrigin, PlatformSnapshot};
 
-    let mut corpus: Value = serde_json::from_str(FACTS).expect("bundled facts JSON");
-    corpus["global_functions"].as_array_mut().unwrap().push(serde_json::json!({
-        "id": 99999,
-        "name": "ПолучитьКонтрольнуюСуммуКонфигурации",
-        "english_name": "GetConfigurationChecksum",
-        "return_type": "Строка",
-        "min_version": "8.5.4",
-        "context": {
-            "thick_client": true,
-            "thin_client": false,
-            "web_client": false,
-            "server": true,
-            "mobile_client": false,
-            "external_connection": true
-        },
-        "documentation": { "syntax": "ПолучитьКонтрольнуюСуммуКонфигурации()" }
-    }));
-    let bytes = serde_json::to_vec(&corpus).unwrap();
-    let snapshot = PlatformSnapshot::from_corpus_json(&bytes)
+    let snapshot = PlatformSnapshot::from_corpus_json(FACTS.as_bytes())
         .expect("runtime 8.5.4 HBK-shaped corpus must decode with shipped overlays");
     let data = PlatformData::from_help(PlatformHelp::loaded(
         PlatformHelpRequest::ExternalPath("hbk-8.5.4.json".into()),
@@ -1408,10 +1464,10 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
 
     let form_extensions: Vec<_> =
         data.all_types().iter().filter(|ty| spaced(ty).contains("form extension")).collect();
-    assert_eq!(form_extensions.len(), 46, "`form extension` types of the corpus");
+    assert_eq!(form_extensions.len(), 47, "`form extension` types of the corpus");
     assert_eq!(
         form_extensions.iter().filter(|ty| has_properties(ty)).count(),
-        36,
+        37,
         "`form extension` types that carry properties"
     );
     let field_family: Vec<_> = form_extensions
@@ -1423,7 +1479,11 @@ fn the_form_extension_families_of_the_corpus_are_pinned() {
         .collect();
     assert_eq!(
         field_family,
-        ["Form extension for a HTML document field", "Form extension for a PDF document field"],
+        [
+            "Form extension for a HTML document field",
+            "Form extension for a PDF document field",
+            "Form extension for a Representable document field",
+        ],
         "the `Form extension for a … field` family"
     );
 
