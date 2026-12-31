@@ -429,7 +429,10 @@ pub fn apply_extension_merge_with_suppressed<'db>(
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
             if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
-                || d.code == DiagnosticCode::SelfAssign
+                || matches!(
+                    d.code,
+                    DiagnosticCode::SelfAssign | DiagnosticCode::QueryParameterNotSet
+                )
             {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {

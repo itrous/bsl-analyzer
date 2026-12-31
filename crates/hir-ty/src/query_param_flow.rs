@@ -133,15 +133,6 @@ impl Observations {
     }
 }
 
-fn const_number_expr(body: &Body, expr: ExprIdx) -> Option<f64> {
-    match body.expr_idx(expr) {
-        Expr::Literal(Literal::Number(n)) => Some(n.into_inner()),
-        Expr::UnaryOp { op: UnaryOp::Neg, expr } => const_number_expr(body, *expr).map(|v| -v),
-        Expr::UnaryOp { op: UnaryOp::Plus, expr } => const_number_expr(body, *expr),
-        _ => None,
-    }
-}
-
 /// Computes [`ExecutedQueryParameterFacts`] for every query literal executed as the text of a
 /// local unshared `Запрос` in `flow`.
 ///
@@ -180,8 +171,10 @@ pub fn executed_query_parameter_facts(
                 for_each_vars.insert(BindingId::from_idx(*var));
             }
             Stmt::For { var, from, to, .. } => {
-                if let (Some(start), Some(end)) =
-                    (const_number_expr(body, *from), const_number_expr(body, *to))
+                if let (
+                    Expr::Literal(Literal::Number(start)),
+                    Expr::Literal(Literal::Number(end)),
+                ) = (body.expr_idx(*from), body.expr_idx(*to))
                 {
                     if start > end {
                         empty_for_vars.insert(BindingId::from_idx(*var));
@@ -199,10 +192,9 @@ pub fn executed_query_parameter_facts(
         }
     }
 
-    let mut compilations =
-        infer.text_flow().compilations(body, infer.owner(), infer.implicit_locals());
+    let compilations = infer.text_flow().compilations(body, infer.owner(), infer.implicit_locals());
     if compilations.is_empty() {
-        compilations.push(crate::infer::TextCompilation::default());
+        return FxHashMap::default();
     }
     let local_writes = &infer.text_flow().local_writes;
 
@@ -393,6 +385,7 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
         let const_branch = const_bool_expr(body, expr_id.to_idx());
         let mut exceptional = state.exceptional.clone();
         let track_exc = self.ctx.exc_edges.exprs.contains(&expr_id)
+            && const_branch.is_none()
             && !matches!(body.expr(expr_id), Expr::Literal(_));
         if track_exc {
             exceptional.join_in_place(&Reach::Reached(input.clone()));
@@ -429,7 +422,7 @@ impl Transfer<ParamFlowState> for ParamFlowTransfer<'_> {
             return;
         };
         let is_empty_for = self.ctx.empty_for_vars.contains(&loop_var);
-        let skipped = if is_empty_for || self.ctx.for_each_vars.contains(&loop_var) {
+        let skipped = if self.ctx.for_each_vars.contains(&loop_var) {
             Reach::Reached(input.clone())
         } else {
             Reach::Unreached
@@ -460,7 +453,7 @@ impl ParamFlowCtx<'_> {
         stmt_raw: RawIdx,
         state: &mut VarState,
         body: &Body,
-        mut exceptional: Option<&mut Reach<VarState>>,
+        exceptional: Option<&mut Reach<VarState>>,
         mut obs: Option<&mut Observations>,
     ) {
         let stmt = body.stmt(StmtId::from_raw(stmt_raw));
@@ -553,7 +546,7 @@ impl ParamFlowCtx<'_> {
             }
             Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
                 self.eval_expr(*event, state, body, obs.as_deref_mut());
-                self.eval_expr(*handler, state, body, obs.as_deref_mut());
+                self.eval_expr(*handler, state, body, obs);
             }
             Stmt::VarDecl { .. }
             | Stmt::If(_)
@@ -567,7 +560,7 @@ impl ParamFlowCtx<'_> {
             | Stmt::Goto(_)
             | Stmt::Label(_) => {}
         }
-        if let Some(exc) = exceptional.as_deref_mut() {
+        if let Some(exc) = exceptional {
             exc.join_in_place(&Reach::reached(state.clone()));
         }
     }
@@ -578,7 +571,7 @@ impl ParamFlowCtx<'_> {
         state: &mut VarState,
         body: &Body,
         mut obs: Option<&mut Observations>,
-    ) {
+    ) -> Option<bool> {
         let expr = body.expr_idx(expr_idx);
         if let Some((receiver, method, args)) = as_method_call(body, expr) {
             if is_any_of(method, &["УстановитьПараметр", "SetParameter"]) {
@@ -607,7 +600,7 @@ impl ParamFlowCtx<'_> {
                         }
                     }
                 }
-                return;
+                return None;
             }
             if is_any_of(method, &["Выполнить", "Execute", "ВыполнитьПакет", "ExecuteBatch"])
             {
@@ -628,20 +621,22 @@ impl ParamFlowCtx<'_> {
                         obj.has_unexecuted_path = false;
                     }
                 }
-                return;
+                return None;
             }
             self.eval_expr(receiver, state, body, obs.as_deref_mut());
             for &arg in args {
                 self.eval_expr(arg, state, body, obs.as_deref_mut());
             }
-            return;
+            return None;
         }
 
         match expr {
-            Expr::Missing | Expr::Literal(_) => {}
+            Expr::Literal(Literal::Bool(b)) => Some(*b),
+            Expr::Missing | Expr::Literal(_) => None,
             Expr::Path(name) => {
                 // Any unhandled reference (alias, call argument, return, property access) escapes.
                 state.vars.remove(&fold_lower_per_char(name.as_str()));
+                None
             }
             Expr::Field { base, field } => {
                 if matches!(body.expr_idx(*base), Expr::Path(_))
@@ -650,40 +645,54 @@ impl ParamFlowCtx<'_> {
                         &["Текст", "Text", "МенеджерВременныхТаблиц", "TempTablesManager"],
                     )
                 {
-                    return;
+                    return None;
                 }
                 self.eval_expr(*base, state, body, obs);
+                None
             }
             Expr::BinaryOp { lhs, rhs, op } => {
-                self.eval_expr(*lhs, state, body, obs.as_deref_mut());
+                let lhs_val = self.eval_expr(*lhs, state, body, obs.as_deref_mut());
                 match op {
-                    BinaryOp::And => match const_bool_expr(body, *lhs) {
-                        Some(false) => {}
+                    BinaryOp::And => match lhs_val {
+                        Some(false) => Some(false),
                         Some(true) => self.eval_expr(*rhs, state, body, obs),
                         None => {
                             let mut rhs_state = state.clone();
                             self.eval_expr(*rhs, &mut rhs_state, body, obs);
                             state.join_in_place(&rhs_state);
+                            None
                         }
                     },
-                    BinaryOp::Or => match const_bool_expr(body, *lhs) {
-                        Some(true) => {}
+                    BinaryOp::Or => match lhs_val {
+                        Some(true) => Some(true),
                         Some(false) => self.eval_expr(*rhs, state, body, obs),
                         None => {
                             let mut rhs_state = state.clone();
                             self.eval_expr(*rhs, &mut rhs_state, body, obs);
                             state.join_in_place(&rhs_state);
+                            None
                         }
                     },
-                    _ => self.eval_expr(*rhs, state, body, obs),
+                    _ => {
+                        self.eval_expr(*rhs, state, body, obs);
+                        None
+                    }
                 }
             }
-            Expr::UnaryOp { expr: inner, .. } | Expr::Await { expr: inner } => {
+            Expr::UnaryOp { expr: inner, op } => {
+                let inner_val = self.eval_expr(*inner, state, body, obs);
+                if *op == UnaryOp::Not {
+                    inner_val.map(|b| !b)
+                } else {
+                    None
+                }
+            }
+            Expr::Await { expr: inner } => {
                 self.eval_expr(*inner, state, body, obs);
+                None
             }
             Expr::Ternary { condition, then_expr, else_expr } => {
-                self.eval_expr(*condition, state, body, obs.as_deref_mut());
-                match const_bool_expr(body, *condition) {
+                match self.eval_expr(*condition, state, body, obs.as_deref_mut()) {
                     Some(true) => self.eval_expr(*then_expr, state, body, obs),
                     Some(false) => self.eval_expr(*else_expr, state, body, obs),
                     None => {
@@ -693,6 +702,7 @@ impl ParamFlowCtx<'_> {
                         self.eval_expr(*else_expr, &mut else_state, body, obs);
                         then_state.join_in_place(&else_state);
                         *state = then_state;
+                        None
                     }
                 }
             }
@@ -710,6 +720,7 @@ impl ParamFlowCtx<'_> {
                 if is_eval {
                     state.vars.clear();
                 }
+                None
             }
             Expr::MethodCall { receiver, args, .. } => {
                 // Handled by `as_method_call` above; keep exhaustive fallback.
@@ -717,15 +728,18 @@ impl ParamFlowCtx<'_> {
                 for &arg in args {
                     self.eval_expr(arg, state, body, obs.as_deref_mut());
                 }
+                None
             }
             Expr::Index { base, index } => {
                 self.eval_expr(*base, state, body, obs.as_deref_mut());
                 self.eval_expr(*index, state, body, obs);
+                None
             }
             Expr::New { args, .. } | Expr::Array(args) => {
                 for &arg in args {
                     self.eval_expr(arg, state, body, obs.as_deref_mut());
                 }
+                None
             }
         }
     }
