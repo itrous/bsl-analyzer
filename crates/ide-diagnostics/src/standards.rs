@@ -270,6 +270,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::DuplicateAliasInQuery => &[],
         DiagnosticCode::UnavailableAliasInQuery => &[],
         DiagnosticCode::FieldsFromJoinsWithoutIsNull => &[412],
+        DiagnosticCode::ChainedInPredicateInQuery => &[],
         DiagnosticCode::FullOuterJoinQuery => &[435],
         DiagnosticCode::IncorrectUseLikeInQuery => &[726],
         DiagnosticCode::JoinWithSubQuery => &[655],
