@@ -688,7 +688,8 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.17`: добавлен флаг `analyze --sarif-suppressed`;
+Текущий machine contract — `3.18`: `analyze --format` принимает `json` как синоним `jsonl`;
+в `3.17` добавлен флаг `analyze --sarif-suppressed`;
 в `3.16` ответ `not_found` инструмента `syntax_help`
 несёт поле `unresolved` (`name`, `type_name` или `reference_id`), версия схемы
 `syntax_help` поднята до `3`;

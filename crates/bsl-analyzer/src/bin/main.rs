@@ -556,6 +556,19 @@ mod contract_surface {
         cmd["args"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect()
     }
 
+    /// A bare path would name one file while the run still covered the whole source set, so
+    /// `analyze` refuses it, and an unknown flag with it, instead of ignoring either.
+    #[test]
+    fn analyze_refuses_a_bare_path_and_an_unknown_flag() {
+        for extra in ["CommonModules/Модуль/Ext/Module.bsl", "--path"] {
+            let error = Cli::try_parse_from(["bsl-analyzer", "analyze", extra])
+                .err()
+                .unwrap_or_else(|| panic!("`{extra}` was accepted"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{extra}");
+        }
+        assert!(Cli::try_parse_from(["bsl-analyzer", "analyze", "--format", "json"]).is_ok());
+    }
+
     /// The flags downstream CI checks for, asserted against the declaration rather than
     /// against the wording of `--help`. Renaming one of these is a contract change and
     /// must be a deliberate one — see `mcp_server::contract::CONTRACT_VERSION`.
@@ -569,7 +582,7 @@ mod contract_surface {
         assert!(names.contains(&"format"), "{names:?}");
         let format =
             analyze["args"].as_array().unwrap().iter().find(|a| a["name"] == "format").unwrap();
-        assert_eq!(format["values"], serde_json::json!(["console", "jsonl"]));
+        assert_eq!(format["values"], serde_json::json!(["console", "jsonl", "json"]));
 
         let serve = command(command(&surface, "mcp"), "serve");
         let names = arg_names(serve);
@@ -698,7 +711,7 @@ mod contract_surface {
                 extension-depends-on
                 external !no-externals
                 external-depends-on
-                format = console | jsonl
+                format = console | jsonl | json
                 git-diff !changed-files
                 ignored-author [ignored-authors]
                 incremental
