@@ -761,6 +761,17 @@ pub trait AnalysisProvider {
         Arc::from(Vec::new())
     }
 
+    /// Covered parameter facts for query literals executed on local unshared `Запрос` objects in
+    /// `owner`, solved over the body's CFG.
+    fn executed_query_parameter_facts(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Arc<Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        Default::default()
+    }
+
     /// Flow-sensitive query literal facts (query-object attestation and template rewrite status)
     /// computed over the body's CFG and inferred receiver types. Returns `None` if the CFG solver
     /// exhausted its budget or failed to converge.

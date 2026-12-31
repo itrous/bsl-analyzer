@@ -101,7 +101,6 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryRegisterTotalsFromMainTable,
     DiagnosticCode::QueryTempTableWithoutIndex,
     DiagnosticCode::QueryToMissingMetadata,
-    DiagnosticCode::QueryParameterNotSet,
     DiagnosticCode::UnknownFieldInQuery,
     DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownPredefinedValueInQuery,
@@ -440,11 +439,6 @@ pub fn collect_sdbl_hir_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
     let mut diagnostics = Vec::new();
 
     diagnostics.extend(run_diagnostic("QueryParseError", ctx, handlers::query_parse_error::check));
-    diagnostics.extend(run_diagnostic(
-        "QueryParameterNotSet",
-        ctx,
-        handlers::query_parameter_not_set::check,
-    ));
 
     diagnostics.extend(collect_sdbl_hir_single_pass(ctx));
 

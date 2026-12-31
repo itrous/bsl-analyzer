@@ -1,11 +1,12 @@
-use hir::{Body, Expr, ExprIdx, IdConversion, Literal, SourceMapAt, Stmt};
-use rustc_hash::{FxHashMap, FxHashSet};
-use stdx::case::{eq_ignore_case, fold_lower_per_char};
-use syntax::{SyntaxKind, SyntaxNode, TextRange, TextSize};
+use hir::LocalRange;
+use rustc_hash::FxHashSet;
+use stdx::case::fold_lower_per_char;
+use syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
+use crate::sdbl_utils::{build_line_index_shared, SdblPositionMapper};
+use crate::{BodyContext, Diagnostic, DiagnosticCode};
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -21,69 +22,63 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "warning",
 };
 
-/// A query parameter that certainly has no value at an execution of the query.
+/// A query parameter that certainly has no value at a reachable execution of the query.
 ///
-/// Reports only when the body shows the whole life of the `Запрос` object: a local name
-/// created once, given one literal text, and otherwise used only to set parameters by literal
-/// names, to set the temporary tables manager and to execute. Any other use of the name keeps
-/// the query silent, since it may change the parameters or the text.
-pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
+/// Reports only when `hir-ty` proves the query literal is executed on a local unshared `Запрос`
+/// object whose parameter bindings along the body's CFG do not cover `&Name`.
+pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     let code = DiagnosticCode::QueryParameterNotSet;
     if ctx.is_disabled_with_metadata(code) {
-        return Vec::new();
+        return;
     }
 
-    let queries = ctx.all_sdbl_in_file();
-    if queries.is_empty() {
-        return Vec::new();
+    let body = ctx.body();
+    if body.sdbl_exprs().next().is_none() {
+        return;
     }
-    let bodies = ctx.module_bodies();
-    let module_vars: FxHashSet<String> =
-        bodies.module_vars().iter().map(|var| fold_lower_per_char(&var.name)).collect();
-    let source = ctx.file_text();
-    let mut objects: FxHashMap<hir::DefWithBodyId, FxHashMap<hir::ExprId, QueryObject>> =
-        FxHashMap::default();
-    let mut root = None;
+    let facts = ctx.executed_query_parameter_facts();
+    if facts.is_empty() {
+        return;
+    }
 
-    let mut diagnostics = Vec::new();
-    for (id, info) in queries.iter() {
-        // Braces belong to the report builder's extension of the query language.
-        if info.incomplete || info.query_text.contains('{') {
-            continue;
-        }
-        let Some(ast) = info.query_ast.as_ref().filter(|ast| !ast.has_errors()) else {
+    let mut source_index: Option<(String, Vec<usize>)> = None;
+    for (expr_id, literal_range, query) in body.sdbl_exprs() {
+        let Some(fact) = facts.get(&expr_id) else {
             continue;
         };
-        let parameters = parameters(&ast.syntax_node());
+        if query.incomplete {
+            continue;
+        }
+        let Some(ast) = query.query_ast.as_ref().filter(|ast| !ast.has_errors()) else {
+            continue;
+        };
+        let syntax = ast.syntax_node();
+        // Braces outside strings and comments belong to the report builder's extension of SDBL.
+        if has_query_extension(&syntax) {
+            continue;
+        }
+        let parameters = parameters(&syntax);
         if parameters.is_empty() {
             continue;
         }
-
-        let by_text = objects.entry(id.owner).or_insert_with(|| {
-            let placed = match id.owner {
-                hir::DefWithBodyId::Method(key) => bodies.body(key).zip(bodies.source_map(key)),
-                hir::DefWithBodyId::ModuleCode => {
-                    bodies.module_code_result().map(|code| (code.body(), code.source_map()))
-                }
-            };
-            placed.map(|(body, map)| query_objects(body, map, &module_vars)).unwrap_or_default()
-        });
-        let Some(object) = by_text.get(&id.expr_id) else {
-            continue;
-        };
-
-        let mut unset = parameters.into_iter().filter(|(name, _)| object.is_unset(name)).peekable();
+        let mut unset =
+            parameters.into_iter().filter(|(name, _)| !fact.is_parameter_covered(name)).peekable();
         if unset.peek().is_none() {
             continue;
         }
-        let root = root.get_or_insert_with(|| ctx.parse().syntax_node());
-        if in_method_with_raw_insert(root, info.bsl_literal_range) {
-            continue;
-        }
-        let mapper = crate::sdbl_utils::SdblPositionMapper::from_query_info_without_line_index(
-            info, &source,
+
+        let (body_source, line_starts) = source_index.get_or_insert_with(|| {
+            let text = ctx.root().text().to_string();
+            let starts = build_line_index_shared(&text);
+            (text, starts)
+        });
+        let mapper = SdblPositionMapper::from_body_query(
+            literal_range.in_root(),
+            query,
+            body_source,
+            line_starts,
         );
-        diagnostics.extend(unset.map(|(name, range)| Diagnostic {
+        acc.extend(unset.map(|(name, range)| Diagnostic {
             code,
             message: match ctx.locale() {
                 base_db::Locale::Ru => {
@@ -94,12 +89,20 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 }
             },
             severity: ctx.config.severity(code),
-            range: mapper.map_range(range, &info.query_text),
+            range: LocalRange::of_detached_node(mapper.map_range(range, &query.query_text)),
             tags: ctx.config.tags(code),
             fixes: vec![],
         }));
     }
-    diagnostics
+}
+
+/// Whether the parsed SDBL syntax tree contains a `{` query-language extension token outside
+/// comments and string literals.
+fn has_query_extension(query: &SyntaxNode) -> bool {
+    query
+        .descendants_with_tokens()
+        .filter_map(|el| el.into_token())
+        .any(|token| token.kind() == SyntaxKind::L_BRACE)
 }
 
 /// The parameters of a query text, each at its first place.
@@ -117,165 +120,6 @@ fn parameters(query: &SyntaxNode) -> Vec<(String, TextRange)> {
             seen.insert(fold_lower_per_char(name)).then(|| (name.to_string(), token.text_range()))
         })
         .collect()
-}
-
-/// `#Вставка` is kept as raw text, so a parameter set inside it is not in the body.
-fn in_method_with_raw_insert(root: &SyntaxNode, literal: TextRange) -> bool {
-    let element = root.covering_element(literal);
-    let node = element.as_node().cloned().or_else(|| element.parent());
-    let owner = node
-        .into_iter()
-        .flat_map(|node| node.ancestors())
-        .find(|node| matches!(node.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF));
-    owner
-        .unwrap_or_else(|| root.clone())
-        .descendants()
-        .any(|node| node.kind() == SyntaxKind::PRE_INSERT_DIR)
-}
-
-/// What one body does with one name holding a `Запрос`.
-#[derive(Default)]
-struct QueryObject {
-    created: usize,
-    texts: Vec<hir::ExprId>,
-    /// Parameters given a value, with the place of the call.
-    given: Vec<(String, TextSize)>,
-    /// Executions, with whether the order of the text may differ from the order of execution.
-    executions: Vec<(TextSize, bool)>,
-}
-
-impl QueryObject {
-    fn is_unset(&self, parameter: &str) -> bool {
-        let mut set_at = self
-            .given
-            .iter()
-            .filter(|(name, _)| eq_ignore_case(name, parameter))
-            .map(|&(_, at)| at)
-            .peekable();
-        if set_at.peek().is_none() {
-            return true;
-        }
-        let first_set = set_at.min();
-        self.executions.iter().any(|&(at, reordered)| !reordered && first_set > Some(at))
-    }
-}
-
-/// The queries of `body` whose whole life is visible in it, by the literal of their text.
-fn query_objects(
-    body: &Body,
-    map: SourceMapAt<'_>,
-    module_vars: &FxHashSet<String>,
-) -> FxHashMap<hir::ExprId, QueryObject> {
-    let mut objects: FxHashMap<String, QueryObject> = FxHashMap::default();
-    if body.is_lowering_incomplete() || body.has_torn_conditionals() {
-        return FxHashMap::default();
-    }
-
-    let mut foreign = module_vars.clone();
-    foreign.extend(body.params().map(|id| fold_lower_per_char(body.binding(id).name.as_str())));
-    let mut understood: FxHashSet<ExprIdx> = FxHashSet::default();
-    let mut loops: Vec<TextRange> = Vec::new();
-    let mut has_goto = false;
-
-    for (stmt_id, stmt) in body.stmts_iter() {
-        match stmt {
-            // Code from a string may use any variable of the body.
-            Stmt::Execute { .. } => return FxHashMap::default(),
-            Stmt::Goto(_) => has_goto = true,
-            Stmt::While { .. } => loops.extend(map.stmt_range(stmt_id)),
-            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
-                loops.extend(map.stmt_range(stmt_id));
-                foreign.insert(fold_lower_per_char(body.binding_idx(*var).name.as_str()));
-            }
-            Stmt::Assign { target, value } => match body.expr_idx(*target) {
-                Expr::Path(name) => {
-                    let Some(text) = created_query(body, *value) else { continue };
-                    understood.insert(*target);
-                    let object = objects.entry(fold_lower_per_char(name.as_str())).or_default();
-                    object.created += 1;
-                    object.texts.extend(text);
-                }
-                Expr::Field { base, field } if is_any_of(field, &["Текст", "Text"]) => {
-                    let Expr::Path(name) = body.expr_idx(*base) else { continue };
-                    understood.insert(*base);
-                    let object = objects.entry(fold_lower_per_char(name.as_str())).or_default();
-                    object.texts.push(hir::ExprId::from_idx(*value));
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    objects.retain(|name, object| {
-        object.created == 1 && object.texts.len() == 1 && !foreign.contains(name)
-    });
-    if objects.is_empty() {
-        return FxHashMap::default();
-    }
-
-    for (expr_id, expr) in body.exprs_iter() {
-        let (receiver, method, args) = match expr {
-            Expr::MethodCall { receiver, method, args } => (*receiver, method, args),
-            Expr::Call { callee, args } => match body.expr_idx(*callee) {
-                Expr::Field { base, field } => (*base, field, args),
-                Expr::Path(name) if is_any_of(name, &["Вычислить", "Eval"]) => {
-                    return FxHashMap::default();
-                }
-                _ => continue,
-            },
-            Expr::Field { base, field }
-                if is_any_of(field, &["МенеджерВременныхТаблиц", "TempTablesManager"]) =>
-            {
-                understood.insert(*base);
-                continue;
-            }
-            _ => continue,
-        };
-        let Expr::Path(name) = body.expr_idx(receiver) else { continue };
-        let Some(object) = objects.get_mut(&fold_lower_per_char(name.as_str())) else { continue };
-        let Some(range) = map.expr_range(expr_id) else { continue };
-        if is_any_of(method, &["УстановитьПараметр", "SetParameter"]) {
-            let parameter = args.first().map(|&arg| body.expr_idx(arg));
-            let Some(Expr::Literal(Literal::String(parameter))) = parameter else { continue };
-            object.given.push((parameter.trim().to_string(), range.start()));
-        } else if is_any_of(method, &["Выполнить", "Execute", "ВыполнитьПакет", "ExecuteBatch"])
-        {
-            let reordered = has_goto || loops.iter().any(|stmt| stmt.contains_range(range));
-            object.executions.push((range.start(), reordered));
-        } else {
-            continue;
-        }
-        understood.insert(receiver);
-    }
-
-    for (expr_id, expr) in body.exprs_iter() {
-        if let Expr::Path(name) = expr {
-            if !understood.contains(&expr_id.to_idx()) {
-                objects.remove(&fold_lower_per_char(name.as_str()));
-            }
-        }
-    }
-    objects
-        .into_values()
-        .filter(|object| !object.executions.is_empty())
-        .map(|object| (object.texts[0], object))
-        .collect()
-}
-
-/// `Новый Запрос` with the text given to the constructor, if any.
-fn created_query(body: &Body, value: ExprIdx) -> Option<Option<hir::ExprId>> {
-    let Expr::New { type_name: Some(name), args } = body.expr_idx(value) else {
-        return None;
-    };
-    if !is_any_of(name, &["Запрос", "Query"]) {
-        return None;
-    }
-    let text = args.first().filter(|&&arg| !matches!(body.expr_idx(arg), Expr::Missing));
-    Some(text.map(|&arg| hir::ExprId::from_idx(arg)))
-}
-
-fn is_any_of(name: &hir::Name, candidates: &[&str]) -> bool {
-    candidates.iter().any(|candidate| eq_ignore_case(name.as_str(), candidate))
 }
 
 #[cfg(test)]
@@ -366,6 +210,57 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_execution_before_set_in_loop_is_reported() {
+        assert_eq!(
+            check(&query(
+                "Для Н = 1 По 2 Цикл\n\tЗапрос.Выполнить();\n\tЗапрос.УстановитьПараметр(\"Дата\", 1);\nКонецЦикла;",
+            )),
+            on_line_2(),
+        );
+        let text_in_loop = method(
+            "Запрос = Новый Запрос;\n\
+             Для Н = 1 По 2 Цикл\n\
+             \tЗапрос.Текст = \"ВЫБРАТЬ &Дата КАК Дата\";\n\
+             \tЗапрос.Выполнить();\n\
+             \tЗапрос.УстановитьПараметр(\"Дата\", 1);\n\
+             КонецЦикла;",
+        );
+        assert_eq!(check(&text_in_loop), [(4, "&Дата".to_string())]);
+    }
+
+    #[test]
+    fn unreachable_execution_after_return_is_ignored() {
+        let rest = "Если Флаг Тогда\nВозврат;\nЗапрос.Выполнить();\nКонецЕсли;\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nЗапрос.Выполнить();";
+        assert!(check(&query(rest)).is_empty());
+    }
+
+    #[test]
+    fn nested_calls_in_set_parameter_arguments_follow_evaluation_order() {
+        assert_eq!(
+            check(&query("Запрос.УстановитьПараметр(\"Дата\", Запрос.Выполнить());")),
+            on_line_2(),
+        );
+        assert!(check(&query(
+            "Запрос.УстановитьПараметр(\"Дата\", Заполнить(Запрос));\nЗапрос.Выполнить();"
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn try_except_control_flow_is_respected() {
+        assert_eq!(
+            check(&query(
+                "Попытка\n\tЗапрос.Выполнить();\nИсключение\n\tЗапрос.УстановитьПараметр(\"Дата\", 1);\nКонецПопытки;",
+            )),
+            on_line_2(),
+        );
+        assert!(check(&query(
+            "Попытка\n\tЗапрос.УстановитьПараметр(\"Дата\", 1);\n\tМожетУпасть();\nИсключение\n\tЗапрос.Выполнить();\nКонецПопытки;",
+        ))
+        .is_empty());
+    }
+
+    #[test]
     fn a_value_set_in_one_branch_may_be_there() {
         let rest = "Если Флаг Тогда\nЗапрос.УстановитьПараметр(\"Дата\", 1);\nКонецЕсли;\nЗапрос.Выполнить();";
         assert!(check(&query(rest)).is_empty());
@@ -400,6 +295,28 @@ mod tests {
     }
 
     #[test]
+    fn reused_query_variable_tracks_parameters_across_texts() {
+        let ok = method(
+            "Запрос = Новый Запрос(\"ВЫБРАТЬ &А КАК А\");\n\
+             Запрос.УстановитьПараметр(\"А\", 1);\n\
+             Запрос.Выполнить();\n\
+             Запрос.УстановитьПараметр(\"Б\", 2);\n\
+             Запрос.Текст = \"ВЫБРАТЬ &Б КАК Б\";\n\
+             Запрос.Выполнить();",
+        );
+        assert!(check(&ok).is_empty());
+
+        let missing = method(
+            "Запрос = Новый Запрос(\"ВЫБРАТЬ &А КАК А\");\n\
+             Запрос.УстановитьПараметр(\"А\", 1);\n\
+             Запрос.Выполнить();\n\
+             Запрос.Текст = \"ВЫБРАТЬ &Б КАК Б\";\n\
+             Запрос.Выполнить();",
+        );
+        assert_eq!(check(&missing), [(5, "&Б".to_string())]);
+    }
+
+    #[test]
     fn a_name_the_body_does_not_own_is_left_alone() {
         let source = query("Заполнить();\nЗапрос.Выполнить();");
         assert_eq!(check(&source), on_line_2());
@@ -424,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn braces_in_comments_and_strings_do_not_hide_unset_parameters() {
+        assert_eq!(
+            check(&method(
+                "Запрос = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата // {проверка}\");\nЗапрос.Выполнить();",
+            )),
+            on_line_2(),
+        );
+        assert_eq!(
+            check(&method(
+                "Запрос = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата, \"\"{проверка}\"\" КАК Метка\");\nЗапрос.Выполнить();",
+            )),
+            on_line_2(),
+        );
+        assert!(check(&method(
+            "Запрос = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата ИЗ Справочник.Товары КАК Т {ГДЕ Т.Ссылка = &Дата}\");\nЗапрос.Выполнить();",
+        ))
+        .is_empty());
+    }
+
+    #[test]
     fn a_method_with_inserted_extension_code_is_left_alone() {
         let source = |marks: [&str; 2]| {
             format!(
@@ -433,5 +370,18 @@ mod tests {
         };
         assert_eq!(check(&source(["", ""])), [(3, "&Дата".to_string())]);
         assert!(check(&source(["#Вставка", "#КонецВставки"])).is_empty());
+    }
+
+    #[test]
+    fn raw_insert_in_a_method_does_not_silence_module_code() {
+        let source = "&ИзменениеИКонтроль(\"Тест\")\n\
+                      Процедура Расш_Тест()\n\
+                      #Вставка\n\
+                      А = 1;\n\
+                      #КонецВставки\n\
+                      КонецПроцедуры\n\
+                      Запрос = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");\n\
+                      Запрос.Выполнить();\n";
+        assert_eq!(check(source), [(7, "&Дата".to_string())]);
     }
 }

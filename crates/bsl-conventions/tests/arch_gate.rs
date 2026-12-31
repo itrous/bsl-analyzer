@@ -518,6 +518,7 @@ const PER_METHOD_DIAG_QUERIES: &[&str] = &[
     "variable_docs",
     "reaching_definitions",
     "executed_query_texts",
+    "executed_query_parameter_facts",
     "query_literal_flow_facts",
     "arg_diagnostics_of",
     "infer_owner",

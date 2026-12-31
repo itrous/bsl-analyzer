@@ -2508,13 +2508,13 @@ impl AssignRewriteCtx<'_> {
 }
 
 #[derive(Default)]
-struct ExcEdges {
-    stmts: FxHashSet<StmtId>,
-    exprs: FxHashSet<ExprId>,
-    loop_vars: FxHashSet<BindingId>,
+pub(crate) struct ExcEdges {
+    pub(crate) stmts: FxHashSet<StmtId>,
+    pub(crate) exprs: FxHashSet<ExprId>,
+    pub(crate) loop_vars: FxHashSet<BindingId>,
 }
 
-fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
+pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
     let mut out = ExcEdges::default();
     for node_idx in cfg.reverse_postorder() {
         let has_exc = cfg.outgoing_edges(node_idx).any(|(_, edge)| *edge == CfgEdgeType::Exception);

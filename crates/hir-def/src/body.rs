@@ -27,6 +27,8 @@ pub struct Body {
 
     /// Lowering dropped or could not place some syntax of the body.
     pub(crate) lowering_incomplete: bool,
+    /// The body contains an unspliced `#Вставка` extension directive whose raw code is not lowered.
+    pub(crate) has_extension_insert: bool,
     pub(crate) torn_exprs: Option<Box<[bool]>>,
     /// Sorted list of lowered expression indices that were wrapped in `Await` (`Ждать`).
     pub(crate) await_exprs: Option<Box<[ExprIdx]>>,
@@ -51,6 +53,7 @@ impl Body {
             sdbl_exprs: Vec::new(),
             recovered_exprs: FxHashSet::default(),
             lowering_incomplete: false,
+            has_extension_insert: false,
             torn_exprs: None,
             await_exprs: None,
             opaque_raises: None,
@@ -172,6 +175,12 @@ impl Body {
     /// statements may be missing from the body.
     pub fn is_lowering_incomplete(&self) -> bool {
         self.lowering_incomplete
+    }
+
+    /// The body syntax holds an unspliced `#Вставка` directive kept as raw text,
+    /// so statements inside it are absent from the lowered body.
+    pub fn has_extension_insert(&self) -> bool {
+        self.has_extension_insert
     }
 
     /// Some conditional branches split a construct. Only one syntactic

@@ -636,6 +636,7 @@ fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
                 walk.skip_subtree()
             }
             SyntaxKind::ERROR => ctx.body.lowering_incomplete = true,
+            SyntaxKind::PRE_INSERT_DIR => ctx.body.has_extension_insert = true,
             SyntaxKind::PRE_TORN_IF_PART => ctx.has_torn_conditionals = true,
             _ => {}
         }
@@ -701,7 +702,10 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     let mut stmts = Vec::new();
 
     for node in root.children() {
-        if matches!(node.kind(), SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART) {
+        if matches!(
+            node.kind(),
+            SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART | SyntaxKind::PRE_INSERT_DIR
+        ) {
             record_omissions(&mut ctx, &node);
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
