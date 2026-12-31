@@ -82,7 +82,10 @@ pub struct IfStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "an `#ИначеЕсли` branch is two ranges and its statements"
+)]
 pub struct PreprocIfStmt {
     pub condition_range: LocalRange,
     pub directive_range: LocalRange,

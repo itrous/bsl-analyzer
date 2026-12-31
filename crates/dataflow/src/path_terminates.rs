@@ -36,16 +36,7 @@ impl Lattice for MayFallthrough {
     }
 }
 
-pub struct PathTerminatesTransfer {
-    #[allow(dead_code)]
-    config: PathTerminatesConfig,
-}
-
-impl PathTerminatesTransfer {
-    pub fn new(config: PathTerminatesConfig) -> Self {
-        Self { config }
-    }
-}
+pub struct PathTerminatesTransfer;
 
 impl Transfer<MayFallthrough> for PathTerminatesTransfer {
     fn transfer_stmt(
@@ -108,8 +99,8 @@ pub fn analyze_path_terminates(
         "PathTerminatesConfig::loops_executed_at_least_once = true is not yet implemented; \
          see crates/dataflow/src/path_terminates.rs PathTerminatesConfig docs for status"
     );
-    let transfer = PathTerminatesTransfer::new(config);
-    let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
+    let mut solver =
+        DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), PathTerminatesTransfer);
     solver.set_direction(Direction::Backward);
     solver.set_max_iterations(max_iterations);
     solver.set_bottom_factory(|| MayFallthrough::BOTTOM);

@@ -1522,10 +1522,6 @@ impl DiagnosticsState {
     /// mutation — substrate point-refresh + body re-key + `Running`-guard — with the scan
     /// path via [`apply_resident_changes`]; only the stats update differs (delta vs full
     /// rebase), because the drain has no whole-workspace scan to rebase onto.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one bucket per drift class, same as the classifier"
-    )]
     /// Reconcile metadata-only structural drift in place, without a whole-db rebuild:
     /// point-refresh the metadata substrate for the drifted `.xml` (re-discovering the
     /// affected roots and re-reading only changed/new composing files) and re-key the

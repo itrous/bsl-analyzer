@@ -1,5 +1,3 @@
-#![allow(clippy::print_stderr)]
-
 use std::{
     fmt,
     time::{Duration, Instant},

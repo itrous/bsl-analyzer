@@ -33,8 +33,7 @@ pub(crate) use worktree::{with_worktree_status, worktree_code};
 #[cfg(test)]
 pub use docs::find_docs;
 pub(crate) use docs::{find_docs_with_runtime, search_docs_with_runtime};
-#[allow(unused_imports)]
-pub use hybrid::{hybrid_code, hybrid_code_cancellable};
+pub use hybrid::hybrid_code_cancellable;
 pub(crate) use render::{embedding_mcp_error, not_ready_with_failure};
 pub use status::search_status;
 pub(crate) use status::{

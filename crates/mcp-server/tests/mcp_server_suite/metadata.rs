@@ -25,8 +25,6 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-// Shared helpers for the gates in this binary; not every binary uses every one.
-#[allow(dead_code)]
 use super::common;
 type Client = RunningService<RoleClient, ()>;
 

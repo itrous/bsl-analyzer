@@ -241,7 +241,7 @@ fn sort_key(result: MatchResult, band: &str, typematch: char, freq: char, label:
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "ranking inputs plus the shared output accumulators")]
 fn push_band<DB: RootDatabase>(
     out: &mut Vec<CompletionItem>,
     seen: &mut HashSet<String>,

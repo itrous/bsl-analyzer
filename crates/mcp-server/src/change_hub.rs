@@ -460,7 +460,10 @@ impl RefusedWatches {
     /// refusal mid-flight is gated off that platform for the same reason. The seam itself
     /// stays whole on every platform: half a seam is how a test ends up green over the
     /// behaviour it meant to pin.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "no macOS test flips a refusal while the hub runs")
+    )]
     pub(crate) fn refuse(&self, path: &Path) {
         let key = Self::key(path);
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3221,7 +3224,7 @@ impl WorkspaceChangeHub {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "every test seam is a separate launch input")]
     fn start_seamed(
         targets: Vec<WatchTarget>,
         cap: usize,
@@ -3260,9 +3263,10 @@ impl WorkspaceChangeHub {
     /// `watch_refusal`: a root the watch will not take, which no file system produces for
     /// every uid alike (see [`Watch`]). `poll`: the fallback poll's clock, which a test runs
     /// by hand rather than waiting a production period out.
-    // Each seam is a state no other door leads to, and a bag struct would carry exactly these
-    // same arguments under one more name.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every test seam is a separate launch input; a struct would only rename them"
+    )]
     fn start_seamed_scoped(
         targets: Vec<WatchTarget>,
         cap: usize,
@@ -3377,7 +3381,6 @@ impl WorkspaceChangeHub {
 }
 
 impl HubInner {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         placed: &ResolvedTargets,
         cap: usize,
@@ -11427,7 +11430,7 @@ mod tests {
     /// A hub whose blind root `b` holds two files, with `subscribers` cursors taken before its
     /// first reading, and the announcement that follows that reading parked at `point`.
     #[cfg(unix)]
-    #[allow(clippy::type_complexity)] // rationale: a stand's parts, destructured at every call.
+    #[allow(clippy::type_complexity, reason = "a stand's parts, destructured at every call")]
     fn parked_announcement(
         point: AnnouncePoint,
         subscribers: usize,

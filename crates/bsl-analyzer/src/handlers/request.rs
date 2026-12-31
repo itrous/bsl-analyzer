@@ -2250,7 +2250,7 @@ fn convert_document_symbol(
         Some(convert_document_symbols(line_index, text, sym.children, encoding)?)
     };
 
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "the struct literal must fill the deprecated `deprecated` field")]
     Some(lsp_types::DocumentSymbol {
         name: sym.name,
         detail: None,

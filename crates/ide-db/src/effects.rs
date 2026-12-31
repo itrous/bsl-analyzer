@@ -164,10 +164,6 @@ pub fn module_effect_summaries_query<'db>(
     Arc::new(ModuleEffectSummaries { methods, is_initial_seed: false })
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn module_effect_summaries_initial<'db>(
     _db: &'db dyn RootDatabase,
     _id: salsa::Id,
@@ -177,7 +173,6 @@ pub fn module_effect_summaries_initial<'db>(
     Arc::new(ModuleEffectSummaries::initial_recursive())
 }
 
-#[allow(clippy::needless_lifetimes)]
 pub fn module_effect_summaries_cycle<'db>(
     _db: &'db dyn RootDatabase,
     _cycle: &salsa::Cycle,

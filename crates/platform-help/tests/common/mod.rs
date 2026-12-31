@@ -1,8 +1,7 @@
 //! A local HTTP fixture standing in for package and corpus hosts: it serves
 //! what a test puts at a path and counts every request it receives.
 
-// Each test binary uses its own part of the fixture.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses its own part of the fixture")]
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

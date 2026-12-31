@@ -390,7 +390,10 @@ fn render_validation(
     structured_with_text(text, envelope)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "both sides of the answer with their items and cut marks"
+)]
 fn envelope_and_text(
     query: &str,
     local: &LocalBlock,
@@ -461,7 +464,6 @@ fn envelope_and_text(
     (envelope, text)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_text(
     query: &str,
     local: &LocalBlock,

@@ -1758,7 +1758,7 @@ impl NotifyActor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "the loader's channels and flags are independent")]
     fn load_entry(
         mut watch: impl FnMut(&Path),
         entry: loader::Entry,

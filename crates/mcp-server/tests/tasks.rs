@@ -19,8 +19,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-// Shared gates helpers; each binary uses the subset it needs, so the rest is allowed to be unused.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each test binary uses its own part of the helpers")]
 mod common;
 use common::Retired;
 

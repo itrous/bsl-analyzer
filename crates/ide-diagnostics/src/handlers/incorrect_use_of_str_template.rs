@@ -195,7 +195,6 @@ fn is_valid_placeholder(num: usize) -> bool {
     (1..=10).contains(&num)
 }
 
-#[allow(clippy::nonminimal_bool)]
 fn compare_template_and_params(template_string: &str, used_params_count: usize) -> bool {
     let bytes = template_string.as_bytes();
     let have_params = used_params_count > 0;
@@ -339,9 +338,8 @@ mod tests {
     fn test_comprehensive() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"Процедура Метод()
@@ -421,11 +419,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -476,9 +471,8 @@ mod tests {
     fn test_variable_resolution_simple() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -503,11 +497,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -526,9 +517,8 @@ mod tests {
     fn test_variable_resolution_with_template() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -553,11 +543,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -572,9 +559,8 @@ mod tests {
     fn test_variable_resolution_conditional() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -603,11 +589,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -622,9 +605,8 @@ mod tests {
     fn test_transitive_assignment() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -650,11 +632,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -669,9 +648,8 @@ mod tests {
     fn test_transitive_assignment_error() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -697,11 +675,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -720,9 +695,8 @@ mod tests {
     fn test_deep_transitive_chain() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
 
         let code = r#"
@@ -750,11 +724,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
@@ -769,9 +740,8 @@ mod tests {
     fn test_multiple_defs_same_value() {
         use ide_db::{
             base_db::{SourceDatabase, SourceRoot, SourceRootId},
-            RootDatabase, RootDatabaseImpl,
+            RootDatabaseImpl,
         };
-        use std::sync::Arc;
         use test_fixture::Fixture;
         let code = r#"
 Процедура Тест()
@@ -799,11 +769,8 @@ mod tests {
             db.set_file_text(*fid, &file.content);
         }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let db = Arc::new(db) as Arc<dyn RootDatabase>;
-
         let config = crate::DiagnosticsConfig::default();
-        let provider = ide_db::SalsaProvider::new(db.as_ref(), None);
+        let provider = ide_db::SalsaProvider::new(&db, None);
         let ctx = crate::DiagnosticsContext::new(&config, file_id, &provider);
 
         let diagnostics = crate::diagnostics(&ctx);
