@@ -23,7 +23,10 @@ use super::common;
 /// Capabilities are profile-independent and the reference profile needs no workspace, so
 /// the handshake is answered without building anything.
 fn server() -> McpServer {
-    McpServer::new(McpProfile::Reference, SharedState::reference(None))
+    McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    )
 }
 
 /// Sends one raw `initialize` frame and returns the parsed answer.

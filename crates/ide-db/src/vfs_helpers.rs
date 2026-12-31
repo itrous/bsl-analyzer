@@ -168,6 +168,112 @@ pub(crate) fn match_root_prefix_len(
     best
 }
 
+fn snapshot_root_index(
+    snap: &crate::metadata::WorkspaceConfigsSnapshot,
+    root: &Path,
+) -> Option<usize> {
+    snap.paths.iter().enumerate().find_map(|(idx, (_, configured))| {
+        let canonical = snap.canonical_paths.get(idx).map(PathBuf::as_path);
+        let walked = snap.walked_paths.get(idx).map(PathBuf::as_path);
+        (configured.as_path() == root || canonical == Some(root) || walked == Some(root))
+            .then_some(idx)
+    })
+}
+
+/// Distinct spellings recorded in `snapshot` for `root` (the requested spelling first,
+/// followed by configured, precomputed canonical, and walked spellings when different).
+pub(crate) fn root_path_candidates<'a>(
+    snapshot: Option<&'a crate::metadata::WorkspaceConfigsSnapshot>,
+    root: &'a Path,
+) -> Vec<&'a Path> {
+    let mut out = vec![root];
+    let Some(snap) = snapshot else {
+        return out;
+    };
+    let Some(idx) = snapshot_root_index(snap, root) else {
+        return out;
+    };
+    let mut push_unique = |p: &'a Path| {
+        if !p.as_os_str().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push_unique(snap.paths[idx].1.as_path());
+    if let Some(p) = snap.canonical_paths.get(idx) {
+        push_unique(p.as_path());
+    }
+    if let Some(p) = snap.walked_paths.get(idx) {
+        push_unique(p.as_path());
+    }
+    out
+}
+
+/// Resolve a configuration-level module (`SessionModule.bsl`, `ManagedApplicationModule.bsl`, …)
+/// under `config_root` in its active storage format (`Designer` or `Edt`), matching conventional
+/// segments case-insensitively and honouring the snapshot's precomputed root spellings.
+///
+/// When `METADATA_SOURCE_ROOT` is populated it is authoritative (no live-disk fallback);
+/// otherwise format detection falls back to `ScopedFs` honouring `[source].exclude` on the
+/// snapshot's pinned canonical root so retargeting a symlink after registration cannot shift it.
+pub(crate) fn resolve_config_module_file(
+    db: &dyn RootDatabase,
+    source_root_id: base_db::SourceRootId,
+    config_root: &Path,
+    name: bsl_conventions::ConventionalName,
+) -> Option<FileId> {
+    let source_root = db.try_source_root_input(source_root_id)?;
+    let snapshot = crate::metadata::WorkspaceConfigsInput::try_get(db).map(|i| i.snapshot(db));
+    let candidates = root_path_candidates(snapshot.as_deref(), config_root);
+    let format = if let Some(meta_root) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) {
+        candidates.iter().find_map(|cand_root| {
+            bsl_metadata::source_layout::active_root_format_with_probe(cand_root, |cand, modes| {
+                base_db::resolve_vfs_path_ci_query(
+                    db,
+                    meta_root,
+                    cand.to_string_lossy().into_owned(),
+                    modes,
+                )
+                .is_some()
+            })
+        })?
+    } else {
+        let disk_root = snapshot
+            .as_deref()
+            .and_then(|snap| {
+                snapshot_root_index(snap, config_root)
+                    .and_then(|idx| snap.canonical_paths.get(idx).map(PathBuf::as_path))
+            })
+            .unwrap_or(config_root);
+        let mut exclusions =
+            snapshot.as_ref().map(|s| s.source_exclusions.clone()).unwrap_or_default();
+        if !exclusions.is_empty() {
+            let aliases: Vec<(PathBuf, PathBuf)> = candidates
+                .iter()
+                .filter(|&&alias| alias != disk_root)
+                .map(|&alias| (disk_root.to_path_buf(), alias.to_path_buf()))
+                .collect();
+            if !aliases.is_empty() {
+                exclusions = exclusions.with_root_aliases(&aliases);
+            }
+        }
+        let scoped = bsl_metadata::ScopedFs::new(&exclusions);
+        bsl_metadata::source_layout::detect_root_format_in(disk_root, &scoped)
+    };
+    candidates.into_iter().find_map(|cand_root| {
+        let (candidate, modes) = bsl_metadata::source_layout::application_module_candidate(
+            cand_root,
+            format,
+            name.canonical(),
+        );
+        base_db::resolve_vfs_path_ci_query(
+            db,
+            source_root,
+            candidate.to_string_lossy().into_owned(),
+            modes,
+        )
+    })
+}
+
 /// Longest matching component count among `configured` and `canonical` for `path`,
 /// skipping the second check when both spellings are equal.
 pub(crate) fn match_root_prefix_components(

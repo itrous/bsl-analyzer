@@ -769,7 +769,7 @@ fn render_query_result(
 
 #[cfg(test)]
 fn test_shared_state() -> crate::SharedState {
-    crate::SharedState::shared()
+    crate::SharedState::shared(bsl_platform::ProcessPlatform::instance())
 }
 
 fn format_query_result(result: &onec_client::QueryResult) -> String {

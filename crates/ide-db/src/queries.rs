@@ -492,15 +492,7 @@ fn pair_base_module_path_for_db(
 ) -> Option<std::path::PathBuf> {
     let base_root = roots.iter().find_map(|(label, p)| label.is_none().then_some(p))?;
     let snapshot = crate::metadata::WorkspaceConfigsInput::try_get(db).map(|i| i.snapshot(db));
-    let mut base_candidates = vec![base_root.as_path()];
-    if let Some(snap) = snapshot.as_ref() {
-        if let Some(idx) = snap.paths.iter().position(|(l, p)| l.is_none() && p == base_root) {
-            if let Some(canon) = snap.canonical_paths.get(idx).filter(|c| c.as_path() != base_root)
-            {
-                base_candidates.push(canon.as_path());
-            }
-        }
-    }
+    let base_candidates = crate::vfs_helpers::root_path_candidates(snapshot.as_deref(), base_root);
     let base_format = db
         .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
         .and_then(|meta_root| {
@@ -848,15 +840,9 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
                     .children_with_tokens()
                     .filter_map(|el| el.into_token())
                     .filter(|tok| tok.kind().is_name_token());
-                let Some(first) = name_tokens.next() else {
+                let (Some(first), Some(last)) = (name_tokens.next(), name_tokens.last()) else {
                     continue;
                 };
-                let Some(mut last) = name_tokens.next() else {
-                    continue;
-                };
-                for tok in name_tokens {
-                    last = tok;
-                }
                 let key = node.text_range();
                 spans.push(hir::TrackedQuerySpan {
                     key_range: (u32::from(key.start()), u32::from(key.end())),
@@ -869,6 +855,14 @@ fn sdbl_tracked_spans(query: &syntax::SdblQuery) -> Vec<hir::TrackedQuerySpan> {
             }
             _ => {}
         }
+    }
+    for range in sdbl_hir::chained_in_predicate_ranges(ast) {
+        let span = (u32::from(range.start()), u32::from(range.end()));
+        spans.push(hir::TrackedQuerySpan {
+            key_range: span,
+            match_range: span,
+            match_kind: hir::SpanMatchKind::Overlap,
+        });
     }
     spans
 }

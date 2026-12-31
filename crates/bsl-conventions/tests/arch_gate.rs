@@ -486,7 +486,7 @@ const WATCHER_TYPES: &[&str] = &[
 const WATCHER_CONSTRUCTORS: &[&str] = &["new", "with_config"];
 
 const PLATFORM_SINGLETON_TYPES: &[&str] =
-    &["PlatformDataInner", "PlatformData", "PlatformGlobalCatalog"];
+    &["PlatformDataInner", "PlatformData", "PlatformGlobalCatalog", "ProcessPlatform"];
 
 #[derive(Clone, PartialEq, Eq)]
 struct ResolvedPath {
@@ -2574,6 +2574,13 @@ pub fn probe(_: &dyn Db, _: &dyn bsl_types::intern::TypeKernelDb, cat: u8) -> bo
         &empty_ctx,
         &mut findings,
     );
+    scan_snippet(
+        "mcp-server",
+        "crates/mcp-server/src/bad_process_platform.rs",
+        "fn f() { let _ = bsl_platform::ProcessPlatform::instance(); }\n",
+        &empty_ctx,
+        &mut findings,
+    );
     // Expression-only `include!` file (`ParsedSource::Expr`) must still be scanned for AST & G6.
     let expr_src = "\"ABC\".to_lowercase() /* PR #42 */";
     let expr_parsed = ParsedSource::Expr(Box::new(syn::parse_str::<syn::Expr>(expr_src).unwrap()));
@@ -2617,6 +2624,13 @@ pub fn probe(_: &dyn Db, _: &dyn bsl_types::intern::TypeKernelDb, cat: u8) -> bo
     );
     assert_eq!(
         findings.get(&("g3_no_platform_singleton".into(), "crates/ide/src/bad.rs".into())),
+        Some(&1)
+    );
+    assert_eq!(
+        findings.get(&(
+            "g3_no_platform_singleton".into(),
+            "crates/mcp-server/src/bad_process_platform.rs".into()
+        )),
         Some(&1)
     );
     assert_eq!(

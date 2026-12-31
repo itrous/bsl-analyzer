@@ -234,7 +234,13 @@ fn process_comments(block: &Block, line_infos: &mut [LineInfo], config: &Config)
             }
         }
 
-        let (end_line, char_col) = column_at(block, token.range.end());
+        // В файле с CRLF лексема комментария кончается на `\r`: это часть
+        // перевода строки, а не её длина.
+        let text = &block.text[token.range];
+        let carriage_returns = text.len() - text.trim_end_matches('\r').len();
+        let end = token.range.end() - TextSize::from(carriage_returns as u32);
+
+        let (end_line, char_col) = column_at(block, end);
         if let Some(info) = line_infos.get_mut(end_line) {
             info.max_char_pos = info.max_char_pos.max(char_col);
         }
@@ -534,5 +540,24 @@ mod tests {
     fn test_default_config_reports_through_the_plain_entry() {
         let code = sized("Маршрут = \"", 'z', "\";", 121);
         assert_eq!(check_ast_diagnostic(&code, check).len(), 1);
+    }
+
+    #[test]
+    fn a_carriage_return_is_not_a_part_of_the_line() {
+        let reported =
+            |code: &str| crate::test_utils::check_raw_text_for(code, DiagnosticCode::LineLength);
+        let trailing = sized("А = 1; // ", 'я', "", 120);
+        let standalone = sized("// ", 'я', "", 120);
+        for line in [&trailing, &standalone] {
+            for code in [format!("{line}\r\nБ = 2;\r\n"), format!("{line}\r")] {
+                assert!(reported(&code).is_empty(), "{code:?}");
+            }
+        }
+        let longer = sized("А = 1; // ", 'я', "", 121);
+        let lf = reported(&format!("{longer}\nБ = 2;\n"));
+        let crlf = reported(&format!("{longer}\r\nБ = 2;\r\n"));
+        assert_eq!(lf.len(), 1);
+        assert_eq!(crlf[0].message, lf[0].message);
+        assert_eq!(crlf[0].range, lf[0].range);
     }
 }

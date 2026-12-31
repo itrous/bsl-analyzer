@@ -60,6 +60,28 @@ pub use snapshot::{
 };
 pub use types::*;
 
+/// Capability witness that the carried snapshot is the process-wide bootstrapped
+/// [`PlatformDataInner::instance`]. Entrypoints obtain it once after bootstrap and inject it
+/// into runtime layers whose semantic and cache substrates share the process snapshot, making
+/// cross-layer snapshot drift unrepresentable.
+#[derive(Clone, Copy)]
+pub struct ProcessPlatform(&'static PlatformDataInner);
+
+impl ProcessPlatform {
+    /// Obtain the active process-wide platform snapshot (entrypoint / test boundary only).
+    pub fn instance() -> Self {
+        Self(PlatformDataInner::instance())
+    }
+
+    pub fn as_data(self) -> &'static PlatformDataInner {
+        self.0
+    }
+
+    pub fn snapshot_fingerprint(self) -> u64 {
+        self.0.snapshot_fingerprint()
+    }
+}
+
 pub fn split_type_alternatives(raw: &str) -> Vec<&str> {
     raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).collect()
 }

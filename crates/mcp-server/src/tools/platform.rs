@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod constructor;
 
@@ -82,12 +82,13 @@ enum ListPlatformSchemaVersion {
 }
 
 pub(crate) fn list_platform(
+    platform: &'static PlatformDataInner,
     kind: Option<PlatformReferenceKind>,
     name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
     let needle = name.map(str::to_lowercase);
-    let entries: Vec<&CatalogEntry> = platform_catalog()
+    let entries: Vec<&CatalogEntry> = platform_catalog(platform)
         .entries
         .iter()
         .filter(|entry| kind.is_none_or(|kind| entry.reference.kind == kind))
@@ -217,11 +218,38 @@ enum CatalogTarget {
     GlobalFunction(usize),
 }
 
-static PLATFORM_CATALOG: OnceLock<PlatformCatalog> = OnceLock::new();
+struct PlatformCache<T: 'static> {
+    primary: OnceLock<(usize, &'static T)>,
+    extra: OnceLock<Mutex<FxHashMap<usize, &'static T>>>,
+}
 
-fn platform_catalog() -> &'static PlatformCatalog {
-    PLATFORM_CATALOG.get_or_init(|| {
-        let platform = PlatformDataInner::instance();
+impl<T: 'static> PlatformCache<T> {
+    const fn new() -> Self {
+        Self { primary: OnceLock::new(), extra: OnceLock::new() }
+    }
+
+    fn get_or_init(
+        &self,
+        platform: &'static PlatformDataInner,
+        build: impl Fn(&'static PlatformDataInner) -> T,
+    ) -> &'static T {
+        let key = platform as *const PlatformDataInner as usize;
+        let &(primary_key, primary) =
+            self.primary.get_or_init(|| (key, Box::leak(Box::new(build(platform)))));
+        if primary_key == key {
+            return primary;
+        }
+        let mut map =
+            self.extra.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let &mut cached = map.entry(key).or_insert_with(|| Box::leak(Box::new(build(platform))));
+        cached
+    }
+}
+
+static PLATFORM_CATALOG: PlatformCache<PlatformCatalog> = PlatformCache::new();
+
+fn platform_catalog(platform: &'static PlatformDataInner) -> &'static PlatformCatalog {
+    PLATFORM_CATALOG.get_or_init(platform, |platform| {
         let mut targets = Vec::with_capacity(
             platform.all_types().len()
                 + platform.all_methods().len()
@@ -274,6 +302,7 @@ fn index_reference_ids(
 }
 
 pub(crate) fn platform_reference_for_document(
+    platform: &'static PlatformDataInner,
     kind: &str,
     title: &str,
 ) -> Option<PlatformReference> {
@@ -282,7 +311,6 @@ pub(crate) fn platform_reference_for_document(
         matches.next().is_none().then_some(item)
     }
 
-    let platform = PlatformDataInner::instance();
     match kind {
         "type" => unique_match(
             platform
@@ -320,10 +348,6 @@ pub(crate) fn platform_reference_for_document(
         .map(|item| reference_for_global_function(platform, item)),
         _ => None,
     }
-}
-
-pub fn build_reference_documents() -> Vec<bsl_search::Document> {
-    build_reference_documents_from(PlatformDataInner::instance())
 }
 
 /// Reference documents of `platform`, which need not be the process snapshot.
@@ -509,7 +533,7 @@ fn reference_for_type(item: &bsl_platform::PlatformType) -> PlatformReference {
 }
 
 fn reference_for_method(
-    platform: &PlatformDataInner,
+    platform: &'static PlatformDataInner,
     item: &bsl_platform::PlatformMethod,
 ) -> PlatformReference {
     let (owner, owner_identity) = owner_identity(platform, item.type_name.as_str());
@@ -532,7 +556,7 @@ fn reference_for_method(
 }
 
 fn reference_for_property(
-    platform: &PlatformDataInner,
+    platform: &'static PlatformDataInner,
     item: &bsl_platform::PlatformProperty,
 ) -> PlatformReference {
     let (owner, owner_identity) = owner_identity(platform, item.type_name.as_str());
@@ -555,7 +579,7 @@ fn reference_for_property(
 }
 
 fn reference_for_constructor(
-    platform: &PlatformDataInner,
+    platform: &'static PlatformDataInner,
     item: &bsl_platform::PlatformConstructor,
 ) -> PlatformReference {
     let (owner, owner_identity) = owner_identity(platform, item.type_name.as_str());
@@ -631,11 +655,11 @@ struct OwnerIndex {
     by_name: FxHashMap<&'static str, usize>,
 }
 
-static OWNER_INDEX: OnceLock<OwnerIndex> = OnceLock::new();
+static OWNER_INDEX: PlatformCache<OwnerIndex> = PlatformCache::new();
 
-fn owner_index() -> &'static OwnerIndex {
-    OWNER_INDEX.get_or_init(|| {
-        let types = PlatformDataInner::instance().all_types();
+fn owner_index(platform: &'static PlatformDataInner) -> &'static OwnerIndex {
+    OWNER_INDEX.get_or_init(platform, |platform| {
+        let types = platform.all_types();
         let mut index = OwnerIndex {
             by_english: FxHashMap::with_capacity_and_hasher(types.len(), Default::default()),
             by_name: FxHashMap::with_capacity_and_hasher(types.len(), Default::default()),
@@ -648,9 +672,8 @@ fn owner_index() -> &'static OwnerIndex {
     })
 }
 
-fn owner_identity(platform: &PlatformDataInner, owner: &str) -> (String, Value) {
-    debug_assert!(std::ptr::eq(platform, PlatformDataInner::instance()));
-    let index = owner_index();
+fn owner_identity(platform: &'static PlatformDataInner, owner: &str) -> (String, Value) {
+    let index = owner_index(platform);
     let owner_type = index
         .by_english
         .get(owner)
@@ -933,12 +956,13 @@ enum SyntaxContext {
 }
 
 pub fn bsl_syntax_help(
+    platform: &'static PlatformDataInner,
     name: &str,
     type_name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    match syntax_help_card(name, type_name) {
-        Ok((text, item)) => syntax_help_result(text, item, max_output_tokens),
+    match syntax_help_card(platform, name, type_name) {
+        Ok((text, item)) => syntax_help_result(platform, text, item, max_output_tokens),
         Err(unresolved) => {
             syntax_help_not_found(unresolved, None, Some(name), type_name, max_output_tokens)
         }
@@ -946,31 +970,32 @@ pub fn bsl_syntax_help(
 }
 
 pub(crate) fn bsl_syntax_help_by_reference_id(
+    platform: &'static PlatformDataInner,
     reference_id: &str,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let platform = PlatformDataInner::instance();
-    let card = platform_catalog().by_reference_id.get(reference_id).map(|target| match *target {
-        CatalogTarget::Type(index) => type_card(platform, &platform.all_types()[index]),
-        CatalogTarget::Method(index) => method_card(platform, &platform.all_methods()[index]),
-        CatalogTarget::Property(index) => {
-            property_card(platform, &platform.all_properties()[index])
-        }
-        CatalogTarget::Constructor(index) => {
-            constructor_card(platform, &platform.all_constructors()[index])
-        }
-        CatalogTarget::GlobalFunction(index) => {
-            let item = &platform.all_global_functions()[index];
-            (
-                format_global_function(platform, item),
-                SyntaxHelpItem::GlobalFunction {
-                    function: callable_from_global_function(platform, item),
-                },
-            )
-        }
-    });
+    let card =
+        platform_catalog(platform).by_reference_id.get(reference_id).map(|target| match *target {
+            CatalogTarget::Type(index) => type_card(platform, &platform.all_types()[index]),
+            CatalogTarget::Method(index) => method_card(platform, &platform.all_methods()[index]),
+            CatalogTarget::Property(index) => {
+                property_card(platform, &platform.all_properties()[index])
+            }
+            CatalogTarget::Constructor(index) => {
+                constructor_card(platform, &platform.all_constructors()[index])
+            }
+            CatalogTarget::GlobalFunction(index) => {
+                let item = &platform.all_global_functions()[index];
+                (
+                    format_global_function(platform, item),
+                    SyntaxHelpItem::GlobalFunction {
+                        function: callable_from_global_function(platform, item),
+                    },
+                )
+            }
+        });
     match card {
-        Some((text, item)) => syntax_help_result(text, item, max_output_tokens),
+        Some((text, item)) => syntax_help_result(platform, text, item, max_output_tokens),
         None => syntax_help_not_found(
             SyntaxHelpUnresolved::ReferenceId,
             Some(reference_id),
@@ -982,11 +1007,12 @@ pub(crate) fn bsl_syntax_help_by_reference_id(
 }
 
 fn syntax_help_result(
+    platform: &PlatformDataInner,
     mut text: String,
     item: SyntaxHelpItem,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let refusal = CardRefusal::new(&item);
+    let refusal = CardRefusal::new(platform, &item);
     let mut body = serde_json::to_value(SyntaxHelpResponse::Card {
         schema_version: SyntaxHelpSchemaVersion::V3,
         item,
@@ -1032,7 +1058,7 @@ impl CardRefusal {
     /// there is nothing shorter to say.
     const FLOOR: &str = "Повысьте max_output_tokens";
 
-    fn new(item: &SyntaxHelpItem) -> Self {
+    fn new(platform: &PlatformDataInner, item: &SyntaxHelpItem) -> Self {
         const RAISE: &str = "не помещается в max_output_tokens. Повысьте бюджет";
         let whole = |title: String| Self {
             message: format!("Карточка {title} {RAISE}.\n"),
@@ -1049,7 +1075,7 @@ impl CardRefusal {
                     let mut seen = FxHashSet::default();
                     let mut owners = Vec::new();
                     for method in methods {
-                        if let Some(owner) = owner_lookup_name(method, name) {
+                        if let Some(owner) = owner_lookup_name(platform, method, name) {
                             if seen.insert(owner.clone()) {
                                 owners.push(owner);
                             }
@@ -1072,7 +1098,6 @@ impl CardRefusal {
                 }
             },
             SyntaxHelpItem::Type { name, english_name, methods, .. } => {
-                let platform = PlatformDataInner::instance();
                 let lookup = display_type_name(type_lookup_name(platform, name, english_name));
                 if methods.is_empty() {
                     return whole(lookup);
@@ -1170,9 +1195,12 @@ fn member_title(owner: Option<&str>, name: &str) -> String {
 
 /// The owner by its Russian name where the catalog has one: the catalog keys methods by the
 /// English name, while the code the answer is for is mostly written in Russian.
-fn owner_lookup_name(method: &SyntaxCallable, lookup_method: &str) -> Option<String> {
+fn owner_lookup_name(
+    platform: &PlatformDataInner,
+    method: &SyntaxCallable,
+    lookup_method: &str,
+) -> Option<String> {
     let owner = method.owner_type.as_deref()?;
-    let platform = PlatformDataInner::instance();
     let named = platform.get_type(owner);
     let russian = named.map(|named| &named.name).filter(|name| {
         let found = platform.get_method(name, lookup_method);
@@ -1293,11 +1321,10 @@ fn fit_listing(items: &mut Vec<Value>, budget_bytes: usize, keep_one: bool) -> (
 }
 
 fn syntax_help_card(
+    platform: &PlatformDataInner,
     name: &str,
     type_name: Option<&str>,
 ) -> Result<(String, SyntaxHelpItem), SyntaxHelpUnresolved> {
-    let platform = PlatformDataInner::instance();
-
     if let Some(tn) = type_name {
         return search_member_of_type(platform, tn, name);
     }
@@ -1338,7 +1365,7 @@ fn syntax_help_card(
         }
         for m in &matches {
             let owner = display_type_name(&m.type_name);
-            let (m_name, m_en) = bsl_platform::method_display_names(m);
+            let (m_name, m_en) = platform.method_display_names(m);
             let m_name = display_type_name(&m_name);
             let m_en = display_type_name(&m_en);
             let _ = writeln!(out, "## {owner}.{m_name} / {owner}.{m_en}\n");
@@ -1538,10 +1565,8 @@ fn lookup_template_member(
     member_name: &str,
 ) -> Option<(String, SyntaxHelpItem)> {
     let prefix = name_head(&owner.english_name);
-    if let Some(method) =
-        bsl_platform::find_prefixed_methods(&prefix, member_name).into_iter().next()
-    {
-        return Some(method_card(platform, &method));
+    if let Some(method) = platform.find_prefixed_method(&prefix, member_name) {
+        return Some(method_card(platform, method));
     }
     let member = member_name.to_lowercase();
     platform
@@ -1628,7 +1653,7 @@ fn method_card(
     platform: &PlatformDataInner,
     method: &bsl_platform::PlatformMethod,
 ) -> (String, SyntaxHelpItem) {
-    let (name, english_name) = bsl_platform::method_display_names(method);
+    let (name, english_name) = platform.method_display_names(method);
     let owner = display_type_name(&method.type_name);
     let mut out = format!("# {owner}.{name} / {owner}.{english_name}\n\n");
     format_method_signature(&mut out, &name, &method.parameters, method.return_type.as_deref());
@@ -1648,7 +1673,7 @@ fn callable_from_method(
     platform: &PlatformDataInner,
     method: &bsl_platform::PlatformMethod,
 ) -> SyntaxCallable {
-    let (name, english_name) = bsl_platform::method_display_names(method);
+    let (name, english_name) = platform.method_display_names(method);
     SyntaxCallable {
         name,
         english_name: Some(english_name),
@@ -1914,6 +1939,48 @@ fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn platform_catalog() -> &'static PlatformCatalog {
+        super::platform_catalog(PlatformDataInner::instance())
+    }
+
+    fn list_platform(
+        kind: Option<PlatformReferenceKind>,
+        name: Option<&str>,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::list_platform(PlatformDataInner::instance(), kind, name, max_output_tokens)
+    }
+
+    fn bsl_syntax_help(
+        name: &str,
+        type_name: Option<&str>,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::bsl_syntax_help(PlatformDataInner::instance(), name, type_name, max_output_tokens)
+    }
+
+    fn bsl_syntax_help_by_reference_id(
+        reference_id: &str,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::bsl_syntax_help_by_reference_id(
+            PlatformDataInner::instance(),
+            reference_id,
+            max_output_tokens,
+        )
+    }
+
+    fn syntax_help_card(
+        name: &str,
+        type_name: Option<&str>,
+    ) -> Result<(String, SyntaxHelpItem), SyntaxHelpUnresolved> {
+        super::syntax_help_card(PlatformDataInner::instance(), name, type_name)
+    }
+
+    fn build_reference_documents() -> Vec<bsl_search::Document> {
+        super::build_reference_documents_from(PlatformDataInner::instance())
+    }
 
     fn catalog_references() -> Vec<&'static PlatformReference> {
         platform_catalog().entries.iter().map(|entry| &entry.reference).collect()
@@ -2676,7 +2743,7 @@ mod tests {
         let methodless = platform.get_type("EmptyNDEFRecord").unwrap();
         let (_, methodless_homonym) = type_card(platform, methodless);
         assert_eq!(
-            CardRefusal::new(&methodless_homonym).text(400),
+            CardRefusal::new(platform, &methodless_homonym).text(400),
             "Карточка EmptyNDEFRecord не помещается в max_output_tokens. Повысьте бюджет.\n"
         );
     }
@@ -2821,10 +2888,11 @@ mod tests {
         let mixed_case = [method("Dialog", "Выбрать", "Choose"), method("Mail", "ВЫБРАТЬ", "Get")];
         assert_eq!(shared_name(&mixed_case), Some("Выбрать"));
 
+        let platform = PlatformDataInner::instance();
         let same_owner = SyntaxHelpItem::Method {
             matches: vec![method("Stream", "Читать", "Read"), method("Stream", "Читать", "Read")],
         };
-        let refusal = CardRefusal::new(&same_owner);
+        let refusal = CardRefusal::new(platform, &same_owner);
         assert!(refusal.owners.is_empty());
         assert_eq!(
             refusal.text(400),
@@ -2838,7 +2906,7 @@ mod tests {
                 method("TextReader", "Читать", "Read"),
             ],
         };
-        let refusal = CardRefusal::new(&duplicate_among_many);
+        let refusal = CardRefusal::new(platform, &duplicate_among_many);
         assert_eq!(refusal.owners.len(), 2);
         assert!(refusal.text(400).contains("найден у нескольких типов (2)"));
     }
@@ -3115,6 +3183,22 @@ mod tests {
         assert!(syntax_help_card("Прочитать", Some("НетТакогоТипа.Имя")).is_err());
         assert!(syntax_help_card("Прочитать", Some("Массив")).is_err());
     }
+
+    #[test]
+    fn template_member_lookup_respects_injected_platform_snapshot() {
+        let mut help =
+            bsl_platform::PlatformHelp::bundled(bsl_platform::PlatformHelpRequest::Auto, None);
+        help.snapshot.methods.retain(|m| m.english_name != "FindByCode");
+        let custom: &'static PlatformDataInner =
+            Box::leak(Box::new(PlatformDataInner::from_help(help)));
+        assert!(custom.find_prefixed_method("CatalogManager", "FindByCode").is_none());
+        let card =
+            super::bsl_syntax_help(custom, "FindByCode", Some("CatalogManager.Товары"), 6000)
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(card["status"], "not_found");
+    }
 }
 
 /// The cached catalog against the implementation it replaced: `owner_identity` scanning
@@ -3126,6 +3210,41 @@ mod tests {
 mod catalog_equivalence {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    fn platform_catalog() -> &'static PlatformCatalog {
+        super::platform_catalog(PlatformDataInner::instance())
+    }
+
+    fn owner_index() -> &'static OwnerIndex {
+        super::owner_index(PlatformDataInner::instance())
+    }
+
+    fn list_platform(
+        kind: Option<PlatformReferenceKind>,
+        name: Option<&str>,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::list_platform(PlatformDataInner::instance(), kind, name, max_output_tokens)
+    }
+
+    fn bsl_syntax_help_by_reference_id(
+        reference_id: &str,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::bsl_syntax_help_by_reference_id(
+            PlatformDataInner::instance(),
+            reference_id,
+            max_output_tokens,
+        )
+    }
+
+    fn syntax_help_result(
+        text: String,
+        item: SyntaxHelpItem,
+        max_output_tokens: usize,
+    ) -> Result<CallToolResult, McpError> {
+        super::syntax_help_result(PlatformDataInner::instance(), text, item, max_output_tokens)
+    }
 
     fn legacy_owner_identity(platform: &PlatformDataInner, owner: &str) -> (String, Value) {
         let owner_type = platform

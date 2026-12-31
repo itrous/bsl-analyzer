@@ -276,6 +276,7 @@ mod tests {
             "Расширение элементов управления, расположенных на панели"
         );
         let help = crate::tools::platform::bsl_syntax_help(
+            bsl_platform::PlatformDataInner::instance(),
             value["address"]["syntax_help"]["name"].as_str().unwrap(),
             value["address"]["syntax_help"]["type_name"].as_str(),
             6_000,

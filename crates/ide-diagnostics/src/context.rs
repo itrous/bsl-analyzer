@@ -658,6 +658,15 @@ impl<'a> AnalysisContext<'a> {
         self.query(|p| p.has_metadata_source_root())
     }
 
+    pub fn resolve_config_module_file(
+        &self,
+        config_root: &std::path::Path,
+        name: bsl_conventions::ConventionalName,
+    ) -> Option<vfs::FileId> {
+        let source_root_id = self.source_root_id();
+        self.query(|p| p.resolve_config_module_file(source_root_id, config_root, name))
+    }
+
     pub fn resolve_vfs_path_ci(
         &self,
         source_root_id: base_db::SourceRootId,

@@ -469,6 +469,7 @@ pub(super) async fn run_daemon(inputs: ServerInputs) -> Result<()> {
                                     source,
                                     cache,
                                     Some(prefixes),
+                                    bsl_analyzer::help_bootstrap::active_platform_data(),
                                 )?;
                             anyhow::ensure!(
                                 state.set_backend_identity_check(move || {

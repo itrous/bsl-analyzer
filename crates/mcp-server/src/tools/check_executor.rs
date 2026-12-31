@@ -1018,7 +1018,7 @@ if mode == 'exit1': sys.exit(1)
     ) -> Result<CallToolResult, McpError> {
         let client =
             with_http.then(|| onec_client::Client::new("unsupported+route://no-network", "", ""));
-        let mut state = crate::SharedState::shared();
+        let mut state = crate::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.add_onec_connection(
             "route-test".to_owned(),
             crate::state::OnecConnection::with_optional_http(client, false, profile),

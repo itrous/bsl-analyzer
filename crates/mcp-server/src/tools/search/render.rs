@@ -591,8 +591,14 @@ fn hit_location(hit: &SearchHit) -> Result<loc::Location, loc::LocationUnavailab
     })))
 }
 
-fn enrich_platform_reference(json: &mut Value, kind: &str, title: &str) {
-    let Some(reference) = crate::tools::platform::platform_reference_for_document(kind, title)
+fn enrich_platform_reference(
+    platform: &'static bsl_platform::PlatformDataInner,
+    json: &mut Value,
+    kind: &str,
+    title: &str,
+) {
+    let Some(reference) =
+        crate::tools::platform::platform_reference_for_document(platform, kind, title)
     else {
         return;
     };
@@ -710,11 +716,18 @@ pub(super) fn code_hit_blocks(hits: &[FusedHit], roots: HitRoots<'_>) -> Vec<Hit
     blocks
 }
 
-pub(super) fn format_doc_hits(hits: &[SearchHit], max_output_tokens: usize) -> RenderedHits {
-    budgeted_hits(doc_hit_blocks(hits), max_output_tokens, Envelope::No)
+pub(super) fn format_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[SearchHit],
+    max_output_tokens: usize,
+) -> RenderedHits {
+    budgeted_hits(doc_hit_blocks(platform, hits), max_output_tokens, Envelope::No)
 }
 
-pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
+pub(super) fn doc_hit_blocks(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[SearchHit],
+) -> Vec<HitBlock> {
     let blocks = hits
         .iter()
         .enumerate()
@@ -734,7 +747,7 @@ pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             push_snippet(&mut text, &mut json, &hit.text);
             text.push('\n');
             HitBlock { text, json }
@@ -744,13 +757,17 @@ pub(super) fn doc_hit_blocks(hits: &[SearchHit]) -> Vec<HitBlock> {
 }
 
 pub(super) fn format_lexical_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
     hits: &[LexicalHit],
     max_output_tokens: usize,
 ) -> RenderedHits {
-    budgeted_hits(lexical_doc_hit_blocks(hits), max_output_tokens, Envelope::No)
+    budgeted_hits(lexical_doc_hit_blocks(platform, hits), max_output_tokens, Envelope::No)
 }
 
-pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
+pub(super) fn lexical_doc_hit_blocks(
+    platform: &'static bsl_platform::PlatformDataInner,
+    hits: &[LexicalHit],
+) -> Vec<HitBlock> {
     let blocks = hits
         .iter()
         .enumerate()
@@ -779,7 +796,7 @@ pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             push_snippet(&mut text, &mut json, &hit.text);
             text.push('\n');
             HitBlock { text, json }
@@ -789,6 +806,7 @@ pub(super) fn lexical_doc_hit_blocks(hits: &[LexicalHit]) -> Vec<HitBlock> {
 }
 
 pub(super) fn format_semantic_doc_hits(
+    platform: &'static bsl_platform::PlatformDataInner,
     hits: &[SemanticHit],
     max_output_tokens: usize,
 ) -> RenderedHits {
@@ -821,7 +839,7 @@ pub(super) fn format_semantic_doc_hits(
             if !hit.symbol_name.is_empty() {
                 json["symbol"] = json!(hit.symbol_name);
             }
-            enrich_platform_reference(&mut json, &hit.kind, &hit.symbol_name);
+            enrich_platform_reference(platform, &mut json, &hit.kind, &hit.symbol_name);
             HitBlock { text, json }
         })
         .collect();
@@ -848,13 +866,28 @@ pub(super) fn format_baseline_ref(baseline: &bsl_search::BaselineRef) -> String 
 mod tests {
     use super::super::test_support::code_hit;
     use super::{
-        format_code_hits, format_doc_hits, format_rooted_code_hits, format_semantic_doc_hits,
-        graph_id_for_hit, no_hits_response, Envelope, HitRoots, WorkspaceFacts,
+        format_code_hits, format_rooted_code_hits, graph_id_for_hit, no_hits_response, Envelope,
+        HitRoots, WorkspaceFacts,
     };
     use bsl_search::{FusedHit, Modality, SearchHit, SemanticHit};
     use rmcp::model::CallToolResult;
     use serde_json::json;
     use std::path::Path;
+
+    fn format_doc_hits(hits: &[SearchHit], max_output_tokens: usize) -> super::RenderedHits {
+        super::format_doc_hits(bsl_platform::PlatformDataInner::instance(), hits, max_output_tokens)
+    }
+
+    fn format_semantic_doc_hits(
+        hits: &[SemanticHit],
+        max_output_tokens: usize,
+    ) -> super::RenderedHits {
+        super::format_semantic_doc_hits(
+            bsl_platform::PlatformDataInner::instance(),
+            hits,
+            max_output_tokens,
+        )
+    }
 
     fn fused(symbol: &str, modality: Modality) -> FusedHit {
         FusedHit { hit: code_hit("CommonModules/М/Ext/Module.bsl", symbol, "procedure"), modality }
@@ -864,8 +897,12 @@ mod tests {
     #[test]
     fn a_semantic_doc_hit_carries_its_catalog_reference() {
         let title = "Массив / Array";
-        let expected =
-            crate::tools::platform::platform_reference_for_document("type", title).unwrap();
+        let expected = crate::tools::platform::platform_reference_for_document(
+            bsl_platform::PlatformDataInner::instance(),
+            "type",
+            title,
+        )
+        .unwrap();
         let hit = SemanticHit {
             source_span: None,
             collection: "platform".to_owned(),
@@ -899,7 +936,8 @@ mod tests {
             line_end: 1,
             score: 0.5,
         };
-        let file_ctors = crate::build_reference_documents()
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let file_ctors = crate::build_reference_documents_from(platform)
             .into_iter()
             .filter(|doc| doc.kind == "constructor" && doc.title == "Новый File (По умолчанию)")
             .count();
@@ -909,9 +947,12 @@ mod tests {
         assert!(ambiguous.hits[0].get("reference_id").is_none(), "{:?}", ambiguous.hits[0]);
 
         let unique_title = "Новый Array (По количеству элементов)";
-        let expected =
-            crate::tools::platform::platform_reference_for_document("constructor", unique_title)
-                .unwrap();
+        let expected = crate::tools::platform::platform_reference_for_document(
+            platform,
+            "constructor",
+            unique_title,
+        )
+        .unwrap();
         let unique = format_semantic_doc_hits(&[make_hit(unique_title)], usize::MAX);
         assert_eq!(unique.hits[0]["reference_id"], expected.reference_id);
     }
@@ -990,7 +1031,7 @@ mod tests {
                     if envelope == Envelope::Yes {
                         code_hit_blocks(&hits, HitRoots::default())
                     } else {
-                        doc_hit_blocks(&docs)
+                        doc_hit_blocks(bsl_platform::PlatformDataInner::instance(), &docs)
                     }
                 };
                 let action = if envelope == Envelope::Yes { "search_code" } else { "find_docs" };

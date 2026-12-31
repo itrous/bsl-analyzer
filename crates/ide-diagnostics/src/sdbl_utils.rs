@@ -580,8 +580,9 @@ impl SdblQueryCache {
 }
 
 /// Rule-specific suppression backed by `hir::QueryLiteralFlowFacts` and template checks:
-/// - `IncorrectUseLikeInQuery` (`Computed`): requires the embedded literal to be attested as SDBL
-///   and neither incomplete nor rewritten on the LIKE span before execution/escape;
+/// - `IncorrectUseLikeInQuery` (`Computed`) and `ChainedInPredicateInQuery`: require the embedded
+///   literal to be attested as SDBL and neither incomplete nor rewritten on the diagnostic span
+///   before execution/escape;
 /// - `QueryToMissingMetadata`: suppresses when a whole segment of the table path is substituted
 ///   by `СтрЗаменить`/`СтрШаблон` with no unmodified copy escaping;
 /// - `UnionFieldCountMismatch`: suppresses when an unaliased parameter has a placeholder
@@ -617,6 +618,10 @@ pub(crate) fn suppressed_for_rule(
         (
             DiagnosticCode::IncorrectUseLikeInQuery,
             sdbl_hir::SdblDiagnostic::LikeUsage { range, kind: sdbl_hir::LikeUsageKind::Computed },
+        )
+        | (
+            DiagnosticCode::ChainedInPredicateInQuery,
+            sdbl_hir::SdblDiagnostic::ChainedInPredicate { range },
         ) => {
             if query_info.incomplete {
                 return true;
@@ -645,16 +650,20 @@ pub(crate) fn suppressed_for_rule(
     }
 }
 
-/// Returns `true` when any candidate `Computed` `LIKE` diagnostic (whose mapped BSL range matches
-/// `include_range`, when provided) had its `query_literal_flow_facts` analysis stop (`None`) due
-/// to the solver's budget/iteration limit.
+/// Returns `true` when any candidate flow-gated SDBL diagnostic (`Computed` `LIKE` or
+/// `ChainedInPredicateInQuery`, whose mapped BSL range matches `include_range`, when provided)
+/// had its `query_literal_flow_facts` analysis stop (`None`) due to the solver's budget/iteration
+/// limit.
 pub(crate) fn query_text_flow_incomplete(
     ctx: &DiagnosticsContext,
     mut include_range: Option<&mut dyn FnMut(syntax::TextRange) -> bool>,
 ) -> bool {
-    if ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery) {
+    if !ctx.config.any_enabled(&crate::result::QUERY_TEXT_FLOW_CONSUMERS) {
         return false;
     }
+    let check_like = !ctx.is_disabled_with_metadata(DiagnosticCode::IncorrectUseLikeInQuery);
+    let check_chained_in =
+        !ctx.is_disabled_with_metadata(DiagnosticCode::ChainedInPredicateInQuery);
     let sdbl_hirs = ctx.sdbl_hir_in_file();
     let sdbl_queries = ctx.all_sdbl_in_file();
     let mut bsl_source: Option<std::sync::Arc<String>> = None;
@@ -664,34 +673,34 @@ pub(crate) fn query_text_flow_incomplete(
         if query_info.incomplete {
             continue;
         }
-        let computed_ranges: Vec<syntax::TextRange> = sdbl_package
+        let gated_ranges: Vec<syntax::TextRange> = sdbl_package
             .all_diagnostics()
-            .filter_map(|diag| {
-                let sdbl_hir::SdblDiagnostic::LikeUsage {
+            .filter_map(|diag| match diag {
+                sdbl_hir::SdblDiagnostic::LikeUsage {
                     range,
                     kind: sdbl_hir::LikeUsageKind::Computed,
-                } = diag
-                else {
-                    return None;
-                };
-                Some(*range)
+                } if check_like => Some(*range),
+                sdbl_hir::SdblDiagnostic::ChainedInPredicate { range } if check_chained_in => {
+                    Some(*range)
+                }
+                _ => None,
             })
             .collect();
-        if computed_ranges.is_empty() {
+        if gated_ranges.is_empty() {
             continue;
         }
-        let has_included_computed_like = match include_range.as_deref_mut() {
+        let has_included_gated = match include_range.as_deref_mut() {
             None => true,
             Some(filter) => {
                 let src = bsl_source.get_or_insert_with(|| ctx.file_text());
                 let starts = line_starts.get_or_insert_with(|| build_line_index_shared(src));
                 let mapper = SdblPositionMapper::from_query_info(query_info, src, starts);
-                computed_ranges
+                gated_ranges
                     .into_iter()
                     .any(|range| filter(mapper.map_range(range, &query_info.query_text)))
             }
         };
-        if has_included_computed_like && file_cache.flow_fact(ctx, sdbl_id).is_none() {
+        if has_included_gated && file_cache.flow_fact(ctx, sdbl_id).is_none() {
             return true;
         }
     }

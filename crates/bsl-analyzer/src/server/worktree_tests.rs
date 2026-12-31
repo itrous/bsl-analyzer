@@ -108,6 +108,7 @@ extensions = [{ name="Extra", path="original" }]
         root.into(),
         cache.clone(),
         None,
+        bsl_platform::ProcessPlatform::instance(),
     )
     .unwrap();
     let pool = mcp_server::worktree::Pool::default();
