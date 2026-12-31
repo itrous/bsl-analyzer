@@ -64,6 +64,9 @@ pub(crate) fn map_generic_metadata_return_type(
     raw: &str,
     mdo_type: MdoType,
 ) -> Option<MetadataKind> {
+    if MetadataKind::selection_type_names(mdo_type).is_some_and(|(ru, en)| raw == ru || raw == en) {
+        return MetadataKind::selection_kind_for(mdo_type);
+    }
     let kind = match (raw, mdo_type) {
         ("СправочникОбъект" | "CatalogObject", MdoType::Catalog) => {
             MetadataKind::CatalogObject
