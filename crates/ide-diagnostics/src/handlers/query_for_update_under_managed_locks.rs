@@ -166,4 +166,112 @@ mod tests {
             assert_eq!(module_findings("Managed", module), 0, "{module}");
         }
     }
+
+    #[test]
+    fn external_data_source_locks_are_skipped_while_mixed_queries_report() {
+        let mut managed = configuration(Some(Managed));
+        managed.add_metadata_object(MetadataObject::new(MdoType::ExternalDataSource, "СтараяБаза"));
+
+        for query in [
+            "ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты ДЛЯ ИЗМЕНЕНИЯ",
+            "ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты ДЛЯ ИЗМЕНЕНИЯ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты",
+            "ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты КАК К ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Товары КАК Т ПО ИСТИНА ДЛЯ ИЗМЕНЕНИЯ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты",
+            "ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Заказы ДЛЯ ИЗМЕНЕНИЯ",
+            "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты) КАК П ДЛЯ ИЗМЕНЕНИЯ",
+        ] {
+            assert!(findings(&managed, query).is_empty(), "{query}");
+        }
+
+        for query in [
+            "ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты КАК К ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Товары КАК Т ПО ИСТИНА ДЛЯ ИЗМЕНЕНИЯ",
+            "ВЫБРАТЬ * ИЗ Справочник.Товары ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ * ИЗ ВнешнийИсточникДанных.СтараяБаза.Таблица.Клиенты ДЛЯ ИЗМЕНЕНИЯ",
+            "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ // комм\nИЗМЕНЕНИЯ",
+        ] {
+            assert_eq!(findings(&managed, query).len(), 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn standalone_extension_and_foreign_namespace_header_do_not_trigger() {
+        let ext_xml = "<MetaDataObject><Configuration><Properties><Name>Ext</Name>\
+             <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>\
+             <DataLockControlMode>Managed</DataLockControlMode></Properties>\
+             <ChildObjects><CommonModule>Запросы</CommonModule></ChildObjects>\
+             </Configuration></MetaDataObject>";
+        let path = "CommonModules/Запросы/Ext/Module.bsl";
+        let ext_diags =
+            check_config_files(&[("Configuration.xml", ext_xml), (path, IN_A_MODULE)], path);
+        assert!(ext_diags
+            .iter()
+            .all(|d| d.code != DiagnosticCode::QueryForUpdateUnderManagedLocks));
+
+        let ext_cfg = Configuration::from_xml_str(ext_xml).expect("extension header");
+        assert!(findings(&ext_cfg, NAMED).is_empty());
+
+        let foreign_ns_xml = "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\">\
+             <Configuration><Properties><Name>Тест</Name>\
+             <xr:DataLockControlMode>Managed</xr:DataLockControlMode></Properties>\
+             <ChildObjects><CommonModule>Запросы</CommonModule></ChildObjects>\
+             </Configuration></MetaDataObject>";
+        let foreign_diags =
+            check_config_files(&[("Configuration.xml", foreign_ns_xml), (path, IN_A_MODULE)], path);
+        assert!(foreign_diags
+            .iter()
+            .all(|d| d.code != DiagnosticCode::QueryForUpdateUnderManagedLocks));
+    }
+
+    #[test]
+    fn extension_change_and_validate_only_reports_inserted_for_update() {
+        let base_header = "<MetaDataObject><Configuration><Properties><Name>База</Name>\
+             <DataLockControlMode>Managed</DataLockControlMode></Properties></Configuration></MetaDataObject>";
+        let q = "З = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\");\nЗ.Выполнить();\n";
+
+        let mut f_clean = test_fixture::CfeFixtureBuilder::new(base_header);
+        f_clean
+            .add_base_module("Caller", &format!("Процедура Цель() Экспорт\n{q}КонецПроцедуры\n"))
+            .add_extension("Own", "");
+        let ext_clean = format!(
+            "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель()\n{q}#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n"
+        );
+        let clean_diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            &ext_clean,
+            f_clean.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            clean_diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::QueryForUpdateUnderManagedLocks)
+                .count(),
+            0
+        );
+
+        let mut f_inserted = test_fixture::CfeFixtureBuilder::new(base_header);
+        f_inserted
+            .add_base_module("Caller", "Процедура Цель() Экспорт\nА = 1;\nКонецПроцедуры\n")
+            .add_extension("Own", "");
+        let ext_inserted = format!(
+            "&ИзменениеИКонтроль(\"Цель\")\nПроцедура Расш_Цель()\nА = 1;\n#Вставка\n{q}#КонецВставки\nКонецПроцедуры\n"
+        );
+        let inserted_diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            &ext_inserted,
+            f_inserted.build(),
+            &[],
+            DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            inserted_diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::QueryForUpdateUnderManagedLocks)
+                .count(),
+            1
+        );
+    }
 }

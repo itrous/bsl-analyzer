@@ -119,27 +119,29 @@ impl RootDatabaseImpl {
         }
         let main = context
             .and_then(|it| it.configuration_root.clone())
-            .or_else(|| self.visible_roots_for_file(file_id)?.main);
+            .or_else(|| self.visible_roots_for_file(file_id).and_then(|roots| roots.main));
         if let Some(header) = main.and_then(|root| self.compilation_configuration_header(&root)) {
-            return header.data_lock_control_mode();
+            return (!header.is_extension()).then(|| header.data_lock_control_mode()).flatten();
         }
         // No header is published for a single file or a batch without prepared roots.
-        hir::ConfigsDatabase::configurations(self, file_id)
+        let base = hir::ConfigsDatabase::configurations(self, file_id)
             .into_iter()
-            .find(|visible| visible.name.is_none())?
-            .configuration
-            .data_lock_control_mode()
+            .find(|visible| visible.name.is_none())?;
+        (!base.configuration.is_extension())
+            .then(|| base.configuration.data_lock_control_mode())
+            .flatten()
     }
 
     /// [`Self::data_lock_control_mode_for_file`] for a query that belongs to no file.
     pub(crate) fn data_lock_control_mode_across_designer_roots(
         &self,
     ) -> Option<bsl_metadata::DataLockControlMode> {
-        // The main configuration is the root without a label: an extension is labelled even
-        // when its header does not say that it is one.
+        // The main configuration is the root without a label and not itself an extension:
+        // a standalone extension opened without a base still has `label == None`.
         let (_, root) =
             self.designer_config_paths().into_iter().find(|(label, _)| label.is_none())?;
-        self.compilation_configuration_header(&root)?.data_lock_control_mode()
+        let header = self.compilation_configuration_header(&root)?;
+        (!header.is_extension()).then(|| header.data_lock_control_mode()).flatten()
     }
 
     /// Parsed `Configuration.xml` / `Configuration.mdo` header for `root` (including

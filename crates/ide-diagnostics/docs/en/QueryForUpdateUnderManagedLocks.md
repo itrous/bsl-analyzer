@@ -12,7 +12,9 @@ transaction (`BeginTransaction(<Mode>)` or the implicit transaction of an object
 which the text of the query does not show. In the "Automatic" mode, and when the mode is unknown,
 nothing is reported either.
 
-A module of an extension is judged by the mode of the main configuration.
+A module of an extension is judged by the mode of the main configuration. Queries locking only
+`ExternalDataSource` tables are skipped because an external data source has its own data lock
+control mode.
 
 Only 1C query text is checked. A string not proven to be a query text (such as SQL for an
 external data source), and a clause that the module replaces with `StrReplace` or `StrTemplate`,

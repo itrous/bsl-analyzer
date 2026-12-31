@@ -2,8 +2,8 @@ use super::context::LoweringContext;
 use super::diagnostics::direct_operands;
 use crate::diagnostics::{ComplexSubqueryReason, SdblDiagnostic};
 use crate::hir::{
-    BinaryOp, ExprHir, FunctionKind, InValues, JoinType, LiteralValue, Name, SdblHir, TableRef,
-    UnaryOp,
+    BinaryOp, ExprHir, FunctionKind, InValues, JoinType, LiteralValue, Name, ResolvedTable,
+    SdblHir, TableRef, UnaryOp,
 };
 use crate::standard_fields::{virtual_table_parameters_for, ParameterSlot, VirtualTableType};
 use crate::types::{MdoRef, SdblType};
@@ -78,23 +78,42 @@ impl LoweringContext<'_> {
         }
     }
 
-    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed. The
-    /// mixed mode is left alone: there the clause follows the mode of the active transaction,
-    /// which the text of the query does not show.
-    pub(super) fn check_for_update_under_managed_locks(&mut self, query: &syntax::ast::SdblQuery) {
-        let Some(resolver) = self.resolver else { return };
-        if resolver.data_lock_control_mode() != Some(DataLockControlMode::Managed) {
-            return;
+    /// Reports `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed.
+    ///
+    /// Checks the AST and external-data-source exclusion before asking the resolver for the
+    /// configuration mode so queries without `FOR UPDATE` never take a Salsa dependency on
+    /// `Configuration.xml` / `Configuration.mdo` or fall back to loading metadata.
+    pub(super) fn for_update_under_managed_locks_diagnostics(
+        &self,
+        member_asts: &[syntax::ast::SdblQuery],
+        members: &[&SdblHir],
+    ) -> Vec<(usize, SdblDiagnostic)> {
+        let mut out = Vec::new();
+        let mut cached_is_managed: Option<bool> = None;
+
+        for (index, ast) in member_asts.iter().enumerate() {
+            let Some(clause) = ast
+                .syntax()
+                .children()
+                .find(|node| node.kind() == syntax::SyntaxKind::SDBL_FOR_UPDATE)
+            else {
+                continue;
+            };
+            let Some(range) = for_update_keyword_range(&clause) else { continue };
+            if for_update_targets_only_external_data_source(&clause, members) {
+                continue;
+            }
+            let is_managed = *cached_is_managed.get_or_insert_with(|| {
+                self.resolver.is_some_and(|resolver| {
+                    resolver.data_lock_control_mode() == Some(DataLockControlMode::Managed)
+                })
+            });
+            if is_managed {
+                out.push((index, SdblDiagnostic::ForUpdateUnderManagedLocks { range }));
+            }
         }
-        let Some(clause) = query
-            .syntax()
-            .children()
-            .find(|node| node.kind() == syntax::SyntaxKind::SDBL_FOR_UPDATE)
-        else {
-            return;
-        };
-        let Some(range) = for_update_keyword_range(&clause) else { return };
-        self.diagnostics.push(SdblDiagnostic::ForUpdateUnderManagedLocks { range });
+
+        out
     }
 
     /// Reports subqueries inside virtual-table parameters that contain explicit joins,
@@ -124,6 +143,181 @@ pub fn for_update_keyword_range(clause: &syntax::SyntaxNode) -> Option<text_size
         eq_ignore_case(token.text(), "ИЗМЕНЕНИЯ") || eq_ignore_case(token.text(), "UPDATE")
     })?;
     Some(text_size::TextRange::new(first.text_range().start(), second.text_range().end()))
+}
+
+/// Whether `clause` locks only `ExternalDataSource` tables, which carry their own
+/// `DataLockControlMode` and `BeginTransaction` independent of the main configuration.
+fn for_update_targets_only_external_data_source(
+    clause: &syntax::SyntaxNode,
+    members: &[&SdblHir],
+) -> bool {
+    let mut tokens = syntax::ast_utils::significant_tokens(clause);
+    let _for_kw = tokens.next();
+    let _update_kw = tokens.next();
+    if let Some(target_first) = tokens.next() {
+        let has_trailing_comma =
+            next_non_trivia_token_kind(clause) == Some(syntax::SyntaxKind::COMMA);
+        return !has_trailing_comma
+            && target_first.text().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource);
+    }
+
+    let (mut has_eds, mut has_non_eds) = (false, false);
+    for hir in members {
+        classify_for_update_sources(hir, &mut has_eds, &mut has_non_eds);
+        if has_non_eds {
+            return false;
+        }
+    }
+    has_eds && !has_non_eds
+}
+
+fn next_non_trivia_token_kind(node: &syntax::SyntaxNode) -> Option<syntax::SyntaxKind> {
+    std::iter::successors(node.next_sibling_or_token(), |el| el.next_sibling_or_token()).find_map(
+        |el| match el {
+            syntax::SyntaxElement::Token(tok) if !tok.kind().is_trivia() => Some(tok.kind()),
+            syntax::SyntaxElement::Node(child) => child
+                .descendants_with_tokens()
+                .filter_map(|it| it.into_token())
+                .find(|tok| !tok.kind().is_trivia())
+                .map(|tok| tok.kind()),
+            _ => None,
+        },
+    )
+}
+
+fn is_external_data_source_table(table: &TableRef) -> bool {
+    if table.parameter.is_some() {
+        return false;
+    }
+    matches!(
+        table.metadata,
+        Some(ResolvedTable::Metadata { mdo_type: MdoType::ExternalDataSource, .. })
+    ) || table
+        .parts
+        .first()
+        .is_some_and(|p| p.as_str().parse::<MdoType>().ok() == Some(MdoType::ExternalDataSource))
+}
+
+fn classify_for_update_sources(hir: &SdblHir, has_eds: &mut bool, has_non_eds: &mut bool) {
+    if hir.has_unlowered_joins {
+        *has_non_eds = true;
+        return;
+    }
+    for table in hir.all_tables() {
+        for param in &table.virtual_table_params {
+            classify_expr_sources(param, has_eds, has_non_eds);
+        }
+        if !table.subquery.is_empty() {
+            for sub in &table.subquery {
+                classify_for_update_sources(sub, has_eds, has_non_eds);
+            }
+        } else if is_external_data_source_table(table) {
+            *has_eds = true;
+        } else {
+            *has_non_eds = true;
+        }
+    }
+    for field in &hir.select.fields {
+        classify_expr_sources(&field.expr, has_eds, has_non_eds);
+    }
+    for join in &hir.joins {
+        if let Some(cond) = &join.condition {
+            classify_expr_sources(cond, has_eds, has_non_eds);
+        }
+    }
+    if let Some(where_expr) = &hir.where_clause {
+        classify_expr_sources(where_expr, has_eds, has_non_eds);
+    }
+    if let Some(group_by) = &hir.group_by {
+        for expr in &group_by.exprs {
+            classify_expr_sources(expr, has_eds, has_non_eds);
+        }
+    }
+    if let Some(having) = &hir.having {
+        classify_expr_sources(having, has_eds, has_non_eds);
+    }
+    if let Some(order_by) = &hir.order_by {
+        for item in &order_by.items {
+            classify_expr_sources(&item.expr, has_eds, has_non_eds);
+        }
+    }
+    for union in &hir.unions {
+        classify_for_update_sources(&union.query, has_eds, has_non_eds);
+    }
+}
+
+fn classify_expr_sources(expr: &ExprHir, has_eds: &mut bool, has_non_eds: &mut bool) {
+    match expr {
+        ExprHir::Subquery { query, .. } => {
+            classify_for_update_sources(query, has_eds, has_non_eds);
+        }
+        ExprHir::In { expr: inner, values, .. } => {
+            classify_expr_sources(inner, has_eds, has_non_eds);
+            match values {
+                InValues::List(items) => {
+                    for item in items {
+                        classify_expr_sources(item, has_eds, has_non_eds);
+                    }
+                }
+                InValues::Subquery(query) => {
+                    classify_for_update_sources(query, has_eds, has_non_eds);
+                }
+            }
+        }
+        ExprHir::BinaryOp { lhs, rhs, .. } => {
+            classify_expr_sources(lhs, has_eds, has_non_eds);
+            classify_expr_sources(rhs, has_eds, has_non_eds);
+        }
+        ExprHir::UnaryOp { expr: inner, .. }
+        | ExprHir::IsNull { expr: inner, .. }
+        | ExprHir::Refs { expr: inner, .. } => {
+            classify_expr_sources(inner, has_eds, has_non_eds);
+        }
+        ExprHir::FunctionCall { args, .. } => {
+            for arg in args {
+                classify_expr_sources(arg, has_eds, has_non_eds);
+            }
+        }
+        ExprHir::Case { operand, when_clauses, else_expr, .. } => {
+            if let Some(op) = operand {
+                classify_expr_sources(op, has_eds, has_non_eds);
+            }
+            for clause in when_clauses {
+                classify_expr_sources(&clause.condition, has_eds, has_non_eds);
+                classify_expr_sources(&clause.result, has_eds, has_non_eds);
+            }
+            if let Some(else_e) = else_expr {
+                classify_expr_sources(else_e, has_eds, has_non_eds);
+            }
+        }
+        ExprHir::Between { expr: inner, low, high, .. } => {
+            classify_expr_sources(inner, has_eds, has_non_eds);
+            classify_expr_sources(low, has_eds, has_non_eds);
+            classify_expr_sources(high, has_eds, has_non_eds);
+        }
+        ExprHir::Like { expr: inner, pattern, escape, .. } => {
+            classify_expr_sources(inner, has_eds, has_non_eds);
+            classify_expr_sources(pattern, has_eds, has_non_eds);
+            if let Some(esc) = escape {
+                classify_expr_sources(esc, has_eds, has_non_eds);
+            }
+        }
+        ExprHir::Tuple { elements, .. } => {
+            for elem in elements {
+                classify_expr_sources(elem, has_eds, has_non_eds);
+            }
+        }
+        ExprHir::InlineTable { column, fields, .. } => {
+            classify_expr_sources(column, has_eds, has_non_eds);
+            for field in fields {
+                classify_expr_sources(&field.expr, has_eds, has_non_eds);
+            }
+        }
+        ExprHir::ColumnRef { .. }
+        | ExprHir::Literal { .. }
+        | ExprHir::Parameter { .. }
+        | ExprHir::Missing { .. } => {}
+    }
 }
 
 fn main_totals_register_kind(table: &TableRef) -> Option<MdoType> {

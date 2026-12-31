@@ -63,7 +63,7 @@ impl QueryMetadataResolver for Configuration {
     }
 
     fn data_lock_control_mode(&self) -> Option<crate::DataLockControlMode> {
-        self.data_lock_control_mode()
+        (!self.is_extension()).then(|| self.data_lock_control_mode()).flatten()
     }
 
     fn resolve_metadata_object(

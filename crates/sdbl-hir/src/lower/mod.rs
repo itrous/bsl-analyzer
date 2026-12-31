@@ -263,6 +263,14 @@ fn lower_sdbl_to_hir_impl(
 
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
+            let for_update_diags = {
+                let members: Vec<&crate::hir::SdblHir> =
+                    sdbl_queries[first_member..].iter().map(|query| &query.hir).collect();
+                ctx.for_update_under_managed_locks_diagnostics(&member_asts, &members)
+            };
+            for (index, diagnostic) in for_update_diags {
+                sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
+            }
             if let Some(first) = sdbl_queries.get_mut(first_member) {
                 for range in chained_in::chained_in_predicate_ranges_in_node(
                     select_query.syntax(),
@@ -662,8 +670,6 @@ impl LoweringContext<'_> {
             self.check_register_totals_from_main_table(&hir);
 
             self.check_complex_subqueries_in_vt_params(&hir);
-
-            self.check_for_update_under_managed_locks(query);
 
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }

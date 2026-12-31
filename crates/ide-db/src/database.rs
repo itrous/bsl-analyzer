@@ -1853,29 +1853,6 @@ impl RootDatabaseImpl {
         (!incomplete).then_some(false)
     }
 
-    /// [`Self::document_journal_exists_for_file`] over the designer's view alone, for a query
-    /// that belongs to no file. A root without a complete listing leaves the answer unknown
-    /// unless another root already holds the journal.
-    pub fn document_journal_exists_across_designer_roots(&self, name: &str) -> Option<bool> {
-        let roots = self.designer_config_roots();
-        if roots.is_empty() {
-            return None;
-        }
-        let mut incomplete = false;
-        for root in roots {
-            let Some(listing) = self.metadata_listing(&root) else {
-                incomplete = true;
-                continue;
-            };
-            match metadata::listing_document_journal_exists(self, listing, name) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => incomplete = true,
-            }
-        }
-        (!incomplete).then_some(false)
-    }
-
     /// The defined-type counterpart of [`resolve_metadata_object_for_file`]:
     /// resolve a defined type's underlying type visible to `file_id`. A defined
     /// type's overlay replaces the underlying type wholesale, so the file's
@@ -2499,7 +2476,7 @@ impl RootDatabaseImpl {
 
     /// [`Self::ordered_config_roots`] without the external objects: the designer's
     /// view, for a resolver whose language names none of them.
-    fn designer_config_roots(&self) -> Vec<String> {
+    pub(crate) fn designer_config_roots(&self) -> Vec<String> {
         let snapshot = self.workspace_configs_snapshot();
         snapshot
             .designer_order()
