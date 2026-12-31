@@ -95,8 +95,10 @@ fn finalize_union_tys(db: &dyn TypeKernelDb, mut tys: Vec<TypeId>) -> TypeId {
     if tys.iter().any(|&ty| matches!(db.lookup_type(ty), TypeKind::Unknown)) {
         return db.unknown();
     }
-    tys.sort_unstable();
-    tys.dedup();
+    if tys.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(tys.len());
+        tys.retain(|&ty| seen.insert(ty));
+    }
     if tys.len() == 1 {
         tys[0]
     } else {
