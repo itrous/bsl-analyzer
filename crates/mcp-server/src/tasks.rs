@@ -833,8 +833,11 @@ mod tests {
 
     async fn a_cancelled_call_leaves_no_handle_behind_body() {
         let stand = crate::diagnostics_state::test_support::staged_designer_fixture();
-        let state = crate::SharedState::workspace(stand.path().to_path_buf())
-            .expect("valid workspace project");
+        let state = crate::SharedState::workspace(
+            stand.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("valid workspace project");
         let server = crate::McpServer::new(crate::McpProfile::Workspace, state);
         server.state.diagnostics().ensure_loading();
 

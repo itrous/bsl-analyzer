@@ -98,7 +98,8 @@ fn write_module(root: &Path, name: &str, body: &str) {
 async fn client(root: &Path) -> Client {
     let server = McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.to_path_buf()).expect("valid project"),
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid project"),
     );
     let (client_io, server_io) = tokio::io::duplex(4 * 1024 * 1024);
     tokio::spawn(serve_stream(server, server_io));

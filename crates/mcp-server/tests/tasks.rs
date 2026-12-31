@@ -101,7 +101,9 @@ fn write_module(root: &Path, name: &str, body: &str) {
 }
 
 fn server_for(root: &Path) -> Retired {
-    let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let gate = ToolGate::for_launch(McpProfile::Workspace, &[TOOL.to_owned()]);
     Retired(McpServer::with_gate(McpProfile::Workspace, state, &gate))
 }

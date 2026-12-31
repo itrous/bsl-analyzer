@@ -1,4 +1,5 @@
 mod bootstrap;
+mod constructors;
 pub use bootstrap::{resolve_embedding_token_profile_values, WorkspaceInitError};
 mod embed;
 mod missing_index;
@@ -40,6 +41,7 @@ pub(crate) enum ReferenceSearchLifecycle {
 
 #[derive(Clone)]
 pub(crate) struct ReferenceSearchState {
+    platform: bsl_platform::ProcessPlatform,
     engine: SharedSearchEngine,
     progress: Arc<IndexProgress>,
     semantic_runtime: Arc<Mutex<SemanticRuntimeStatus>>,
@@ -1339,6 +1341,10 @@ impl SharedState {
         self.workspace_root = Some(root);
     }
 
+    pub fn platform(&self) -> &'static bsl_platform::PlatformDataInner {
+        self.reference_search.platform.as_data()
+    }
+
     pub fn workspace_root(&self) -> Option<&PathBuf> {
         self.workspace_root.as_ref()
     }
@@ -1710,7 +1716,7 @@ mod tests {
     #[test]
     fn workspace_cache_scope_shutdown_waits_for_owners_before_releasing_lease() {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
         state.workspace_lease = lease.clone();
         let owners = state.owners.clone();
@@ -1877,7 +1883,7 @@ mod tests {
             Duration::from_secs(6),
         );
         let transient = crate::workspace_lease::WorkspaceLease::claim_cache(&transient_cache);
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.workspace_lease = transient.clone();
         assert!(!state.superseded(), "temporary UNCLAIMED is not terminal");
         assert!(!transient.is_superseded());
@@ -1911,7 +1917,7 @@ mod tests {
     fn superseded_check_never_waits_for_the_lease_lifecycle_lock() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let lease = crate::workspace_lease::WorkspaceLease::claim(dir.path());
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.workspace_lease = lease.clone();
         let held = lease.hold_lifecycle_lock_for_test();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1929,7 +1935,7 @@ mod onec_connection_tests {
 
     #[test]
     fn named_connection_is_selected_and_carries_execute_policy() {
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.add_onec_connection(
             "test".into(),
             OnecConnection::new(OnecClient::new("http://localhost/test", "", ""), true),
@@ -1944,14 +1950,14 @@ mod onec_connection_tests {
 
     #[test]
     fn legacy_client_keeps_execute_enabled() {
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.set_onec_client(OnecClient::new("http://localhost/legacy", "", ""));
         assert!(state.onec_connection(None).unwrap().allow_execute());
     }
 
     #[test]
     fn sole_named_connection_is_default() {
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.add_onec_connection(
             "only".into(),
             OnecConnection::new(OnecClient::new("http://localhost/only", "", ""), false),
@@ -1993,7 +1999,9 @@ mod standalone_extension_tests {
         let config = root.join("bsl-analyzer.toml");
         std::fs::write(&config, "[source]\nroot = \"ext\"\nextensions = []\n").unwrap();
 
-        let state = SharedState::workspace(root.to_path_buf()).unwrap();
+        let state =
+            SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .unwrap();
         assert!(
             state.standalone_notice().is_some(),
             "the boot parsed an extension root, and the seed says so before anything else runs"
@@ -2026,7 +2034,9 @@ mod standalone_extension_tests {
         let config = root.join("bsl-analyzer.toml");
         std::fs::write(&config, "[source]\nroot = \"ext\"\nextensions = []\n").unwrap();
 
-        let state = SharedState::workspace(root.to_path_buf()).unwrap();
+        let state =
+            SharedState::workspace(root.to_path_buf(), bsl_platform::ProcessPlatform::instance())
+                .unwrap();
         let seeded = state.standalone_notice().expect("an extension root carries the advisory");
         state.shutdown();
         assert!(
@@ -2117,7 +2127,11 @@ mod background_lifetime_tests {
             "Процедура П() Экспорт КонецПроцедуры\n",
         )
         .unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         assert!(
             eventually(|| state.owners.live() >= 1),
             "no background owner ever started, so the stop below would prove nothing"
@@ -2151,7 +2165,11 @@ mod background_lifetime_tests {
         std::fs::create_dir_all(module.parent().unwrap()).unwrap();
         std::fs::write(cf.join("Configuration.xml"), "<Configuration/>").unwrap();
         std::fs::write(&module, "Процедура П() Экспорт КонецПроцедуры\n").unwrap();
-        let state = SharedState::workspace(dir.path().to_path_buf()).unwrap();
+        let state = SharedState::workspace(
+            dir.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .unwrap();
         assert!(eventually(|| {
             state.search_watch().drift_watch == Some(crate::tools::location::DriftWatch::Watching)
         }));
@@ -2192,7 +2210,7 @@ mod background_lifetime_tests {
             "the poll never ran, so stopping it would prove nothing"
         );
 
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.change_hub = Some(hub.clone());
         state.diagnostics.spawn_sweeper_for_test();
         assert!(eventually(|| state.diagnostics.sweeper_running()));
@@ -2247,7 +2265,7 @@ mod background_lifetime_tests {
         );
         assert!(hub.blind_poll_running());
 
-        let mut state = SharedState::shared();
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         state.change_hub = Some(hub.clone());
 
         state.shutdown();
@@ -2323,7 +2341,7 @@ mod background_lifetime_tests {
 
     #[test]
     fn active_indexing_keeps_the_backend_alive() {
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         assert!(!state.background_work_active());
 
         let _pass = state.index_progress().begin_pass();
@@ -2338,7 +2356,7 @@ mod background_lifetime_tests {
     /// Activity is read from the work itself, which a peer's status write cannot touch.
     #[test]
     fn a_peer_status_write_cannot_release_a_running_pass() {
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         assert!(!state.background_work_active());
 
         // Positive control: an unclaimed flight would satisfy the assertions below whatever

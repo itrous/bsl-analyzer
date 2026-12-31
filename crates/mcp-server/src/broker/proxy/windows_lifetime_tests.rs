@@ -428,7 +428,12 @@ fn worker() {
             write_marker(&root, "broker-started", std::process::id().to_string());
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let result = runtime.block_on(broker::daemon::run(
-                || Ok(McpServer::new(McpProfile::Reference, SharedState::reference(None))),
+                || {
+                    Ok(McpServer::new(
+                        McpProfile::Reference,
+                        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+                    ))
+                },
                 key(&root),
                 Duration::from_secs(30),
                 Duration::from_secs(5),

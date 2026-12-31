@@ -1634,7 +1634,10 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         // A malformed project config is refused at construction, before any runtime status exists.
         fs::write(dir.path().join("bsl-analyzer.toml"), "this is not = toml [").unwrap();
-        let state = crate::state::SharedState::reference(Some(dir.path().to_path_buf()));
+        let state = crate::state::SharedState::reference(
+            Some(dir.path().to_path_buf()),
+            bsl_platform::ProcessPlatform::instance(),
+        );
 
         let initialization = index_initialization(&state, crate::McpProfile::Reference);
         assert_eq!(
@@ -1681,7 +1684,7 @@ mod tests {
     /// terminal only once the boot's thread has gone.
     #[test]
     fn the_workspaces_initialization_verdict_comes_from_its_own_runtime() {
-        let state = crate::state::SharedState::shared();
+        let state = crate::state::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let verdict = |runtime: SemanticRuntimeStatus| {
             *state.semantic_runtime().lock().unwrap() = runtime;
             index_initialization(&state, crate::McpProfile::Workspace)
@@ -1732,7 +1735,7 @@ mod tests {
     /// pinned below, so the flag cannot be dropped from the verdict unnoticed.
     #[test]
     fn a_building_workspace_with_a_failed_runtime_is_not_terminal() {
-        let state = crate::state::SharedState::shared();
+        let state = crate::state::SharedState::shared(bsl_platform::ProcessPlatform::instance());
         *state.semantic_runtime().lock().unwrap() =
             SemanticRuntimeStatus::Failed("engine refused".to_owned());
         assert!(!state.search_initializing(), "no boot thread runs in this fixture");

@@ -377,14 +377,14 @@ mod tests {
 
     #[tokio::test]
     async fn errors_without_onec_client() {
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let result = event_log(&state, EventLogQuery::default(), 6000).await;
         assert!(result.is_err(), "should fail without onec client");
     }
 
     #[tokio::test]
     async fn invalid_params_are_rejected_before_reaching_onec() {
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let err = event_log(
             &state,
             EventLogQuery { level: Some("Критично".into()), ..Default::default() },

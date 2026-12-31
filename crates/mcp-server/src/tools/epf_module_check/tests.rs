@@ -173,7 +173,7 @@ fn state(
     enabled: bool,
     profile: Option<crate::state::CheckExecutorProfile>,
 ) -> crate::SharedState {
-    let mut state = crate::SharedState::shared();
+    let mut state = crate::SharedState::shared(bsl_platform::ProcessPlatform::instance());
     state.add_onec_connection(
         "test".into(),
         crate::state::OnecConnection::with_optional_http(

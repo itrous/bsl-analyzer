@@ -123,7 +123,11 @@ fn cli(root: &Path, subjects: &[PathBuf]) -> BTreeMap<PathBuf, Findings> {
 
 async fn parity(root: &Path, subjects: &[PathBuf]) -> BTreeMap<PathBuf, Findings> {
     let expected = cli(root, subjects);
-    let state = mcp_server::SharedState::workspace(root.to_path_buf()).unwrap();
+    let state = mcp_server::SharedState::workspace(
+        root.to_path_buf(),
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     let server = mcp_server::McpServer::new(mcp_server::McpProfile::Workspace, state.clone());
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let task = tokio::spawn(mcp_server::serve_stream(server, server_io));

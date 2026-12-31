@@ -49,9 +49,13 @@ async fn sdk_diagnostics_preserves_occurrence_identity_and_consumer_collisions()
     let cache =
         WorkspaceCacheLayout::for_project(&project, Some(cache_directory.path()), root, None)
             .unwrap();
-    let state =
-        SharedState::shared_workspace_with_cache_and_prefixes(root.to_path_buf(), cache, None)
-            .unwrap();
+    let state = SharedState::shared_workspace_with_cache_and_prefixes(
+        root.to_path_buf(),
+        cache,
+        None,
+        bsl_platform::ProcessPlatform::instance(),
+    )
+    .unwrap();
     state.diagnostics().ensure_loading();
     crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);

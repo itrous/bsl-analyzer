@@ -1558,7 +1558,10 @@ mod idle_boundary_tests {
     }
 
     fn reference_server() -> McpServer {
-        McpServer::new(McpProfile::Reference, SharedState::shared())
+        McpServer::new(
+            McpProfile::Reference,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        )
     }
 
     fn spawn_serve(
@@ -1920,7 +1923,7 @@ mod idle_boundary_tests {
     #[tokio::test(start_paused = true)]
     async fn serve_holds_the_backend_while_background_work_runs() {
         let pipe = FakePipe::new();
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let mut pass = state.index_progress().begin_pass();
         let daemon = tokio::spawn(serve(
             McpServer::new(McpProfile::Reference, state.clone()),
@@ -1976,7 +1979,7 @@ mod idle_boundary_tests {
     #[tokio::test(start_paused = true)]
     async fn serve_scope_retirement_closes_the_listener_without_reserving() {
         let pipe = FakePipe::new();
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let long = Duration::from_secs(60);
         let daemon = tokio::spawn(serve(
             McpServer::new(McpProfile::Reference, state.clone()),
@@ -1997,7 +2000,7 @@ mod idle_boundary_tests {
     #[tokio::test(start_paused = true)]
     async fn serve_supersession_closes_the_listener_without_reserving() {
         let pipe = FakePipe::new();
-        let state = SharedState::shared();
+        let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
         let long = Duration::from_secs(60);
         let daemon = tokio::spawn(serve(
             McpServer::new(McpProfile::Reference, state.clone()),
@@ -2595,7 +2598,12 @@ mod shared_tests {
             Default::default(),
         );
         let daemon = run(
-            || Ok(McpServer::new(crate::McpProfile::Reference, crate::SharedState::shared())),
+            || {
+                Ok(McpServer::new(
+                    crate::McpProfile::Reference,
+                    crate::SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+                ))
+            },
             key.clone(),
             Duration::from_millis(100),
             Duration::from_millis(100),

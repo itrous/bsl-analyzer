@@ -10,7 +10,10 @@ use tempfile::TempDir;
 
 /// The reference profile needs no workspace build, and the resource is profile-independent.
 fn reference_server() -> McpServer {
-    McpServer::new(McpProfile::Reference, SharedState::reference(None))
+    McpServer::new(
+        McpProfile::Reference,
+        SharedState::reference(None, bsl_platform::ProcessPlatform::instance()),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -348,7 +351,11 @@ async fn assert_no_undeclared_requirements(server: McpServer, profile_key: &str)
 fn workspace_server(root: &TempDir) -> McpServer {
     McpServer::new(
         McpProfile::Workspace,
-        SharedState::workspace(root.path().to_path_buf()).expect("valid workspace project"),
+        SharedState::workspace(
+            root.path().to_path_buf(),
+            bsl_platform::ProcessPlatform::instance(),
+        )
+        .expect("valid workspace project"),
     )
 }
 
@@ -386,7 +393,7 @@ async fn shared_platform_listing_is_identical_in_workspace_and_reference_profile
 /// A server on the state that has neither a workspace nor a reference worker. The catalog calls
 /// read neither, and nothing is left running once the session closes.
 fn catalog_server(profile: McpProfile) -> McpServer {
-    McpServer::new(profile, SharedState::shared())
+    McpServer::new(profile, SharedState::shared(bsl_platform::ProcessPlatform::instance()))
 }
 
 /// Same as `contract_is_discoverable_and_readable_over_a_session` in what it asks of
@@ -666,7 +673,9 @@ async fn assert_unknown_fields_are_rejected(server: McpServer, profile_key: &str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_tools_reject_unknown_fields() {
     let ws = stdx::test_temp::tempdir().unwrap();
-    let state = SharedState::workspace(ws.path().to_path_buf()).expect("valid workspace project");
+    let state =
+        SharedState::workspace(ws.path().to_path_buf(), bsl_platform::ProcessPlatform::instance())
+            .expect("valid workspace project");
     let server = McpServer::with_gate(
         McpProfile::Workspace,
         state,
