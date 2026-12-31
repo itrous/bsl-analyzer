@@ -159,9 +159,7 @@ fn resolve(
     cache.verify_project(base)?;
     let view = base.with_worktree_extensions(bindings)?;
     let mut outputs = vec![SharedBackendKey::runtime_directory()?];
-    if let Ok(request) = platform_help::requested_source(Some(&base.config), &base.root) {
-        outputs.extend(platform_help::LoadContext::from_environment().output_paths(&request)?);
-    }
+    outputs.extend(bsl_analyzer::help_bootstrap::output_paths(&base.config, &base.root)?);
     outputs.extend(mcp_server::SharedState::reference_search_db_path());
     outputs.extend(super::logging::vector_journal_target(&base.root));
     if let Some(value) = super::logging::non_empty_env("BSL_LOG_FILE") {

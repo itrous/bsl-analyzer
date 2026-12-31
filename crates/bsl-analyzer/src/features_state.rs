@@ -20,7 +20,7 @@ impl GlobalState {
         apply_vendor_support_to_db(self.analysis_host.raw_database_mut(), self.project.as_ref());
         if let Some(project) = self.project.as_ref() {
             if let Some(warning) =
-                platform_help::source_change_warning(Some(&project.config), &project.root)
+                crate::help_bootstrap::source_change_warning(&project.config, &project.root)
             {
                 tracing::warn!("{warning}");
                 self.show_warning_message(warning);
