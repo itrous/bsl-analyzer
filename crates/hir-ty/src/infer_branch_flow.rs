@@ -718,6 +718,7 @@ impl<'db> InferenceContext<'db> {
         let Some(own_defs) = self.executable_reaching_defs() else {
             return false;
         };
+        self.global_export_map();
         let mut walk = PathWalk {
             inferred_leaves: true,
             own_defs: Some(own_defs),

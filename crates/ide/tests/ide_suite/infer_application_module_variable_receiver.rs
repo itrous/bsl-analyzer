@@ -242,3 +242,29 @@ fn application_module_export_stays_non_local_despite_loop_var_in_other_preproc_b
     let target = routed.implicit_locals()["глнастройки"].first_assignment;
     assert!(!hir::is_implicit_local_write(&routed, target));
 }
+
+#[test]
+fn application_module_export_rebound_by_call_skips_readonly_diagnostic() {
+    let (db, id) = setup_at(
+        CLIENT_COMMON_MODULE,
+        "Функция ПолучитьОбъектДляТеста()\n\
+         \tВозврат Справочники.Справочник1.СоздатьЭлемент();\n\
+         КонецФункции\n\
+         Процедура ПодменитьНастройки()\n\
+         \tглНастройки = Новый Структура(\"Ссылка\");\n\
+         КонецПроцедуры\n\
+         Процедура Тест() Экспорт\n\
+         \tглНастройки = ПолучитьОбъектДляТеста();\n\
+         \tПодменитьНастройки();\n\
+         \tглНастройки.Ссылка = \"А\";\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db.infer(id)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        0
+    );
+}
