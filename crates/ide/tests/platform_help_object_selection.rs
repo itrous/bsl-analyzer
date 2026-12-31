@@ -269,6 +269,29 @@ fn unreachable_selection_write_does_not_mark_writable_object_readonly() {
             .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
         "by-ref call replacing selection must not cause ReadOnlyPropertyAssignment"
     );
+
+    let (db_alias, file_alias) = setup(
+        "Процедура ВыдатьЭлемент(Х)\n\
+         \tХ = Справочники.Справочник1.СоздатьЭлемент();\n\
+         КонецПроцедуры\n\
+         Процедура Проверить(А, Б, Знач Флаг)\n\
+         \tА = ?(Флаг, Справочники.Справочник1.Выбрать(), Справочники.Справочник1.ВыбратьИерархически());\n\
+         \tВыдатьЭлемент(Б);\n\
+         \tА.Реквизит1 = \"текст\";\n\
+         КонецПроцедуры\n\
+         Процедура Тест()\n\
+         \tДанные = Неопределено;\n\
+         \tПроверить(Данные, Данные, Истина);\n\
+         КонецПроцедуры\n",
+    );
+    assert!(
+        db_alias
+            .infer(file_alias)
+            .diagnostics
+            .iter()
+            .all(|(_, d)| !matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. })),
+        "by-ref parameter aliasing must not cause ReadOnlyPropertyAssignment"
+    );
 }
 
 #[test]
@@ -300,6 +323,64 @@ fn ternary_over_readonly_receivers_keeps_readonly_assignment_diagnostic() {
     assert_eq!(
         db_sel
             .infer(file_sel)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_undef_sel, file_undef_sel) = setup(
+        "Функция НайтиВыборку(Флаг)\n\
+         \tЕсли Флаг Тогда\n\
+         \t\tВозврат Справочники.Справочник1.Выбрать();\n\
+         \tКонецЕсли;\n\
+         \tВозврат Неопределено;\n\
+         КонецФункции\n\
+         Процедура Тест(Флаг)\n\
+         \tДанные = НайтиВыборку(Флаг);\n\
+         \tДанные.Реквизит2 = 1;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_undef_sel
+            .infer(file_undef_sel)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_sel_obj, file_sel_obj) = setup(
+        "Процедура Тест()\n\
+         \tВыборка = Справочники.Справочник1.Выбрать();\n\
+         \tОбъект = Выборка.ПолучитьОбъект();\n\
+         \tОбъект.Ссылка = Выборка.Ссылка;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_sel_obj
+            .infer(file_sel_obj)
+            .diagnostics
+            .iter()
+            .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))
+            .count(),
+        1
+    );
+
+    let (db_get_obj, file_get_obj) = setup(
+        "Процедура Тест()\n\
+         \tСс = Справочники.Справочник1.НайтиПоКоду(\"001\");\n\
+         \tЭл = Сс.ПолучитьОбъект();\n\
+         \tЕсли Эл <> Неопределено Тогда\n\
+         \t\tЭл.Ссылка = Сс;\n\
+         \tКонецЕсли;\n\
+         КонецПроцедуры\n",
+    );
+    assert_eq!(
+        db_get_obj
+            .infer(file_get_obj)
             .diagnostics
             .iter()
             .filter(|(_, d)| matches!(d, InferenceDiagnostic::ReadOnlyPropertyAssignment { .. }))

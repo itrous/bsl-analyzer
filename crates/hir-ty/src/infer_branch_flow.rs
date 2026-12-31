@@ -724,13 +724,18 @@ impl<'db> InferenceContext<'db> {
             weigh_possible_writes: true,
             require_known_on_every_path: true,
             reject_shared_vars: true,
+            reject_by_ref_params: true,
             ..PathWalk::default()
         };
         let Some(types) = self.types_on_every_path(receiver_expr, &mut walk) else {
             return false;
         };
-        !types.is_empty()
-            && types
+        let live: Vec<TypeId> = types
+            .into_iter()
+            .filter(|ty| !matches!(self.db.lookup_type(*ty), TypeKind::Undefined | TypeKind::Null))
+            .collect();
+        !live.is_empty()
+            && live
                 .iter()
                 .all(|ty| self.value_field_is_certainly_readonly(&obj_resolver, *ty, field))
     }
@@ -743,8 +748,15 @@ impl<'db> InferenceContext<'db> {
     ) -> bool {
         match self.db.lookup_type(ty) {
             TypeKind::Union(arms) => {
-                !arms.is_empty()
-                    && arms.iter().all(|arm| {
+                let live: Vec<TypeId> = arms
+                    .iter()
+                    .copied()
+                    .filter(|arm| {
+                        !matches!(self.db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null)
+                    })
+                    .collect();
+                !live.is_empty()
+                    && live.iter().all(|arm| {
                         self.value_field_is_certainly_readonly(obj_resolver, *arm, field)
                     })
             }

@@ -549,11 +549,16 @@ fn lookup_field_on_metadata_ref(
     field_name: &Name,
 ) -> Option<FieldInfo> {
     let needle = field_name.as_str();
-    enumerate_fields_inner(db, resolver, effective_ty).into_iter().find(|f| {
+    let fields = enumerate_fields_inner(db, resolver, effective_ty);
+    if let Some(found) = fields.iter().find(|f| {
         stdx::case::eq_ignore_case(f.name.as_str(), needle)
             || f.name_en.as_ref().is_some_and(|en| stdx::case::eq_ignore_case(en.as_str(), needle))
-            || (f.origin == crate::field_enum::FieldOrigin::StandardAttribute
-                && bsl_platform::standard_attribute_english_alias_matches(f.name.as_str(), needle))
+    }) {
+        return Some(found.clone());
+    }
+    fields.into_iter().find(|f| {
+        f.origin == crate::field_enum::FieldOrigin::StandardAttribute
+            && bsl_platform::standard_attribute_english_alias_matches(f.name.as_str(), needle)
     })
 }
 
@@ -2116,5 +2121,23 @@ mod tests {
             metadata_ref(MetadataKind::Selection { parent: MdoType::Catalog }, "Настройки");
         assert!(lookup_field(&configs, &receiver, &Name::new("ИмяРеквизита")).is_some());
         assert!(lookup_field(&configs, &receiver, &Name::new("AttributeName")).is_none());
+    }
+
+    #[test]
+    fn explicit_user_attribute_wins_over_standard_attribute_english_alias() {
+        let mut config = Configuration::new("Test");
+        config.add_metadata_object(mdo_of(
+            MdoType::ChartOfCalculationTypes,
+            "Начисления",
+            vec![
+                attr("ПериодДействияБазовый", Some("ActionPeriodIsBasic"), AttributeType::Boolean),
+                attr("EffectivePeriodIsBase", None, AttributeType::String { length: None }),
+            ],
+        ));
+        let configs = wrap(config);
+        let receiver = metadata_ref(MetadataKind::ChartOfCalculationTypesObject, "Начисления");
+        let found = lookup_field(&configs, &receiver, &Name::new("EffectivePeriodIsBase"))
+            .expect("explicit user attribute must resolve");
+        assert_eq!(found.ty, string());
     }
 }
