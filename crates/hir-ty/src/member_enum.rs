@@ -91,10 +91,13 @@ impl MergedUnionField {
     }
 }
 
-fn finalize_union_tys(db: &dyn TypeKernelDb, tys: Vec<TypeId>) -> TypeId {
+fn finalize_union_tys(db: &dyn TypeKernelDb, mut tys: Vec<TypeId>) -> TypeId {
     if tys.iter().any(|&ty| matches!(db.lookup_type(ty), TypeKind::Unknown)) {
-        db.unknown()
-    } else if tys.len() == 1 {
+        return db.unknown();
+    }
+    tys.sort_unstable();
+    tys.dedup();
+    if tys.len() == 1 {
         tys[0]
     } else {
         db.union(tys)

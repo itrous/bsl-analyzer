@@ -303,8 +303,8 @@ impl<'db, DB: ConfigsDatabase + TypeKernelDb> Type<'db, DB> {
         method_dto_with_return(method, return_ty)
     }
 
-    /// The result type comes from the lookup [`Self::method_return_type`] uses: the catalog
-    /// alone knows `СправочникОбъект`, only the receiver knows of which catalog.
+    /// The result type comes from the lookup [`Self::method_return_type`] uses so receiver-
+    /// specific rewrites (such as typed arrays or query projections) match across both surfaces.
     fn method_dto(&self, method: &PlatformMethod) -> Method {
         let mut dto = method_dto_from_platform(self.db, method);
         if let Some(info) = lookup_method(self.db, self.id, &dto.name) {
