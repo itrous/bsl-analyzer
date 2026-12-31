@@ -38,6 +38,9 @@ impl LoweringContext<'_> {
         }
         let facts = QueryFacts::of(query);
         let owners = owners_present_for_every_row(hir, query);
+        // The query's own sources are an optional side of every ПРАВОЕ and ПОЛНОЕ of the
+        // query, and one use needs one message however many joins can leave it without a row.
+        let mut reported = std::collections::HashSet::new();
 
         for join in &hir.joins {
             // The preserved side of ПРАВОЕ and the other side of ПОЛНОЕ are the query's own
@@ -54,6 +57,7 @@ impl LoweringContext<'_> {
                 let owner_present = owners.iter().any(|owner| std::ptr::eq(*owner, side));
                 collect_missing_row_uses(side, &facts, owner_present, hir, &mut unprotected_fields);
             }
+            unprotected_fields.retain(|field| reported.insert(field.range));
 
             if !unprotected_fields.is_empty() {
                 self.diagnostics.push(SdblDiagnostic::FieldsFromJoinWithoutNullCheck {
