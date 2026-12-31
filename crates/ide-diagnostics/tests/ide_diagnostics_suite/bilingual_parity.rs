@@ -475,6 +475,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     ),
     (DiagnosticCode::QueryTotalsInValueTableInto, "SDBL totals policy; not BSL identifier parity"),
     (
+        DiagnosticCode::QueryParameterNotSet,
+        "query object usage; both spellings are covered by the rule's own tests",
+    ),
+    (
         DiagnosticCode::UnknownFieldInQuery,
         "SDBL field resolution diagnostic; requires configuration metadata fixture",
     ),
@@ -1043,7 +1047,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 259, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 260, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]
