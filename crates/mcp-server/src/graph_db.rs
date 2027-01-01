@@ -2129,7 +2129,18 @@ pub(crate) fn compute_body_patch_with_metadata(
     for path in &effective_changed_paths {
         let walked = universe.walked_path_for(path).unwrap_or(path);
         let text = walked.to_string_lossy().replace('\\', "/");
-        let Some((owner, form)) = ide::form_key_for_path(&text) else { continue };
+        let walked_key = ide::form_key_for_path(&text);
+        if walked != path
+            && (walked_key.is_some()
+                || ide::form_key_for_path(&path.to_string_lossy().replace('\\', "/")).is_some())
+        {
+            return Err(UnsafeAuxCasing(format!(
+                "symlinked form path cannot prove previous form key: {}",
+                walked.display()
+            ))
+            .into());
+        }
+        let Some((owner, form)) = walked_key else { continue };
         let scope = owner.map_or_else(
             || "common".to_owned(),
             |(kind, name)| format!("{}/{}", kind.english_name(), name),

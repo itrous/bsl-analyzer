@@ -98,21 +98,15 @@ pub(super) fn canonicalize_form_owner_ids(
 }
 
 /// Reject form-owner prefixes whose object segment is a recorded casing variant or
-/// disagrees in casing with either the stored MDO node or the freshly reprojected rows.
+/// disagrees in casing with either the stored MDO node or any freshly reprojected node.
 pub(super) fn check_form_owner_casing(
     metadata_owner_ids: &[String],
     rows: &ide::ReprojectedRows,
     variant_keys: &std::collections::HashSet<String>,
     stored_obj: &std::collections::HashMap<(String, String), String>,
 ) -> anyhow::Result<()> {
-    let mut projected_obj: std::collections::HashMap<(String, String), &str> =
+    let mut form_owners: std::collections::HashMap<(String, String), &str> =
         std::collections::HashMap::new();
-    for node in &rows.nodes {
-        let owner = super::aux_object(&node.id).or_else(|| form_owner_object(&node.id));
-        if let Some((etype, obj)) = owner {
-            projected_obj.entry((etype.to_lowercase(), obj.to_lowercase())).or_insert(obj);
-        }
-    }
     for id in metadata_owner_ids {
         if let Some((etype, obj)) = form_owner_object(id) {
             let key = (etype.to_lowercase(), obj.to_lowercase());
@@ -130,10 +124,30 @@ pub(super) fn check_form_owner_casing(
                     .into());
                 }
             }
-            if let Some(&projected) = projected_obj.get(&key) {
-                if projected != obj {
+            if let Some(&prev) = form_owners.get(&key) {
+                if prev != obj {
                     return Err(super::UnsafeAuxCasing(format!(
-                        "incremental update: form owner casing drift ({obj} vs projected {projected}); full rebuild"
+                        "incremental update: conflicting form owner casing ({prev} vs {obj}); full rebuild"
+                    ))
+                    .into());
+                }
+            } else {
+                form_owners.insert(key, obj);
+            }
+        }
+    }
+    if !form_owners.is_empty() {
+        for node in &rows.nodes {
+            let Some((etype, obj)) =
+                super::aux_object(&node.id).or_else(|| form_owner_object(&node.id))
+            else {
+                continue;
+            };
+            let key = (etype.to_lowercase(), obj.to_lowercase());
+            if let Some(&expected) = form_owners.get(&key) {
+                if expected != obj {
+                    return Err(super::UnsafeAuxCasing(format!(
+                        "incremental update: form owner casing drift ({expected} vs projected {obj}); full rebuild"
                     ))
                     .into());
                 }
@@ -192,7 +206,7 @@ pub(super) fn confirm_metadata_owners(
         .into());
     }
     for path in metadata_paths {
-        if !descriptor_name_matches_path(path) {
+        if !bsl_metadata::descriptor_declared_name_matches_path(path) {
             return Err(super::UnsafeAuxCasing(format!(
                 "changed descriptor name at {}",
                 path.display()
@@ -201,45 +215,6 @@ pub(super) fn confirm_metadata_owners(
         }
     }
     Ok(())
-}
-
-/// For edited Role/Subsystem/CommonModule descriptor files, confirm the `<Name>` inside the
-/// edited file still matches its filename stem.
-fn descriptor_name_matches_path(path: &std::path::Path) -> bool {
-    use bsl_metadata::MdObject;
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return true;
-    };
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let container = if ext.eq_ignore_ascii_case("xml") {
-        path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-    } else if ext.eq_ignore_ascii_case("mdo") {
-        path.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).and_then(|n| n.to_str())
-    } else {
-        None
-    };
-    let Some(dir) = container else {
-        return true;
-    };
-    let parsed_name = if dir.eq_ignore_ascii_case("Roles") {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|xml| bsl_metadata::parse_role_from_texts(&xml, None))
-            .map(|role| role.name().to_owned())
-    } else if dir.eq_ignore_ascii_case("Subsystems") {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|xml| bsl_metadata::parse_subsystem_from_text(&xml))
-            .map(|sub| sub.name().to_owned())
-    } else if dir.eq_ignore_ascii_case("CommonModules") {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|xml| bsl_metadata::parse_common_module_from_text(&xml))
-            .map(|cm| cm.name().to_owned())
-    } else {
-        return true;
-    };
-    parsed_name.as_deref() == Some(stem)
 }
 
 /// Owners whose XML defines non-BSL handler edges or standalone external-object scopes

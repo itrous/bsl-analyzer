@@ -11,7 +11,9 @@ mod form;
 pub mod form_inspection;
 mod form_sidecar;
 pub(crate) mod helpers;
-pub use helpers::{extra_child_kind_alias, parse_object_belonging_from_xml};
+pub use helpers::{
+    descriptor_declared_name_matches_path, extra_child_kind_alias, parse_object_belonging_from_xml,
+};
 mod http_service;
 mod integration_service;
 mod predefined_parser;

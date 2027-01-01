@@ -12871,53 +12871,81 @@ extensions = [
             )
             .unwrap();
         assert_eq!(alias_edges, 1);
+
+        // Creating a new symlink to an edited form changes its walked form key between
+        // builds, so the incremental path must fall back rather than leave the old form.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path();
+        write_extension_workspace(root2, false);
+        write_catalog(root2, "Номенклатура", 1);
+        write_catalog_form(&root2.join("ext/a"), "Номенклатура", "ФормаЭлемента", &handler("a"));
+        let graph = GraphState::for_workspace(root2.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root2.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+        write(
+            root2,
+            "ext/a/Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+            &handler("b"),
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root2, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
     }
 
     #[test]
     fn incremental_update_rebuilds_when_base_role_renames_despite_extension_namesake() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        write_extension_workspace(root, false);
-        write_catalog(root, "Товары", 1);
-        write(
-            root,
-            "Roles/Роль1.xml",
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        for role_dir in ["Roles", "Роли"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            write_catalog(root, "Товары", 1);
+            let role_xml = format!("{role_dir}/Роль1.xml");
+            write(
+                root,
+                &role_xml,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
     <Role uuid="00000000-0000-0000-0000-000000000010">
         <Properties><Name>Роль1</Name></Properties>
     </Role>
 </MetaDataObject>"#,
-        );
-        write(
-            root,
-            "Roles/Роль1/Ext/Rights.xml",
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            );
+            write(
+                root,
+                &format!("{role_dir}/Роль1/Ext/Rights.xml"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <Rights xmlns="http://v8.1c.ru/8.2/roles">
     <object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object>
 </Rights>"#,
-        );
-        write(
-            root,
-            "ext/a/Roles/Роль1.xml",
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            );
+            write(
+                root,
+                "ext/a/Roles/Роль1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
     <Role uuid="00000000-0000-0000-0000-000000000011">
         <Properties><Name>Роль1</Name></Properties>
     </Role>
 </MetaDataObject>"#,
-        );
-        let graph = GraphState::for_workspace(root.to_path_buf());
-        graph.ensure_loading();
-        wait_ready(&graph);
+            );
+            let graph = GraphState::for_workspace(root.to_path_buf());
+            graph.ensure_loading();
+            wait_ready(&graph);
 
-        let path = root.join("Roles/Роль1.xml");
-        let xml = fs::read_to_string(&path).unwrap();
-        fs::write(&path, xml.replacen("<Name>Роль1", "<Name>Роль2", 1)).unwrap();
-        assert!(matches!(
-            graph.try_incremental_reload(root, 2, 0),
-            PublishAttemptOutcome::FallBack
-        ));
+            let path = root.join(&role_xml);
+            let xml = fs::read_to_string(&path).unwrap();
+            fs::write(&path, xml.replacen("<Name>Роль1", "<Name>Роль2", 1)).unwrap();
+            assert!(
+                matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
+                "role rename in {role_dir} must fall back"
+            );
+        }
     }
 
     #[test]
@@ -12947,7 +12975,7 @@ extensions = [
         write(
             root,
             "Catalogs/ТОВАРЫ/Forms/Карточка/Ext/Form/Module.bsl",
-            "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры",
+            "&НаСервере\nПроцедура П()\nЗапрос = \"ВЫБРАТЬ * ИЗ Справочник.ТОВАРЫ\";\nКонецПроцедуры",
         );
         assert!(matches!(
             graph.try_incremental_reload(root, 2, 0),
