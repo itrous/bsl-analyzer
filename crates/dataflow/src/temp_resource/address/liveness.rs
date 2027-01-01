@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, VecDeque};
 use cfg::{CfgVertex, ControlFlowGraph};
 use hir_def::body::Body;
 use hir_def::hir::{Expr, ExprIdx, Stmt};
-use hir_def::IdConversion;
+use hir_def::{IdConversion, StmtId};
 use petgraph::graph::NodeIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -29,6 +29,22 @@ struct SlotAliases {
     extra_may: Vec<Place>,
 }
 
+struct BlockForwardInfo {
+    slot_aliases: FxHashMap<usize, SlotAliases>,
+    copied_addr_slots: FxHashMap<usize, Vec<Place>>,
+}
+
+struct LivenessCtx<'a> {
+    places: &'a Places,
+    cfg: &'a ControlFlowGraph,
+    body: &'a Body,
+    calls: &'a FxHashMap<ExprIdx, AddressCall>,
+    named_through: &'a [Vec<Place>],
+    tracked: FxHashSet<Place>,
+    tracked_named_through: Vec<Vec<Place>>,
+    aliases_in: FxHashMap<NodeIndex, AliasState>,
+}
+
 fn copy_source(places: &Places, body: &Body, value: ExprIdx) -> Option<Place> {
     matches!(body.expr_idx(value), Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. })
         .then(|| places.by_expr.get(&value).copied().flatten())
@@ -50,6 +66,37 @@ fn insert_with_parts(places: &Places, root: Place, set: &mut BTreeSet<Place>) {
 fn insert_proper_parts(places: &Places, place: Place, set: &mut BTreeSet<Place>) {
     for &part in &places.shape(place).parts {
         insert_with_parts(places, part, set);
+    }
+}
+
+fn add_call_arg_to_set(
+    places: &Places,
+    calls: &FxHashMap<ExprIdx, AddressCall>,
+    expr: ExprIdx,
+    include_non_proving_check: bool,
+    include_parts: bool,
+    set: &mut BTreeSet<Place>,
+) {
+    let arg = match calls.get(&expr).copied() {
+        Some(
+            AddressCall::Read(e)
+            | AddressCall::Release(e)
+            | AddressCall::Put(e)
+            | AddressCall::Check { address: e, proves_address: true },
+        ) => e,
+        Some(AddressCall::Check { address: e, proves_address: false })
+            if include_non_proving_check =>
+        {
+            e
+        }
+        _ => return,
+    };
+    if let Some(Some(place)) = places.by_expr.get(&arg) {
+        if include_parts {
+            insert_with_parts(places, *place, set);
+        } else if !places.is_literal(*place) {
+            set.insert(*place);
+        }
     }
 }
 
@@ -136,6 +183,16 @@ fn apply_reaching_alias(
     }
     let source = copy_source(places, body, *value).filter(|src| tracked.contains(src));
     aliases.apply_assign(target_place, source, tracked_named_through, places);
+}
+
+fn slot_aliases_at(places: &Places, tp: Place, cur: &AliasState) -> Option<SlotAliases> {
+    if !places.shape(tp).is_slot() || (cur.same.is_empty() && cur.may_alias.is_empty()) {
+        return None;
+    }
+    let must = cur.must_slot_aliases(tp, places);
+    let extra_may: Vec<Place> =
+        cur.may_slot_targets(tp, places).into_iter().filter(|a| !must.contains(a)).collect();
+    (must.len() > 1 || !extra_may.is_empty()).then_some(SlotAliases { must, extra_may })
 }
 
 /// Forward reaching container/index must- and may-aliases per CFG block entry, so backward
@@ -264,6 +321,8 @@ fn has_renamed_target(
         .any(|&alias| alias != target_place && places.renamed(nested, src, alias).is_some())
 }
 
+/// Applies a backward assignment update to `live`. Returns `true` when at least one element of
+/// `live` was strong-killed by `target_place` or its definite slot aliases.
 fn apply_backward_assign(
     places: &Places,
     named_through: &[Vec<Place>],
@@ -272,9 +331,9 @@ fn apply_backward_assign(
     slot_entry: Option<&SlotAliases>,
     include_parts: bool,
     live: &mut BTreeSet<Place>,
-) {
+) -> bool {
     if live.is_empty() {
-        return;
+        return false;
     }
     let insert_renamed = |place: Place, set: &mut BTreeSet<Place>| {
         if include_parts {
@@ -294,10 +353,11 @@ fn apply_backward_assign(
             push_live_mentioning(places, named_through, target_place, live, &mut strong_affected);
         }
     }
+    let killed = !strong_affected.is_empty();
     for &(p, _) in &strong_affected {
         live.remove(&p);
     }
-    let Some(src) = copy_src else { return };
+    let Some(src) = copy_src else { return killed };
     for (p, alias) in strong_affected {
         if let Some(renamed) = places.renamed(p, alias, src) {
             insert_renamed(renamed, live);
@@ -316,114 +376,530 @@ fn apply_backward_assign(
             }
         }
     }
+    killed
 }
 
-/// Computes, for every container/index part, the slot places built on it that can hold a
-/// temp-storage address according to value-copy flow from temp-storage operations (`Read`,
-/// `Release`, `Put`, `Allocate`, `Check { proves_address: true }`). Follows only value copies
-/// and slot renamings across container/index aliases — never sibling fields on the same object —
-/// so copying a container into state or a slot activates only nested address slots, never dead
-/// logged-only lookups.
-fn address_slots_by_part(
-    places: &Places,
-    body: &Body,
-    calls: &FxHashMap<ExprIdx, AddressCall>,
-) -> Vec<Vec<Place>> {
-    let mut copy_adj: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
-    let mut seen_edges: FxHashSet<(Place, Place)> = FxHashSet::default();
-    let mut address_places: FxHashSet<Place> = FxHashSet::default();
-    let mut worklist: Vec<Place> = Vec::new();
-
-    for &call in calls.values() {
-        let arg = match call {
-            AddressCall::Read(e)
-            | AddressCall::Release(e)
-            | AddressCall::Put(e)
-            | AddressCall::Check { address: e, proves_address: true } => e,
-            AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => continue,
-        };
-        if let Some(Some(place)) = places.by_expr.get(&arg) {
-            if !places.is_literal(*place) && address_places.insert(*place) {
-                worklist.push(*place);
-            }
+impl LivenessCtx<'_> {
+    fn apply_alias_step(&self, stmt: &Stmt, cur: &mut AliasState) {
+        if !self.tracked.is_empty() {
+            apply_reaching_alias(
+                self.places,
+                self.body,
+                stmt,
+                &self.tracked,
+                &self.tracked_named_through,
+                cur,
+            );
         }
     }
 
-    for (_, stmt) in body.stmts_iter() {
-        let Stmt::Assign { target, value } = stmt else { continue };
-        let Some(target_place) = places.by_expr.get(target).copied().flatten() else { continue };
-        if places.is_literal(target_place) {
-            continue;
-        }
-        if matches!(calls.get(value), Some(AddressCall::Put(_) | AddressCall::Allocate))
-            && address_places.insert(target_place)
-        {
-            worklist.push(target_place);
-        }
-        if let Some(src) = copy_source(places, body, *value) {
-            if !places.is_literal(src) && target_place != src {
-                let edge =
-                    if target_place < src { (target_place, src) } else { (src, target_place) };
-                if seen_edges.insert(edge) {
-                    copy_adj[target_place as usize].push(src);
-                    copy_adj[src as usize].push(target_place);
+    fn apply_non_block_vertex(
+        &self,
+        vertex: Option<&CfgVertex>,
+        include_non_proving_check: bool,
+        include_parts: bool,
+        reverse_loop_roots: bool,
+        set: &mut BTreeSet<Place>,
+    ) {
+        match vertex {
+            Some(CfgVertex::ForHeader(v)) => {
+                let targets = self.places.binding_places(self.body, v.loop_var);
+                set.retain(|&p| !self.places.mentions_any(p, &targets));
+            }
+            Some(CfgVertex::ForEachHeader(v)) => {
+                let targets = self.places.binding_places(self.body, v.loop_var);
+                set.retain(|&p| !self.places.mentions_any(p, &targets));
+            }
+            Some(CfgVertex::Conditional(v)) => {
+                walk_expr(self.body, v.condition.to_idx(), &mut |expr| {
+                    add_call_arg_to_set(
+                        self.places,
+                        self.calls,
+                        expr,
+                        include_non_proving_check,
+                        include_parts,
+                        set,
+                    );
+                });
+            }
+            Some(CfgVertex::WhileHeader(v)) => {
+                walk_expr(self.body, v.condition.to_idx(), &mut |expr| {
+                    add_call_arg_to_set(
+                        self.places,
+                        self.calls,
+                        expr,
+                        include_non_proving_check,
+                        include_parts,
+                        set,
+                    );
+                });
+            }
+            Some(CfgVertex::LoopEntry(v)) => {
+                let roots = v.roots();
+                let visit_root = |root: hir_def::ExprId, set: &mut BTreeSet<Place>| {
+                    walk_expr(self.body, root.to_idx(), &mut |expr| {
+                        add_call_arg_to_set(
+                            self.places,
+                            self.calls,
+                            expr,
+                            include_non_proving_check,
+                            include_parts,
+                            set,
+                        );
+                    });
+                };
+                if reverse_loop_roots {
+                    for &root in roots.iter().rev() {
+                        visit_root(root, set);
+                    }
+                } else {
+                    for &root in roots {
+                        visit_root(root, set);
+                    }
                 }
             }
+            _ => {}
         }
     }
 
-    let mut proper_parts = Vec::new();
-    let mut seen_parts = FxHashSet::default();
-    while let Some(place) = worklist.pop() {
-        for &neighbor in &copy_adj[place as usize] {
-            if address_places.insert(neighbor) {
-                worklist.push(neighbor);
+    fn solve_backward_set(
+        &self,
+        include_non_proving_check: bool,
+        include_parts: bool,
+        mut on_block: impl FnMut(NodeIndex, &[StmtId], &mut BTreeSet<Place>),
+    ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+        let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+        let mut worklist: VecDeque<NodeIndex> =
+            self.cfg.postorder_from_exit().into_iter().collect();
+        let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+        let max_visits = self.cfg.vertices().count().max(1).saturating_mul(64);
+        let mut visits = 0usize;
+
+        while let Some(block_idx) = worklist.pop_front() {
+            in_worklist.remove(&block_idx);
+            visits += 1;
+            if visits > max_visits {
+                break;
             }
-        }
-        if places.shape(place).is_slot() {
-            proper_parts.clear();
-            seen_parts.clear();
-            proper_parts.extend(&places.shape(place).parts);
-            while let Some(part) = proper_parts.pop() {
-                if places.is_literal(part) || !seen_parts.insert(part) {
+            let mut live = BTreeSet::new();
+            for (succ_idx, edge) in self.cfg.outgoing_edges(block_idx) {
+                if !edge.is_executable() {
                     continue;
                 }
-                for &alias in &copy_adj[part as usize] {
-                    if let Some(renamed) = places.renamed(place, part, alias) {
-                        if !places.is_literal(renamed) && address_places.insert(renamed) {
-                            worklist.push(renamed);
+                if let Some(succ_in) = block_in.get(&succ_idx) {
+                    live.extend(succ_in.iter().copied());
+                }
+            }
+            match self.cfg.vertex(block_idx) {
+                Some(CfgVertex::BasicBlock(block)) => {
+                    on_block(block_idx, block.statements(), &mut live);
+                }
+                other => {
+                    self.apply_non_block_vertex(
+                        other,
+                        include_non_proving_check,
+                        include_parts,
+                        true,
+                        &mut live,
+                    );
+                }
+            }
+            let prev = block_in.entry(block_idx).or_default();
+            if *prev != live {
+                *prev = live;
+                for (pred_idx, edge) in self.cfg.incoming_edges(block_idx) {
+                    if edge.is_executable() && in_worklist.insert(pred_idx) {
+                        worklist.push_back(pred_idx);
+                    }
+                }
+            }
+        }
+        block_in
+    }
+
+    fn block_slot_aliases_table(
+        &self,
+        block_idx: NodeIndex,
+        stmts: &[StmtId],
+    ) -> FxHashMap<usize, SlotAliases> {
+        let mut cur = self.aliases_in.get(&block_idx).cloned().unwrap_or_default();
+        let mut table = FxHashMap::default();
+        for (pos, &sid) in stmts.iter().enumerate() {
+            let s = self.body.stmt_idx(sid.to_idx());
+            if let Stmt::Assign { target: t, .. } = s {
+                if let Some(tp) = self.places.by_expr.get(t).copied().flatten() {
+                    if let Some(entry) = slot_aliases_at(self.places, tp, &cur) {
+                        table.insert(pos, entry);
+                    }
+                }
+            }
+            self.apply_alias_step(s, &mut cur);
+        }
+        table
+    }
+
+    /// Backward CFG pass computing per-block-entry `live_calls` plus the set of non-copy
+    /// assignments (`opaque_addr_defs`) that produce a value flowing into an upcoming temp-storage
+    /// call.
+    fn compute_live_calls(&self) -> (FxHashMap<NodeIndex, BTreeSet<Place>>, FxHashSet<StmtId>) {
+        let mut opaque_addr_defs: FxHashSet<StmtId> = FxHashSet::default();
+        let calls_in = self.solve_backward_set(false, false, |block_idx, stmts, live| {
+            let mut slot_table: Option<FxHashMap<usize, SlotAliases>> = None;
+            for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
+                if !live.is_empty() {
+                    if let Stmt::Assign { target, value } = self.body.stmt_idx(stmt_id.to_idx()) {
+                        if let Some(target_place) =
+                            self.places.by_expr.get(target).copied().flatten()
+                        {
+                            let copy_src = copy_source(self.places, self.body, *value);
+                            let slot_entry = if !self.tracked.is_empty()
+                                && self.places.shape(target_place).is_slot()
+                            {
+                                slot_table
+                                    .get_or_insert_with(|| {
+                                        self.block_slot_aliases_table(block_idx, stmts)
+                                    })
+                                    .get(&stmt_pos)
+                            } else {
+                                None
+                            };
+                            let killed = apply_backward_assign(
+                                self.places,
+                                self.named_through,
+                                target_place,
+                                copy_src,
+                                slot_entry,
+                                false,
+                                live,
+                            );
+                            if killed && copy_src.is_none() {
+                                opaque_addr_defs.insert(stmt_id);
+                            }
                         }
                     }
                 }
-                proper_parts.extend(&places.shape(part).parts);
+                walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
+                    add_call_arg_to_set(self.places, self.calls, expr, false, false, live);
+                });
+            }
+        });
+        (calls_in, opaque_addr_defs)
+    }
+
+    fn apply_forward_addr_stmt(
+        &self,
+        opaque_addr_defs: &FxHashSet<StmtId>,
+        stmt_id: StmtId,
+        slot_entry: Option<&SlotAliases>,
+        addrs: &mut BTreeSet<Place>,
+    ) {
+        walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
+            add_call_arg_to_set(self.places, self.calls, expr, false, false, addrs);
+        });
+        let Stmt::Assign { target, value } = self.body.stmt_idx(stmt_id.to_idx()) else { return };
+        let Some(target_place) = self.places.by_expr.get(target).copied().flatten() else {
+            return;
+        };
+        if self.places.is_literal(target_place) {
+            return;
+        }
+        let copy_src = copy_source(self.places, self.body, *value);
+        let is_addr_def = opaque_addr_defs.contains(&stmt_id)
+            || matches!(self.calls.get(value), Some(AddressCall::Put(_) | AddressCall::Allocate));
+
+        let mut src_hits = Vec::new();
+        if !is_addr_def && !addrs.is_empty() {
+            if let Some(src) = copy_src {
+                push_live_mentioning(self.places, self.named_through, src, addrs, &mut src_hits);
+            }
+        }
+
+        if !addrs.is_empty() {
+            let mut killed = Vec::new();
+            match slot_entry {
+                Some(SlotAliases { must, .. }) => {
+                    for &alias in must {
+                        push_live_mentioning(
+                            self.places,
+                            self.named_through,
+                            alias,
+                            addrs,
+                            &mut killed,
+                        );
+                    }
+                }
+                None => {
+                    push_live_mentioning(
+                        self.places,
+                        self.named_through,
+                        target_place,
+                        addrs,
+                        &mut killed,
+                    );
+                }
+            }
+            for (p, _) in killed {
+                addrs.remove(&p);
+            }
+        }
+
+        if is_addr_def {
+            addrs.insert(target_place);
+            if let Some(SlotAliases { must, extra_may }) = slot_entry {
+                for &alias in must.iter().chain(extra_may.iter()) {
+                    addrs.insert(alias);
+                }
+            }
+        } else if let Some(src) = copy_src {
+            for (p, _) in src_hits {
+                if let Some(renamed) = self.places.renamed(p, src, target_place) {
+                    addrs.insert(renamed);
+                }
+                if let Some(SlotAliases { must, extra_may }) = slot_entry {
+                    for &alias in must.iter().chain(extra_may.iter()) {
+                        if alias == target_place {
+                            continue;
+                        }
+                        if let Some(renamed) = self.places.renamed(p, src, alias) {
+                            addrs.insert(renamed);
+                        }
+                    }
+                }
             }
         }
     }
 
-    let mut by_part: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
-    for &place in &address_places {
-        if !places.shape(place).is_slot() {
-            continue;
-        }
-        proper_parts.clear();
-        seen_parts.clear();
-        proper_parts.extend(&places.shape(place).parts);
-        while let Some(part) = proper_parts.pop() {
-            if places.is_literal(part) || !seen_parts.insert(part) {
-                continue;
+    /// Forward flow-sensitive analysis computing, per CFG block entry, the places that can
+    /// currently hold a temp-storage address (seeded from `calls_in[entry]`, `opaque_addr_defs`,
+    /// and temp-storage operations, with strong kills on overwrites).
+    fn reaching_address_places(
+        &self,
+        calls_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
+        opaque_addr_defs: &FxHashSet<StmtId>,
+    ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+        let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+        let mut block_out: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+        let entry = self.cfg.start();
+        let mut worklist: VecDeque<NodeIndex> = self.cfg.reverse_postorder().into_iter().collect();
+        let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+        let max_visits = self.cfg.vertices().count().max(1).saturating_mul(32);
+        let mut visits = 0usize;
+
+        while let Some(block_idx) = worklist.pop_front() {
+            in_worklist.remove(&block_idx);
+            visits += 1;
+            if visits > max_visits {
+                break;
             }
-            by_part[part as usize].push(place);
-            proper_parts.extend(&places.shape(part).parts);
+            let mut state: Option<BTreeSet<Place>> = (entry == Some(block_idx))
+                .then(|| calls_in.get(&block_idx).cloned().unwrap_or_default());
+            for (pred_idx, edge) in self.cfg.incoming_edges(block_idx) {
+                if !edge.is_executable() {
+                    continue;
+                }
+                if let Some(pred_out) = block_out.get(&pred_idx) {
+                    match &mut state {
+                        Some(merged) => merged.extend(pred_out.iter().copied()),
+                        None => state = Some(pred_out.clone()),
+                    }
+                }
+            }
+            let Some(mut addrs) = state else { continue };
+            block_in.insert(block_idx, addrs.clone());
+            match self.cfg.vertex(block_idx) {
+                Some(CfgVertex::BasicBlock(block)) => {
+                    let mut cur_aliases = if self.tracked.is_empty() {
+                        AliasState::default()
+                    } else {
+                        self.aliases_in.get(&block_idx).cloned().unwrap_or_default()
+                    };
+                    for &stmt_id in block.statements() {
+                        let s = self.body.stmt_idx(stmt_id.to_idx());
+                        let slot_entry = if self.tracked.is_empty() {
+                            None
+                        } else if let Stmt::Assign { target: t, .. } = s {
+                            self.places
+                                .by_expr
+                                .get(t)
+                                .copied()
+                                .flatten()
+                                .and_then(|tp| slot_aliases_at(self.places, tp, &cur_aliases))
+                        } else {
+                            None
+                        };
+                        self.apply_forward_addr_stmt(
+                            opaque_addr_defs,
+                            stmt_id,
+                            slot_entry.as_ref(),
+                            &mut addrs,
+                        );
+                        self.apply_alias_step(s, &mut cur_aliases);
+                    }
+                }
+                other => self.apply_non_block_vertex(other, false, false, false, &mut addrs),
+            }
+            if block_out.get(&block_idx) != Some(&addrs) {
+                block_out.insert(block_idx, addrs);
+                for (succ_idx, edge) in self.cfg.outgoing_edges(block_idx) {
+                    if edge.is_executable() && in_worklist.insert(succ_idx) {
+                        worklist.push_back(succ_idx);
+                    }
+                }
+            }
         }
+        block_in
     }
-    by_part
+
+    fn build_block_forward_info(
+        &self,
+        block_idx: NodeIndex,
+        stmts: &[StmtId],
+        addrs_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
+        opaque_addr_defs: &FxHashSet<StmtId>,
+    ) -> BlockForwardInfo {
+        let mut cur_aliases = if self.tracked.is_empty() {
+            AliasState::default()
+        } else {
+            self.aliases_in.get(&block_idx).cloned().unwrap_or_default()
+        };
+        let mut cur_addrs = addrs_in.get(&block_idx).cloned().unwrap_or_default();
+        let mut slot_aliases = FxHashMap::default();
+        let mut copied_addr_slots = FxHashMap::default();
+        let mut src_hits = Vec::new();
+        for (pos, &sid) in stmts.iter().enumerate() {
+            let s = self.body.stmt_idx(sid.to_idx());
+            let mut entry_opt = None;
+            if let Stmt::Assign { target: t, value: v } = s {
+                if let Some(tp) = self.places.by_expr.get(t).copied().flatten() {
+                    if !self.tracked.is_empty() {
+                        entry_opt = slot_aliases_at(self.places, tp, &cur_aliases);
+                    }
+                    let copy_src = (self.places.kept.contains(&tp)
+                        || self.places.shape(tp).is_slot())
+                    .then(|| {
+                        (!cur_addrs.is_empty()).then(|| copy_source(self.places, self.body, *v))
+                    })
+                    .flatten()
+                    .flatten();
+                    if let Some(src) = copy_src {
+                        src_hits.clear();
+                        push_live_mentioning(
+                            self.places,
+                            self.named_through,
+                            src,
+                            &cur_addrs,
+                            &mut src_hits,
+                        );
+                        let nested: Vec<Place> = src_hits
+                            .iter()
+                            .map(|&(p, _)| p)
+                            .filter(|&p| {
+                                p != src
+                                    && self.places.shape(p).is_slot()
+                                    && has_renamed_target(
+                                        self.places,
+                                        p,
+                                        src,
+                                        tp,
+                                        entry_opt.as_ref(),
+                                    )
+                            })
+                            .collect();
+                        if !nested.is_empty() {
+                            copied_addr_slots.insert(pos, nested);
+                        }
+                    }
+                }
+            }
+            self.apply_forward_addr_stmt(opaque_addr_defs, sid, entry_opt.as_ref(), &mut cur_addrs);
+            if let Some(entry) = entry_opt {
+                slot_aliases.insert(pos, entry);
+            }
+            self.apply_alias_step(s, &mut cur_aliases);
+        }
+        BlockForwardInfo { slot_aliases, copied_addr_slots }
+    }
+
+    /// Backward CFG pass computing per-block-entry `live_semantic`, using `addrs_in` at container
+    /// copies so only nested slots that actually hold an address at that program point are
+    /// activated.
+    fn compute_live_semantic(
+        &self,
+        addrs_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
+        opaque_addr_defs: &FxHashSet<StmtId>,
+    ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+        self.solve_backward_set(true, true, |block_idx, stmts, live| {
+            let mut forward_info: Option<BlockForwardInfo> = None;
+            for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
+                match self.body.stmt_idx(stmt_id.to_idx()) {
+                    Stmt::Assign { target, value } => {
+                        if let Some(target_place) =
+                            self.places.by_expr.get(target).copied().flatten()
+                        {
+                            let copy_src = copy_source(self.places, self.body, *value);
+                            let target_is_slot = self.places.shape(target_place).is_slot();
+                            let target_is_kept = self.places.kept.contains(&target_place);
+                            let needs_forward =
+                                (!self.tracked.is_empty() && target_is_slot && !live.is_empty())
+                                    || ((target_is_kept || target_is_slot) && copy_src.is_some());
+                            let info = needs_forward.then(|| {
+                                forward_info.get_or_insert_with(|| {
+                                    self.build_block_forward_info(
+                                        block_idx,
+                                        stmts,
+                                        addrs_in,
+                                        opaque_addr_defs,
+                                    )
+                                })
+                            });
+                            let slot_entry =
+                                info.as_deref().and_then(|i| i.slot_aliases.get(&stmt_pos));
+                            apply_backward_assign(
+                                self.places,
+                                self.named_through,
+                                target_place,
+                                copy_src,
+                                slot_entry,
+                                true,
+                                live,
+                            );
+                            if let Some(src) =
+                                (target_is_kept || target_is_slot).then_some(copy_src).flatten()
+                            {
+                                insert_with_parts(self.places, src, live);
+                                if let Some(nested_slots) =
+                                    info.as_deref().and_then(|i| i.copied_addr_slots.get(&stmt_pos))
+                                {
+                                    for &nested in nested_slots {
+                                        insert_with_parts(self.places, nested, live);
+                                    }
+                                }
+                            }
+                            if target_is_slot {
+                                insert_proper_parts(self.places, target_place, live);
+                            }
+                        }
+                    }
+                    Stmt::Return { value: Some(value) } => {
+                        if let Some(Some(place)) = self.places.by_expr.get(value) {
+                            insert_with_parts(self.places, *place, live);
+                        }
+                    }
+                    _ => {}
+                }
+                walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
+                    add_call_arg_to_set(self.places, self.calls, expr, true, true, live);
+                });
+            }
+        })
+    }
 }
 
 /// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, both the places
 /// flowing into upcoming temp-storage calls (`calls`) and the broader set of places that can
-/// affect future address-analysis operations (`semantic`). Uses forward `reaching_aliases` so
-/// writes through a definite container alias strong-kill earlier overwritten values while
-/// conditional aliases weak-update without pulling in post-call reuses.
+/// affect future address-analysis operations (`semantic`). Uses forward `reaching_aliases` and
+/// flow-sensitive `reaching_address_places` so definite overwrites strong-kill stale values and
+/// container copies activate only nested slots that actually carry an address at that point.
 pub(super) fn block_liveness(
     places: &Places,
     cfg: &ControlFlowGraph,
@@ -432,7 +908,6 @@ pub(super) fn block_liveness(
     named_through: &[Vec<Place>],
 ) -> FxHashMap<NodeIndex, BlockLiveness> {
     let tracked = container_places(places, body);
-    let address_slots_of = address_slots_by_part(places, body, calls);
     let tracked_named_through: Vec<Vec<Place>> = if tracked.is_empty() {
         Vec::new()
     } else {
@@ -442,199 +917,26 @@ pub(super) fn block_liveness(
             .collect()
     };
     let aliases_in = reaching_aliases(places, cfg, body, &tracked, &tracked_named_through);
-    let add_call_arg = |expr: ExprIdx, live: &mut BlockLiveness| {
-        let (arg, is_call_seed) = match calls.get(&expr).copied() {
-            Some(
-                AddressCall::Read(e)
-                | AddressCall::Release(e)
-                | AddressCall::Put(e)
-                | AddressCall::Check { address: e, proves_address: true },
-            ) => (e, true),
-            Some(AddressCall::Check { address: e, proves_address: false }) => (e, false),
-            _ => return,
-        };
-        if let Some(Some(place)) = places.by_expr.get(&arg) {
-            if is_call_seed {
-                live.calls.insert(*place);
-            }
-            insert_with_parts(places, *place, &mut live.semantic);
-        }
+    let ctx = LivenessCtx {
+        places,
+        cfg,
+        body,
+        calls,
+        named_through,
+        tracked,
+        tracked_named_through,
+        aliases_in,
     };
-    let add_call_args_in_expr = |root: ExprIdx, live: &mut BlockLiveness| {
-        walk_expr(body, root, &mut |expr| add_call_arg(expr, live));
-    };
-
-    let mut block_in: FxHashMap<NodeIndex, BlockLiveness> = FxHashMap::default();
-    let mut worklist: VecDeque<NodeIndex> = cfg.postorder_from_exit().into_iter().collect();
-    let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
-    let max_visits = cfg.vertices().count().max(1).saturating_mul(64);
-    let mut visits = 0usize;
-
-    while let Some(block_idx) = worklist.pop_front() {
-        in_worklist.remove(&block_idx);
-        visits += 1;
-        if visits > max_visits {
-            break;
-        }
-        let mut live = BlockLiveness::default();
-        for (succ_idx, edge) in cfg.outgoing_edges(block_idx) {
-            if !edge.is_executable() {
-                continue;
-            }
-            if let Some(succ_in) = block_in.get(&succ_idx) {
-                live.calls.extend(succ_in.calls.iter().copied());
-                live.semantic.extend(succ_in.semantic.iter().copied());
-            }
-        }
-        match cfg.vertex(block_idx) {
-            Some(CfgVertex::BasicBlock(block)) => {
-                let stmts = block.statements();
-                let mut block_slot_aliases: Option<FxHashMap<usize, SlotAliases>> = None;
-                for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
-                    let stmt = body.stmt_idx(stmt_id.to_idx());
-                    match stmt {
-                        Stmt::Assign { target, value } => {
-                            if let Some(target_place) =
-                                places.by_expr.get(target).copied().flatten()
-                            {
-                                let copy_src = copy_source(places, body, *value);
-                                let target_is_slot = places.shape(target_place).is_slot();
-                                let slot_entry = if !tracked.is_empty()
-                                    && target_is_slot
-                                    && (!live.calls.is_empty() || !live.semantic.is_empty())
-                                {
-                                    let table = block_slot_aliases.get_or_insert_with(|| {
-                                        let mut cur =
-                                            aliases_in.get(&block_idx).cloned().unwrap_or_default();
-                                        let mut table = FxHashMap::default();
-                                        for (pos, &sid) in stmts.iter().enumerate() {
-                                            let s = body.stmt_idx(sid.to_idx());
-                                            if let Stmt::Assign { target: t, .. } = s {
-                                                if let Some(tp) =
-                                                    places.by_expr.get(t).copied().flatten()
-                                                {
-                                                    if places.shape(tp).is_slot()
-                                                        && (!cur.same.is_empty()
-                                                            || !cur.may_alias.is_empty())
-                                                    {
-                                                        let must =
-                                                            cur.must_slot_aliases(tp, places);
-                                                        let extra_may: Vec<Place> = cur
-                                                            .may_slot_targets(tp, places)
-                                                            .into_iter()
-                                                            .filter(|a| !must.contains(a))
-                                                            .collect();
-                                                        if must.len() > 1 || !extra_may.is_empty() {
-                                                            table.insert(
-                                                                pos,
-                                                                SlotAliases { must, extra_may },
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            apply_reaching_alias(
-                                                places,
-                                                body,
-                                                s,
-                                                &tracked,
-                                                &tracked_named_through,
-                                                &mut cur,
-                                            );
-                                        }
-                                        table
-                                    });
-                                    table.get(&stmt_pos)
-                                } else {
-                                    None
-                                };
-                                apply_backward_assign(
-                                    places,
-                                    named_through,
-                                    target_place,
-                                    copy_src,
-                                    slot_entry,
-                                    false,
-                                    &mut live.calls,
-                                );
-                                apply_backward_assign(
-                                    places,
-                                    named_through,
-                                    target_place,
-                                    copy_src,
-                                    slot_entry,
-                                    true,
-                                    &mut live.semantic,
-                                );
-                                if places.kept.contains(&target_place) || target_is_slot {
-                                    if let Some(src) = copy_src {
-                                        insert_with_parts(places, src, &mut live.semantic);
-                                        for &nested in &address_slots_of[src as usize] {
-                                            if has_renamed_target(
-                                                places,
-                                                nested,
-                                                src,
-                                                target_place,
-                                                slot_entry,
-                                            ) {
-                                                insert_with_parts(
-                                                    places,
-                                                    nested,
-                                                    &mut live.semantic,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                if target_is_slot {
-                                    insert_proper_parts(places, target_place, &mut live.semantic);
-                                }
-                            }
-                        }
-                        Stmt::Return { value: Some(value) } => {
-                            if let Some(Some(place)) = places.by_expr.get(value) {
-                                insert_with_parts(places, *place, &mut live.semantic);
-                            }
-                        }
-                        _ => {}
-                    }
-                    walk_stmt_subexprs(body, stmt_id, &mut |expr| {
-                        add_call_arg(expr, &mut live);
-                    });
-                }
-            }
-            Some(CfgVertex::ForHeader(v)) => {
-                let targets = places.binding_places(body, v.loop_var);
-                live.calls.retain(|&p| !places.mentions_any(p, &targets));
-                live.semantic.retain(|&p| !places.mentions_any(p, &targets));
-            }
-            Some(CfgVertex::ForEachHeader(v)) => {
-                let targets = places.binding_places(body, v.loop_var);
-                live.calls.retain(|&p| !places.mentions_any(p, &targets));
-                live.semantic.retain(|&p| !places.mentions_any(p, &targets));
-            }
-            Some(CfgVertex::Conditional(v)) => {
-                add_call_args_in_expr(v.condition.to_idx(), &mut live);
-            }
-            Some(CfgVertex::WhileHeader(v)) => {
-                add_call_args_in_expr(v.condition.to_idx(), &mut live);
-            }
-            Some(CfgVertex::LoopEntry(v)) => {
-                for &root in v.roots().iter().rev() {
-                    add_call_args_in_expr(root.to_idx(), &mut live);
-                }
-            }
-            _ => {}
-        }
-        let prev = block_in.entry(block_idx).or_default();
-        if *prev != live {
-            *prev = live;
-            for (pred_idx, edge) in cfg.incoming_edges(block_idx) {
-                if edge.is_executable() && in_worklist.insert(pred_idx) {
-                    worklist.push_back(pred_idx);
-                }
-            }
-        }
+    let (calls_in, opaque_addr_defs) = ctx.compute_live_calls();
+    let addrs_in = ctx.reaching_address_places(&calls_in, &opaque_addr_defs);
+    let mut semantic_in = ctx.compute_live_semantic(&addrs_in, &opaque_addr_defs);
+    let mut result: FxHashMap<NodeIndex, BlockLiveness> = FxHashMap::default();
+    for (block_idx, call_set) in calls_in {
+        let semantic = semantic_in.remove(&block_idx).unwrap_or_default();
+        result.insert(block_idx, BlockLiveness { calls: call_set, semantic });
     }
-    block_in
+    for (block_idx, semantic) in semantic_in {
+        result.insert(block_idx, BlockLiveness { calls: BTreeSet::new(), semantic });
+    }
+    result
 }

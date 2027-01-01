@@ -1736,6 +1736,32 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
+    // Reusing a local buffer variable across earlier logged-only lookups and a later temp-storage
+    // read does not link the dead lookup indices to the later address when the container is copied.
+    let mut reused_buffer_source = String::from(
+        "Перем Регламент;\nПерем Кэш;\n&НаСервере\n\
+         Функция Прочитать(Метки, Пакет, Ф1, Ф2, Ф3, Ф4, Флаг)\n",
+    );
+    for i in 1..=4 {
+        reused_buffer_source += &format!(
+            "Если Ф{i} Тогда\nКлюч{i} = Регламент.А{i}; Язык{i} = Регламент.Б{i};\n\
+             Иначе\nКлюч{i} = Регламент.В{i}; Язык{i} = Регламент.Г{i};\nКонецЕсли;\n\
+             Буфер = Метки[Ключ{i}][Язык{i}]; Сообщить(Буфер);\n"
+        );
+    }
+    reused_buffer_source += "Буфер = Неопределено;\n\
+                             Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+                             Пакет.Метки = Метки;\n";
+    for i in 1..=4 {
+        reused_buffer_source += &format!("Сообщить(Пакет.Метки[Ключ{i}][Язык{i}]);\n");
+    }
+    reused_buffer_source += "Цель.Запас = АдресСхемы;\n\
+                             Буфер = АдресСхемы;\n\
+                             Д = ПолучитьИзВременногоХранилища(Буфер);\n\
+                             АдресСхемы = Неопределено;\n\
+                             КонецФункции";
+    assert_eq!(reported_in(&reused_buffer_source), 0);
+
     // Long straight-line series of independent slot writes after a closed read stay linear.
     let independent_slot_writes: String =
         (0..256).map(|i| format!("Строки[{i}].Готово = Ложь;\n")).collect();
