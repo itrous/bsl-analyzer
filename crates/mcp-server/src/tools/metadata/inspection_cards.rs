@@ -58,11 +58,11 @@ pub fn form_from_db(
 
 fn unreadable_extension_reasons(
     container: &str,
-    unreadable: &[(String, &'static str)],
+    unreadable: &[(String, std::path::PathBuf, &'static str)],
 ) -> Vec<Value> {
     unreadable
         .iter()
-        .map(|(id, code)| json!({"code": code, "origin": format!("{id}:{container}")}))
+        .map(|(id, _, code)| json!({"code": code, "origin": format!("{id}:{container}")}))
         .collect()
 }
 
@@ -113,7 +113,7 @@ pub(crate) fn form_from_db_in(
                 disk_probe::find_extension_declaring(db, workspace_roots, &container, name, true)?;
             let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
             let Some((id, path)) = lookup.sole else {
-                if let Some((first_id, _)) = lookup.unreadable.first() {
+                if let Some((first_id, _, _)) = lookup.unreadable.first() {
                     return Ok(unavailable_form_card(name, first_id, unreadable));
                 }
                 return Err(McpError::invalid_params(
@@ -121,8 +121,13 @@ pub(crate) fn form_from_db_in(
                     None,
                 ));
             };
-            let ext_roots =
-                disk_probe::resolve_inspection_roots(db, workspace_roots, Some(&id), Some(&path))?;
+            let ext_roots = disk_probe::resolve_declaring_extension_roots(
+                db,
+                workspace_roots,
+                &id,
+                &path,
+                &lookup.unreadable,
+            )?;
             (Some(id), ext_roots, false, unreadable)
         }
     };
@@ -155,18 +160,19 @@ pub(crate) fn form_from_db_in(
                 )?;
                 let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
                 if let Some((id, path)) = lookup.sole {
-                    roots = disk_probe::resolve_inspection_roots(
+                    roots = disk_probe::resolve_declaring_extension_roots(
                         db,
                         workspace_roots,
-                        Some(&id),
-                        Some(&path),
+                        &id,
+                        &path,
+                        &lookup.unreadable,
                     )?;
                     selected_root_id = Some(id);
                     try_extensions = false;
                     extra_unreadable = unreadable;
                     continue;
                 }
-                if let Some((first_id, _)) = lookup.unreadable.first() {
+                if let Some((first_id, _, _)) = lookup.unreadable.first() {
                     return Ok(unavailable_form_card(name, first_id, unreadable));
                 }
             }
@@ -414,8 +420,13 @@ pub(crate) fn template_from_db_in(
                     None,
                 ));
             };
-            let ext_roots =
-                disk_probe::resolve_inspection_roots(db, workspace_roots, Some(&id), Some(&path))?;
+            let ext_roots = disk_probe::resolve_declaring_extension_roots(
+                db,
+                workspace_roots,
+                &id,
+                &path,
+                &lookup.unreadable,
+            )?;
             (ext_roots, false, unreadable)
         }
     };
@@ -636,11 +647,12 @@ pub(crate) fn template_from_db_in(
                 disk_probe::find_extension_declaring(db, workspace_roots, &container, name, false)?;
             let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
             if let Some((id, path)) = lookup.sole {
-                roots = disk_probe::resolve_inspection_roots(
+                roots = disk_probe::resolve_declaring_extension_roots(
                     db,
                     workspace_roots,
-                    Some(&id),
-                    Some(&path),
+                    &id,
+                    &path,
+                    &lookup.unreadable,
                 )?;
                 try_extensions = false;
                 extra_unreadable = unreadable;
@@ -1993,14 +2005,20 @@ mod tests {
             Option<&str>,
             Option<&str>,
         ) -> Result<CallToolResult, McpError>;
-        for (read, item) in
-            [(form_from_db as Reader, "Dialog"), (template_from_db as Reader, "Dialog")]
-        {
+        for (read, item, is_form) in [
+            (form_from_db as Reader, "Dialog", true),
+            (template_from_db as Reader, "Dialog", false),
+        ] {
             let body = read(&db_edt, None, "Catalog", Some("Goods"), Some(item))
                 .expect("unreadable extension owner must return partial, not not-found")
                 .structured_content
                 .unwrap();
             assert_eq!(body["completeness"]["status"], "partial", "{body}");
+            if is_form {
+                assert!(body["object"]["form"].is_null(), "{body}");
+            } else {
+                assert!(body["object"]["content"].is_null(), "{body}");
+            }
             let reasons = body["completeness"]["reasons"].as_array().unwrap();
             assert!(
                 reasons.iter().any(|r| r["code"] == "owner_descriptor_unread"
@@ -2009,14 +2027,58 @@ mod tests {
             );
         }
 
-        for (read, item) in
-            [(form_from_db as Reader, "OtherForm"), (template_from_db as Reader, "OtherTpl")]
-        {
+        for (read, item, expected_uuid, is_form) in [
+            (form_from_db as Reader, "OtherForm", "10000000-0000-0000-0000-000000000093", true),
+            (template_from_db as Reader, "OtherTpl", "10000000-0000-0000-0000-000000000094", false),
+        ] {
             let body = read(&db_edt, None, "Catalog", Some("Goods"), Some(item))
                 .unwrap()
                 .structured_content
                 .unwrap();
             assert_eq!(body["completeness"]["status"], "partial", "{body}");
+            assert_eq!(body["object"]["identity"]["uuid"], expected_uuid, "{body}");
+            if is_form {
+                assert!(body["object"]["form"].is_object(), "{body}");
+                assert_eq!(body["object"]["root_id"], "Other", "{body}");
+            } else {
+                assert!(
+                    body["object"]["origin"].as_str().is_some_and(|o| o.starts_with("Other:")),
+                    "{body}"
+                );
+            }
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert!(
+                reasons.iter().any(|r| r["code"] == "owner_descriptor_unread"
+                    && r["origin"].as_str().is_some_and(|o| o.starts_with("Extension:"))),
+                "{reasons:?}"
+            );
+        }
+
+        // Malformed `.mdo` in a dependency closure of the declaring extension must still produce
+        // the declaring extension's card with `partial` completeness (not internal error).
+        let mut db_dep = database(&[
+            ("ext/Configuration/Configuration.mdo", ext_cfg),
+            ("ext/Catalogs/Goods/Goods.mdo", "<broken>"),
+            ("other/Configuration/Configuration.mdo", other_cfg),
+            ("other/Catalogs/Goods/Goods.mdo", other_owner),
+            ("other/Catalogs/Goods/Forms/OtherForm/Form.form", other_form_xml),
+        ]);
+        let mut dep_snap = ide::WorkspaceConfigsSnapshot::from_paths(vec![
+            (Some("Extension".into()), "/inspection/ext".into()),
+            (Some("Other".into()), "/inspection/other".into()),
+        ]);
+        dep_snap.closures[1] = vec![0];
+        db_dep.set_workspace_configs_snapshot(dep_snap);
+        for (read, item, expected_uuid) in [
+            (form_from_db as Reader, "OtherForm", "10000000-0000-0000-0000-000000000093"),
+            (template_from_db as Reader, "OtherTpl", "10000000-0000-0000-0000-000000000094"),
+        ] {
+            let body = read(&db_dep, None, "Catalog", Some("Goods"), Some(item))
+                .expect("malformed dependency .mdo must degrade to partial, not internal error")
+                .structured_content
+                .unwrap();
+            assert_eq!(body["completeness"]["status"], "partial", "{body}");
+            assert_eq!(body["object"]["identity"]["uuid"], expected_uuid, "{body}");
             let reasons = body["completeness"]["reasons"].as_array().unwrap();
             assert!(
                 reasons.iter().any(|r| r["code"] == "owner_descriptor_unread"
@@ -2039,7 +2101,33 @@ mod tests {
             .expect("point lookup must succeed despite unnamed sibling form")
             .structured_content
             .unwrap();
-        assert_eq!(found["object"]["root_id"], "Extension");
+        assert_eq!(found["object"]["root_id"], "Extension", "{found}");
+        assert_eq!(
+            found["object"]["identity"]["uuid"], "10000000-0000-0000-0000-000000000091",
+            "{found}"
+        );
+        assert!(found["object"]["form"].is_object(), "{found}");
+
+        // Single extension without base preserves partial descriptor-less form cards.
+        let mut db_single_ext = database(&[(
+            "ext/CommonForms/Dialog/Ext/Form.xml",
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems/><Parameters/><Attributes/></Form>",
+        )]);
+        db_single_ext
+            .set_all_config_paths(vec![(Some("Extension".into()), "/inspection/ext".into())], None);
+        let explicit =
+            form_from_db(&db_single_ext, Some("Extension"), "CommonForm", None, Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap();
+        assert_eq!(explicit["completeness"]["status"], "partial", "{explicit}");
+        assert_eq!(
+            form_from_db(&db_single_ext, None, "CommonForm", None, Some("Dialog"))
+                .unwrap()
+                .structured_content
+                .unwrap(),
+            explicit
+        );
     }
 
     #[test]
@@ -2105,6 +2193,19 @@ mod tests {
             .map(|r| r["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["EpfForm"]);
+        assert!(form_from_db(
+            &db_ext,
+            None,
+            "ExternalDataProcessor",
+            Some("Tool"),
+            Some("LeakForm")
+        )
+        .is_err());
+
+        // A single extension without base or externals must not answer for ExternalDataProcessor.
+        db_ext
+            .set_all_config_paths(vec![(Some("Extension".into()), "/inspection/ext".into())], None);
+        assert!(form_from_db(&db_ext, None, "ExternalDataProcessor", Some("Tool"), None).is_err());
         assert!(form_from_db(
             &db_ext,
             None,

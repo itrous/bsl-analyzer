@@ -66,6 +66,12 @@ impl RootDatabaseImpl {
         let Some(source) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) else {
             return (Vec::new(), None);
         };
+        let source_root = source.root(db);
+        let index = db.metadata_dir_index(source);
+        let dir_root = index.map_to_snapshot(root);
+        if !index.dirs.contains(dir_root.as_ref()) {
+            return (Vec::new(), None);
+        }
         let active_format = db.inspection_root_format(root);
         let accept_xml =
             bsl_metadata::source_layout::inspection_accepts_descriptor(active_format, true);
@@ -73,9 +79,6 @@ impl RootDatabaseImpl {
             bsl_metadata::source_layout::inspection_accepts_descriptor(active_format, false);
         let aliases = bsl_metadata::source_layout::inspection_container_aliases(container);
         let mut names = Vec::new();
-        let source_root = source.root(db);
-        let index = db.metadata_dir_index(source);
-        let dir_root = index.map_to_snapshot(root);
         let mut matched_dirs = Vec::new();
         for alias in &aliases {
             let segments: Vec<&str> = alias.split('/').filter(|s| !s.is_empty()).collect();
@@ -156,6 +159,14 @@ impl RootDatabaseImpl {
         is_form: bool,
     ) -> InspectionItemPresence {
         if !super::valid_relative(container) || !super::valid_relative(name) {
+            return InspectionItemPresence::Absent;
+        }
+        let Some(source) = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT) else {
+            return InspectionItemPresence::Absent;
+        };
+        let index = self.metadata_dir_index(source);
+        let dir_root = index.map_to_snapshot(root);
+        if !index.dirs.contains(dir_root.as_ref()) {
             return InspectionItemPresence::Absent;
         }
         let is_extension = self.is_extension_root(root);
