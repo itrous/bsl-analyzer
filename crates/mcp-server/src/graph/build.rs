@@ -10679,7 +10679,7 @@ extensions = [
                 .unwrap();
             assert_eq!(drifted.edges.len(), 1, "{:?}", drifted.edges);
             assert_eq!(
-                drifted.edges[0].call_sites_unavailable.as_deref(),
+                drifted.edges[0].call_sites_unavailable,
                 Some(ide::SOURCE_DRIFTED),
                 "{module}: retargeted &Вместо must drift: {:?}",
                 drifted.edges[0]
@@ -10807,7 +10807,7 @@ extensions = [
                 .unwrap();
             assert_eq!(answer.edges.len(), 1, "{why}: {:?}", answer.edges);
             assert_eq!(
-                answer.edges[0].call_sites_unavailable.as_deref(),
+                answer.edges[0].call_sites_unavailable,
                 Some(ide::SOURCE_DRIFTED),
                 "{why}: {:?}",
                 answer.edges[0]
@@ -10892,7 +10892,7 @@ extensions = [
             .unwrap();
         assert_eq!(corrupted.edges.len(), 1, "{:?}", corrupted.edges);
         assert_eq!(
-            corrupted.edges[0].call_sites_unavailable.as_deref(),
+            corrupted.edges[0].call_sites_unavailable,
             Some(ide::SOURCE_DRIFTED),
             "inverted src_start/src_end must report source_drifted without panicking: {:?}",
             corrupted.edges[0]
