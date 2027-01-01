@@ -109,7 +109,14 @@ pub fn is_metadata_path(path: &Path) -> bool {
 /// per-MDO structure listing (its `module_file` reverse-index entry). Callers use
 /// this to also refresh the metadata substrate on a common-module body add/remove.
 pub fn is_common_module_body_path(path: &Path) -> bool {
-    substrate_listed_family(path).is_some_and(|f| f.eq_ignore_ascii_case("CommonModules"))
+    substrate_listed_family(path).is_some_and(|family| {
+        bsl_metadata::mdo_collections::by_plural_name(family).is_some_and(|info| {
+            info.kind
+                == bsl_metadata::mdo_collections::CollectionKind::Mdo(
+                    bsl_metadata::MdoType::CommonModule,
+                )
+        })
+    })
 }
 
 /// Whether `path` is a module body whose creation or deletion changes a per-MDO
@@ -120,11 +127,7 @@ pub fn is_common_module_body_path(path: &Path) -> bool {
 /// Other module kinds (object/manager/form/command modules) resolve their owner through
 /// the directory layout at query time and need no listing refresh.
 pub fn is_substrate_listed_body_path(path: &Path) -> bool {
-    substrate_listed_family(path).is_some_and(|family| {
-        ["CommonModules", "HTTPServices", "WebServices", "IntegrationServices"]
-            .iter()
-            .any(|f| family.eq_ignore_ascii_case(f))
-    })
+    substrate_listed_family(path).is_some_and(bsl_metadata::module_path::is_substrate_listed_dir)
 }
 
 /// The `<Family>` directory name for a Designer `<Family>/<Name>/Ext/Module.bsl`

@@ -115,63 +115,45 @@ impl MetadataReferenceKind {
         Self::Subsystem,
     ];
 
+    pub const fn collection_kind(self) -> bsl_metadata::mdo_collections::CollectionKind {
+        use bsl_metadata::mdo_collections::CollectionKind;
+        match self {
+            Self::Role => CollectionKind::Mdo(MdoType::Role),
+            Self::EventSubscription => CollectionKind::Mdo(MdoType::EventSubscription),
+            Self::ScheduledJob => CollectionKind::Mdo(MdoType::ScheduledJob),
+            Self::HttpService => CollectionKind::HttpService,
+            Self::WebService => CollectionKind::WebService,
+            Self::Subsystem => CollectionKind::Mdo(MdoType::Subsystem),
+        }
+    }
+
     pub fn from_plural(s: &str) -> Option<Self> {
-        let lower = stdx::case::fold_lower_per_char(s).replace('ё', "е");
-        match lower.as_str() {
-            "роли" | "roles" => Some(Self::Role),
-            "подпискинасобытия" | "eventsubscriptions" => {
-                Some(Self::EventSubscription)
-            }
-            "регламентныезадания" | "scheduledjobs" => Some(Self::ScheduledJob),
-            "httpсервисы" | "httpservices" => Some(Self::HttpService),
-            "webсервисы" | "webservices" => Some(Self::WebService),
-            "подсистемы" | "subsystems" => Some(Self::Subsystem),
+        use bsl_metadata::mdo_collections::CollectionKind;
+        match bsl_metadata::mdo_collections::by_plural_name(s)?.kind {
+            CollectionKind::Mdo(MdoType::Role) => Some(Self::Role),
+            CollectionKind::Mdo(MdoType::EventSubscription) => Some(Self::EventSubscription),
+            CollectionKind::Mdo(MdoType::ScheduledJob) => Some(Self::ScheduledJob),
+            CollectionKind::HttpService => Some(Self::HttpService),
+            CollectionKind::WebService => Some(Self::WebService),
+            CollectionKind::Mdo(MdoType::Subsystem) => Some(Self::Subsystem),
             _ => None,
         }
     }
 
     pub const fn russian_singular(self) -> &'static str {
-        match self {
-            Self::Role => "Роль",
-            Self::EventSubscription => "ПодпискаНаСобытие",
-            Self::ScheduledJob => "РегламентноеЗадание",
-            Self::HttpService => "HTTPСервис",
-            Self::WebService => "WebСервис",
-            Self::Subsystem => "Подсистема",
-        }
+        bsl_metadata::mdo_collections::for_kind(self.collection_kind()).ru_singular
     }
 
     pub const fn english_singular(self) -> &'static str {
-        match self {
-            Self::Role => "Role",
-            Self::EventSubscription => "EventSubscription",
-            Self::ScheduledJob => "ScheduledJob",
-            Self::HttpService => "HTTPService",
-            Self::WebService => "WebService",
-            Self::Subsystem => "Subsystem",
-        }
+        bsl_metadata::mdo_collections::for_kind(self.collection_kind()).en_singular
     }
 
     pub const fn russian_plural(self) -> &'static str {
-        match self {
-            Self::Role => "Роли",
-            Self::EventSubscription => "ПодпискиНаСобытия",
-            Self::ScheduledJob => "РегламентныеЗадания",
-            Self::HttpService => "HTTPСервисы",
-            Self::WebService => "WebСервисы",
-            Self::Subsystem => "Подсистемы",
-        }
+        bsl_metadata::mdo_collections::for_kind(self.collection_kind()).ru_plural
     }
 
     pub const fn english_plural(self) -> &'static str {
-        match self {
-            Self::Role => "Roles",
-            Self::EventSubscription => "EventSubscriptions",
-            Self::ScheduledJob => "ScheduledJobs",
-            Self::HttpService => "HTTPServices",
-            Self::WebService => "WebServices",
-            Self::Subsystem => "Subsystems",
-        }
+        bsl_metadata::mdo_collections::for_kind(self.collection_kind()).xml_dir
     }
 }
 
