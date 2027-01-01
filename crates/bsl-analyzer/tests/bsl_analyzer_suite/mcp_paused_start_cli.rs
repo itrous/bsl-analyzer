@@ -35,6 +35,23 @@ impl ChildGuard {
         let mut child = self.0.take().unwrap();
         child.wait().unwrap()
     }
+
+    fn wait_output_bounded(&mut self) -> (ExitStatus, String, String) {
+        let stdout = self.as_mut().stdout.take().expect("piped stdout");
+        let stderr = self.as_mut().stderr.take().expect("piped stderr");
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = out_tx.send(std::io::read_to_string(stdout).unwrap_or_default());
+        });
+        std::thread::spawn(move || {
+            let _ = err_tx.send(std::io::read_to_string(stderr).unwrap_or_default());
+        });
+        let status = self.wait_bounded();
+        let out = out_rx.recv_timeout(HANG_WATCHDOG).expect("stdout EOF after exit");
+        let err = err_rx.recv_timeout(HANG_WATCHDOG).expect("stderr EOF after exit");
+        (status, out, err)
+    }
 }
 
 impl Drop for ChildGuard {
@@ -67,7 +84,17 @@ fn project_paused_for(pause: Duration) -> (tempfile::TempDir, u64) {
 }
 
 fn spawn_server(root: &Path, extra_args: &[&str], stderr: Stdio) -> ChildGuard {
-    let child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+    spawn_server_with_env(root, extra_args, &[], stderr)
+}
+
+fn spawn_server_with_env(
+    root: &Path,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+    stderr: Stdio,
+) -> ChildGuard {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"));
+    command
         .args(["mcp", "serve", "--profile", "workspace", "-s"])
         .arg(root.join("src"))
         .args(extra_args)
@@ -84,10 +111,11 @@ fn spawn_server(root: &Path, extra_args: &[&str], stderr: Stdio) -> ChildGuard {
         .env_remove("EMBEDDING_MODEL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .unwrap();
-    ChildGuard::new(child)
+        .stderr(stderr);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    ChildGuard::new(command.spawn().unwrap())
 }
 
 fn initialize_request(id: u64) -> Value {
@@ -153,26 +181,55 @@ fn baseline_config_under_source_dir_and_invalid_cli_args_respect_pause_order() {
     assert_eq!(answer["error"]["data"]["until_epoch_secs"], until, "{answer}");
     assert!(!child.wait_bounded().success());
 
-    // Static CLI syntax errors must fail immediately instead of being masked as a retryable pause.
+    // Static CLI/env errors and broken external baseline configs outside `--source-dir` must fail
+    // immediately instead of being masked as a retryable pause.
     let (project_bad, _) = project_paused_for(LONG_PAUSE);
-    let mut bad_child = spawn_server(
-        project_bad.path(),
-        &["--mode", "stdio", "--external", "broken"],
-        Stdio::piped(),
-    );
-    drop(bad_child.as_mut().stdin.take());
-    let output = bad_child.0.take().unwrap().wait_with_output().unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty(), "expected no JSON-RPC pause refusal on stdout");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("NAME=PATH"), "expected CLI syntax error on stderr, got: {stderr}");
+    let broken_outside = project_bad.path().join("broken-baseline.toml");
+    fs::write(&broken_outside, "not = [toml\n").unwrap();
+    let broken_outside_arg = broken_outside.to_string_lossy().into_owned();
+    struct InvalidCase<'a> {
+        args: &'a [&'a str],
+        env: &'a [(&'a str, &'a str)],
+        stderr: &'a str,
+    }
+    let invalid_cases = [
+        InvalidCase {
+            args: &["--mode", "stdio", "--external", "broken"],
+            env: &[],
+            stderr: "NAME=PATH",
+        },
+        InvalidCase {
+            args: &["--mode", "stdio"],
+            env: &[("BSL_SEARCH_BASELINE_CONFIG", "")],
+            stderr: "BSL_SEARCH_BASELINE_CONFIG must not be empty",
+        },
+        InvalidCase {
+            args: &["--mode", "stdio", "--baseline-config", broken_outside_arg.as_str()],
+            env: &[],
+            stderr: "broken-baseline.toml",
+        },
+    ];
+    for case in invalid_cases {
+        let mut bad_child =
+            spawn_server_with_env(project_bad.path(), case.args, case.env, Stdio::piped());
+        drop(bad_child.as_mut().stdin.take());
+        let (status, stdout, stderr) = bad_child.wait_output_bounded();
+        assert!(!status.success(), "expected failure for args={:?} env={:?}", case.args, case.env);
+        assert!(stdout.is_empty(), "expected no JSON-RPC pause refusal on stdout, got: {stdout}");
+        assert!(
+            stderr.contains(case.stderr),
+            "expected {:?} on stderr, got: {stderr}",
+            case.stderr
+        );
+    }
 }
 
 #[test]
 fn lifted_pause_before_delayed_initialize_reports_zero_remaining() {
     let (project, _) = project_paused_for(LONG_PAUSE);
-    let mut child = spawn_server(project.path(), &["--mode", "stdio"], Stdio::null());
+    let mut child = spawn_server(project.path(), &["--mode", "stdio"], Stdio::piped());
     let stdout = child.as_mut().stdout.take().unwrap();
+    let stderr = child.as_mut().stderr.take().unwrap();
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -185,6 +242,10 @@ fn lifted_pause_before_delayed_initialize_reports_zero_remaining() {
                 break;
             }
         }
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = err_tx.send(std::io::read_to_string(stderr).unwrap_or_default());
     });
 
     // Wait for `refuse_stdio` to become active via `ping`, then lift the pause before `initialize`.
@@ -209,4 +270,13 @@ fn lifted_pause_before_delayed_initialize_reports_zero_remaining() {
     assert_eq!(error["data"]["remaining_seconds"], 0, "{answer}");
     assert!(error["data"]["until_epoch_secs"].is_null(), "{answer}");
     assert!(!child.wait_bounded().success());
+    let stderr_text = err_rx.recv_timeout(HANG_WATCHDOG).expect("stderr EOF after exit");
+    assert!(
+        stderr_text.contains("the pause has ended"),
+        "expected stderr to match lifted pause state, got: {stderr_text}"
+    );
+    assert!(
+        !stderr_text.contains("start the server when the pause ends"),
+        "stderr must not contradict lifted pause state: {stderr_text}"
+    );
 }

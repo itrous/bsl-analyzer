@@ -12,10 +12,9 @@ pub(crate) const BASELINE_CONFIG_ENV: &str = "BSL_SEARCH_BASELINE_CONFIG";
 
 pub(crate) type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-/// The external patch chosen by the flag or the environment, if either selected one.
-pub(crate) fn select_baseline_config(
-    flag: Option<&Path>,
-) -> CliResult<Option<project_model::ExternalSearchBaseline>> {
+/// The path to the external patch chosen by the flag or the environment, validated and
+/// resolved without reading the file.
+pub(crate) fn resolve_baseline_config_path(flag: Option<&Path>) -> CliResult<Option<PathBuf>> {
     let (path, source) = match flag {
         Some(path) => (path.to_path_buf(), "--baseline-config"),
         None => match env::var_os(BASELINE_CONFIG_ENV) {
@@ -36,7 +35,24 @@ pub(crate) fn select_baseline_config(
             format!("failed to resolve {source} {}: {error}", path.display()),
         )
     })?;
-    Ok(Some(project_model::ExternalSearchBaseline::load(&path)?))
+    Ok(Some(path))
+}
+
+/// Loads a resolved external baseline config path.
+pub(crate) fn load_baseline_config(
+    path: &Path,
+) -> CliResult<project_model::ExternalSearchBaseline> {
+    Ok(project_model::ExternalSearchBaseline::load(path)?)
+}
+
+/// The external patch chosen by the flag or the environment, if either selected one.
+pub(crate) fn select_baseline_config(
+    flag: Option<&Path>,
+) -> CliResult<Option<project_model::ExternalSearchBaseline>> {
+    let Some(path) = resolve_baseline_config_path(flag)? else {
+        return Ok(None);
+    };
+    Ok(Some(load_baseline_config(&path)?))
 }
 
 /// The process-wide PostgreSQL pool limit, rejected early when invalid.

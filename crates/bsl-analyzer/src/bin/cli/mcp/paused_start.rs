@@ -37,13 +37,20 @@ pub(super) fn admit(source: &Path, mode: McpServeMode) -> io::Result<()> {
     if let Err(error) = refused {
         tracing::warn!(%error, "the client was not told that the sources are paused");
     }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
+    let signal = stdx::read_gate::signal_path(source);
+    let message = if fresh_deadline(source).is_some() {
         format!(
             "reading of the project sources is paused by {}; start the server when the pause ends",
-            stdx::read_gate::signal_path(source).display()
-        ),
-    ))
+            signal.display()
+        )
+    } else {
+        format!(
+            "reading of the project sources was paused by {}; the pause has ended, start the \
+             server again",
+            signal.display()
+        )
+    };
+    Err(io::Error::new(io::ErrorKind::WouldBlock, message))
 }
 
 /// The end of a pause that is still in force after `budget`.
@@ -51,10 +58,15 @@ fn pause_outlasting(source: &Path, budget: Duration) -> Option<SystemTime> {
     let deadline = Instant::now() + budget;
     match stdx::read_gate::wait_until_open(source, &|| Instant::now() >= deadline) {
         stdx::read_gate::Wait::Open => None,
-        stdx::read_gate::Wait::Cancelled => stdx::read_gate::gates_for(source)
-            .into_iter()
-            .filter_map(|gate| gate.deadline_fresh())
-            .max()
-            .or_else(|| stdx::read_gate::PauseGate::new(source).deadline_fresh()),
+        stdx::read_gate::Wait::Cancelled => fresh_deadline(source),
+    }
+}
+
+fn fresh_deadline(source: &Path) -> Option<SystemTime> {
+    let gates = stdx::read_gate::gates_for(source);
+    if !gates.is_empty() {
+        gates.into_iter().filter_map(|gate| gate.deadline_fresh()).max()
+    } else {
+        stdx::read_gate::PauseGate::new(source).deadline_fresh()
     }
 }

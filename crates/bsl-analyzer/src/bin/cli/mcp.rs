@@ -526,14 +526,28 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     if let Some(ref options) = http_options {
         warn_on_wildcard_allowlist(&options.allowed_hosts);
     }
-    // Validate static env knobs before waiting on a source pause, and admit the pause before
-    // any gated file read (`select_baseline_config` may read a file beneath `--source-dir`).
+    // Validate static env knobs and baseline config selection before waiting on a source pause;
+    // load an external config outside `--source-dir` up front, deferring one under a pause gate.
     super::baseline_config::pool_max()?;
+    let baseline_path =
+        super::baseline_config::resolve_baseline_config_path(args.baseline_config.as_deref())?;
     if let Some(dir) = args.source_dir.as_deref() {
         stdx::read_gate::register(dir);
+    }
+    let external = match baseline_path.as_deref() {
+        Some(path) if stdx::read_gate::gates_for(path).is_empty() => {
+            Some(super::baseline_config::load_baseline_config(path)?)
+        }
+        _ => None,
+    };
+    if let Some(dir) = args.source_dir.as_deref() {
         paused_start::admit(dir, mode)?;
     }
-    let external = super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+    let external = match (external, baseline_path.as_deref()) {
+        (Some(over), _) => Some(over),
+        (None, Some(path)) => Some(super::baseline_config::load_baseline_config(path)?),
+        (None, None) => None,
+    };
     if let Some(over) = &external {
         if !mcp_server::project::set_baseline_override(over.clone()) {
             return Err(io::Error::new(
