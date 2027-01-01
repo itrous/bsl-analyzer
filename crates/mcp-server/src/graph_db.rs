@@ -921,6 +921,30 @@ fn durable_file_key_with_aliases(
     durable_file_key(roots, file)
 }
 
+// Patch paths come from the canonical walk, including the old spelling of a removed
+// file. Reopening that spelling on Windows can resolve to its case-renamed successor.
+fn changed_file_key(
+    roots: Option<&bsl_search::WorkspaceRoots>,
+    file: &str,
+) -> (Option<String>, Option<String>) {
+    #[cfg(windows)]
+    if let Some(roots) = roots.filter(|_| project_model::is_bsl_source_path(Path::new(file))) {
+        // Verbatim Windows paths require native separators, including after the prefix.
+        let native;
+        let file = if file.contains('/') {
+            native = file.replace('/', "\\");
+            &native
+        } else {
+            file
+        };
+        let path = Path::new(file);
+        if let Some(key) = roots.root_of(path, path) {
+            return (Some(key.root_id), Some(key.path));
+        }
+    }
+    durable_file_key(roots, Some(file))
+}
+
 fn install_changed_file_keys(
     conn: &Connection,
     changed_files: &[String],
@@ -939,7 +963,7 @@ fn install_changed_file_keys(
         "INSERT OR IGNORE INTO changed_file_keys (root_id, path) VALUES (?1, ?2)",
     )?;
     for file in changed_files {
-        let (Some(root_id), Some(path)) = durable_file_key(roots, Some(file)) else {
+        let (Some(root_id), Some(path)) = changed_file_key(roots, file) else {
             anyhow::bail!("incremental update: changed file is outside registered roots: {file}");
         };
         insert.execute(params![root_id, path])?;
@@ -2713,7 +2737,7 @@ fn write_body_patch(
                 );
             };
             let (Some(root_id), Some(path)) =
-                durable_file_key(project.search_roots.as_ref(), Some(&canonical))
+                changed_file_key(project.search_roots.as_ref(), &canonical)
             else {
                 anyhow::bail!(
                     "incremental update: changed file is outside registered roots: {canonical}"
@@ -2747,7 +2771,7 @@ fn write_body_patch(
                 continue;
             }
             let (Some(root_id), Some(path)) =
-                durable_file_key(project.search_roots.as_ref(), Some(&canonical))
+                changed_file_key(project.search_roots.as_ref(), &canonical)
             else {
                 anyhow::bail!(
                     "incremental update: removed file is outside registered roots: {canonical}"
@@ -2823,7 +2847,7 @@ fn write_body_patch(
                 .filter_map(|path| {
                     let path_text = path.to_string_lossy();
                     let (root_id, key_path) =
-                        durable_file_key(project.search_roots.as_ref(), Some(path_text.as_ref()));
+                        changed_file_key(project.search_roots.as_ref(), path_text.as_ref());
                     root_id.zip(key_path).map(|(root, key)| bsl_search::FileKey::new(root, key))
                 })
                 .collect();
@@ -2953,7 +2977,7 @@ fn plan_caller_delta(
 
     let mut index_callers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (file, profile) in sig_changed {
-        let (root_id, path) = durable_file_key(roots, Some(file));
+        let (root_id, path) = changed_file_key(roots, file);
         let Some(file_key) =
             root_id.zip(path).map(|(root_id, path)| bsl_search::FileKey::new(root_id, path))
         else {
