@@ -318,6 +318,107 @@ fn apply_backward_assign(
     }
 }
 
+/// Computes, for every container/index part, the slot places built on it that can hold a
+/// temp-storage address according to value-copy flow from temp-storage operations (`Read`,
+/// `Release`, `Put`, `Allocate`, `Check { proves_address: true }`). Follows only value copies
+/// and slot renamings across container/index aliases — never sibling fields on the same object —
+/// so copying a container into state or a slot activates only nested address slots, never dead
+/// logged-only lookups.
+fn address_slots_by_part(
+    places: &Places,
+    body: &Body,
+    calls: &FxHashMap<ExprIdx, AddressCall>,
+) -> Vec<Vec<Place>> {
+    let mut copy_adj: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
+    let mut seen_edges: FxHashSet<(Place, Place)> = FxHashSet::default();
+    let mut address_places: FxHashSet<Place> = FxHashSet::default();
+    let mut worklist: Vec<Place> = Vec::new();
+
+    for &call in calls.values() {
+        let arg = match call {
+            AddressCall::Read(e)
+            | AddressCall::Release(e)
+            | AddressCall::Put(e)
+            | AddressCall::Check { address: e, proves_address: true } => e,
+            AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => continue,
+        };
+        if let Some(Some(place)) = places.by_expr.get(&arg) {
+            if !places.is_literal(*place) && address_places.insert(*place) {
+                worklist.push(*place);
+            }
+        }
+    }
+
+    for (_, stmt) in body.stmts_iter() {
+        let Stmt::Assign { target, value } = stmt else { continue };
+        let Some(target_place) = places.by_expr.get(target).copied().flatten() else { continue };
+        if places.is_literal(target_place) {
+            continue;
+        }
+        if matches!(calls.get(value), Some(AddressCall::Put(_) | AddressCall::Allocate))
+            && address_places.insert(target_place)
+        {
+            worklist.push(target_place);
+        }
+        if let Some(src) = copy_source(places, body, *value) {
+            if !places.is_literal(src) && target_place != src {
+                let edge =
+                    if target_place < src { (target_place, src) } else { (src, target_place) };
+                if seen_edges.insert(edge) {
+                    copy_adj[target_place as usize].push(src);
+                    copy_adj[src as usize].push(target_place);
+                }
+            }
+        }
+    }
+
+    let mut proper_parts = Vec::new();
+    let mut seen_parts = FxHashSet::default();
+    while let Some(place) = worklist.pop() {
+        for &neighbor in &copy_adj[place as usize] {
+            if address_places.insert(neighbor) {
+                worklist.push(neighbor);
+            }
+        }
+        if places.shape(place).is_slot() {
+            proper_parts.clear();
+            seen_parts.clear();
+            proper_parts.extend(&places.shape(place).parts);
+            while let Some(part) = proper_parts.pop() {
+                if places.is_literal(part) || !seen_parts.insert(part) {
+                    continue;
+                }
+                for &alias in &copy_adj[part as usize] {
+                    if let Some(renamed) = places.renamed(place, part, alias) {
+                        if !places.is_literal(renamed) && address_places.insert(renamed) {
+                            worklist.push(renamed);
+                        }
+                    }
+                }
+                proper_parts.extend(&places.shape(part).parts);
+            }
+        }
+    }
+
+    let mut by_part: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
+    for &place in &address_places {
+        if !places.shape(place).is_slot() {
+            continue;
+        }
+        proper_parts.clear();
+        seen_parts.clear();
+        proper_parts.extend(&places.shape(place).parts);
+        while let Some(part) = proper_parts.pop() {
+            if places.is_literal(part) || !seen_parts.insert(part) {
+                continue;
+            }
+            by_part[part as usize].push(place);
+            proper_parts.extend(&places.shape(part).parts);
+        }
+    }
+    by_part
+}
+
 /// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, both the places
 /// flowing into upcoming temp-storage calls (`calls`) and the broader set of places that can
 /// affect future address-analysis operations (`semantic`). Uses forward `reaching_aliases` so
@@ -331,31 +432,7 @@ pub(super) fn block_liveness(
     named_through: &[Vec<Place>],
 ) -> FxHashMap<NodeIndex, BlockLiveness> {
     let tracked = container_places(places, body);
-    let mut active_slot_heads: FxHashSet<&str> = FxHashSet::default();
-    for (_, stmt) in body.stmts_iter() {
-        let Stmt::Assign { target, .. } = stmt else { continue };
-        if let Some(tp) = places.by_expr.get(target).copied().flatten() {
-            let shape = places.shape(tp);
-            if shape.is_slot() {
-                active_slot_heads.insert(shape.head.as_str());
-            }
-        }
-    }
-    for &call in calls.values() {
-        let arg = match call {
-            AddressCall::Read(e)
-            | AddressCall::Release(e)
-            | AddressCall::Put(e)
-            | AddressCall::Check { address: e, proves_address: true } => e,
-            _ => continue,
-        };
-        if let Some(Some(place)) = places.by_expr.get(&arg) {
-            let shape = places.shape(*place);
-            if shape.is_slot() {
-                active_slot_heads.insert(shape.head.as_str());
-            }
-        }
-    }
+    let address_slots_of = address_slots_by_part(places, body, calls);
     let tracked_named_through: Vec<Vec<Place>> = if tracked.is_empty() {
         Vec::new()
     } else {
@@ -492,19 +569,14 @@ pub(super) fn block_liveness(
                                 if places.kept.contains(&target_place) || target_is_slot {
                                     if let Some(src) = copy_src {
                                         insert_with_parts(places, src, &mut live.semantic);
-                                        for &nested in &named_through[src as usize] {
-                                            if nested != src
-                                                && places.shape(nested).is_slot()
-                                                && active_slot_heads
-                                                    .contains(places.shape(nested).head.as_str())
-                                                && has_renamed_target(
-                                                    places,
-                                                    nested,
-                                                    src,
-                                                    target_place,
-                                                    slot_entry,
-                                                )
-                                            {
+                                        for &nested in &address_slots_of[src as usize] {
+                                            if has_renamed_target(
+                                                places,
+                                                nested,
+                                                src,
+                                                target_place,
+                                                slot_entry,
+                                            ) {
                                                 insert_with_parts(
                                                     places,
                                                     nested,

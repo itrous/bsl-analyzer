@@ -1698,6 +1698,44 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
+    // Nested address fields copied only on the RHS (`АдресСхемы = Основной.Адрес / Резервный.Адрес`)
+    // stay live when their containers are later saved into state, while unrelated logged-only
+    // indexed lookups on another container stay dead even when another array slot is written.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Основной, Резервный",
+            &format!(
+                "{return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Основной.Адрес;\n\
+                 Иначе\nАдресСхемы = Резервный.Адрес;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 Кэш = Основной; Настройки.Запас = Резервный;\n\
+                 АдресСхемы = Неопределено;\n\
+                 Возврат СтрШаблон(\"%1 %2 %3 %4\", Вариант1, Вариант2, Вариант3, Вариант4);"
+            )
+        ),
+        0
+    );
+    let mut logged_old_and_new = logged_index_branches.clone();
+    for i in 1..=4 {
+        logged_old_and_new.push_str(&format!("Сообщить(Цель.Метки[Ключ{i}][Язык{i}]);\n"));
+    }
+    assert_eq!(
+        reported_in(&format!(
+            "Перем Регламент;\nПерем Кэш;\n&НаСервере\n\
+             Функция Прочитать(Метки, Цель, Коды, Ф1, Ф2, Ф3, Ф4, Флаг)\n\
+             Коды[0] = 0;\n\
+             {logged_old_and_new}\
+             Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+             Цель.Код = 1; Цель.Номер = 2; Цель.Метки = Метки;\n\
+             Цель.Запас = АдресСхемы;\n\
+             Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+             АдресСхемы = Неопределено;\n\
+             КонецФункции"
+        )),
+        0
+    );
+
     // Long straight-line series of independent slot writes after a closed read stay linear.
     let independent_slot_writes: String =
         (0..256).map(|i| format!("Строки[{i}].Готово = Ложь;\n")).collect();
