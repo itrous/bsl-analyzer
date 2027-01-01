@@ -352,24 +352,40 @@ pub(super) fn is_full_rebuild_only_mdo_owner(owner: &str) -> bool {
 /// Add every form sharing a graph node with a `form/` id already in `owners`, together with its
 /// module. A base form and the extension form of the same name are one node, so replacing the
 /// rows of one takes away the rows of the other unless both are projected again.
+///
+/// Returns `false` if any form module in `universe` is reached through a symlinked path while a
+/// `form/` owner is being replaced: a new or retargeted symlink can shift a form's walked key
+/// without changing its canonical `.bsl` fingerprint, so incremental prefix deletion must fall
+/// back to a full rebuild.
 pub(super) fn append_namesake_forms(
     universe: &crate::graph::universe::ScannedUniverse,
     owners: &mut Vec<String>,
     forms: &mut Vec<PathBuf>,
-) {
+) -> bool {
     let touched = collect_touched_form_keys(owners);
     if touched.is_empty() {
-        return;
+        return true;
     }
     for (_, module_path) in &universe.files {
         let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
-        let text = walked.to_string_lossy().replace('\\', "/");
-        let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
+        let walked_text = walked.to_string_lossy().replace('\\', "/");
+        let walked_key = ide::form_key_for_path(&walked_text);
+        if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path) {
+            if walked_key.is_some()
+                || ide::form_key_for_path(&module_path.to_string_lossy().replace('\\', "/"))
+                    .is_some()
+            {
+                return false;
+            }
+            continue;
+        }
+        let Some((owner, form_name)) = walked_key else { continue };
         if touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
             owners.push(format_form_owner_id(owner, &form_name));
             forms.push(module_path.clone());
         }
     }
+    true
 }
 
 /// Collect form owners and BSL paths owned by the MDO owners of a single XML file.

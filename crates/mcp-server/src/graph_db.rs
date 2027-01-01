@@ -1801,7 +1801,10 @@ pub(crate) fn local_metadata_delta(
                 continue;
             }
             let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
-            let Some(owner) = completeness::form_owner_id(walked) else { continue };
+            if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path) {
+                return Ok(None);
+            }
+            let Some(owner) = completeness::form_owner_id(module_path) else { continue };
             owners.push(owner);
             found_owner = true;
         }
@@ -1809,7 +1812,9 @@ pub(crate) fn local_metadata_delta(
             return Ok(None);
         }
     }
-    completeness::append_namesake_forms(universe, &mut owners, &mut forms);
+    if !completeness::append_namesake_forms(universe, &mut owners, &mut forms) {
+        return Ok(None);
+    }
     owners.sort();
     owners.dedup();
     forms.sort();
