@@ -9,6 +9,7 @@ use crate::define_metadata;
 use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::{FormType, ModuleType};
+use hir::platform_facts::{managed_form_event_context, FormEventContext};
 use hir::AnnotationKind;
 use ide_db::TextRange;
 use std::collections::HashMap;
@@ -28,20 +29,11 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "warning",
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequiredContext {
-    Server,
-    Client,
-    ServerNoContext,
-}
-
-impl RequiredContext {
-    fn directive_text(self) -> &'static str {
-        match self {
-            Self::Server => "&НаСервере",
-            Self::Client => "&НаКлиенте",
-            Self::ServerNoContext => "&НаСервереБезКонтекста",
-        }
+fn directive_text(required: FormEventContext) -> &'static str {
+    match required {
+        FormEventContext::Server => "&НаСервере",
+        FormEventContext::Client => "&НаКлиенте",
+        FormEventContext::ServerNoContext => "&НаСервереБезКонтекста",
     }
 }
 
@@ -69,85 +61,7 @@ impl ActualDirective {
     }
 }
 
-/// Event name (as written in `Form.xml`) -> context its handler must be compiled for.
-static EVENT_TABLE: &[(&str, RequiredContext)] = &[
-    ("AdditionalDetailProcessing", RequiredContext::Client),
-    ("AfterDeleteRow", RequiredContext::Client),
-    ("AfterWrite", RequiredContext::Client),
-    ("AfterWriteAtServer", RequiredContext::Server),
-    ("AutoComplete", RequiredContext::Client),
-    ("BeforeAddRow", RequiredContext::Client),
-    ("BeforeClose", RequiredContext::Client),
-    ("BeforeCollapse", RequiredContext::Client),
-    ("BeforeCreate", RequiredContext::Client),
-    ("BeforeDelete", RequiredContext::Client),
-    ("BeforeDeleteRow", RequiredContext::Client),
-    ("BeforeEditEnd", RequiredContext::Client),
-    ("BeforeExpand", RequiredContext::Client),
-    ("BeforeLoadDataFromSettingsAtServer", RequiredContext::Server),
-    ("BeforeLoadUserSettingsAtServer", RequiredContext::Server),
-    ("BeforeLoadVariantAtServer", RequiredContext::Server),
-    ("BeforeRowChange", RequiredContext::Client),
-    ("BeforeStartEdit", RequiredContext::Client),
-    ("BeforeStartQuickEdit", RequiredContext::Client),
-    ("BeforeWrite", RequiredContext::Client),
-    ("BeforeWriteAtServer", RequiredContext::Server),
-    ("ChoiceProcessing", RequiredContext::Client),
-    ("Clearing", RequiredContext::Client),
-    ("Click", RequiredContext::Client),
-    ("Creating", RequiredContext::Client),
-    ("DetailProcessing", RequiredContext::Client),
-    ("DocumentComplete", RequiredContext::Client),
-    ("Drag", RequiredContext::Client),
-    ("DragCheck", RequiredContext::Client),
-    ("DragEnd", RequiredContext::Client),
-    ("DragStart", RequiredContext::Client),
-    ("EditTextChange", RequiredContext::Client),
-    ("ExternalEvent", RequiredContext::Client),
-    ("FillCheckProcessingAtServer", RequiredContext::Server),
-    ("NavigationProcessing", RequiredContext::Client),
-    ("NewWriteProcessing", RequiredContext::Client),
-    ("NotificationProcessing", RequiredContext::Client),
-    ("OnActivate", RequiredContext::Client),
-    ("OnActivateCell", RequiredContext::Client),
-    ("OnActivateDate", RequiredContext::Client),
-    ("OnActivateField", RequiredContext::Client),
-    ("OnActivateRow", RequiredContext::Client),
-    ("OnChange", RequiredContext::Client),
-    ("OnChangeAreaContent", RequiredContext::Client),
-    ("OnChangeDisplaySettings", RequiredContext::Client),
-    ("OnClick", RequiredContext::Client),
-    ("OnClose", RequiredContext::Client),
-    ("OnCreateAtServer", RequiredContext::Server),
-    ("OnCurrentPageChange", RequiredContext::Client),
-    ("OnCurrentRepresentationPeriodChange", RequiredContext::Client),
-    ("OnEditEnd", RequiredContext::Client),
-    ("OnGetDataAtServer", RequiredContext::ServerNoContext),
-    ("OnLoadDataFromSettingsAtServer", RequiredContext::Server),
-    ("OnLoadUserSettingsAtServer", RequiredContext::Server),
-    ("OnLoadVariantAtServer", RequiredContext::Server),
-    ("OnOpen", RequiredContext::Client),
-    ("OnPeriodOutput", RequiredContext::Client),
-    ("OnReadAtServer", RequiredContext::Server),
-    ("OnReopen", RequiredContext::Client),
-    ("OnSaveDataInSettingsAtServer", RequiredContext::Server),
-    ("OnSaveUserSettingsAtServer", RequiredContext::Server),
-    ("OnSaveVariantAtServer", RequiredContext::Server),
-    ("OnStartEdit", RequiredContext::Client),
-    ("OnUpdateUserSettingSetAtServer", RequiredContext::Server),
-    ("OnWriteAtServer", RequiredContext::Server),
-    ("Opening", RequiredContext::Client),
-    ("RefreshRequestProcessing", RequiredContext::Client),
-    ("Selection", RequiredContext::Client),
-    ("StartChoice", RequiredContext::Client),
-    ("StartListChoice", RequiredContext::Client),
-    ("TextEditEnd", RequiredContext::Client),
-    ("Tuning", RequiredContext::Client),
-    ("URLProcessing", RequiredContext::Client),
-    ("ValueChoice", RequiredContext::Client),
-];
-
-type BoundEvents<'a> = HashMap<String, Vec<(&'a str, RequiredContext)>>;
+type BoundEvents<'a> = HashMap<String, Vec<(&'a str, FormEventContext)>>;
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let code = DiagnosticCode::FormEventHandlerDirective;
@@ -175,12 +89,10 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     // Handler name (case-folded) -> every table event bound to it.
     let mut bound: BoundEvents = HashMap::new();
     for handler in &form.event_handlers {
-        let Some((event, required)) =
-            EVENT_TABLE.iter().find(|(name, _)| *name == handler.event_type)
-        else {
+        let Some((event, required)) = managed_form_event_context(&handler.event_type) else {
             continue;
         };
-        bound.entry(handler.handler_name.fold_lower()).or_default().push((event, *required));
+        bound.entry(handler.handler_name.fold_lower()).or_default().push((event, required));
     }
 
     if bound.is_empty() {
@@ -250,7 +162,7 @@ fn check_method(
             "Обработчик события «{}» объявлен {}: платформа такой обработчик не вызывает, требуется {}",
             event,
             actual.declared_text(),
-            required.directive_text()
+            directive_text(required)
         ),
         severity: ctx.severity(code),
         range: name_range,
@@ -276,14 +188,14 @@ fn actual_directive(annotations: &[hir::Annotation]) -> Option<ActualDirective> 
 
 /// Only the combinations verified by a live probe. `&НаКлиентеНаСервере` is never reported:
 /// `AtClientAtServerFormMethod` already covers it.
-fn is_dead(required: RequiredContext, actual: ActualDirective) -> bool {
+fn is_dead(required: FormEventContext, actual: ActualDirective) -> bool {
     use ActualDirective as A;
     match required {
-        RequiredContext::Server => {
+        FormEventContext::Server => {
             matches!(actual, A::ServerNoContext | A::Client | A::ClientServerNoContext)
         }
-        RequiredContext::Client => matches!(actual, A::Server | A::None),
-        RequiredContext::ServerNoContext => matches!(actual, A::Server | A::Client | A::None),
+        FormEventContext::Client => matches!(actual, A::Server | A::None),
+        FormEventContext::ServerNoContext => matches!(actual, A::Server | A::Client | A::None),
     }
 }
 

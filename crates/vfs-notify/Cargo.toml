@@ -19,6 +19,7 @@ rustc-hash.workspace = true
 
 stdx.workspace = true
 bsl-conventions.workspace = true
+bsl-metadata.workspace = true
 vfs.workspace = true
 paths.workspace = true
 

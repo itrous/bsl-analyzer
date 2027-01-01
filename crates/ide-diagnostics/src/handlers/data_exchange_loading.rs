@@ -28,9 +28,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     ],
 };
 
-const MONITORED_PROCEDURES: &[&str] =
-    &["передзаписью", "beforewrite", "призаписи", "onwrite", "передудалением", "beforedelete"];
-
 /// Library functions whose body is a `ОбменДанными.Загрузка`-derived check, so
 /// guarding the handler with them is equivalent to the literal check. The БСП/ЗУП
 /// wrapper is recognised out of the box; projects extend the list through the
@@ -359,8 +356,7 @@ fn is_applicable_module(ctx: &DiagnosticsContext) -> bool {
 }
 
 fn is_monitored_procedure(name: &Name) -> bool {
-    let lower_name = name.as_str().fold_lower();
-    MONITORED_PROCEDURES.contains(&lower_name.as_str())
+    hir::platform_facts::is_data_write_event_handler(name.as_str())
 }
 
 fn has_guard_pattern(body: &Body, find_first: bool, wrappers: &[(String, String)]) -> bool {

@@ -1516,10 +1516,9 @@ impl NotifyActor {
                                     .borrow()
                                     .iter()
                                     .any(|d| d.as_path() == parent))
-                                && parent
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(is_external_collection_dir_name)
+                                && parent.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+                                    bsl_metadata::external_collection_kind(s).is_some()
+                                })
                         });
                         if parent_is_external_collection
                             && !self.is_hard_excluded(plain)
@@ -1573,7 +1572,7 @@ impl NotifyActor {
                         // subdirectories that already appeared inside it.
                         if parent_is_any_watched_only_dir
                             && !parent_is_external_collection
-                            && is_external_collection_dir_name(name)
+                            && bsl_metadata::external_collection_kind(name).is_some()
                             && !self.is_hard_excluded(plain)
                         {
                             self.dynamic_watch_only_dirs.borrow_mut().insert(path.clone());
@@ -2212,7 +2211,7 @@ impl NotifyActor {
             let Some(col_name) = col_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !is_external_collection_dir_name(col_name) {
+            if bsl_metadata::external_collection_kind(col_name).is_none() {
                 continue;
             }
             if let Some(abs_col) = Utf8PathBuf::from_path_buf(col_dir.clone())
@@ -3092,15 +3091,6 @@ fn is_priority_ext_dir_name(name: &str) -> bool {
 
 fn is_priority_container_dir_name(name: &str) -> bool {
     is_priority_ext_dir_name(name) || is_external_container_dir_name(name)
-}
-
-fn is_external_collection_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("ExternalDataProcessors")
-        || name.eq_ignore_ascii_case("ExternalReports")
-        || matches!(
-            name.to_lowercase().as_str(),
-            "внешниеобработки" | "внешниеотчеты" | "внешниеотчёты" | "внешниеотче\u{0308}ты"
-        )
 }
 
 fn probe_edt_project_manifest(dir: &Path) -> Option<PathBuf> {

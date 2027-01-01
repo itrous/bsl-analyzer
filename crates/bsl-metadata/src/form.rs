@@ -176,42 +176,7 @@ impl FormAttribute {
 /// `(event, default handler)` pairs: the configurator names a new handler after its
 /// event, in the configuration's script language. Used only when the form's real
 /// bindings cannot be read - see [`Form::ordinary_without_dialog`].
-pub const ORDINARY_FORM_DEFAULT_HANDLERS: &[(&str, &str)] = &[
-    ("ПередОткрытием", "ПередОткрытием"),
-    ("BeforeOpen", "BeforeOpen"),
-    ("ПриОткрытии", "ПриОткрытии"),
-    ("OnOpen", "OnOpen"),
-    ("ПриПовторномОткрытии", "ПриПовторномОткрытии"),
-    ("OnReopen", "OnReopen"),
-    ("ПередЗакрытием", "ПередЗакрытием"),
-    ("BeforeClose", "BeforeClose"),
-    ("ПриЗакрытии", "ПриЗакрытии"),
-    ("OnClose", "OnClose"),
-    ("ОбработкаВыбора", "ОбработкаВыбора"),
-    ("ChoiceProcessing", "ChoiceProcessing"),
-    ("ОбработкаОповещения", "ОбработкаОповещения"),
-    ("NotificationProcessing", "NotificationProcessing"),
-    ("ОбработкаЗаписиНовогоОбъекта", "ОбработкаЗаписиНовогоОбъекта"),
-    ("NewObjectWriteProcessing", "NewObjectWriteProcessing"),
-    ("ОбновлениеОтображения", "ОбновлениеОтображения"),
-    ("RefreshDisplay", "RefreshDisplay"),
-    ("ВнешнееСобытие", "ВнешнееСобытие"),
-    ("ExternalEvent", "ExternalEvent"),
-    // The form extension: object forms bind the write events and the data change,
-    // report and data processor forms the saved-values pair.
-    ("ПередЗаписью", "ПередЗаписью"),
-    ("BeforeWrite", "BeforeWrite"),
-    ("ПриЗаписи", "ПриЗаписи"),
-    ("OnWrite", "OnWrite"),
-    ("ПослеЗаписи", "ПослеЗаписи"),
-    ("AfterWrite", "AfterWrite"),
-    ("ПриИзмененииДанных", "ПриИзмененииДанных"),
-    ("OnDataChange", "OnDataChange"),
-    ("ПередСохранениемЗначений", "ПередСохранениемЗначений"),
-    ("BeforeSaveValues", "BeforeSaveValues"),
-    ("ПослеВосстановленияЗначений", "ПослеВосстановленияЗначений"),
-    ("AfterRestoreValues", "AfterRestoreValues"),
-];
+pub use bsl_platform::event_handlers::ORDINARY_FORM_DEFAULT_HANDLERS;
 
 /// [`ORDINARY_FORM_DEFAULT_HANDLERS`] as event handlers.
 pub fn ordinary_form_default_handlers() -> Vec<FormEventHandler> {

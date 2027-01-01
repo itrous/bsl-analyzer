@@ -58,9 +58,11 @@ fn metadata_type_ru(dir_name: &str) -> Option<&'static str> {
     // стабильным набором коллекций формата EMBED_TEXT_VERSION=1, чтобы не
     // менять ключ эмбеддингов существующих индексов и не перехватывать
     // родительские каталоги вложенных расширений вроде `Bots/` или `Roles/`.
+    use bsl_metadata::mdo_collections::CollectionKind;
+
     let info = bsl_metadata::mdo_collections::by_xml_dir(dir_name)?;
-    let supported = match info.mdo_type {
-        Some(mdo) => !matches!(
+    let supported = match info.kind {
+        CollectionKind::Mdo(mdo) => !matches!(
             mdo,
             bsl_metadata::MdoType::ExternalDataSource
                 | bsl_metadata::MdoType::Queue
@@ -72,19 +74,17 @@ fn metadata_type_ru(dir_name: &str) -> Option<&'static str> {
                 | bsl_metadata::MdoType::Role
                 | bsl_metadata::MdoType::ScheduledJob
         ),
-        None => matches!(
-            info.xml_dir,
-            "WebServices"
-                | "HTTPServices"
-                | "FilterCriteria"
-                | "SettingsStorages"
-                | "FunctionalOptions"
-                | "CommonForms"
-                | "CommonCommands"
-                | "SessionParameters"
-                | "Sequences"
-                | "DocumentJournals"
-        ),
+        CollectionKind::WebService
+        | CollectionKind::HttpService
+        | CollectionKind::FilterCriterion
+        | CollectionKind::SettingsStorage
+        | CollectionKind::FunctionalOption
+        | CollectionKind::CommonForm
+        | CollectionKind::CommonCommand
+        | CollectionKind::SessionParameter
+        | CollectionKind::Sequence
+        | CollectionKind::DocumentJournal => true,
+        _ => false,
     };
     supported.then_some(info.ru_singular)
 }

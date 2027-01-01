@@ -207,7 +207,7 @@ replay. CLI, direct stdio/HTTP и reference/library callers используют
 ### Владение данными и диагностиками
 
 В проекте соблюдается строгое разделение ответственности между слоями:
-- **Факты и метаданные**: Знания о платформе (включая [курируемые оверлеи](TYPE_SYSTEM.md#платформенные-оверлеи-platform-overlays)) и метаданных проекта принадлежат нижним слоям (`bsl-platform`, `bsl-metadata`).
+- **Факты и метаданные**: Знания о платформе (включая [курируемые оверлеи](TYPE_SYSTEM.md#платформенные-оверлеи-platform-overlays) и реестр обработчиков событий `bsl-platform::event_handlers`, проецируемый через `hir::platform_facts`) и метаданных проекта принадлежат нижним слоям (`bsl-platform`, `bsl-metadata`).
 - **Семантический анализ**: Логика вывода типов и разрешения имен сосредоточена в `hir-ty` и `hir-def`.
 - **Диагностики**: Обнаружение семантических несоответствий происходит в `hir-ty`; оформление и выдача сообщений пользователю — в `ide-diagnostics`.
 
@@ -218,7 +218,7 @@ replay. CLI, direct stdio/HTTP и reference/library callers используют
 Инварианты слоёв и SSOT проверяются в CI тестами крейта `bsl-conventions` (`cargo test -p bsl-conventions --test gate --test arch_gate`):
 
 - **`gate.rs`** — полнота словаря конвенционных имён (`gate_allowlist.tsv`), храповик размера production-файлов (`file_budget_allowlist.tsv`, бюджет 1000 prod-строк) и запрет повторного разбора SDBL / CST-обходов CFG / `DataflowSolver` в хендлерах `ide-diagnostics`.
-- **`arch_gate.rs`** — храповики Clean/PoEAA/SSOT (`arch_gate_allowlist.tsv`): монотонный граф слоёв всех 50 крейтов по `cargo metadata` (включая единого владельца `notify` в `vfs-notify`), структурный `syn`-разбор production-кода на `bsl_types::testing`, test-код в `stdx`, границы фасадов (`PlatformData::instance`, `RootDatabaseImpl` downcast, watcher и `platform_help`), чистоту `hir-def/body/lower`, Debug-ветвление по `locale` и `.to_lowercase()` в домене/семантике, гигиену хендлеров `ide-diagnostics` (per-method запросы в file-level `check`, `descendants()` в `single_pass`, прямые `LineIndex::new`), дубли таблиц коллекций 1С и process-ref комментарии.
+- **`arch_gate.rs`** — храповики Clean/PoEAA/SSOT (`arch_gate_allowlist.tsv`): монотонный граф слоёв всех 50 крейтов по `cargo metadata` (включая единого владельца `notify` в `vfs-notify`), структурный `syn`-разбор production-кода на `bsl_types::testing`, test-код в `stdx`, границы фасадов (`PlatformData::instance`, `RootDatabaseImpl` downcast, watcher и `platform_help`), чистоту `hir-def/body/lower`, Debug-ветвление по `locale` и `.to_lowercase()` в домене/семантике, гигиену хендлеров `ide-diagnostics` (per-method запросы в file-level `check`, `descendants()` в `single_pass`, прямые `LineIndex::new`), дубли таблиц коллекций 1С и обработчиков событий платформы, и process-ref комментарии.
 
 ## Salsa и модель вычислений
 

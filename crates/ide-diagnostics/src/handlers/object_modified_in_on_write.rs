@@ -20,9 +20,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     lsp_severity_override: "",
 };
 
-/// Lowercased handler names (Russian and English spelling).
-const HANDLER_NAMES: &[&str] = &["призаписи", "onwrite"];
-
 /// Lowercased spellings of the object reference (`ЭтотОбъект` / `ThisObject`).
 const THIS_OBJECT_NAMES: &[&str] = &["этотобъект", "thisobject"];
 
@@ -58,9 +55,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
         return;
     }
     let Some(decl) = ctx.decl() else { return };
-    if decl.is_function
-        || !HANDLER_NAMES.contains(&fold_lower_per_char(decl.name.as_str()).as_str())
-    {
+    if decl.is_function || !hir::platform_facts::is_on_write_event_handler(decl.name.as_str()) {
         return;
     }
     let Some(mdo) = metadata.mdo.as_ref() else { return };

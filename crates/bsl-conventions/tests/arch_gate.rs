@@ -343,70 +343,41 @@ fn load_workspace_metadata_and_check_g1(
 }
 
 // ---------------------------------------------------------------------------
-// Workspace-derived authoritative tables (zero hand-duplicated vocabularies)
+// Domain-owned authoritative vocabularies (read directly from bsl-metadata / bsl-platform)
 // ---------------------------------------------------------------------------
 
-/// Extract authoritative English & Russian 1C collection names directly from already-parsed
-/// `bsl-metadata` ASTs (`COLLECTION_ALIASES`, `canonical_collection_dir`, `MdoType::russian_plural`)
-/// so `arch_gate` neither duplicates the vocabulary nor re-parses those files.
-fn load_authoritative_mdo_collections(
-    parsed_by_rel: &BTreeMap<String, &syn::File>,
-) -> BTreeSet<String> {
-    struct StrLitCollector(BTreeSet<String>);
-    impl<'ast> Visit<'ast> for StrLitCollector {
-        fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-            let v = lit.value();
-            if v.chars().count() >= 4
-                && !v.contains('/')
-                && !v.contains('.')
-                && !v.chars().any(char::is_whitespace)
-            {
-                self.0.insert(v.to_lowercase());
-            }
-        }
-    }
-
-    let mut out = BTreeSet::new();
-    if let Some(parsed) = parsed_by_rel.get("crates/bsl-metadata/src/source_layout.rs") {
-        for item in &parsed.items {
-            if let syn::Item::Const(c) = item {
-                if c.ident == "COLLECTION_ALIASES" {
-                    let mut col = StrLitCollector(BTreeSet::new());
-                    col.visit_item_const(c);
-                    out.extend(col.0);
-                }
-            }
-        }
-    }
-    if let Some(parsed) = parsed_by_rel.get("crates/bsl-metadata/src/module_path.rs") {
-        for item in &parsed.items {
-            if let syn::Item::Fn(f) = item {
-                if f.sig.ident == "canonical_collection_dir" {
-                    let mut col = StrLitCollector(BTreeSet::new());
-                    col.visit_item_fn(f);
-                    out.extend(col.0);
-                }
-            }
-        }
-    }
-    if let Some(parsed) = parsed_by_rel.get("crates/bsl-metadata/src/metadata_object.rs") {
-        for item in &parsed.items {
-            if let syn::Item::Impl(imp) = item {
-                for impl_item in &imp.items {
-                    if let syn::ImplItem::Fn(f) = impl_item {
-                        if f.sig.ident == "russian_plural" {
-                            let mut col = StrLitCollector(BTreeSet::new());
-                            col.visit_impl_item_fn(f);
-                            out.extend(col.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
+fn authoritative_mdo_collections() -> BTreeSet<String> {
+    let out: BTreeSet<String> = bsl_metadata::mdo_collections::all_collection_dir_names()
+        .map(|name| stdx::unicode::normalize_nfc(name).to_lowercase())
+        .collect();
     assert!(
-        out.len() >= 45 && out.contains("catalogs") && out.contains("справочники"),
+        out.len() >= 45
+            && out.contains("catalogs")
+            && out.contains("справочники")
+            && out.contains("webservices")
+            && out.contains("commonforms")
+            && out.contains("recalculations")
+            && out.contains("перерасчеты")
+            && out.contains("перерасчёты"),
         "failed to load bilingual authoritative collection names from bsl-metadata (got {})",
+        out.len()
+    );
+    out
+}
+
+fn authoritative_platform_event_handlers() -> BTreeSet<String> {
+    let out: BTreeSet<String> = bsl_platform::event_handlers::all_module_event_handler_names()
+        .map(str::to_lowercase)
+        .collect();
+    assert!(
+        out.len() >= 60
+            && out.contains("передзаписью")
+            && out.contains("beforewrite")
+            && out.contains("присозданиинасервере")
+            && out.contains("oncreateatserver")
+            && !out.contains("selection")
+            && !out.contains("tuning"),
+        "failed to load authoritative platform module event handlers from bsl-platform (got {})",
         out.len()
     );
     out
@@ -758,108 +729,22 @@ fn is_debug_locale_expr(expr: &syn::Expr) -> bool {
     }
 }
 
-/// Counts distinct authoritative collection names owned directly by a single `const`,
-/// `static`, or `match` — skipping `#[cfg(test)]` sub-nodes and stopping at nested
-/// `const` / `static` / `fn` / `match` items so independent inner tables are counted
-/// individually rather than merged into an enclosing `match`.
-fn count_distinct_collections_directly<F: FnOnce(&mut CollectionCounter<'_>)>(
-    collections: &BTreeSet<String>,
-    visit_fn: F,
-) -> usize {
-    let mut counter = CollectionCounter { collections, found: BTreeSet::new() };
-    visit_fn(&mut counter);
-    counter.found.len()
+/// Single-pass G6 table-ownership frame: accumulates distinct NFC-normalized collection
+/// and platform event-handler names seen inside one AST table owner (`const`, `static`,
+/// associated `const`, `match`, `matches!`, or outermost array / tuple / macro-expression
+/// list outside an enclosing owner).
+#[derive(Default)]
+struct G6Frame {
+    collections: BTreeSet<String>,
+    event_handlers: BTreeSet<String>,
 }
 
-struct CollectionCounter<'a> {
-    collections: &'a BTreeSet<String>,
-    found: BTreeSet<String>,
-}
-
-impl<'ast> Visit<'ast> for CollectionCounter<'_> {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if is_test_only_attrs(item_attrs(item))
-            || matches!(item, syn::Item::Const(_) | syn::Item::Static(_) | syn::Item::Fn(_))
-        {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-        if is_test_only_attrs(expr_attrs(expr)) || matches!(expr, syn::Expr::Match(_)) {
-            return;
-        }
-        visit::visit_expr(self, expr);
-    }
-
-    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if is_test_only_attrs(&arm.attrs) {
-            return;
-        }
-        visit::visit_arm(self, arm);
-    }
-
-    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
-        if is_test_only_attrs(&fv.attrs) {
-            return;
-        }
-        visit::visit_field_value(self, fv);
-    }
-
-    fn visit_field_pat(&mut self, fp: &'ast syn::FieldPat) {
-        if is_test_only_attrs(&fp.attrs) {
-            return;
-        }
-        visit::visit_field_pat(self, fp);
-    }
-
-    fn visit_pat_type(&mut self, pt: &'ast syn::PatType) {
-        if is_test_only_attrs(&pt.attrs) {
-            return;
-        }
-        visit::visit_pat_type(self, pt);
-    }
-
-    fn visit_receiver(&mut self, r: &'ast syn::Receiver) {
-        if is_test_only_attrs(&r.attrs) {
-            return;
-        }
-        visit::visit_receiver(self, r);
-    }
-
-    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
-        if is_test_only_attrs(&arg.attrs) {
-            return;
-        }
-        visit::visit_bare_fn_arg(self, arg);
-    }
-
-    fn visit_generic_param(&mut self, param: &'ast syn::GenericParam) {
-        let attrs = match param {
-            syn::GenericParam::Lifetime(l) => &l.attrs,
-            syn::GenericParam::Type(t) => &t.attrs,
-            syn::GenericParam::Const(c) => &c.attrs,
-        };
-        if is_test_only_attrs(attrs) {
-            return;
-        }
-        visit::visit_generic_param(self, param);
-    }
-
-    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        if is_test_only_attrs(stmt_attrs(stmt)) {
-            return;
-        }
-        visit::visit_stmt(self, stmt);
-    }
-
-    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-        let key = lit.value().to_lowercase();
-        if self.collections.contains(&key) {
-            self.found.insert(key);
-        }
-    }
+// shortcut: syntactic AST-owner counting without Rust dataflow analysis; literals inside
+// one `const`/`static`/`match` body share that owner's frame, upgrade only if a real
+// workspace false positive appears
+enum G6Slot {
+    Owner(G6Frame),
+    Barrier,
 }
 
 /// Structurally extract expressions / items / statements from macro invocation arguments
@@ -1068,9 +953,12 @@ struct ArchVisitor<'a> {
     is_file_check_handler: bool,
     is_single_pass_handler: bool,
     in_check_body: bool,
+    /// Single-pass G6 ownership stack (no second AST walker, no double macro parsing).
+    g6_stack: Vec<G6Slot>,
     scopes: Vec<ScopeFrame>,
     active_cfgs: Vec<String>,
     collections: &'a BTreeSet<String>,
+    event_handlers: &'a BTreeSet<String>,
     out: &'a mut GateFindings,
 }
 
@@ -1513,21 +1401,62 @@ impl<'a> ArchVisitor<'a> {
         }
         false
     }
+    fn in_g6_owner(&self) -> bool {
+        matches!(self.g6_stack.last(), Some(G6Slot::Owner(_)))
+    }
+
+    fn push_g6_owner(&mut self) {
+        self.g6_stack.push(G6Slot::Owner(G6Frame::default()));
+    }
+
+    fn pop_g6_owner(&mut self) {
+        if let Some(G6Slot::Owner(frame)) = self.g6_stack.pop() {
+            if !matches!(self.crate_name, "bsl-metadata" | "bsl-conventions")
+                && frame.collections.len() >= 4
+            {
+                record(self.out, "g6_duplicate_mdo_collection_table", self.rel, 1);
+            }
+            if self.crate_name != "bsl-platform" && frame.event_handlers.len() >= 4 {
+                record(self.out, "g6_duplicate_platform_event_handler_table", self.rel, 1);
+            }
+        }
+    }
+
+    fn push_g6_barrier(&mut self) {
+        self.g6_stack.push(G6Slot::Barrier);
+    }
+
+    fn pop_g6_barrier(&mut self) {
+        let _ = self.g6_stack.pop();
+    }
+
     fn visit_parsed_macro_body(&mut self, body: ParsedMacroBody) {
         match body {
             ParsedMacroBody::Matches { scrutinee, pat, guard } => {
                 if is_debug_locale_expr(&scrutinee) {
                     record(self.out, "g4_no_debug_locale_dispatch", self.rel, 1);
                 }
+                self.push_g6_barrier();
                 self.visit_expr(&scrutinee);
+                self.pop_g6_barrier();
+
+                self.push_g6_owner();
                 self.visit_pat(&pat);
                 if let Some(g) = guard {
                     self.visit_expr(&g);
                 }
+                self.pop_g6_owner();
             }
             ParsedMacroBody::Exprs(exprs) => {
+                let opened = !self.in_g6_owner();
+                if opened {
+                    self.push_g6_owner();
+                }
                 for expr in &exprs {
                     self.visit_expr(expr);
+                }
+                if opened {
+                    self.pop_g6_owner();
                 }
             }
             ParsedMacroBody::Items(file) => {
@@ -1557,9 +1486,11 @@ impl<'a> ArchVisitor<'a> {
     }
 
     fn visit_macro_rules_bodies(&mut self, mac: &syn::Macro) {
+        self.push_g6_barrier();
         for body in parse_macro_rules_bodies(mac) {
             self.visit_parsed_macro_body(body);
         }
+        self.pop_g6_barrier();
     }
 }
 
@@ -1731,6 +1662,25 @@ impl<'ast> Visit<'ast> for ArchVisitor<'_> {
         visit::visit_generic_param(self, param);
     }
 
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        if let Some(G6Slot::Owner(frame)) = self.g6_stack.last_mut() {
+            let key = stdx::unicode::normalize_nfc(&lit.value()).to_lowercase();
+            if self.collections.contains(&key) {
+                frame.collections.insert(key.clone());
+            }
+            if self.event_handlers.contains(&key) {
+                frame.event_handlers.insert(key);
+            }
+        }
+    }
+
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        // Attribute strings (e.g. `#[doc = "..."]`) are never table entries.
+        self.push_g6_barrier();
+        visit::visit_attribute(self, attr);
+        self.pop_g6_barrier();
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         if is_test_only_attrs(stmt_attrs(stmt)) {
             return;
@@ -1770,7 +1720,9 @@ impl<'ast> Visit<'ast> for ArchVisitor<'_> {
         if self.is_file_check_handler && item.sig.ident == "check_body" {
             self.in_check_body = true;
         }
+        self.push_g6_barrier();
         visit::visit_item_fn(self, item);
+        self.pop_g6_barrier();
         self.in_check_body = prev;
     }
 
@@ -1783,35 +1735,80 @@ impl<'ast> Visit<'ast> for ArchVisitor<'_> {
         {
             record(self.out, "g2_stdx_no_test_internals", self.rel, 1);
         }
+        self.push_g6_barrier();
         visit::visit_impl_item_fn(self, item);
+        self.pop_g6_barrier();
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        if is_test_only_attrs(&item.attrs) {
+            return;
+        }
+        self.push_g6_barrier();
+        visit::visit_trait_item_fn(self, item);
+        self.pop_g6_barrier();
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
         if is_test_only_attrs(&item.attrs) {
             return;
         }
-        if !matches!(self.crate_name, "bsl-metadata" | "bsl-conventions")
-            && count_distinct_collections_directly(self.collections, |c| {
-                c.visit_expr(&item.expr);
-            }) >= 4
-        {
-            record(self.out, "g6_duplicate_mdo_collection_table", self.rel, 1);
-        }
+        self.push_g6_owner();
         visit::visit_item_const(self, item);
+        self.pop_g6_owner();
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
         if is_test_only_attrs(&item.attrs) {
             return;
         }
-        if !matches!(self.crate_name, "bsl-metadata" | "bsl-conventions")
-            && count_distinct_collections_directly(self.collections, |c| {
-                c.visit_expr(&item.expr);
-            }) >= 4
-        {
-            record(self.out, "g6_duplicate_mdo_collection_table", self.rel, 1);
-        }
+        self.push_g6_owner();
         visit::visit_item_static(self, item);
+        self.pop_g6_owner();
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        if is_test_only_attrs(&item.attrs) {
+            return;
+        }
+        self.push_g6_owner();
+        visit::visit_impl_item_const(self, item);
+        self.pop_g6_owner();
+    }
+
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        if is_test_only_attrs(&item.attrs) {
+            return;
+        }
+        if item.default.is_some() {
+            self.push_g6_owner();
+            visit::visit_trait_item_const(self, item);
+            self.pop_g6_owner();
+        } else {
+            visit::visit_trait_item_const(self, item);
+        }
+    }
+
+    fn visit_expr_array(&mut self, expr: &'ast syn::ExprArray) {
+        let opened = !self.in_g6_owner();
+        if opened {
+            self.push_g6_owner();
+        }
+        visit::visit_expr_array(self, expr);
+        if opened {
+            self.pop_g6_owner();
+        }
+    }
+
+    fn visit_expr_tuple(&mut self, expr: &'ast syn::ExprTuple) {
+        let opened = !self.in_g6_owner();
+        if opened {
+            self.push_g6_owner();
+        }
+        visit::visit_expr_tuple(self, expr);
+        if opened {
+            self.pop_g6_owner();
+        }
     }
 
     fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
@@ -1827,16 +1824,18 @@ impl<'ast> Visit<'ast> for ArchVisitor<'_> {
         if is_debug_locale_expr(&expr.expr) {
             record(self.out, "g4_no_debug_locale_dispatch", self.rel, 1);
         }
-        if !matches!(self.crate_name, "bsl-metadata" | "bsl-conventions")
-            && count_distinct_collections_directly(self.collections, |c| {
-                for arm in &expr.arms {
-                    c.visit_arm(arm);
-                }
-            }) >= 4
-        {
-            record(self.out, "g6_duplicate_mdo_collection_table", self.rel, 1);
+        for attr in &expr.attrs {
+            self.visit_attribute(attr);
         }
-        visit::visit_expr_match(self, expr);
+        self.push_g6_barrier();
+        self.visit_expr(&expr.expr);
+        self.pop_g6_barrier();
+
+        self.push_g6_owner();
+        for arm in &expr.arms {
+            self.visit_arm(arm);
+        }
+        self.pop_g6_owner();
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -2055,6 +2054,7 @@ struct ScanContext<'a> {
     file_check_handlers: &'a BTreeSet<String>,
     single_pass_handlers: &'a BTreeSet<String>,
     collections: &'a BTreeSet<String>,
+    event_handlers: &'a BTreeSet<String>,
 }
 
 fn scan_parsed_source(
@@ -2072,9 +2072,11 @@ fn scan_parsed_source(
         is_file_check_handler: top_mod.is_some_and(|m| ctx.file_check_handlers.contains(m)),
         is_single_pass_handler: top_mod.is_some_and(|m| ctx.single_pass_handlers.contains(m)),
         in_check_body: false,
+        g6_stack: Vec::new(),
         scopes: Vec::new(),
         active_cfgs: Vec::new(),
         collections: ctx.collections,
+        event_handlers: ctx.event_handlers,
         out,
     };
     match parsed {
@@ -2155,12 +2157,14 @@ fn workspace_respects_clean_architecture_gates() {
         .collect();
     let file_check_handlers = collect_file_check_handlers(&parsed_by_rel);
     let single_pass_handlers = collect_single_pass_handlers(&parsed_by_rel);
-    let collections = load_authoritative_mdo_collections(&parsed_by_rel);
+    let collections = authoritative_mdo_collections();
+    let event_handlers = authoritative_platform_event_handlers();
 
     let scan_ctx = ScanContext {
         file_check_handlers: &file_check_handlers,
         single_pass_handlers: &single_pass_handlers,
         collections: &collections,
+        event_handlers: &event_handlers,
     };
 
     for (crate_name, path, rel) in &pkg_prod_files {
@@ -2374,6 +2378,7 @@ fn g2_g3_g4_detectors_handle_scoping_macros_globs_and_positional_debug_locale() 
         file_check_handlers: &empty,
         single_pass_handlers: &empty,
         collections: &empty,
+        event_handlers: &empty,
     };
 
     // Lexical `use` scoping, expression-level #[cfg(test)], watcher constructor separation,
@@ -3039,24 +3044,15 @@ fn g5_g6_detectors_handle_bilingual_tables_independent_consts_char_quotes_and_mo
         "#[cfg(test)] block inside production fn must not register single_pass handler"
     );
 
-    let collections: BTreeSet<String> = [
-        "catalogs",
-        "documents",
-        "enums",
-        "tasks",
-        "справочники",
-        "документы",
-        "перечисления",
-        "задачи",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    // Load authoritative vocabularies directly from `bsl-metadata` and `bsl-platform`.
+    let collections = authoritative_mdo_collections();
+    let event_handlers = authoritative_platform_event_handlers();
 
     let scan_ctx = ScanContext {
         file_check_handlers: &file_checks,
         single_pass_handlers: &single_pass,
         collections: &collections,
+        event_handlers: &event_handlers,
     };
     let mut findings = GateFindings::new();
     scan_snippet(
@@ -3103,6 +3099,193 @@ pub fn f(b: bool) {
 "#,
         &scan_ctx,
         &mut findings,
+    );
+
+    // Verify each G6 table container independently so no missed path can hide behind
+    // another path's double-count (including tuple-initialized impl/trait consts, nested
+    // row-array alias tables, closure-backed static with array/vec!, match scrutinee,
+    // macro_rules! inside const, local `let` inside match arm, and matches!).
+    let event_cases: &[(&str, &str)] = &[
+        (
+            "crates/ide-diagnostics/src/handlers/g6_const.rs",
+            r#"const EVENTS: &[&str] = &["передзаписью", "beforewrite", "призаписи", "onwrite"];"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_static_closure_array.rs",
+            r#"static LAZY: fn() -> [&'static str; 4] = || ["передзаписью", "beforewrite", "призаписи", "onwrite"];"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_static_closure_vec.rs",
+            r#"static LAZY: fn() -> Vec<&'static str> = || vec!["передзаписью", "beforewrite", "призаписи", "onwrite"];"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_impl_tuple_const.rs",
+            r#"struct Rule; impl Rule { const EVENTS: (&str, &str, &str, &str) = ("ПередЗаписью", "BeforeWrite", "ПриЗаписи", "OnWrite"); }"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_trait_tuple_const.rs",
+            r#"trait Hook { const EVENTS: (&str, &str, &str, &str) = ("ПриОткрытии", "OnOpen", "ПередЗакрытием", "BeforeClose"); }"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_local_vec.rs",
+            r#"pub fn check(n: &str) -> bool { vec!["передзаписью", "beforewrite", "призаписи", "onwrite"].contains(&n) }"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_match_scrutinee.rs",
+            r#"pub fn idx(n: &str) -> usize { match ["ПриОткрытии", "OnOpen", "ПередЗакрытием", "BeforeClose"].iter().position(|&s| s == n) { Some(i) => i, None => 4 } }"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_matches_macro.rs",
+            r#"pub fn check(n: &str) -> bool { matches!(n, "передзаписью" | "beforewrite" | "призаписи" | "onwrite") }"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_const_macro_rules.rs",
+            r#"const EVENTS: [&str; 4] = { macro_rules! names { () => { ["ПриОткрытии", "OnOpen", "ПередЗакрытием", "BeforeClose"] } } names!() };"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_managed_en.rs",
+            r#"const EVENTS: &[&str] = &["OnCreateAtServer", "OnReadAtServer", "OnWriteAtServer", "BeforeWriteAtServer"];"#,
+        ),
+        (
+            "crates/ide-diagnostics/src/handlers/g6_client_form_events.rs",
+            r#"const CLIENT_EVENTS: &[&str] = &["OnClick", "OnChange", "BeforeRowChange", "OnStartEdit"];"#,
+        ),
+    ];
+    for &(rel, src) in event_cases {
+        scan_snippet("ide-diagnostics", rel, src, &scan_ctx, &mut findings);
+        assert_eq!(
+            findings.get(&("g6_duplicate_platform_event_handler_table".into(), rel.into())),
+            Some(&1),
+            "{rel} must report exactly 1 duplicate event handler table"
+        );
+    }
+
+    // Form.xml generic UI control words (`Selection`, `Tuning`, `Clearing`, `Creating`) are NOT
+    // module event handler names and must not false-positive.
+    scan_snippet(
+        "bsl-metadata",
+        "crates/bsl-metadata/src/form_layout.rs",
+        r#"const LAYOUT: &[&str] = &["Selection", "Tuning", "Clearing", "Creating"];"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_platform_event_handler_table".into(),
+            "crates/bsl-metadata/src/form_layout.rs".into()
+        )),
+        None,
+        "Form.xml UI control words must not be conflated with module event handlers"
+    );
+
+    // Core collection-table shapes: Recalculations + NFD normalization, tuple scrutinee,
+    // LazyLock static, match with guards/arms, and independent sub-threshold arrays inside `fn`.
+    scan_snippet(
+        "ide",
+        "crates/ide/src/recalc_and_nfd.rs",
+        r#"const DIRS: &[(&str, &str)] = &[("CalculationRegisters", "РегистрыРасчета"), ("Recalculations", "Перерасче\u{0308}ты")];"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    scan_snippet(
+        "ide",
+        "crates/ide/src/tuple_scrutinee.rs",
+        r#"fn f() -> bool { match ("Catalogs", "Documents", "Reports", "Tasks") { _ => true } }"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    scan_snippet(
+        "ide",
+        "crates/ide/src/lazy_and_match.rs",
+        r#"fn ru(s: &str) -> Option<&'static str> { match s { n if n.eq_ignore_ascii_case("Catalogs") => Some("Справочники"), n if n.eq_ignore_ascii_case("Documents") => Some("Документы"), _ => None } } static TABLE: std::sync::LazyLock<Vec<(&str, &str)>> = std::sync::LazyLock::new(|| { let mut v = Vec::new(); v.push(("Catalogs", "Справочники")); v.push(("Documents", "Документы")); v });"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    scan_snippet(
+        "ide",
+        "crates/ide/src/independent_fn_arrays.rs",
+        r#"fn fill(src: &mut Vec<&'static str>, dst: &mut Vec<&'static str>) -> usize { let total = { let a = ["Catalogs", "Documents"]; src.extend(a); let b = ["Reports", "Tasks"]; dst.extend(b); src.len() + dst.len() }; total }"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/ide/src/recalc_and_nfd.rs".into()
+        )),
+        Some(&1),
+        "`Recalculations` and NFD-decomposed Russian names must match authoritative NFC names"
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/ide/src/tuple_scrutinee.rs".into()
+        )),
+        Some(&1),
+        "tuple table in match scrutinee must be caught"
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/ide/src/lazy_and_match.rs".into()
+        )),
+        Some(&2),
+        "bilingual match (guard + arm) and LazyLock static must each report 1"
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/ide/src/independent_fn_arrays.rs".into()
+        )),
+        None,
+        "independent sub-threshold arrays inside a function body must not merge"
+    );
+
+    scan_snippet(
+        "vfs-notify",
+        "crates/vfs-notify/src/aliases.rs",
+        r#"const ALIASES: &[(&str, &[&str])] = &[("ExternalDataProcessors", &["ВнешниеОбработки"]), ("ExternalReports", &["ВнешниеОтчеты", "ВнешниеОтчёты", "ВнешниеОтче\u{0308}ты"])];"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    scan_snippet(
+        "bsl-search",
+        "crates/bsl-search/src/mdo_all_matches.rs",
+        r#"pub fn supported(dir: &str) -> bool { matches!(dir, "WebServices" | "HTTPServices" | "CommonForms" | "CommonCommands") }"#,
+        &scan_ctx,
+        &mut findings,
+    );
+    scan_snippet(
+        "bsl-platform",
+        "crates/bsl-platform/src/event_handlers.rs",
+        r#"const EVENTS: &[&str] = &["передзаписью", "beforewrite", "призаписи", "onwrite"];"#,
+        &scan_ctx,
+        &mut findings,
+    );
+
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/vfs-notify/src/aliases.rs".into()
+        )),
+        Some(&1),
+        "nested row-array alias table must be counted as 1 table, not split into sub-threshold rows"
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_mdo_collection_table".into(),
+            "crates/bsl-search/src/mdo_all_matches.rs".into()
+        )),
+        Some(&1),
+        "matches! over mdo_collections::ALL names outside bsl-metadata must be caught"
+    );
+    assert_eq!(
+        findings.get(&(
+            "g6_duplicate_platform_event_handler_table".into(),
+            "crates/bsl-platform/src/event_handlers.rs".into()
+        )),
+        None,
+        "authoritative platform event handler tables inside bsl-platform must be allowed"
     );
 
     assert_eq!(
