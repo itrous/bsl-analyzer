@@ -7,6 +7,10 @@ use base_db::SourceDatabase;
 
 use crate::RootDatabaseImpl;
 
+#[path = "inspection_lookup.rs"]
+mod lookup;
+pub use lookup::InspectionItemPresence;
+
 /// Binary freshness is separate from the source-text file universe.
 pub type OrdinaryFormFingerprint =
     (PathBuf, Option<bsl_metadata::inspection_sources::BinaryFingerprint>);
@@ -214,7 +218,7 @@ impl RootDatabaseImpl {
     }
 }
 
-fn valid_relative(relative: &str) -> bool {
+pub(super) fn valid_relative(relative: &str) -> bool {
     !relative.contains('\\')
         && std::path::Path::new(relative)
             .components()
@@ -802,92 +806,6 @@ impl RootDatabaseImpl {
             _ => {}
         }
         true
-    }
-
-    /// Descriptor names in one container; a missing content file still leaves its identity.
-    pub fn inspection_names(&self, root: &std::path::Path, container: &str) -> Vec<String> {
-        self.inspection_names_with_status(root, container).0
-    }
-
-    /// Descriptor names in one container plus an optional completeness code when an EDT owner
-    /// `.mdo` exists in the source set but is unread, malformed, or mismatched.
-    pub fn inspection_names_with_status(
-        &self,
-        root: &std::path::Path,
-        container: &str,
-    ) -> (Vec<String>, Option<&'static str>) {
-        let db = self;
-        if !valid_relative(container) {
-            return (Vec::new(), None);
-        }
-        let Some(source) = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT) else {
-            return (Vec::new(), None);
-        };
-        let active_format = db.inspection_root_format(root);
-        let accept_xml =
-            bsl_metadata::source_layout::inspection_accepts_descriptor(active_format, true);
-        let accept_mdo =
-            bsl_metadata::source_layout::inspection_accepts_descriptor(active_format, false);
-        let aliases = bsl_metadata::source_layout::inspection_container_aliases(container);
-        let mut names = Vec::new();
-        let files = source.root(db).file_set();
-        for id in files.iter() {
-            let Some(path) = files.path_for_file(&id) else { continue };
-            let Ok(rel) = path.as_path().strip_prefix(root) else { continue };
-            let Some(parent) = rel.parent() else { continue };
-            let parent_str = parent.to_string_lossy().replace('\\', "/");
-            if accept_xml
-                && aliases.iter().any(|a| stdx::case::eq_ignore_case(&parent_str, a))
-                && rel.extension().is_some_and(|ext| {
-                    ext.to_string_lossy().eq_ignore_ascii_case(bsl_conventions::XML_EXTENSION)
-                })
-            {
-                if let Some(name) = rel.file_stem().and_then(|s| s.to_str()) {
-                    names.push(name.to_string());
-                }
-            } else if accept_mdo
-                && rel.extension().is_some_and(|ext| {
-                    ext.to_string_lossy().eq_ignore_ascii_case(bsl_conventions::MDO_EXTENSION)
-                })
-            {
-                if let Some(grandparent) = parent.parent() {
-                    let gp_str = grandparent.to_string_lossy().replace('\\', "/");
-                    if aliases.iter().any(|a| stdx::case::eq_ignore_case(&gp_str, a))
-                        && rel.file_stem() == parent.file_name()
-                    {
-                        if let Some(name) = rel.file_stem().and_then(|s| s.to_str()) {
-                            names.push(name.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        let mut incomplete = None;
-        if accept_mdo {
-            for alias in &aliases {
-                let Some((owner_mdo, kind)) =
-                    bsl_metadata::source_layout::owner_mdo_relative_for_container(alias)
-                else {
-                    continue;
-                };
-                if let Some(id) = self.inspection_file_id(root, &owner_mdo) {
-                    if self.file_is_unread(id) {
-                        incomplete = Some("owner_descriptor_unread");
-                    } else {
-                        let expected_owner =
-                            bsl_metadata::source_layout::owner_kind_and_name_for_container(alias);
-                        match self.edt_owner_inline_index(id).names_checked(kind, expected_owner) {
-                            Ok(inline) => names.extend(inline),
-                            Err(_) => incomplete = Some("owner_descriptor_unread"),
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        names.sort();
-        names.dedup();
-        (names, incomplete)
     }
 }
 
