@@ -54,10 +54,29 @@ pub(crate) fn lexical_hits_for_documents<'a>(
         .collect()
 }
 
-/// Case-folds and removes single Latin diacritics plus standalone combining marks to match
+/// Matches SQLite FTS5's `sqlite3Fts5UnicodeIsdiacritic`: only combining marks in the two
+/// `U+0300..=U+0331` bitmasks are silently dropped inside a token; all other Unicode marks
+/// (such as Arabic vowel points, `U+0305`, `U+0338`, `U+FE0F`) act as word separators in
+/// `unicode61`.
+fn is_fts5_unicode61_diacritic(ch: char) -> bool {
+    const MASK0: u32 = 0x0802_9FDF;
+    const MASK1: u32 = 0x0003_61F8;
+    let code = ch as u32;
+    if !(768..=817).contains(&code) {
+        return false;
+    }
+    if code < 768 + 32 {
+        (MASK0 & (1 << (code - 768))) != 0
+    } else {
+        (MASK1 & (1 << (code - 768 - 32))) != 0
+    }
+}
+
+/// Case-folds and removes single Latin diacritics plus FTS5 `unicode61` diacritic marks to match
 /// SQLite FTS5's default `unicode61` (`remove_diacritics 1`) tokenizer: precomposed Latin letters
-/// with a single combining mark fold to their lowercase ASCII base, standalone combining marks
-/// are dropped without splitting tokens, and Cyrillic `ё`/`й` stay distinct.
+/// with a single `unicode61` diacritic fold to their lowercase ASCII base, standalone `unicode61`
+/// diacritic marks are dropped without splitting tokens, other combining marks remain as word
+/// separators, and Cyrillic `ё`/`й` stay distinct.
 fn fold_fts5_unicode61(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
@@ -68,7 +87,7 @@ fn fold_fts5_unicode61(text: &str) -> String {
             out.push(ch.to_ascii_lowercase());
             continue;
         }
-        if unicode_normalization::char::is_combining_mark(ch) {
+        if is_fts5_unicode61_diacritic(ch) {
             continue;
         }
         let mut decomposed = ['\0'; 4];
@@ -81,7 +100,7 @@ fn fold_fts5_unicode61(text: &str) -> String {
         });
         if len == 2
             && decomposed[0].is_ascii_alphabetic()
-            && unicode_normalization::char::is_combining_mark(decomposed[1])
+            && is_fts5_unicode61_diacritic(decomposed[1])
         {
             out.push(decomposed[0].to_ascii_lowercase());
         } else {
@@ -93,10 +112,12 @@ fn fold_fts5_unicode61(text: &str) -> String {
     out
 }
 
-/// Split folded `text` into word runs of letters and digits (underscores separate words, as in
-/// SQLite FTS5 `unicode61`).
+/// Split folded `text` into word runs of letters and digits (underscores and any combining marks
+/// not removed by [`fold_fts5_unicode61`] separate words, as in SQLite FTS5 `unicode61`).
 fn words(text: &str) -> Vec<&str> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect()
+    text.split(|c: char| !c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c))
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 /// How many times `phrase` occurs in `haystack` as adjacent whole words (including overlaps),
@@ -788,14 +809,20 @@ mod tests {
             fresh_hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
         );
         for (lhs, rhs) in empty_hits.iter().zip(fresh_hits.iter()) {
+            assert!(rhs.score > 0.0);
             assert!(
-                (lhs.score - rhs.score).abs() <= 1e-6,
+                (lhs.score - rhs.score).abs() <= rhs.score.abs() * 1e-5,
                 "empty index score {} != fresh score {} for {}",
                 lhs.score,
                 rhs.score,
                 lhs.file_path
             );
         }
+        // A huge requested limit on a non-matching query must not over-allocate or panic.
+        assert!(empty_idx
+            .text_search("НетТакогоСлова", (isize::MAX as usize) / 4, Some("code"))
+            .unwrap()
+            .is_empty());
         // Explicitly verify average_length < 1.0 (0 < tokens < rows) is not clamped to 1.0.
         let sub_unit =
             super::Bm25::from_corpus_stats(super::CorpusStats::new(4, 2, vec![("needle", 1)]));
@@ -890,8 +917,9 @@ mod tests {
             fresh_hits6.iter().map(|h| &h.symbol_name).collect::<Vec<_>>()
         );
         for (lhs, rhs) in hits6.iter().zip(fresh_hits6.iter()) {
+            assert!(rhs.score > 0.0);
             assert!(
-                (lhs.score - rhs.score).abs() <= 1e-6,
+                (lhs.score - rhs.score).abs() <= rhs.score.abs() * 1e-5,
                 "emptied-file score {} != fresh score {} for {}",
                 lhs.score,
                 rhs.score,
@@ -913,6 +941,7 @@ mod tests {
             doc("apart.bsl", "Эта", "Общий = 1; Гамма();"),
             doc("diacritic.bsl", "Кафе", "Текст = \"Café\"; Иначе = \"Ещё\";"),
             doc("nfd.bsl", "КафеНфд", "Текст = \"Cafe\u{0301}\";"),
+            doc("arabic.bsl", "Арабский", "ك\u{0650}تاب"),
         ];
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -939,6 +968,10 @@ mod tests {
             "Café",
             "Ещё",
             "Еще",
+            "كتاب",
+            "تاب",
+            "ك",
+            "ك\u{0650}تاب",
         ] {
             let mut persisted: Vec<String> = conn
                 .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1")

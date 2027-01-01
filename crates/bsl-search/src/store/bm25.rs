@@ -101,7 +101,7 @@ impl Store {
              WHERE chunks_fts MATCH ?1 AND f.collection = 'code'",
         )?;
 
-        let mut heap: BinaryHeap<RankedCandidate> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<RankedCandidate> = BinaryHeap::new();
         let mut rows = stmt.query([match_query])?;
         while let Some(row) = rows.next()? {
             let root_id: String = row.get(2)?;
