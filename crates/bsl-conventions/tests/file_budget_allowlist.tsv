@@ -40,7 +40,7 @@ crates/hir-def/src/body/lower/stmt.rs	1250
 crates/hir-def/src/call_graph.rs	3200
 crates/hir-def/src/common_module_ref.rs	1700
 crates/hir-def/src/docs.rs	1250
-crates/hir-def/src/graph_index.rs	2830
+crates/hir-def/src/graph_index.rs	2823
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150

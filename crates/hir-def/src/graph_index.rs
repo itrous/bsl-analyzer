@@ -25,6 +25,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use bsl_metadata::MdoType;
 
 mod catalog;
+mod declared_names;
+pub use declared_names::DeclaredNames;
 mod dynamic_calls;
 mod handler_edges;
 mod idle_handlers;
@@ -928,7 +930,7 @@ pub fn workspace_call_graph_via_index(
     index: &GraphIndex,
 ) -> WorkspaceCallGraph {
     let mut graph = WorkspaceCallGraph::default();
-    let mut mdo_canonical = crate::queries::MdoCanonical::default();
+    let mut mdo_canonical = crate::queries::MdoCanonical::for_db(db);
 
     // Pass 1: dispatch table (cross-module endpoints need it for the boundary flag).
     index.seed_dispatch(&mut graph);
@@ -1126,7 +1128,7 @@ impl GraphBuildState {
         Self::default()
     }
 
-    /// Objects seen with more than one casing during the build, as
+    /// Undeclared or ambiguous objects seen with more than one casing, as
     /// `(EnglishType, lowercased object)`. An incremental rebuild refuses the
     /// body-only fast path for these — their cross-module first-seen ordering is not
     /// reconstructable from the canonicalised store alone.

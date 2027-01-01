@@ -36,6 +36,7 @@ use stdx::case::CaseExt;
 use vfs::FileId;
 
 mod completeness;
+pub(crate) use completeness::{incremental_fallback_reason, UnsafeAuxCasing};
 pub(crate) mod resolve_index;
 
 #[cfg(test)]
@@ -144,7 +145,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+// 45: object and dependent IDs use the declared spelling whenever it is unambiguous.
+// Older IDs can depend on the first BSL reference even with unchanged metadata.
+pub(crate) const SCHEMA_VERSION: u32 = 45;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -534,7 +537,7 @@ impl GraphDbWriter {
         Ok(())
     }
 
-    /// Persist the set of inconsistently-cased objects into a single `meta` row
+    /// Persist unresolved casing conflicts into a single `meta` row
     /// (`casing_variants`, newline-joined). The incremental fast path reads it to
     /// refuse a body-only update that touches such an object. Empty for the common,
     /// consistently-cased configuration.
@@ -1461,10 +1464,9 @@ pub(crate) fn build_graph_database_inner(
 }
 
 /// Canonicalise a freshly-projected aux (`mdo`/`attribute`) node/edge id against the
-/// object spellings already in the store. The durable id embeds the source-written
-/// object casing, but a full rebuild fixes it to the global first-seen owner; an
-/// incremental reprojection of a subset only knows the subset's casing, so for an
-/// object an unchanged module already owns we must reuse the stored spelling.
+/// object spellings already in the store. Unambiguous declarations already
+/// produce matching IDs. First-seen owners without such a definition still
+/// need the stored spelling after the incremental safety check.
 ///
 /// `existing_mdo` maps each stored `mdo/<Type>/<obj>` id, lowercased (Unicode-aware,
 /// since SQLite's `lower()` folds ASCII only and object names are Cyrillic), to its
@@ -1534,13 +1536,14 @@ fn incremental_safety_check(
     conn: &Connection,
     changed_files: &[String],
     rows: &ide::ReprojectedRows,
+    metadata_owner_ids: &[String],
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
 
     install_changed_file_keys(conn, changed_files, roots)?;
 
-    // (C) Objects the full build saw with inconsistent casing across modules. Their
+    // (C) Objects without an unambiguous declaration and with inconsistent casing. Their
     // cross-module first-seen ordering is not reconstructable from the canonicalised
     // store, so the fast path must not touch them. Recorded as lowercased
     // `englishtype/object` keys in the `casing_variants` meta row.
@@ -1564,7 +1567,8 @@ fn incremental_safety_check(
     {
         let mut stmt = conn.prepare("SELECT id FROM nodes WHERE kind IN ('mdo', 'attribute')")?;
         let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for id in ids.flatten() {
+        for id in ids {
+            let id = id?;
             if let Some((etype, obj)) = aux_object(&id) {
                 stored_obj
                     .entry((etype.to_lowercase(), obj.to_lowercase()))
@@ -1577,21 +1581,24 @@ fn incremental_safety_check(
         .iter()
         .filter(|n| n.kind == "mdo" || n.kind == "attribute")
         .map(|n| n.id.as_str())
-        .chain(rows.edges.iter().map(|e| e.to_id.as_str()));
+        .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
     for id in reprojected_aux {
         if touches_variant(id) {
-            anyhow::bail!("incremental update: touches casing-variant object {id}; full rebuild");
+            return Err(UnsafeAuxCasing(format!(
+                "incremental update: touches casing-variant object {id}; full rebuild"
+            ))
+            .into());
         }
         if let Some((etype, obj)) = aux_object(id) {
             if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
                 if stored != obj {
-                    anyhow::bail!(
-                        "incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild"
-                    );
+                    return Err(UnsafeAuxCasing(format!("incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild")).into());
                 }
             }
         }
     }
+    completeness::check_form_owner_casing(metadata_owner_ids, rows, &variant_keys, &stored_obj)?;
+    completeness::check_stored_changed_form_keys(conn, metadata_owner_ids)?;
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
@@ -1602,13 +1609,14 @@ fn incremental_safety_check(
     let old_aux: HashSet<String> = {
         let mut stmt = conn.prepare(old_sql)?;
         let it = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        it.filter_map(|r| r.ok()).collect()
+        it.collect::<rusqlite::Result<_>>()?
     };
     for id in &old_aux {
         if touches_variant(id) {
-            anyhow::bail!(
+            return Err(UnsafeAuxCasing(format!(
                 "incremental update: drops/keeps a casing-variant object {id}; full rebuild"
-            );
+            ))
+            .into());
         }
     }
     let new_aux: HashSet<&str> = rows
@@ -1624,12 +1632,16 @@ fn incremental_safety_check(
            AND NOT EXISTS (SELECT 1 FROM changed_file_keys changed \
                            WHERE changed.root_id = n.file_root_id \
                              AND changed.path = n.file_path)";
+    // A surviving caller cannot change a declared owner's spelling. This also
+    // covers an owner absent from the new rows after its last local use disappeared.
+    let declared: HashSet<_> = rows.declared_names.owners().collect();
     for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
+        if aux_object(dropped).is_some_and(|key| declared.contains(&key)) {
+            continue;
+        }
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
-            anyhow::bail!(
-                "incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild"
-            );
+            return Err(UnsafeAuxCasing(format!("incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild")).into());
         }
     }
     Ok(())
@@ -1963,6 +1975,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     if changed_paths.is_empty() && metadata_paths.is_empty() && xml_observations.is_empty() {
         return Ok(BodyPatch {
             rows: ide::ReprojectedRows {
+                declared_names: Default::default(),
                 nodes: Vec::new(),
                 edges: Vec::new(),
                 sig_hashes: FxHashMap::default(),
@@ -2046,6 +2059,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             }
         })?;
         ide::ReprojectedRows {
+            declared_names: Default::default(),
             nodes: projected_nodes,
             edges: projected_edges,
             sig_hashes: summary.module_sig_hashes,
@@ -2055,7 +2069,16 @@ pub(crate) fn compute_body_patch_with_metadata(
             dynamic_queries: summary.dynamic_queries,
         }
     } else if changed_modules.is_empty() {
+        let declared_names = if !effective_changed_paths.is_empty() {
+            all_modules
+                .first()
+                .map(|m| ide::graph_index::DeclaredNames::collect(&open_batch(&[*m])))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         ide::ReprojectedRows {
+            declared_names,
             nodes: Vec::new(),
             edges: Vec::new(),
             sig_hashes: FxHashMap::default(),
@@ -2090,8 +2113,20 @@ pub(crate) fn compute_body_patch_with_metadata(
     let mut metadata_owner_ids = owner_ids.to_vec();
     let mut metadata_form_paths = form_paths.to_vec();
     for path in &effective_changed_paths {
-        let text = path.to_string_lossy().replace('\\', "/");
-        let Some((owner, form)) = ide::form_key_for_path(&text) else { continue };
+        let walked = universe.walked_path_for(path).unwrap_or(path);
+        let text = walked.to_string_lossy().replace('\\', "/");
+        let walked_key = ide::form_key_for_path(&text);
+        if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, path)
+            && (walked_key.is_some()
+                || ide::form_key_for_path(&path.to_string_lossy().replace('\\', "/")).is_some())
+        {
+            return Err(UnsafeAuxCasing(format!(
+                "symlinked form path cannot prove previous form key: {}",
+                walked.display()
+            ))
+            .into());
+        }
+        let Some((owner, form)) = walked_key else { continue };
         let scope = owner.map_or_else(
             || "common".to_owned(),
             |(kind, name)| format!("{}/{}", kind.english_name(), name),
@@ -2109,8 +2144,9 @@ pub(crate) fn compute_body_patch_with_metadata(
         // become bindings in this same metadata publication. Their structural owner
         // prefixes join the same transaction, replacing rather than duplicating the
         // existing form→item/attribute and mdo→form rows.
-        for (_, path) in files {
-            let Some((owner, form)) = ide::form_key_for_path(&path.to_string_lossy()) else {
+        for (file_id, path) in files {
+            let text = paths.get(file_id).map(String::as_str).unwrap_or("");
+            let Some((owner, form)) = ide::form_key_for_path(text) else {
                 continue;
             };
             let scope = owner.map_or_else(
@@ -2144,6 +2180,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     }));
     form_modules.sort_by_key(|module| module.file_id);
     form_modules.dedup();
+    completeness::include_sibling_form_modules(&paths, &mut metadata_owner_ids, &mut form_modules);
     if !source_projection_empty && (!metadata_owner_ids.is_empty() || !form_modules.is_empty()) {
         if let Some(representative) = all_modules.first().copied() {
             let mut projection_ids = vec![representative];
@@ -2159,6 +2196,19 @@ pub(crate) fn compute_body_patch_with_metadata(
                 Some(&config_cache),
             );
             unread.extend(loaded.unread);
+            let declarations = ide::graph_index::DeclaredNames::collect(&loaded.db);
+            completeness::canonicalize_form_owner_ids(&declarations, &mut metadata_owner_ids);
+            // Owner filters and deletion prefixes are exact IDs. A changed XML
+            // declaration may differ even when the path itself did not change.
+            if !metadata_paths.is_empty() && owner_ids.iter().any(|id| id.starts_with("mdo/")) {
+                completeness::confirm_metadata_owners(
+                    &loaded.db,
+                    representative.file_id,
+                    &declarations,
+                    metadata_paths,
+                    owner_ids,
+                )?;
+            }
             let (nodes, edges) = ide::reproject_metadata_owners(
                 &loaded.db,
                 representative.file_id,
@@ -2183,40 +2233,27 @@ pub(crate) fn compute_body_patch_with_metadata(
         anyhow::bail!("graph source changed after the frozen batch snapshot was captured");
     }
 
-    let mut metadata_node_prefixes = Vec::new();
-    for owner in metadata_owner_ids {
-        if let Some(rest) = owner.strip_prefix("mdo/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("attribute/{rest}"),
-                format!("tabular_section/{rest}"),
-                format!("ts_attr/{rest}"),
-                format!("form/{rest}"),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        } else if let Some(rest) = owner.strip_prefix("form/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        }
-    }
-    metadata_node_prefixes.sort();
-    metadata_node_prefixes.dedup();
+    let metadata_node_prefixes = completeness::build_metadata_node_prefixes(&metadata_owner_ids);
 
-    // Normalised `(file_root_id, file_path)` keys for the changed modules — used both to gate the
-    // fast path and to scope the per-module deletes below.
-    let changed_files: Vec<String> =
-        changed_modules.iter().map(|m| paths[&m.file_id].clone()).collect();
+    // Normalised `(file_root_id, file_path)` keys for all changed modules (including
+    // deleted ones) — used both to gate the fast path and to scope the per-module deletes.
+    let changed_files: Vec<String> = effective_changed_paths
+        .iter()
+        .map(|p| universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
 
     // Bail to a full rebuild for the aux-casing cases the DB-pinned canonicalisation
     // cannot reproduce (a no-op for normal, consistent-casing edits).
     {
         let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening graph db {} read-only", src_path.display()))?;
-        incremental_safety_check(&src, &changed_files, &rows, project.search_roots.as_ref())?;
+        incremental_safety_check(
+            &src,
+            &changed_files,
+            &rows,
+            &metadata_owner_ids,
+            project.search_roots.as_ref(),
+        )?;
     }
 
     let mut all_changed_paths = changed_paths.to_vec();
@@ -2438,7 +2475,7 @@ fn write_body_patch(
         let existing_mdo: std::collections::HashMap<String, String> = {
             let mut stmt = tx.prepare("SELECT id FROM nodes WHERE kind = 'mdo'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).map(|id| (id.to_lowercase(), id)).collect()
+            rows.map(|id| id.map(|id| (id.to_lowercase(), id))).collect::<rusqlite::Result<_>>()?
         };
 
         // Keep the reverse index local to endpoints whose incoming edges this patch changes.

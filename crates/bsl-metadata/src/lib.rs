@@ -119,3 +119,4 @@ pub use web_service::{
     WebService, WebServiceBuilder, WebServiceOperation, WebServiceOperationBuilder,
     WebServiceParameter,
 };
+pub use xml_parser::descriptor_declared_name_matches_path;

@@ -219,6 +219,58 @@ pub fn parse_object_belonging_from_xml(xml: &str) -> Option<(String, ObjectBelon
     Some((mdo.tag_name().name().to_owned(), parse_object_belonging(props)))
 }
 
+/// For an edited Role, Subsystem, or CommonModule descriptor file (Designer `.xml` or
+/// EDT `<Name>/<Name>.mdo`), confirm that the `<Name>` declared inside the file still
+/// matches its filename stem. Returns `true` for non-descriptor paths and other kinds.
+pub fn descriptor_declared_name_matches_path(path: &std::path::Path) -> bool {
+    use crate::traits::MdObject as _;
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    let kind_dir = if bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION) {
+        parent.file_name().and_then(|n| n.to_str())
+    } else if bsl_conventions::has_extension(path, bsl_conventions::MDO_EXTENSION)
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|dir| stdx::unicode::eq_nfc(dir, stem))
+    {
+        parent.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+    } else {
+        None
+    };
+    let Some(kind) =
+        kind_dir.and_then(crate::mdo_collections::by_plural_name).and_then(|c| c.mdo_type)
+    else {
+        return true;
+    };
+    if !matches!(
+        kind,
+        crate::MdoType::Role | crate::MdoType::Subsystem | crate::MdoType::CommonModule
+    ) {
+        return true;
+    }
+    let Ok(xml) = stdx::read_gate::read_to_string(path) else {
+        return false;
+    };
+    let parsed_name = match kind {
+        crate::MdoType::Role => {
+            crate::parse_role_from_texts(&xml, None).map(|role| role.name().to_owned())
+        }
+        crate::MdoType::Subsystem => {
+            crate::parse_subsystem_from_text(&xml).map(|sub| sub.name().to_owned())
+        }
+        crate::MdoType::CommonModule => {
+            crate::parse_common_module_from_text(&xml).map(|cm| cm.name().to_owned())
+        }
+        _ => unreachable!(),
+    };
+    parsed_name.as_deref() == Some(stem)
+}
+
 pub(crate) fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     roxmltree::Document::parse(xml)
@@ -601,5 +653,24 @@ mod tests {
         other = base.clone();
         other.mdo_type = MdoType::Document;
         assert!(!borrowed.adopts(&other));
+    }
+
+    #[test]
+    fn descriptor_name_check_recognizes_nfc_equivalent_edt_role_paths() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Roles/И\u{306}ога/Йога.mdo");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "<m:Role xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-000000000010'><name>Другая</name></m:Role>",
+        )
+        .unwrap();
+        assert!(!descriptor_declared_name_matches_path(&path));
+        std::fs::write(
+            &path,
+            "<m:Role xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-000000000010'><name>Йога</name></m:Role>",
+        )
+        .unwrap();
+        assert!(descriptor_declared_name_matches_path(&path));
     }
 }

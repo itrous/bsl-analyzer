@@ -1223,13 +1223,10 @@ impl GraphState {
                 GRAPH_BUILD_BATCH,
             ) {
                 Ok(patch) => patch,
-                Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
-                    tracing::info!(
-                        "incremental reload: readability changed between profiling and patch; full rebuild"
-                    );
-                    return Ok(None);
-                }
-                Err(err) => return Err(LoadFailure::operation(err)),
+                Err(err) => match crate::graph_db::incremental_fallback_reason(&err) {
+                    Some(reason) => return Ok(std::ops::ControlFlow::Break(reason)),
+                    None => return Err(LoadFailure::operation(err)),
+                },
             };
             let post_project = crate::graph::ProjectSnapshot::load_excluding(
                 workspace_root,
@@ -1334,7 +1331,7 @@ impl GraphState {
                     crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                     project.search_roots.as_ref(),
                 );
-                return Ok::<_, LoadFailure>(Some((
+                return Ok::<_, LoadFailure>(std::ops::ControlFlow::Continue((
                     modules,
                     reprojected,
                     fingerprint,
@@ -1426,7 +1423,7 @@ impl GraphState {
                 crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                 project.search_roots.as_ref(),
             );
-            Ok::<_, LoadFailure>(Some((
+            Ok::<_, LoadFailure>(std::ops::ControlFlow::Continue((
                 modules,
                 reprojected,
                 fingerprint,
@@ -1439,8 +1436,8 @@ impl GraphState {
         }));
 
         match outcome {
-            Ok(Ok(None)) => self.note_incremental("readability_changed_during_patch"),
-            Ok(Ok(Some((
+            Ok(Ok(std::ops::ControlFlow::Break(reason))) => self.note_incremental(reason),
+            Ok(Ok(std::ops::ControlFlow::Continue((
                 files,
                 reprojected,
                 fp,
@@ -3190,7 +3187,7 @@ fn catch_up_straddled_candidate(
             GRAPH_BUILD_BATCH,
         ) {
             Ok(patch) => patch,
-            Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
+            Err(err) if crate::graph_db::incremental_fallback_reason(&err).is_some() => {
                 pending.resumable = false;
                 return Ok(None);
             }
@@ -12331,11 +12328,8 @@ extensions = [
         );
     }
 
-    /// A changed module referencing an existing object with a different casing must
-    /// bail to a full rebuild (it may be the object's first-seen owner, whose new
-    /// spelling a full rebuild would adopt but the DB-pinned fast path cannot).
     #[test]
-    fn incremental_update_bails_on_aux_casing_drift() {
+    fn incremental_update_accepts_declared_aux_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12375,14 +12369,14 @@ extensions = [
         let changed = vec![root.join("CommonModules/Бета/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "casing drift must bail to full rebuild, got {result:?}");
+        result.expect("declared spelling is independent of reference order");
+        let cold = root.join(".build/cold.db");
+        build_whole_graph(root, &cold, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&cold));
     }
 
-    /// A changed module dropping its last reference to an object that survives via an
-    /// unchanged module must bail (the surviving module could re-own the object with a
-    /// different canonical spelling on a full rebuild).
     #[test]
-    fn incremental_update_bails_on_dropped_shared_aux() {
+    fn incremental_update_drops_shared_declared_reference() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12412,15 +12406,109 @@ extensions = [
         let changed = vec![root.join("CommonModules/Бета/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "dropping a shared aux ref must bail, got {result:?}");
+        result.expect("declared spelling is independent of reference order");
+        let cold = root.join(".build/cold.db");
+        build_whole_graph(root, &cold, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&cold));
     }
 
-    /// When two modules reference one object with inconsistent casing, the full build
-    /// records it as a casing variant, and a body-only edit of a module touching that
-    /// object bails to a full rebuild — even though the edit itself keeps the casing
-    /// consistent (the fast path cannot reconstruct cross-module first-seen ordering).
     #[test]
-    fn incremental_update_bails_on_recorded_casing_variant() {
+    fn incremental_update_keeps_declared_id_across_first_reference_edits() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog(root, "Номенклатура", 1);
+        let body = |name: &str| {
+            let query = if name.is_empty() {
+                String::new()
+            } else {
+                format!("Запрос = \"ВЫБРАТЬ Код ИЗ Справочник.{name}\";")
+            };
+            format!("&НаСервере\nПроцедура Шаг() Экспорт\n{query}\nКонецПроцедуры")
+        };
+        for module in ["Альфа", "Бета"] {
+            write_common_module(root, module, true, &body("НОМЕНКЛАТУРА"));
+        }
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let out = root.join(".build");
+        fs::create_dir_all(&out).unwrap();
+        let mut previous = out.join("initial.db");
+        build_whole_graph(root, &previous, 1, &meta).unwrap();
+        for (step, (module, spelling)) in [
+            ("Альфа", "Номенклатура"),
+            ("Альфа", "НОМЕНКЛАТУРА"),
+            ("Альфа", ""),
+            ("Бета", ""),
+            ("Бета", "номенклатура"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = "mdo/Catalog/Номенклатура";
+            let count: i64 = Connection::open(&previous)
+                .unwrap()
+                .query_row("SELECT count(*) FROM nodes WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, i64::from(step != 4), "before edit {step}");
+            let path = format!("CommonModules/{module}/Ext/Module.bsl");
+            write(root, &path, &body(spelling));
+            let changed = [root.join(path).canonicalize().unwrap()];
+            let next = out.join(format!("patch{step}.db"));
+            let cold = out.join(format!("cold{step}.db"));
+            update_bodies_for_test(root, &previous, &next, &changed, 1, &meta).unwrap();
+            build_whole_graph(root, &cold, 2, &meta).unwrap();
+            assert_eq!(graph_projection(&next), graph_projection(&cold), "edit {step}");
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn incremental_update_rebuilds_when_the_declaration_changes_under_the_same_path() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog_with_attributes(root, "Товары", 1);
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            "&НаСервере\nПроцедура Шаг() Экспорт\n\
+             Запрос = \"ВЫБРАТЬ Т.ИНН ИЗ Справочник.товары КАК Т\";\nКонецПроцедуры",
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let path = root.join("Catalogs/Товары.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(&path, xml.replacen("<Name>Товары", "<Name>ТОВАРЫ", 1)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+        let cold = root.join("cold.db");
+        build_cold_graph(root, &cold);
+        let db = Connection::open(cold).unwrap();
+        for id in [
+            "mdo/Catalog/ТОВАРЫ",
+            "attribute/Catalog/ТОВАРЫ/ИНН",
+            "tabular_section/Catalog/ТОВАРЫ/Товары",
+            "ts_attr/Catalog/ТОВАРЫ/Товары/Цена",
+        ] {
+            let present: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1)", [id], |r| r.get(0))
+                .unwrap();
+            assert!(present, "{id}");
+        }
+    }
+
+    #[test]
+    fn incremental_update_publishes_with_mixed_declared_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12452,18 +12540,22 @@ extensions = [
         fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
         build_whole_graph(root, &db_pre, 1, &meta()).expect("pre build");
 
-        // The build recorded the inconsistent casing.
         let variants: String = Connection::open(&db_pre)
             .unwrap()
             .query_row("SELECT value FROM meta WHERE key='casing_variants'", [], |r| r.get(0))
             .unwrap();
         assert!(
-            variants.lines().any(|k| k == "catalog/номенклатура"),
-            "build records the casing variant: {variants:?}"
+            !variants.lines().any(|k| k == "catalog/номенклатура"),
+            "declared names must not block patches: {variants:?}"
         );
 
-        // Body-only edit of Альфа keeping its consistent casing — still bails, because
-        // Альфа touches the variant object.
+        let mut graph = GraphState::for_workspace(root.to_path_buf());
+        graph.drift_interval = Duration::ZERO;
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let before = graph.snapshot().unwrap();
+
+        lock_recover(&graph.incremental_decisions).clear();
         write(
             root,
             "CommonModules/Альфа/Ext/Module.bsl",
@@ -12473,14 +12565,471 @@ extensions = [
         let changed = vec![root.join("CommonModules/Альфа/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "touching a recorded casing variant must bail, got {result:?}");
+        result.expect("a known spelling permits body updates");
+        assert!(graph.freshness(&before).stale);
+        drop(before);
+        wait_until_within(
+            &graph,
+            test_utils::wait::hang_guard(Duration::from_secs(5)),
+            "an edit touching a mixed-case object to publish incrementally",
+            || {
+                graph.snapshot().is_some_and(|snap| snap.generation == 2)
+                    && !lock_recover(&graph.incremental_decisions).is_empty()
+            },
+        );
+        assert_eq!(&*lock_recover(&graph.incremental_decisions), &["published"]);
+        assert!(!graph.freshness(&graph.snapshot().unwrap()).stale);
+        let cold = root.join("cold.db");
+        build_whole_graph(root, &cold, 2, &meta()).unwrap();
+        assert_eq!(graph_projection(&crate::cache::graph_db_path(root)), graph_projection(&cold));
     }
 
-    /// A multi-file body-only edit that introduces a NEW inconsistently-cased object
-    /// (one not referenced before) succeeds on the fast path AND records the variant,
-    /// so a later single-module reload refuses the fast path for it.
     #[test]
-    fn incremental_update_records_newly_introduced_casing_variant() {
+    fn incremental_body_edit_preserves_recased_declared_form_owner_without_duplicates() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog(root, "Номенклатура", 1);
+        write_catalog_form(
+            root,
+            "НОМЕНКЛАТУРА",
+            "ФормаЭлемента",
+            "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nСообщить(\"a\");\nКонецПроцедуры",
+        );
+        let meta = || crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db_pre = root.join(".build/pre.db");
+        fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db_pre, 1, &meta()).unwrap();
+
+        let module_rel = "Catalogs/НОМЕНКЛАТУРА/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(
+            root,
+            module_rel,
+            "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nСообщить(\"b\");\nКонецПроцедуры",
+        );
+        let changed = vec![root.join(module_rel).canonicalize().unwrap()];
+        let db_inc = root.join(".build/inc.db");
+        update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta()).unwrap();
+
+        let db_full = root.join(".build/full.db");
+        build_whole_graph(root, &db_full, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&db_full));
+        let contains_edges: i64 = Connection::open(&db_inc)
+            .unwrap()
+            .query_row("SELECT count(*) FROM edges WHERE kind='contains'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(contains_edges, 3);
+    }
+
+    #[test]
+    fn incremental_body_edit_preserves_extension_sibling_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_catalog(root, "Номенклатура", 1);
+        write_common_module(
+            root,
+            "Поиск",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nЗапрос = \"ВЫБРАТЬ Код ИЗ Справочник.НОМЕНКЛАТУРА\";\nКонецПроцедуры",
+        );
+        let handler = |tag: &str| {
+            format!(
+                "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nСообщить(\"{tag}\");\nКонецПроцедуры"
+            )
+        };
+        write_catalog_form(root, "Номенклатура", "ФормаЭлемента", &handler("a"));
+        write_catalog_form(&root.join("ext/a"), "Номенклатура", "ФормаЭлемента", &handler("ext"));
+
+        let meta = || crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db_pre = root.join(".build/pre.db");
+        fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db_pre, 1, &meta()).unwrap();
+
+        let module_rel = "Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(root, module_rel, &handler("b"));
+        let changed = vec![root.join(module_rel).canonicalize().unwrap()];
+        let db_inc = root.join(".build/inc.db");
+        update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta()).unwrap();
+
+        let db_full = root.join(".build/full.db");
+        build_whole_graph(root, &db_full, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&db_full));
+        let form_edges: i64 = Connection::open(&db_inc)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM edges WHERE from_id='mdo/Catalog/Номенклатура' AND to_id='form/Catalog/Номенклатура/ФормаЭлемента'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(form_edges, 2);
+    }
+
+    #[test]
+    fn adopted_extension_with_foreign_uuid_does_not_pin_base_spelling() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write(
+            root,
+            "Documents/Заказ.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Document uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Заказ</Name></Properties>
+        <ChildObjects/>
+    </Document>
+</MetaDataObject>"#,
+        );
+        write(
+            root,
+            "ext/a/Documents/ЗАКАЗ.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Document uuid="00000000-0000-0000-0000-000000000002">
+        <Properties>
+            <Name>ЗАКАЗ</Name>
+            <ObjectBelonging>Adopted</ObjectBelonging>
+            <ExtendedConfigurationObject>00000000-0000-0000-0000-000000000099</ExtendedConfigurationObject>
+        </Properties>
+        <ChildObjects/>
+    </Document>
+</MetaDataObject>"#,
+        );
+        write_common_module(
+            root,
+            "Чтение",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nЗапрос = \"ВЫБРАТЬ * ИЗ Документ.ЗАКАЗ\";\nКонецПроцедуры",
+        );
+        let cold = root.join("cold.db");
+        build_cold_graph(root, &cold);
+        let db = Connection::open(&cold).unwrap();
+        let target: String = db
+            .query_row(
+                "SELECT to_id FROM edges WHERE kind='query_ref' AND to_id LIKE 'mdo/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(target, "mdo/Document/ЗАКАЗ");
+        let variants: String = db
+            .query_row("SELECT value FROM meta WHERE key='casing_variants'", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            variants.lines().any(|k| k == "document/заказ"),
+            "foreign-UUID adopted overlay must remain unpinned and guarded: {variants:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_update_rebuilds_when_role_declaration_changes_under_same_path() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog(root, "Товары", 1);
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            "&НаСервере\nПроцедура Шаг() Экспорт\nКонецПроцедуры",
+        );
+        write(
+            root,
+            "Roles/Роль1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Role uuid="00000000-0000-0000-0000-000000000010">
+        <Properties><Name>Роль1</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+        );
+        write(
+            root,
+            "Roles/Роль1/Ext/Rights.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles">
+    <object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object>
+</Rights>"#,
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        let path = root.join("Roles/Роль1.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(&path, xml.replacen("<Name>Роль1", "<Name>РОЛЬ1", 1)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+    }
+
+    #[test]
+    fn incremental_update_falls_back_and_publishes_for_undeclared_mixed_casing() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            "&НаСервере\nПроцедура ШагА() Экспорт\nСправочники.Необъявленный.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        write_common_module(
+            root,
+            "Бета",
+            true,
+            "&НаСервере\nПроцедура ШагБ() Экспорт\nСправочники.НЕОБЪЯВЛЕННЫЙ.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        let mut graph = GraphState::for_workspace(root.to_path_buf());
+        graph.drift_interval = Duration::ZERO;
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let before = graph.snapshot().unwrap();
+        lock_recover(&graph.incremental_decisions).clear();
+
+        write(
+            root,
+            "CommonModules/Альфа/Ext/Module.bsl",
+            "&НаСервере\nПроцедура ШагА() Экспорт\nСправочники.Необъявленный.НайтиПоКоду(\"2\");\nКонецПроцедуры",
+        );
+        assert!(graph.freshness(&before).stale);
+        drop(before);
+        wait_until_within(
+            &graph,
+            test_utils::wait::hang_guard(Duration::from_secs(5)),
+            "undeclared mixed-casing edit to fall back and publish revision 2",
+            || {
+                graph.snapshot().is_some_and(|snap| snap.generation == 2)
+                    && !lock_recover(&graph.incremental_decisions).is_empty()
+            },
+        );
+        assert_eq!(&*lock_recover(&graph.incremental_decisions), &["unsafe_aux_casing"]);
+        assert!(!graph.freshness(&graph.snapshot().unwrap()).stale);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_body_edit_does_not_duplicate_symlinked_extension_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_catalog(root, "Номенклатура", 1);
+        let handler = |tag: &str| {
+            format!(
+                "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nСообщить(\"{tag}\");\nКонецПроцедуры"
+            )
+        };
+        write_catalog_form(root, "Номенклатура", "ФормаЭлемента", &handler("a"));
+        write_catalog_form(&root.join("ext/a"), "Номенклатура", "ФормаЭлемента", &handler("ext"));
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+
+        let meta = || crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db_pre = root.join(".build/pre.db");
+        fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db_pre, 1, &meta()).unwrap();
+
+        let module_rel = "Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(root, module_rel, &handler("b"));
+        let changed = vec![root.join(module_rel).canonicalize().unwrap()];
+        let db_inc = root.join(".build/inc.db");
+        update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta()).unwrap();
+
+        let db_full = root.join(".build/full.db");
+        build_whole_graph(root, &db_full, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&db_full));
+        let alias_edges: i64 = Connection::open(&db_inc)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM edges WHERE from_id='mdo/Catalog/Номенклатура' AND to_id='form/Catalog/Номенклатура/Alias'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_edges, 1);
+
+        // Creating a new symlink to an edited form changes its walked form key between
+        // builds, so the incremental path must fall back rather than leave the old form.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path();
+        write_extension_workspace(root2, false);
+        write_catalog(root2, "Номенклатура", 1);
+        write_catalog_form(&root2.join("ext/a"), "Номенклатура", "ФормаЭлемента", &handler("a"));
+        let graph = GraphState::for_workspace(root2.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root2.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+        write(
+            root2,
+            "ext/a/Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl",
+            &handler("b"),
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root2, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+
+        // Removing a previously-winning symlink also changes the walked form key back to
+        // the physical name; the patch must reject stale form prefixes rather than leak Alias.
+        std::fs::remove_file(root.join("ext/a/Catalogs/Номенклатура/Forms/Alias")).unwrap();
+        let ext_rel = "ext/a/Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(root, ext_rel, &handler("c"));
+        let ext_changed = vec![root.join(ext_rel).canonicalize().unwrap()];
+        let db_after_rm = root.join(".build/after_rm.db");
+        assert!(
+            update_bodies_for_test(root, &db_pre, &db_after_rm, &ext_changed, 1, &meta()).is_err(),
+            "removing a winning form symlink must fall back instead of leaking old form edges"
+        );
+
+        // The same fallback must hold when the form module has no methods or module edges.
+        let dir3 = stdx::test_temp::tempdir().unwrap();
+        let root3 = dir3.path();
+        write_extension_workspace(root3, false);
+        write_catalog(root3, "Номенклатура", 1);
+        write_catalog_form(&root3.join("ext/a"), "Номенклатура", "ФормаЭлемента", "// ext");
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root3.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+        let db3_pre = root3.join(".build/pre.db");
+        fs::create_dir_all(db3_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root3, &db3_pre, 1, &meta()).unwrap();
+        std::fs::remove_file(root3.join("ext/a/Catalogs/Номенклатура/Forms/Alias")).unwrap();
+        write(root3, ext_rel, "// changed");
+        let ext3_changed = vec![root3.join(ext_rel).canonicalize().unwrap()];
+        let db3_after_rm = root3.join(".build/after_rm.db");
+        assert!(
+            update_bodies_for_test(root3, &db3_pre, &db3_after_rm, &ext3_changed, 1, &meta())
+                .is_err(),
+            "removing a winning form symlink for a comment-only module must fall back"
+        );
+
+        // Removing both the symlink and the comment-only form module itself must also fall back.
+        std::fs::remove_file(&ext3_changed[0]).unwrap();
+        let db3_after_del = root3.join(".build/after_del.db");
+        assert!(
+            update_bodies_for_test(root3, &db3_pre, &db3_after_del, &ext3_changed, 1, &meta())
+                .is_err(),
+            "deleting a symlinked comment-only form module must fall back"
+        );
+    }
+
+    #[test]
+    fn incremental_update_rebuilds_when_base_role_renames_despite_extension_namesake() {
+        for role_dir in ["Roles", "Роли"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            write_catalog(root, "Товары", 1);
+            let role_xml = format!("{role_dir}/Роль1.xml");
+            write(
+                root,
+                &role_xml,
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Role uuid="00000000-0000-0000-0000-000000000010">
+        <Properties><Name>Роль1</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+            );
+            write(
+                root,
+                &format!("{role_dir}/Роль1/Ext/Rights.xml"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles">
+    <object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object>
+</Rights>"#,
+            );
+            write(
+                root,
+                "ext/a/Roles/Роль1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Role uuid="00000000-0000-0000-0000-000000000011">
+        <Properties><Name>Роль1</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+            );
+            let graph = GraphState::for_workspace(root.to_path_buf());
+            graph.ensure_loading();
+            wait_ready(&graph);
+
+            let path = root.join(&role_xml);
+            let xml = fs::read_to_string(&path).unwrap();
+            fs::write(&path, xml.replacen("<Name>Роль1", "<Name>Роль2", 1)).unwrap();
+            assert!(
+                matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
+                "role rename in {role_dir} must fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn adding_form_module_for_unpinned_recased_owner_falls_back_to_match_cold_build() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write(
+            root,
+            "Catalogs/Товары.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Товары</Name><CodeLength>9</CodeLength></Properties><ChildObjects/></Catalog></MetaDataObject>"#,
+        );
+        write(
+            root,
+            "ext/a/Catalogs/Товары.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Товары</Name><CodeLength>9</CodeLength><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-000000000099</ExtendedConfigurationObject></Properties><ChildObjects/></Catalog></MetaDataObject>"#,
+        );
+        write(
+            root,
+            "Catalogs/ТОВАРЫ/Forms/Карточка/Ext/Form.xml",
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ChildItems><InputField name="Поле1" id="1"/></ChildItems></Form>"#,
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        write(
+            root,
+            "Catalogs/ТОВАРЫ/Forms/Карточка/Ext/Form/Module.bsl",
+            "&НаСервере\nПроцедура П()\nЗапрос = \"ВЫБРАТЬ * ИЗ Справочник.ТОВАРЫ\";\nКонецПроцедуры",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+    }
+
+    #[test]
+    fn incremental_update_introduces_mixed_declared_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12531,14 +13080,13 @@ extensions = [
         update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta())
             .expect("multi-file body-only update succeeds (current result is still correct)");
 
-        // The newly-introduced inconsistency is now persisted, so a later reload bails.
         let variants: String = Connection::open(&db_inc)
             .unwrap()
             .query_row("SELECT value FROM meta WHERE key='casing_variants'", [], |r| r.get(0))
             .unwrap();
         assert!(
-            variants.lines().any(|k| k == "catalog/товары"),
-            "incremental update records the introduced casing variant: {variants:?}"
+            !variants.lines().any(|k| k == "catalog/товары"),
+            "a known declaration remains stable: {variants:?}"
         );
 
         // And the incremental DB is still byte-identical to a full rebuild of this tree.
