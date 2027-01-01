@@ -1,12 +1,3 @@
 # Clean / PoEAA / SSOT architectural gate ratchet allowlist (shrinking frontier).
 # Format: <rule>	<target>	<count>
-# Pre-existing collection-directory tables outside `bsl-metadata` exposed by expanding
-# `g6_duplicate_mdo_collection_table` to all plural names in `mdo_collections::ALL`
-# (plus `matches!`, associated `const`, local arrays, and macro expression lists).
-g6_duplicate_mdo_collection_table	crates/bsl-types/src/kind.rs	3
-g6_duplicate_mdo_collection_table	crates/hir-def/src/module_index.rs	1
-g6_duplicate_mdo_collection_table	crates/ide-db/src/metadata.rs	1
-g6_duplicate_mdo_collection_table	crates/ide/src/goto_definition.rs	1
-g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata.rs	2
-g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata/disk_probe.rs	1
-g6_duplicate_mdo_collection_table	crates/project-model/src/file_role.rs	1
+# All G1–G6 gates are currently locked at 0 across the workspace.

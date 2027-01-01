@@ -2726,19 +2726,20 @@ enum ModuleCollection {
 }
 
 fn module_collection(segment: &str) -> Option<ModuleCollection> {
-    // Which spellings name a collection is decided once, in
-    // `bsl_metadata::module_path::collection_directory` — a directory name is not a
-    // name written in code, and the two layers that read paths must not answer that
-    // question apart.
-    let folded = segment.fold_lower();
-    match folded.as_str() {
-        "httpservices" => Some(ModuleCollection::HttpServices),
-        "webservices" => Some(ModuleCollection::WebServices),
-        "integrationservices" => Some(ModuleCollection::IntegrationServices),
-        "commoncommands" | "общиекоманды" => Some(ModuleCollection::CommonCommands),
-        "commands" => Some(ModuleCollection::Commands),
-        // Common modules answer to both spellings, as the module index does — an
-        // English-only branch left the Russian directory without a module type at all.
+    use bsl_conventions::{conventional_of, ConventionalName as Conv};
+    use bsl_metadata::mdo_collections::{by_plural_name, by_xml_dir, CollectionKind};
+
+    if conventional_of(segment) == Some(Conv::Commands) {
+        return Some(ModuleCollection::Commands);
+    }
+    match by_xml_dir(segment).map(|i| i.kind) {
+        Some(CollectionKind::HttpService) => Some(ModuleCollection::HttpServices),
+        Some(CollectionKind::WebService) => Some(ModuleCollection::WebServices),
+        Some(CollectionKind::IntegrationService) => Some(ModuleCollection::IntegrationServices),
+        Some(CollectionKind::CommonCommand) => Some(ModuleCollection::CommonCommands),
+        _ if by_plural_name(segment).is_some_and(|i| i.kind == CollectionKind::CommonCommand) => {
+            Some(ModuleCollection::CommonCommands)
+        }
         _ => match bsl_metadata::module_path::collection_directory(segment) {
             Some(bsl_metadata::MdoType::CommonModule) => Some(ModuleCollection::CommonModules),
             Some(mdo) if mdo.manager_type_prefix().is_some() => Some(ModuleCollection::Mdo(mdo)),

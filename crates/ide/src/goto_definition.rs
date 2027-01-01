@@ -121,14 +121,15 @@ fn metadata_reference_xml_relative_paths<DB: RootDatabase>(
     kind: MetadataReferenceKind,
     name: &str,
 ) -> Vec<(PathBuf, Vec<bsl_conventions::SegmentMatch>)> {
-    let flat =
-        |dir: &str| bsl_metadata::source_layout::metadata_descriptor_relative_paths(dir, name);
+    let flat = || {
+        bsl_metadata::source_layout::metadata_descriptor_relative_paths(kind.english_plural(), name)
+    };
     match kind {
-        MetadataReferenceKind::Role => flat("Roles"),
-        MetadataReferenceKind::EventSubscription => flat("EventSubscriptions"),
-        MetadataReferenceKind::ScheduledJob => flat("ScheduledJobs"),
-        MetadataReferenceKind::HttpService => flat("HTTPServices"),
-        MetadataReferenceKind::WebService => flat("WebServices"),
+        MetadataReferenceKind::Role
+        | MetadataReferenceKind::EventSubscription
+        | MetadataReferenceKind::ScheduledJob
+        | MetadataReferenceKind::HttpService
+        | MetadataReferenceKind::WebService => flat(),
         // Subsystems nest on disk under `<Parent>/Subsystems/<Child>` in both layouts; use
         // the resolved subsystem's established parent chain when present, otherwise reconstruct
         // from `child_subsystems` and keep the flat top-level paths as a fallback.
@@ -141,11 +142,11 @@ fn metadata_reference_xml_relative_paths<DB: RootDatabase>(
                     candidates.extend(
                         bsl_metadata::source_layout::subsystem_descriptor_relative_paths(&chain),
                     );
-                    candidates.extend(flat("Subsystems"));
+                    candidates.extend(flat());
                     return candidates;
                 }
                 if !resolved.source_roots.is_empty() {
-                    return flat("Subsystems");
+                    return flat();
                 }
             }
             let subsystems = db
@@ -160,7 +161,7 @@ fn metadata_reference_xml_relative_paths<DB: RootDatabase>(
                     bsl_metadata::source_layout::subsystem_descriptor_relative_paths(&chain),
                 );
             }
-            candidates.extend(flat("Subsystems"));
+            candidates.extend(flat());
             candidates
         }
     }

@@ -740,16 +740,17 @@ pub fn module_path_segment_modes(rel: &str) -> Option<Vec<bsl_conventions::Segme
     match parts.len() {
         2 if at(0, Conv::Ext) || at(0, Conv::Configuration) => Some(vec![M::Ci, M::Ci]),
         3 if bsl_metadata::module_path::is_known_collection_dir(parts[0])
-            || parts[0].eq_ignore_ascii_case("CommonForms")
-            || parts[0].eq_ignore_ascii_case("CommonCommands")
-            || parts[0].eq_ignore_ascii_case("HTTPServices")
-            || parts[0].eq_ignore_ascii_case("WebServices")
-            || parts[0].eq_ignore_ascii_case("IntegrationServices")
-            || parts[0].fold_lower() == "общиеформы"
-            || parts[0].fold_lower() == "общиекоманды"
-            || parts[0].fold_lower() == "httpсервисы"
-            || parts[0].fold_lower() == "webсервисы"
-            || parts[0].fold_lower() == "сервисыинтеграции" =>
+            || bsl_metadata::mdo_collections::by_plural_name(parts[0]).is_some_and(|info| {
+                use bsl_metadata::mdo_collections::CollectionKind;
+                matches!(
+                    info.kind,
+                    CollectionKind::CommonForm
+                        | CollectionKind::CommonCommand
+                        | CollectionKind::HttpService
+                        | CollectionKind::WebService
+                        | CollectionKind::IntegrationService
+                )
+            }) =>
         {
             Some(vec![M::Ci, M::Exact, M::Ci])
         }

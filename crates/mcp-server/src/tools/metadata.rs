@@ -364,8 +364,21 @@ enum ServiceKind {
     Integration,
 }
 
+impl ServiceKind {
+    pub(crate) const fn xml_dir(self) -> &'static str {
+        use bsl_metadata::mdo_collections::{for_kind, CollectionKind};
+        let kind = match self {
+            Self::Http => CollectionKind::HttpService,
+            Self::Web => CollectionKind::WebService,
+            Self::Integration => CollectionKind::IntegrationService,
+        };
+        for_kind(kind).xml_dir
+    }
+}
+
 fn is_defined_type(raw: &str) -> bool {
-    matches!(raw.to_lowercase().as_str(), "определяемыйтип" | "definedtype" | "definedtypes")
+    bsl_metadata::mdo_collections::by_any_name(raw)
+        .is_some_and(|info| info.kind == bsl_metadata::mdo_collections::CollectionKind::DefinedType)
 }
 
 /// The canonical name of a kind `tree` lists while `object` has no card for it.
@@ -428,16 +441,11 @@ pub(crate) fn parse_source_mdo_type(raw: &str) -> Result<MdoType, String> {
 }
 
 fn parse_service_kind(raw: &str) -> Option<ServiceKind> {
-    match raw.to_lowercase().as_str() {
-        "httpservice" | "httpservices" | "httpсервис" | "httpсервисы" => {
-            Some(ServiceKind::Http)
-        }
-        "webservice" | "webservices" | "webсервис" | "webсервисы" => {
-            Some(ServiceKind::Web)
-        }
-        "integrationservice" | "integrationservices" | "сервисинтеграции" | "сервисыинтеграции" => {
-            Some(ServiceKind::Integration)
-        }
+    use bsl_metadata::mdo_collections::CollectionKind;
+    match bsl_metadata::mdo_collections::by_any_name(raw)?.kind {
+        CollectionKind::HttpService => Some(ServiceKind::Http),
+        CollectionKind::WebService => Some(ServiceKind::Web),
+        CollectionKind::IntegrationService => Some(ServiceKind::Integration),
         _ => None,
     }
 }
@@ -777,8 +785,9 @@ fn format_filtered_tree(
     }
 
     if !found {
-        match category.to_lowercase().as_str() {
-            "scheduledjob" | "scheduledjobs" | "регламентноезадание" | "регламентныезадания" => {
+        use bsl_metadata::mdo_collections::CollectionKind;
+        match bsl_metadata::mdo_collections::by_any_name(category).map(|info| info.kind) {
+            Some(CollectionKind::Mdo(MdoType::ScheduledJob)) => {
                 for job in checkpointed(db, config.scheduled_jobs()) {
                     found = true;
                     let _ = writeln!(out, "- {}{unknown}", escape_markdown(job.name()));
@@ -790,7 +799,7 @@ fn format_filtered_tree(
                     ));
                 }
             }
-            "subsystem" | "subsystems" | "подсистема" | "подсистемы" => {
+            Some(CollectionKind::Mdo(MdoType::Subsystem)) => {
                 for subsystem in checkpointed(db, config.subsystems()) {
                     found = true;
                     let _ = writeln!(out, "- {}", escape_markdown(subsystem.address()));
@@ -813,8 +822,7 @@ fn format_filtered_tree(
                     ));
                 }
             }
-            "общиемодули" | "общиймодуль" | "commonmodule" | "commonmodules" =>
-            {
+            Some(CollectionKind::Mdo(MdoType::CommonModule)) => {
                 let modules = config.common_modules();
                 if !modules.is_empty() {
                     found = true;
@@ -833,7 +841,7 @@ fn format_filtered_tree(
                     }
                 }
             }
-            "подписканасобытие" | "eventsubscription" | "eventsubscriptions" => {
+            Some(CollectionKind::Mdo(MdoType::EventSubscription)) => {
                 let subs = config.event_subscriptions();
                 if !subs.is_empty() {
                     found = true;
@@ -849,7 +857,7 @@ fn format_filtered_tree(
                     }
                 }
             }
-            _ if is_defined_type(category) => {
+            Some(CollectionKind::DefinedType) => {
                 let types = config.defined_types();
                 if !types.is_empty() {
                     found = true;
@@ -865,7 +873,7 @@ fn format_filtered_tree(
                     }
                 }
             }
-            "роль" | "role" | "roles" => {
+            Some(CollectionKind::Mdo(MdoType::Role)) => {
                 let roles = config.roles();
                 if !roles.is_empty() {
                     found = true;
