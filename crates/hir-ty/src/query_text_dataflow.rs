@@ -2642,7 +2642,8 @@ mod tests {
 
     use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
     use crate::query_text_dataflow_scan::{
-        slice_has_str_template_placeholder, StrReplaceScanCache,
+        scan_str_template_layout, slice_has_str_template_placeholder,
+        str_replace_embeds_replacement, StrReplaceScanCache,
     };
     use crate::query_text_dataflow_state::{
         collect_shared_key_items, retire_rewritten_key_siblings, BitSet,
