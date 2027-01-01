@@ -351,4 +351,22 @@ fn query_text_flow_scan_budget_stop_reports_incomplete() {
             reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
         }
     );
+
+    // `СтрШаблон` template-layout scans when embedding a query value arg also meter the scan budget.
+    let (_tmp8, mut db8, file8, _) = extension_database("");
+    let pad = "a".repeat(15_000);
+    let embed_steps = "К = СтрШаблон(Ш, Т, 2, 3, 4, 5, 6, 7, 8, 9, 10);\n".repeat(1_200);
+    db8.set_file_text(
+        file8,
+        &format!(
+            "Функция Тест()\nТ = \"ВЫБРАТЬ &Имя ПОДОБНО &Маска + \"\"%\"\" КАК Совпало\";\nШ = \"{pad}%1%2%3%4%5%6%7%8%9%10\";\n{embed_steps}Возврат Новый Запрос(Т);\nКонецФункции\n",
+        ),
+    );
+    let r8 = file_diagnostics_result(&db8, file8, &cfg);
+    assert_eq!(
+        r8.completeness,
+        DiagnosticsCompleteness::Incomplete {
+            reason: ide_diagnostics::DiagnosticsIncompleteReason::QueryTextFlow,
+        }
+    );
 }

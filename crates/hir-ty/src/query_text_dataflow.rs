@@ -18,14 +18,15 @@ use crate::infer::{
 };
 use crate::possible_writes::{argument_rebinding, Rebinding};
 use crate::query_text_dataflow_scan::{
-    bounded_str_replace, slice_has_str_template_placeholder, StrReplaceScanCache,
+    bounded_str_replace, scan_str_template_layout, slice_has_str_template_placeholder,
+    str_replace_embeds_replacement, StrReplaceScanCache,
 };
 pub(crate) use crate::query_text_dataflow_state::{collect_exc_edges, ExcEdges};
 use crate::query_text_dataflow_state::{
     collect_shared_key_items, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
     query_constructor_args, retire_rewritten_key_siblings, transfer_flow_edge,
-    transfer_flow_preproc_edge, AbsVal, BitSet, EvalUse, FlowObservations, FlowState, LitOrigin,
-    OriginState, Reach,
+    transfer_flow_preproc_edge, AbsVal, AssignRewriteCtx, AssignTarget, BitSet, EvalUse,
+    FlowObservations, FlowState, LitOrigin, OriginState, OwnedAssignTarget, Reach,
 };
 use crate::query_text_executed::{as_method_call, is_any_of};
 
@@ -55,32 +56,7 @@ pub struct TrackedQuerySpan {
     pub match_kind: SpanMatchKind,
 }
 
-/// Flow-sensitive facts about a string literal holding an SDBL query in a single body
-/// (method, module code, or spliced extension body).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueryLiteralFlowFacts {
-    /// Whether the literal is rewritten in-place from its holder before the original text is
-    /// executed or escapes (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a helper call
-    /// reading the holder back into the same holder).
-    pub rewritten_anywhere: bool,
-    /// Sorted `key_range` spans in this literal that reach a `Запрос` / `Query` constructor or
-    /// `<q>.Текст` / `<q>.Text` assignment.
-    pub attested_ranges: Box<[(u32, u32)]>,
-    /// Sorted `key_range` spans in this literal whose `match_range` flows through at least one
-    /// matching `СтрЗаменить` or `СтрШаблон` substitution within this body with no unmodified
-    /// copy escaping on any reachable path.
-    pub rewritten_ranges: Box<[(u32, u32)]>,
-}
-
-impl QueryLiteralFlowFacts {
-    pub fn is_range_attested(&self, start: u32, end: u32) -> bool {
-        self.attested_ranges.binary_search(&(start, end)).is_ok()
-    }
-
-    pub fn is_range_rewritten(&self, start: u32, end: u32) -> bool {
-        self.rewritten_ranges.binary_search(&(start, end)).is_ok()
-    }
-}
+pub use crate::query_text_dataflow_state::QueryLiteralFlowFacts;
 
 #[derive(Debug, Clone, Copy)]
 struct TrackedSpanItem {
@@ -359,6 +335,7 @@ pub fn query_literal_flow_facts(
     let mut compiled_any = BitSet::default();
     let mut all_rewritten = vec![true; tracked_items.len()];
     let mut self_rewritten_any = BitSet::default();
+    let mut modified_used_any = BitSet::default();
     let mut unrewritten_escaped_any = BitSet::default();
 
     for compilation in &compilations {
@@ -532,6 +509,7 @@ pub fn query_literal_flow_facts(
         }
         attested.union_in_place(&obs.attested);
         self_rewritten_any.union_in_place(&obs.self_rewritten_lits);
+        modified_used_any.union_in_place(&obs.modified_used_lits);
         unrewritten_escaped_any.union_in_place(&obs.unrewritten_escaped_lits);
         for (item_idx, item) in tracked_items.iter().enumerate() {
             let excluded = lit_enclosing[item.lit_idx]
@@ -564,6 +542,9 @@ pub fn query_literal_flow_facts(
             expr_id,
             QueryLiteralFlowFacts {
                 rewritten_anywhere: self_rewritten_any.contains(lit_idx)
+                    && !unrewritten_escaped_any.contains(lit_idx),
+                modified_before_use: (self_rewritten_any.contains(lit_idx)
+                    || modified_used_any.contains(lit_idx))
                     && !unrewritten_escaped_any.contains(lit_idx),
                 attested_ranges: attested_vec.into_boxed_slice(),
                 rewritten_ranges: rewritten_vec.into_boxed_slice(),
@@ -1049,6 +1030,7 @@ impl QueryFlowCtx<'_> {
             }
         }
         if let Some(obs) = obs {
+            obs.mark_modified_used(&val.text.modified_lits);
             obs.escape_val(&val);
             obs.escape_whole_origin(&val.query_text);
             for lit_idx in val.text.whole_lits.iter() {
@@ -1224,6 +1206,7 @@ impl QueryFlowCtx<'_> {
                         if is_query {
                             if let Some(obs) = obs.as_deref_mut() {
                                 obs.mark_attested(&rhs.text.spans);
+                                obs.mark_modified_used(&rhs.text.modified_lits);
                             }
                             if let Expr::Path(q_name) = body.expr_idx(*base) {
                                 let q_var = fold_lower_per_char(q_name.as_str());
@@ -1420,6 +1403,7 @@ impl QueryFlowCtx<'_> {
                     rewritten_branch_lits: BitSet::default(),
                     const_str,
                     must_string: true,
+                    may_be_empty: raw_text.is_empty(),
                 },
                 non_target_whole_lits: whole_lits,
                 ..AbsVal::default()
@@ -1638,7 +1622,11 @@ impl QueryFlowCtx<'_> {
                         obs.as_deref_mut(),
                     ));
                 }
-                let non_empty_count =
+                let definite_non_empty_count = vals
+                    .iter()
+                    .filter(|v| v.text.const_str.as_deref() != Some("") && !v.text.may_be_empty)
+                    .count();
+                let possible_non_empty_count =
                     vals.iter().filter(|v| v.text.const_str.as_deref() != Some("")).count();
                 let mut spans = BitSet::default();
                 let mut templated = BitSet::default();
@@ -1648,6 +1636,7 @@ impl QueryFlowCtx<'_> {
                 let mut non_verbatim_lits = BitSet::default();
                 let mut rewritten_branch_lits = BitSet::default();
                 let mut must_string = true;
+                let mut may_be_empty = true;
                 let mut const_acc: Option<String> = Some(String::new());
                 for (&term, val) in terms.iter().zip(&vals) {
                     spans.union_in_place(&val.text.spans);
@@ -1655,22 +1644,30 @@ impl QueryFlowCtx<'_> {
                     modified_lits.union_in_place(&val.text.modified_lits);
                     non_verbatim_lits.union_in_place(&val.text.non_verbatim_lits);
                     rewritten_branch_lits.union_in_place(&val.text.rewritten_branch_lits);
-                    let this_is_non_empty = val.text.const_str.as_deref() != Some("");
-                    let has_other_non_empty = non_empty_count > usize::from(this_is_non_empty);
+                    let this_is_definite_non_empty =
+                        val.text.const_str.as_deref() != Some("") && !val.text.may_be_empty;
+                    let has_other_definite_non_empty =
+                        definite_non_empty_count > usize::from(this_is_definite_non_empty);
+                    let this_is_possible_non_empty = val.text.const_str.as_deref() != Some("");
+                    let has_other_possible_non_empty =
+                        possible_non_empty_count > usize::from(this_is_possible_non_empty);
                     let is_initial_literal = matches!(
                         body.expr_idx(term),
                         Expr::Literal(_) | Expr::BinaryOp { op: BinaryOp::Add, .. }
                     );
-                    if has_other_non_empty {
+                    if has_other_possible_non_empty {
                         non_verbatim_lits.union_in_place(&val.text.whole_lits);
                     }
-                    if has_other_non_empty && !is_initial_literal {
+                    if has_other_possible_non_empty && !is_initial_literal {
                         modified_lits.union_in_place(&val.text.whole_lits);
-                    } else {
+                    }
+                    if !has_other_definite_non_empty || is_initial_literal {
                         whole_lits.union_in_place(&val.text.whole_lits);
                         non_target_whole_lits.union_in_place(&val.non_target_whole_lits);
                     }
                     must_string &= val.text.must_string;
+                    may_be_empty &=
+                        val.text.const_str.as_deref() == Some("") || val.text.may_be_empty;
                     if let (Some(buf), Some(part)) = (const_acc.as_mut(), &val.text.const_str) {
                         if buf.len().saturating_add(part.len()) <= MAX_CONST_STR_BYTES {
                             buf.push_str(part);
@@ -1691,6 +1688,7 @@ impl QueryFlowCtx<'_> {
                         rewritten_branch_lits,
                         const_str: const_acc.map(Arc::from),
                         must_string,
+                        may_be_empty,
                     },
                     non_target_whole_lits,
                     ..AbsVal::default()
@@ -1784,6 +1782,7 @@ impl QueryFlowCtx<'_> {
                     }
                     if let Some(obs) = obs {
                         obs.mark_attested(&src.text.spans);
+                        obs.mark_modified_used(&src.text.modified_lits);
                         if use_kind == EvalUse::Discard {
                             obs.escape_origin(&src.text);
                             obs.escape_whole_origin(&src.text);
@@ -1925,6 +1924,8 @@ impl QueryFlowCtx<'_> {
                                 modified_lits: src.text.modified_lits,
                                 non_verbatim_lits,
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
+                                may_be_empty: const_str.as_deref() == Some("")
+                                    || src.text.may_be_empty,
                                 const_str,
                                 must_string: true,
                             },
@@ -1984,6 +1985,7 @@ impl QueryFlowCtx<'_> {
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
                                 const_str: None,
                                 must_string: true,
+                                may_be_empty: false,
                             },
                             non_target_whole_lits,
                             ..AbsVal::default()
@@ -2358,16 +2360,27 @@ impl QueryFlowCtx<'_> {
         }
 
         if let Some(rep) = replace_arg {
+            let embeds_rep = !rep.text.whole_lits.is_empty()
+                && matches!(
+                    (src.text.const_str.as_deref(), needle),
+                    (Some(h), Some(n))
+                        if self.charge_scan(h.len()) && str_replace_embeds_replacement(h, n)
+                );
             passthrough_spans.union_in_place(&rep.text.spans);
             templated.union_in_place(&rep.text.templated);
-            out_whole_lits.union_in_place(&rep.text.whole_lits);
-            non_target_whole_lits.union_in_place(&rep.non_target_whole_lits);
+            if embeds_rep {
+                out_modified_lits.union_in_place(&rep.text.whole_lits);
+            } else {
+                out_whole_lits.union_in_place(&rep.text.whole_lits);
+                non_target_whole_lits.union_in_place(&rep.non_target_whole_lits);
+            }
             out_modified_lits.union_in_place(&rep.text.modified_lits);
             out_non_verbatim_lits.union_in_place(&rep.text.non_verbatim_lits);
             out_non_verbatim_lits.union_in_place(&rep.text.whole_lits);
             out_rewritten_branch.union_in_place(&rep.text.rewritten_branch_lits);
         }
 
+        let may_be_empty = folded_const.as_deref() == Some("");
         AbsVal {
             text: LitOrigin {
                 spans: passthrough_spans,
@@ -2378,6 +2391,7 @@ impl QueryFlowCtx<'_> {
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: folded_const,
                 must_string: true,
+                may_be_empty,
             },
             non_target_whole_lits,
             ..AbsVal::default()
@@ -2470,11 +2484,36 @@ impl QueryFlowCtx<'_> {
                 }
             }
         }
-        for (v, v_non_target) in val_args {
+        let need_layout = src.text.const_str.as_deref() == Some("")
+            || val_args.iter().any(|(v, _)| {
+                !v.whole_lits.is_empty() || v.may_be_empty || v.const_str.as_deref() == Some("")
+            });
+        let (embeds, may_be_empty) = need_layout
+            .then(|| {
+                src.text.const_str.as_deref().filter(|tpl| self.charge_scan(tpl.len())).map(|tpl| {
+                    let mut flags = [(false, false); 10];
+                    for (j, (v, _)) in val_args.iter().enumerate() {
+                        let pos = v.const_str.as_deref() != Some("");
+                        flags[j] = (pos && !v.may_be_empty, pos);
+                    }
+                    let layout = scan_str_template_layout(tpl);
+                    let slice = &flags[..val_args.len()];
+                    (layout.classify_slots(slice), layout.result_may_be_empty(slice))
+                })
+            })
+            .flatten()
+            .unwrap_or(([(false, false); 10], false));
+        for (idx, (v, v_non_target)) in val_args.into_iter().enumerate() {
+            let (definite_embed, possible_embed) = embeds[idx];
             passthrough_spans.union_in_place(&v.spans);
             templated.union_in_place(&v.templated);
-            out_whole_lits.union_in_place(&v.whole_lits);
-            non_target_whole_lits.union_in_place(&v_non_target);
+            if possible_embed {
+                out_modified_lits.union_in_place(&v.whole_lits);
+            }
+            if !definite_embed {
+                out_whole_lits.union_in_place(&v.whole_lits);
+                non_target_whole_lits.union_in_place(&v_non_target);
+            }
             out_modified_lits.union_in_place(&v.modified_lits);
             out_non_verbatim_lits.union_in_place(&v.non_verbatim_lits);
             out_non_verbatim_lits.union_in_place(&v.whole_lits);
@@ -2491,51 +2530,11 @@ impl QueryFlowCtx<'_> {
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: None,
                 must_string: true,
+                may_be_empty,
             },
             non_target_whole_lits,
             ..AbsVal::default()
         }
-    }
-}
-
-enum OwnedAssignTarget {
-    Var(String),
-    QueryText(String),
-}
-
-impl OwnedAssignTarget {
-    fn as_ref(&self) -> AssignTarget<'_> {
-        match self {
-            Self::Var(v) => AssignTarget::Var(v.as_str()),
-            Self::QueryText(v) => AssignTarget::QueryText(v.as_str()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AssignTarget<'a> {
-    Var(&'a str),
-    QueryText(&'a str),
-}
-
-impl<'a> AssignTarget<'a> {
-    fn var(self) -> &'a str {
-        match self {
-            Self::Var(v) | Self::QueryText(v) => v,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct AssignRewriteCtx<'a> {
-    target: Option<AssignTarget<'a>>,
-    flow_lits: Option<&'a BitSet>,
-    byref_target: Option<AssignTarget<'a>>,
-}
-
-impl AssignRewriteCtx<'_> {
-    fn without_flow(self) -> Self {
-        Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
     }
 }
 
@@ -2643,7 +2642,8 @@ mod tests {
 
     use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
     use crate::query_text_dataflow_scan::{
-        slice_has_str_template_placeholder, StrReplaceScanCache,
+        scan_str_template_layout, slice_has_str_template_placeholder,
+        str_replace_embeds_replacement, StrReplaceScanCache,
     };
     use crate::query_text_dataflow_state::{
         collect_shared_key_items, retire_rewritten_key_siblings, BitSet,
@@ -2723,6 +2723,7 @@ mod tests {
 
         let facts = QueryLiteralFlowFacts {
             rewritten_anywhere: true,
+            modified_before_use: true,
             attested_ranges: Box::new([(10, 20), (30, 40)]),
             rewritten_ranges: Box::new([(30, 40)]),
         };
@@ -2828,5 +2829,21 @@ mod tests {
         assert_eq!(templated.iter().count(), 4096);
         assert!(!passthrough.contains(0) && !passthrough.contains(4095));
         assert!(passthrough.contains(4096) && passthrough.contains(8191));
+    }
+
+    #[test]
+    fn str_replace_and_template_embedding_helpers() {
+        assert!(!str_replace_embeds_replacement("#Запрос ", "#Запрос "));
+        assert!(!str_replace_embeds_replacement(" #Запрос ", "#Запрос"));
+        assert!(!str_replace_embeds_replacement("abc", ""));
+        assert!(str_replace_embeds_replacement("#Запрос ЛЕВОЕ СОЕДИНЕНИЕ", "#Запрос"));
+        assert!(str_replace_embeds_replacement("  ", " "));
+
+        let l = scan_str_template_layout("%1%2");
+        assert!(!l.has_literal_text);
+        assert!(l.result_may_be_empty(&[(false, true), (false, true)]));
+        assert!(!l.result_may_be_empty(&[(true, true), (false, true)]));
+        assert_eq!(l.classify_slots(&[(true, true), (false, true)])[0], (false, true));
+        assert_eq!(l.classify_slots(&[(true, true), (true, true)])[0], (true, true));
     }
 }

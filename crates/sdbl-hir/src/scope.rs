@@ -68,6 +68,10 @@ struct ScopeFrame {
     /// They only tell an alias hidden by a boundary from a name declared nowhere: the derived
     /// table is lowered before the sources joined after it.
     declared_aliases: FxHashSet<String>,
+
+    /// How many sources this query's FROM and JOIN declare. Fewer registered tables mean that
+    /// some source is not lowered yet, is never lowered, or was evicted by a duplicate alias.
+    declared_sources: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -214,9 +218,10 @@ impl<'a> Scope<'a> {
         None
     }
 
-    pub(crate) fn set_declared_aliases(&mut self, aliases: FxHashSet<String>) {
+    pub(crate) fn set_declared_sources(&mut self, aliases: FxHashSet<String>, count: usize) {
         if let Some(frame) = self.frames.last_mut() {
             frame.declared_aliases = aliases;
+            frame.declared_sources = count;
         }
     }
 
@@ -247,6 +252,37 @@ impl<'a> Scope<'a> {
         };
         let from = self.alias_visible_from();
         !self.frames[from..].iter().any(declares) && self.frames[..from].iter().any(declares)
+    }
+
+    /// Whether `head` of `head.Поле` provably names neither a visible source nor a field of one.
+    ///
+    /// The proof needs every source of every visible query to be registered with a complete field
+    /// model. It is not attempted in the parameters of a virtual table, nor in `УПОРЯДОЧИТЬ ПО`
+    /// and `ИТОГИ`: after a union the head may be an output that only the first part names.
+    pub(crate) fn is_unknown_head(&self, head: &str) -> bool {
+        // An unaliased source of 3+ parts (tabular section, virtual table) gets a compound
+        // implicit name on the platform that is not modelled here; a 1-part temp table or
+        // 2-part physical table binds under its known `binding_name()`.
+        let is_closed = |table: &TableRef| {
+            (table.alias.is_some()
+                || (matches!(table.parts.len(), 1 | 2) && !table.is_virtual_table))
+                && table.metadata.as_ref().is_some_and(|m| m.field_model_complete())
+        };
+        let head_matches_visible = self.alias_visible_frames().any(|frame| {
+            frame.tables.values().any(|table| {
+                stdx::case::eq_ignore_case(table.binding_name(), head)
+                    || table.metadata.as_ref().is_some_and(|m| m.find_field(head).is_some())
+            })
+        });
+        self.current_tables().next().is_some()
+            && self.alias_visible_frames().all(|frame| {
+                !frame.opaque
+                    && !frame.outputs
+                    && frame.tables.len() == frame.declared_sources
+                    && frame.tables.values().all(is_closed)
+            })
+            && !head_matches_visible
+            && !self.is_inaccessible_alias(head)
     }
 
     pub fn current_tables(&self) -> impl Iterator<Item = &TableRef> {

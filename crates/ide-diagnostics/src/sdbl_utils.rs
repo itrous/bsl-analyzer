@@ -449,6 +449,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
         diag,
         D::QueryToMissingMetadata { .. }
             | D::UnknownField { .. }
+            | D::UnknownSource { .. }
             | D::UnknownPredefinedValue { .. }
             | D::UnknownFunction { .. }
             | D::UnionFieldCountMismatch { .. }
@@ -476,6 +477,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
 /// Whether `diag` cannot be trusted because `query_info` is a dynamic concatenation fragment:
 /// - `UnionFieldCountMismatch` needs the complete select lists of every union part;
 /// - `ForUpdateUnderManagedLocks`: the rest of the text may still rewrite or drop the clause;
+/// - `UnknownSource` needs every source, and the missing piece may join one more;
 /// - `QueryToMissingMetadata` and `UnknownPredefinedValue` whose span reaches the very end of the
 ///   fragment may be a name cut mid-identifier by `+ Suffix`, whereas a complete name earlier in
 ///   the fragment stays reported.
@@ -490,7 +492,8 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
         | sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { .. }
         | sdbl_hir::SdblDiagnostic::TempTableWithoutIndex { .. }
-        | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. } => true,
+        | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. }
+        | sdbl_hir::SdblDiagnostic::UnknownSource { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownField { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
@@ -588,6 +591,8 @@ impl SdblQueryCache {
 ///   before execution/escape;
 /// - `QueryToMissingMetadata`: suppresses when a whole segment of the table path is substituted
 ///   by `СтрЗаменить`/`СтрШаблон` with no unmodified copy escaping;
+/// - `UnknownFieldInQuery` (`UnknownSource`): suppresses when the literal is modified before
+///   reaching a query, return value, or call with no unmodified copy executing or escaping;
 /// - `UnionFieldCountMismatch`: suppresses when an unaliased parameter has a placeholder
 ///   replacement pattern in the same method.
 pub(crate) fn suppressed_for_rule(
@@ -649,6 +654,9 @@ pub(crate) fn suppressed_for_rule(
         ) => cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| {
             flow.is_range_rewritten(u32::from(range.start()), u32::from(range.end()))
         }),
+        (DiagnosticCode::UnknownFieldInQuery, sdbl_hir::SdblDiagnostic::UnknownSource { .. }) => {
+            cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| flow.modified_before_use)
+        }
         (
             DiagnosticCode::UnionFieldCountMismatch,
             sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. },

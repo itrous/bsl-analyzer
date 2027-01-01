@@ -5,6 +5,7 @@ mod db;
 pub mod deprecation;
 mod element_names;
 mod global_catalog;
+mod global_function_additions;
 pub mod help;
 mod parameter_series;
 mod platform_variants;

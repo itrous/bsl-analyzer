@@ -443,6 +443,86 @@ pub(crate) fn slice_has_str_template_placeholder(slice: &str, value_args: usize)
     false
 }
 
+/// Summary of a constant `СтрШаблон` template string for checking whether a value
+/// argument is embedded in non-empty surrounding text.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StrTemplateLayout {
+    pub(crate) has_literal_text: bool,
+    pub(crate) slot_counts: [u8; 10],
+}
+
+impl StrTemplateLayout {
+    /// For each 0-based argument slot given `(definite_non_empty, possible_non_empty)`,
+    /// returns `(definitely_embedded, possibly_embedded)`.
+    pub(crate) fn classify_slots(&self, args: &[(bool, bool)]) -> [(bool, bool); 10] {
+        let (mut definite_total, mut possible_total) = (0usize, 0usize);
+        for (j, &(def, pos)) in args.iter().enumerate() {
+            if self.slot_counts.get(j).copied().unwrap_or(0) > 0 {
+                definite_total += usize::from(def);
+                possible_total += usize::from(pos);
+            }
+        }
+        let mut out = [(false, false); 10];
+        for (j, &(def, pos)) in args.iter().enumerate().take(10) {
+            let count = self.slot_counts[j];
+            if count == 0 {
+                continue;
+            }
+            let other_def = definite_total > usize::from(def);
+            let other_pos = possible_total > usize::from(pos);
+            let definite = self.has_literal_text || count >= 2 || other_def;
+            out[j] = (definite, definite || other_pos);
+        }
+        out
+    }
+
+    pub(crate) fn result_may_be_empty(&self, args: &[(bool, bool)]) -> bool {
+        !self.has_literal_text
+            && args
+                .iter()
+                .enumerate()
+                .all(|(j, &(def, _))| self.slot_counts.get(j).copied().unwrap_or(0) == 0 || !def)
+    }
+}
+
+pub(crate) fn str_replace_embeds_replacement(hay: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && hay.split_once(needle).is_some_and(|(before, after)| {
+            after.contains(needle) || !before.trim().is_empty() || !after.trim().is_empty()
+        })
+}
+
+pub(crate) fn scan_str_template_layout(tpl: &str) -> StrTemplateLayout {
+    let mut layout = StrTemplateLayout::default();
+    let bytes = tpl.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                layout.has_literal_text = true;
+                i += 2;
+                continue;
+            }
+            if let Some((num, len)) = hir_def::parse_str_template_placeholder(bytes, i) {
+                if let Some(count) = num.checked_sub(1).and_then(|s| layout.slot_counts.get_mut(s))
+                {
+                    *count = count.saturating_add(1).min(2);
+                }
+                i += len;
+                continue;
+            }
+        }
+        let Some(ch) = tpl[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            layout.has_literal_text = true;
+        }
+        i += ch.len_utf8();
+    }
+    layout
+}
+
 pub(crate) fn bounded_str_replace(
     hay: &str,
     from: &str,
