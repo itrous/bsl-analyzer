@@ -206,8 +206,10 @@ impl Places {
                 AddressCall::Read(e)
                 | AddressCall::Release(e)
                 | AddressCall::Put(e)
-                | AddressCall::Check { address: e, .. } => e,
-                AddressCall::Allocate => continue,
+                | AddressCall::Check { address: e, proves_address: true } => e,
+                AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => {
+                    continue
+                }
             };
             if let Some(Some(place)) = self.by_expr.get(&expr) {
                 if !self.is_literal(*place) && dist.insert(*place, 0).is_none() {
@@ -597,6 +599,53 @@ impl Places {
             enqueue_synthesized_kept(&mut observed, &mut worklist);
         }
         observed
+    }
+
+    pub(super) fn address_roots(
+        &self,
+        body: &Body,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
+    ) -> BTreeSet<Place> {
+        let mut roots = BTreeSet::new();
+        let mut worklist = Vec::new();
+        let mut push = |place: Place| {
+            if roots.insert(place) {
+                worklist.push(place);
+            }
+        };
+        for call in calls.values() {
+            let expr = match *call {
+                AddressCall::Read(e)
+                | AddressCall::Release(e)
+                | AddressCall::Put(e)
+                | AddressCall::Check { address: e, proves_address: true } => e,
+                AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => {
+                    continue
+                }
+            };
+            if let Some(Some(place)) = self.by_expr.get(&expr) {
+                push(*place);
+            }
+        }
+        for (_, stmt) in body.stmts_iter() {
+            if let Stmt::Return { value: Some(value) } = stmt {
+                if let Some(Some(place)) = self.by_expr.get(value) {
+                    push(*place);
+                }
+            }
+        }
+        let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
+        for (target, source) in self.copy_edges(body) {
+            sources_of[target as usize].push(source);
+        }
+        while let Some(place) = worklist.pop() {
+            for &source in &sources_of[place as usize] {
+                if roots.insert(source) {
+                    worklist.push(source);
+                }
+            }
+        }
+        roots
     }
 
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {

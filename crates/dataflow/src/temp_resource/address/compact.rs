@@ -94,16 +94,18 @@ pub(super) fn greedy_fold_to_limit<T: Clone + Ord, K: Ord>(
         alive[pair.right] = false;
         version[pair.left] += 1;
         remaining -= 1;
-        for (k, &is_alive) in alive.iter().enumerate() {
-            if k != pair.left && is_alive {
-                let (left, right) = if pair.left < k { (pair.left, k) } else { (k, pair.left) };
-                heap.push(Reverse(MergePair {
-                    cost: cost_of(&items[left], &items[right]),
-                    left,
-                    right,
-                    left_ver: version[left],
-                    right_ver: version[right],
-                }));
+        if remaining > MAX_PATHS {
+            for (k, &is_alive) in alive.iter().enumerate() {
+                if k != pair.left && is_alive {
+                    let (left, right) = if pair.left < k { (pair.left, k) } else { (k, pair.left) };
+                    heap.push(Reverse(MergePair {
+                        cost: cost_of(&items[left], &items[right]),
+                        left,
+                        right,
+                        left_ver: version[left],
+                        right_ver: version[right],
+                    }));
+                }
             }
         }
     }
@@ -115,4 +117,29 @@ pub(super) fn greedy_fold_to_limit<T: Clone + Ord, K: Ord>(
     }
     *items = compacted;
     normalize_vec(items, dominated_by);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn greedy_fold_recomputes_only_merged_slot_pairs() {
+        let mut items: Vec<usize> = (0..32).collect();
+        let evals = Cell::new(0usize);
+        greedy_fold_to_limit(
+            &mut items,
+            |&a, &b| {
+                evals.set(evals.get() + 1);
+                a.abs_diff(b)
+            },
+            |dst, &src| *dst = (*dst).min(src),
+            |_, _| false,
+        );
+        assert_eq!(items.len(), MAX_PATHS);
+        // 32*31/2 initial pairs + sum(k=16..30) recomputed pairs = 496 + 345 = 841.
+        assert_eq!(evals.get(), 841);
+    }
 }

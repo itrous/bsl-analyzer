@@ -1289,15 +1289,58 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
-    // Compaction with many shared object fields and logged conditional copies stays fast.
-    let shared_fields: String = (1..=50).map(|i| format!("Копия.Поле{i} = 0;\n")).collect();
+    // Copying a kept address into another variable after compaction over logged local copies
+    // still preserves both alternative owners.
     assert_eq!(
         reported(
             "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
             &format!(
-                "Копия = Настройки;\n\
-                 Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
-                 {logged_copies}Д = ПолучитьИзВременногоХранилища(Адрес);\n{shared_fields}"
+                "Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 {logged_copies}ДляЧтения = Адрес;\n\
+                 Д = ПолучитьИзВременногоХранилища(ДляЧтения);"
+            )
+        ),
+        0
+    );
+
+    // Generic ValueIsFilled checks on an unrelated indexed matrix do not starve copy-field
+    // synthesis for a state owner reached through an intermediate variable.
+    let unrelated_checks: String = (1..=8)
+        .map(|i| format!("Заполнено{i} = ЗначениеЗаполнено(Таб[Ряд][Кол].Поле{i});\n"))
+        .collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Т1, Т2, Т3, Р1, Р2, Р3, К1, К2, К3",
+            &format!(
+                "Кэш = Настройки;\nИсходный = Настройки.Адрес;\nАдрес = Исходный;\n\
+                 Настройки = Неопределено;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Ф1 Тогда\nТаб = Т1; Ряд = Р1; Кол = К1;\n\
+                 ИначеЕсли Ф2 Тогда\nТаб = Т2; Ряд = Р2; Кол = К2;\n\
+                 Иначе\nТаб = Т3; Ряд = Р3; Кол = К3;\nКонецЕсли;\n\
+                 {unrelated_checks}"
+            )
+        ),
+        0
+    );
+
+    // Compaction with many shared object fields and > MAX_PATHS distinct root-owner combinations
+    // exercises greedy folding without losing the shared container alias or scanning groups O(G^2).
+    let shared_fields: String = (1..=50).map(|i| format!("Копия.Поле{i} = 0;\n")).collect();
+    let five_root_choices: String = (1..=5)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nА{i} = АдресСхемы;\nД{i} = ПолучитьИзВременногоХранилища(А{i});\n\
+                 Иначе\nА{i} = Кэш;\nД{i} = ПолучитьИзВременногоХранилища(А{i});\nКонецЕсли;\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Ф5",
+            &format!(
+                "Копия = Настройки;\n{shared_fields}{five_root_choices}\
+                 Копия.Адрес = АдресСхемы;\nД = ПолучитьИзВременногоХранилища(Копия.Адрес);"
             )
         ),
         0

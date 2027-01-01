@@ -86,26 +86,7 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
-    let mut address_roots = BTreeSet::new();
-    for call in calls.values() {
-        let expr = match *call {
-            AddressCall::Read(e)
-            | AddressCall::Release(e)
-            | AddressCall::Put(e)
-            | AddressCall::Check { address: e, .. } => e,
-            AddressCall::Allocate => continue,
-        };
-        if let Some(Some(place)) = places.by_expr.get(&expr) {
-            address_roots.insert(*place);
-        }
-    }
-    for (_, stmt) in body.stmts_iter() {
-        if let Stmt::Return { value: Some(value) } = stmt {
-            if let Some(Some(place)) = places.by_expr.get(value) {
-                address_roots.insert(*place);
-            }
-        }
-    }
+    let address_roots = places.address_roots(body, &calls);
     let named_through = places.named_through();
     let compaction =
         Arc::new(CompactionSets { relevant, kept: places.kept.clone(), address_roots });
@@ -517,14 +498,18 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     if envs.len() <= MAX_PATHS {
         return;
     }
-    group_and_fold(
-        envs,
-        |env| root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots),
-        EnvState::fold_in_place,
-        EnvState::dominated_by,
-    );
-    if envs.len() <= MAX_PATHS {
-        return;
+    if envs.iter().any(|env| {
+        !root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots).is_empty()
+    }) {
+        group_and_fold(
+            envs,
+            |env| root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots),
+            EnvState::fold_in_place,
+            EnvState::dominated_by,
+        );
+        if envs.len() <= MAX_PATHS {
+            return;
+        }
     }
     greedy_fold_to_limit(
         envs,
