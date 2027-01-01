@@ -10,18 +10,19 @@
 //! upgrade if/when graph indexing gains cross-procedural string-flow.
 
 use cfg_types::IdConversion;
-use intern::NormName;
 use rustc_hash::FxHashSet;
 use stdx::case::CaseExt;
 
 use crate::{
     body::Body,
     common_module_ref::{dead_stmts, EnvScope},
-    hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt, StmtIdx},
+    hir::{BinaryOp, Expr, ExprIdx, Stmt, StmtIdx},
     name::Name,
+    query_text::{
+        expr_path_key, is_query_new, is_text_property, query_constructor_text_arg, static_text,
+        PathKey,
+    },
 };
-
-type PathKey = Vec<NormName>;
 
 #[derive(Clone, Default)]
 struct FlowState {
@@ -337,33 +338,6 @@ fn expr_triggers_dynamic(
     }
 }
 
-fn expr_path_key(body: &Body, idx: ExprIdx) -> Option<PathKey> {
-    let mut parts = Vec::new();
-    let mut cur = idx;
-    loop {
-        match body.expr_idx(cur) {
-            Expr::Path(name) => {
-                parts.push(NormName::intern(name.as_str()));
-                parts.reverse();
-                return Some(parts);
-            }
-            Expr::Field { base, field } => {
-                parts.push(NormName::intern(field.as_str()));
-                cur = *base;
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn is_query_type_name(name: &str) -> bool {
-    matches!(name.fold_lower().as_str(), "запрос" | "query")
-}
-
-fn is_text_property(name: &Name) -> bool {
-    matches!(name.as_str().fold_lower().as_str(), "текст" | "text")
-}
-
 fn is_substitution_name(name: &Name) -> bool {
     matches!(
         name.as_str().fold_lower().as_str(),
@@ -380,30 +354,6 @@ fn is_substitution_callee(body: &Body, callee: ExprIdx) -> bool {
     match body.expr_idx(callee) {
         Expr::Path(name) | Expr::Field { field: name, .. } => is_substitution_name(name),
         _ => false,
-    }
-}
-
-fn is_query_new(body: &Body, type_name: Option<&Name>, args: &[ExprIdx]) -> bool {
-    match type_name {
-        Some(name) => is_query_type_name(name.as_str()),
-        None => args.first().is_some_and(|&first| {
-            matches!(body.expr_idx(first), Expr::Literal(Literal::String(s)) if is_query_type_name(s))
-        }),
-    }
-}
-
-fn query_constructor_text_arg(
-    body: &Body,
-    type_name: Option<&Name>,
-    args: &[ExprIdx],
-) -> Option<ExprIdx> {
-    if !is_query_new(body, type_name, args) {
-        return None;
-    }
-    if type_name.is_some() {
-        args.first().copied()
-    } else {
-        args.get(1).copied()
     }
 }
 
@@ -424,20 +374,10 @@ fn expr_constructs_query(body: &Body, idx: ExprIdx, query_paths: &FxHashSet<Path
 
 fn is_static_string_piece(body: &Body, idx: ExprIdx) -> bool {
     match body.expr_idx(idx) {
-        Expr::Literal(Literal::String(_)) => true,
-        Expr::Field { base, field } => {
-            matches!(
-                body.expr_idx(*base),
-                Expr::Path(owner) if matches!(owner.as_str().fold_lower().as_str(), "символы" | "chars")
-            ) && matches!(
-                field.as_str().fold_lower().as_str(),
-                "пс" | "вк" | "таб" | "lf" | "cr" | "tab"
-            )
-        }
         Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
             is_static_string_piece(body, *lhs) && is_static_string_piece(body, *rhs)
         }
-        _ => false,
+        _ => static_text(body, idx).is_some(),
     }
 }
 

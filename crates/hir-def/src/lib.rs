@@ -29,6 +29,8 @@ pub mod name_usage_index;
 pub mod path;
 pub mod preproc_condition;
 pub mod queries;
+pub(crate) mod query_append;
+pub(crate) mod query_text;
 pub mod region_tree;
 pub mod resolver;
 pub mod scope;

@@ -158,6 +158,11 @@ pub(crate) fn lower_body_queries(
 /// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
 /// metadata-column source maps, and SDBL diagnostics while keeping the lowered
 /// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
+///
+/// Also lowers the texts the body completes by appending to a query's holder
+/// ([`crate::query_append`]). Only here: such a text has no single literal to report on.
+/// Without a visible configuration they are left out, since nothing would tell a declared
+/// name from one joined with a run-time value.
 pub(crate) fn lower_body_queries_for_graph(
     db: &dyn ConfigsDatabase,
     file_id: FileId,
@@ -172,6 +177,12 @@ pub(crate) fn lower_body_queries_for_graph(
             db.file_has_visible_config(file_id).then_some(&resolver as &dyn QueryMetadataResolver)
         });
         result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref));
+    }
+    if let Some(Some(resolver)) = resolver_ref {
+        for text in crate::query_append::appended_query_texts(body) {
+            let sdbl_ast = parser::parse_sdbl_with_shared_cache(&text);
+            result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(&sdbl_ast, Some(resolver)));
+        }
     }
     result
 }

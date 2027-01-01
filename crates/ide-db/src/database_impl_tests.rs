@@ -4177,6 +4177,202 @@ fn test_workspace_call_graph_query_ref_links_value_and_cast_objects() {
     assert_eq!(read, ["Номенклатура", "СерииНоменклатуры", "УпаковкиЕдиницыИзмерения"]);
 }
 
+/// Catalogs the queries of one procedure with this body read, by its `query_ref` edges.
+fn catalogs_read_by_body(body: &str) -> Vec<String> {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    for (index, name) in
+        ["Причины", "Настройки", "Склады", "Reasons", "Settings"].iter().enumerate()
+    {
+        std::fs::write(
+            root.join(format!("Catalogs/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-00000000000{index}">
+        <Properties>
+            <Name>{name}</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/Отчеты/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(
+        file_id,
+        &format!("Процедура Считать(Флаг, Имя) Экспорт\n{body}\nКонецПроцедуры\n"),
+    );
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let mut read: Vec<String> = graph
+        .edges()
+        .filter(|e| e.kind == EdgeKind::QueryRef)
+        .filter_map(|e| match &e.to {
+            GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
+                Some(object_name.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    read.sort();
+    read
+}
+
+/// Text appended to a query's holder by a later assignment is a part of the query: the
+/// objects it names are read by the method.
+#[test]
+fn test_workspace_call_graph_query_ref_reads_text_appended_to_a_query() {
+    let settings = ["Настройки", "Причины"];
+
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Query = New Query;
+    Query.Text = "SELECT
+    |	Reasons.Ref AS Ref
+    |FROM
+    |	Catalog.Reasons AS Reasons
+    |WHERE
+    |	NOT Reasons.DeletionMark";
+    Query.Text = Query.Text + "
+    |	AND Reasons.Parent <> VALUE(Catalog.Settings.EmptyRef)";"#
+        ),
+        ["Reasons", "Settings"],
+        "the example of the issue"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Запрос = Новый Запрос;
+    Запрос.Текст = "ВЫБРАТЬ
+    |	Т.Ссылка КАК Ссылка
+    |ИЗ
+    |	Справочник.Причины КАК Т
+    |ГДЕ
+    |	НЕ Т.ПометкаУдаления";
+    запрос.Text = Запрос.Текст + "
+    |	И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#
+        ),
+        settings,
+        "the same in Russian, the property named in either language and case"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т";
+    Текст = Текст + Символы.ПС + "ГДЕ Т.Ссылка В (ВЫБРАТЬ Н.Ссылка ИЗ Справочник.Настройки КАК Н)";"#
+        ),
+        settings,
+        "a table of a nested query appended through a local variable"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Запрос = Новый Запрос("ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т");
+    Запрос.Текст = Запрос.Текст + " ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#
+        ),
+        settings,
+        "the text given to the constructor is held by the property"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";
+    Если Флаг Тогда
+        Текст = Текст + " И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";
+    Иначе
+        Текст = Текст + " И Т.Владелец <> ЗНАЧЕНИЕ(Справочник.Склады.ПустаяСсылка)";
+    КонецЕсли;"#
+        ),
+        ["Настройки", "Причины", "Склады"],
+        "every branch may run"
+    );
+}
+
+/// Only text appended to a holder of a recognised query is read as a query.
+#[test]
+fn test_workspace_call_graph_query_ref_ignores_text_appended_to_no_query() {
+    let base = r#"Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";"#;
+    let tail = r#"" И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)""#;
+    for (case, rest) in [
+        ("another holder", format!("Сообщение = \"Пусто\"; Сообщение = Сообщение + {tail};")),
+        ("a message quoting the query", format!("Сообщение = Текст + {tail};")),
+        (
+            "the holder is overwritten",
+            format!("Текст = \"Справочник.Настройки\"; Текст = Текст + {tail};"),
+        ),
+        (
+            "the query is replaced by a new object",
+            format!(
+                "Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК С ИЗ Справочник.Причины КАК Т\");\n\
+                 Запрос = Новый Запрос;\nЗапрос.Текст = Запрос.Текст + {tail};"
+            ),
+        ),
+        (
+            "a run-time value completes the name",
+            "Текст = Текст + \" И Т.Родитель = ЗНАЧЕНИЕ(Справочник.\" + Имя + \
+             \"Настройки.ПустаяСсылка) И Т.Владелец = ЗНАЧЕНИЕ(Справочник.Склады\" + Имя + \
+             \".ПустаяСсылка)\";"
+                .to_string(),
+        ),
+        (
+            "the holder is overwritten in the same branch",
+            format!("Если Флаг Тогда\nТекст = \"Пусто\";\nТекст = Текст + {tail};\nКонецЕсли;"),
+        ),
+    ] {
+        assert_eq!(catalogs_read_by_body(&format!("{base}\n{rest}")), ["Причины"], "{case}");
+    }
+    assert!(
+        catalogs_read_by_body(&format!("Текст = \"Пусто\";\nТекст = Текст + {tail};")).is_empty(),
+        "text appended to a string that is no query"
+    );
+}
+
+/// `#Если` branches are alternatives: a query of one is not continued by another, while
+/// text before or after the directive belongs with each branch.
+#[test]
+fn test_workspace_call_graph_query_ref_appended_text_and_preprocessor_branches() {
+    let base = r#"Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";"#;
+    let append =
+        r#"Текст = Текст + " И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#;
+
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "#Если Сервер Тогда\nПерем Текст;\n{base}\n#Иначе\n{append}\n#КонецЕсли"
+        )),
+        ["Причины"],
+        "the query and the appended text never meet"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!("{base}\n#Если Сервер Тогда\n{append}\n#КонецЕсли")),
+        ["Настройки", "Причины"],
+        "appended inside a branch"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "#Если Сервер Тогда\n{base}\n#Иначе\nТекст = \"\";\n#КонецЕсли\n{append}"
+        )),
+        ["Настройки", "Причины"],
+        "assigned inside a branch, appended after it"
+    );
+}
+
 /// A method whose FROM table and `ЗНАЧЕНИЕ` name the same object in different case reads
 /// that object once in its outbound facts.
 #[test]
