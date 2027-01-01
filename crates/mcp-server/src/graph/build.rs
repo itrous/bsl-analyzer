@@ -10732,8 +10732,9 @@ extensions = [
             "Ядро",
             true,
             "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n\
-             &Вместо(\"Цель\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"Цель\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов // вызов\n(Цель);\nКонецПроцедуры\n\
              &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n    ПродолжитьВызов();\nКонецПроцедуры\n\
+             \x20\x20&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_БезАннотации()\nПродолжитьВызов();\nКонецПроцедуры\n\
              &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n",
         );
 
@@ -10769,16 +10770,19 @@ extensions = [
         // 1) `Расш_Перехват`: ordinary call to another base module (`Цель.ДлинноеИмя1()`) replaced
         //    with `ПродолжитьВызов()` of identical byte length -> must NOT confirm stale edge to `Цель`;
         // 2) `Расш_Аргумент`: `&Вместо("Цель")` renamed to `&Вместо("Иное")` while argument `Цель`
-        //    remains inside `ПродолжитьВызов(Цель)` -> must drift;
+        //    remains inside `ПродолжитьВызов // вызов\n(Цель)` -> must drift;
         // 3) `Расш_Коммент`: `    ПродолжитьВызов();` commented out as `//  ПродолжитьВызов();`
-        //    keeping identical byte offsets -> must drift.
+        //    keeping identical byte offsets -> must drift;
+        // 4) `Расш_БезАннотации`: `  &Вместо(...)` commented out before `src_start` as
+        //    `//&Вместо(...)` keeping identical byte offsets -> must drift.
         write_common_module(
             &root.join("cfe"),
             "Ядро",
             true,
             "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nПродолжитьВызов();\nКонецПроцедуры\n\
-             &Вместо(\"Иное\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"Иное\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов // вызов\n(Цель);\nКонецПроцедуры\n\
              &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n//  ПродолжитьВызов();\nКонецПроцедуры\n\
+             //&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_БезАннотации()\nПродолжитьВызов();\nКонецПроцедуры\n\
              &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n",
         );
         let project = crate::graph::ProjectSnapshot::load(root);
@@ -10809,11 +10813,15 @@ extensions = [
         );
         assert_drifted(
             "method/ext/Р/common/Ядро/Расш_Аргумент",
-            "&Вместо target rename must drift even when old target stays in ПродолжитьВызов(arg)",
+            "&Вместо target rename must drift even with comment between ПродолжитьВызов and (arg)",
         );
         assert_drifted(
             "method/ext/Р/common/Ядро/Расш_Коммент",
             "commented-out ПродолжитьВызов at identical byte offsets must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_БезАннотации",
+            "commenting out &Вместо before src_start at identical byte offsets must drift",
         );
         let live = db
             .neighbors(

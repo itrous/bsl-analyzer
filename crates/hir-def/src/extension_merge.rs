@@ -67,6 +67,49 @@ pub fn pair_base_module_path_for_format(
     )
 }
 
+/// Whether `ext_path` (under an extension root in `roots`) pairs structurally with `base_path`
+/// (under the base configuration root in `roots`), applying the exact same per-component
+/// [`bsl_conventions::SegmentMatch`] policy as `resolve_pair_candidate` / `weaving_target`:
+/// conventional segments fold ASCII case, while object/form/command names match NFC-exactly.
+pub fn extension_module_pairs_with_base(
+    roots: &[(Option<String>, PathBuf)],
+    ext_path: &Path,
+    base_path: &Path,
+    tree: &dyn bsl_conventions::DirTree,
+) -> bool {
+    let Some(base_root) = roots.iter().find_map(|(label, p)| label.is_none().then_some(p)) else {
+        return false;
+    };
+    let Some(paired) = pair_base_module_path_in(roots, ext_path, tree) else {
+        return false;
+    };
+    let candidate_str = paired.to_string_lossy().replace('\\', "/");
+    let real_str = base_path.to_string_lossy().replace('\\', "/");
+    if real_str == candidate_str {
+        return true;
+    }
+    let modes = paired
+        .strip_prefix(base_root)
+        .ok()
+        .and_then(|rel| crate::module_index::module_path_segment_modes(&rel.to_string_lossy()))
+        .unwrap_or_default();
+    if modes.is_empty() {
+        return false;
+    }
+    let candidate: Vec<&str> = candidate_str.split('/').collect();
+    let real: Vec<&str> = real_str.split('/').collect();
+    if real.len() != candidate.len() {
+        return false;
+    }
+    let head = candidate.len() - modes.len().min(candidate.len());
+    real[..head].iter().zip(&candidate[..head]).all(|(r, c)| *r == *c)
+        && real[head..]
+            .iter()
+            .zip(&candidate[head..])
+            .zip(&modes)
+            .all(|((r, c), mode)| mode.matches(r, c))
+}
+
 /// The result of recognizing an `&ИзменениеИКонтроль("M")` method: the base
 /// method name it modifies, plus a verification that its insert/delete markers
 /// are well-formed. Returned only for the supported v1 shape — malformed or
@@ -332,6 +375,30 @@ mod tests {
         let only_ext = vec![(Some("MyExt".into()), PathBuf::from("/proj/src/cfe/MyExt"))];
         let ext = Path::new("/proj/src/cfe/MyExt/Catalogs/Товары/Ext/ObjectModule.bsl");
         assert_eq!(pair_base_module_path(&only_ext, ext), None);
+    }
+
+    #[test]
+    fn extension_module_pairs_with_base_follows_segment_match_policy() {
+        let roots = vec![(None, PathBuf::from("/cf")), (Some("Р".into()), PathBuf::from("/cfe"))];
+        let fs = &bsl_conventions::RealFs;
+        assert!(
+            !extension_module_pairs_with_base(
+                &roots,
+                Path::new("/cfe/CommonModules/цель/Ext/Module.bsl"),
+                Path::new("/cf/CommonModules/Цель/Ext/Module.bsl"),
+                fs,
+            ),
+            "object/module name position must stay case-exact"
+        );
+        assert!(
+            extension_module_pairs_with_base(
+                &roots,
+                Path::new("/cfe/CommonModules/Ёлка/Ext/Module.bsl"),
+                Path::new("/cf/CommonModules/Е\u{308}лка/EXT/MODULE.BSL"),
+                fs,
+            ),
+            "NFC-equivalent object names and ASCII-case-variant conventional segments must pair"
+        );
     }
 
     // §30.4.2.2.5 dev-guide example (8.3.27): delete the buggy `+` line, insert the

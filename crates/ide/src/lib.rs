@@ -45,9 +45,7 @@ pub use diagnostics_catalog::{catalog_entry, diagnostic_catalog, CatalogEntry, S
 pub use document_highlight::{DocumentHighlight, DocumentHighlightKind};
 pub use folding::{FoldingRange, FoldingRangeKind};
 pub use formatting::{FormattingConfig, FormattingResult};
-pub use graph::completeness::{
-    confirm_around_proceed_call_sites, extension_module_pairs_with_base, reference_scope_for_path,
-};
+pub use graph::completeness::reference_scope_for_path;
 pub use graph::{
     build_workspace_graph_rows, call_site_absence_reason, classify_graph_id, confidence_label,
     folded_scope_for_path, form_key_for_path, method_graph_id, method_graph_id_in_extension,

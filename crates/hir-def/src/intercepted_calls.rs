@@ -14,6 +14,23 @@ use crate::{
     DefDatabase, MethodId, MethodKey, ModuleBodies, ModuleId,
 };
 
+fn live_proceed_call_ranges<'a>(
+    body: &'a crate::body::Body,
+    source_map: crate::body::SourceMapAt<'a>,
+    env_scope: crate::common_module_ref::EnvScope,
+) -> impl Iterator<Item = TextRange> + 'a {
+    let dead_filter = crate::call_graph::DeadExprFilter::new(body, env_scope);
+    body.exprs_iter().filter_map(move |(expr_id, expr)| {
+        if dead_filter.is_dead(expr_id) {
+            return None;
+        }
+        let Expr::Call { callee, .. } = expr else { return None };
+        let Expr::Path(name) = body.expr_idx(*callee) else { return None };
+        is_proceed_with_call(name.as_str())
+            .then(|| source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())))
+    })
+}
+
 /// Append the `ПродолжитьВызов` calls of the module's `&Вместо` interceptors. Only a module
 /// that carries the annotation reads its syntax tree: the item tree keeps the annotation, not
 /// its target.
@@ -40,27 +57,64 @@ pub fn collect_intercepted_calls(
             continue;
         };
         let Some(lowered) = bodies.lower_result(method.key()) else { continue };
-        let (body, source_map) = (lowered.body(), lowered.source_map());
-        let dead_filter =
-            crate::call_graph::DeadExprFilter::new(body, bodies.method_env_scope(method.key()));
-        for (expr_id, expr) in body.exprs_iter() {
-            if dead_filter.is_dead(expr_id) {
-                continue;
-            }
-            let Expr::Call { callee, .. } = expr else { continue };
-            let Expr::Path(name) = body.expr_idx(*callee) else { continue };
-            if is_proceed_with_call(name.as_str()) {
-                call_edges.push(CallEdge {
-                    caller: CallerId::Method(method.key()),
-                    target: CallTarget::InterceptedMethod {
-                        method_name: Name::new(&interception.target),
-                    },
-                    kind: EdgeKind::DirectQualifiedModule,
-                    range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
-                });
-            }
+        let env_scope = bodies.method_env_scope(method.key());
+        for range in live_proceed_call_ranges(lowered.body(), lowered.source_map(), env_scope) {
+            call_edges.push(CallEdge {
+                caller: CallerId::Method(method.key()),
+                target: CallTarget::InterceptedMethod {
+                    method_name: Name::new(&interception.target),
+                },
+                kind: EdgeKind::DirectQualifiedModule,
+                range,
+            });
         }
     }
+}
+
+/// Whether `file_text` still parses a single `&Вместо("<expected_target>")` method at exact
+/// `method_range` whose lowered live `ПродолжитьВызов` / `ProceedWithCall` calls cover every
+/// file-relative byte range in `call_ranges`.
+///
+/// Parses the full file rather than only the method slice so edits before `method_range.start()`
+/// (such as commenting out an annotation) cannot hide behind the slice boundary, and shares
+/// `method_node_at`, `interceptor_target`, and [`live_proceed_call_ranges`] with
+/// [`collect_intercepted_calls`].
+pub fn confirm_around_proceed_call_sites(
+    file_text: &str,
+    method_range: TextRange,
+    expected_target: &str,
+    call_ranges: &[TextRange],
+) -> bool {
+    if call_ranges.is_empty() {
+        return false;
+    }
+    let parse = parser::parse(file_text);
+    let Some((method_node, is_function)) =
+        crate::symbol_tree::method_node_at(&parse, method_range, false)
+            .map(|n| (n, false))
+            .or_else(|| {
+                crate::symbol_tree::method_node_at(&parse, method_range, true).map(|n| (n, true))
+            })
+    else {
+        return false;
+    };
+    let Some(interception) =
+        interceptor_target(&method_node).filter(|i| i.kind == InterceptionKind::Around)
+    else {
+        return false;
+    };
+    if !stdx::case::eq_ignore_case(&interception.target, expected_target) {
+        return false;
+    }
+    let scopes = crate::module_item_scopes::ModuleItemScopes::collect(&parse.syntax_node());
+    let base = crate::MethodOffset::new(method_range.start());
+    let env_scope = scopes.method_env_scope(base);
+    let detached = crate::method_syntax::detach(&method_node);
+    let lowered = crate::body::lower::lower_method_with_externals(&detached, is_function, None);
+    let source_map = crate::body::SourceMapAt::new(&lowered.source_map, base);
+    let ranges: Vec<TextRange> =
+        live_proceed_call_ranges(&lowered.body, source_map, env_scope).collect();
+    call_ranges.iter().all(|expected| ranges.contains(expected))
 }
 
 /// The original need not be exported, as in the inference of the call: a form or object
