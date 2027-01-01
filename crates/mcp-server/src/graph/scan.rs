@@ -493,19 +493,34 @@ pub(crate) struct WorkspaceDiff {
     pub(crate) modified: Vec<String>,
 }
 
+/// None means a removal cannot be attributed to its stored root. Never publish
+/// a point patch against a different file in that case.
 pub(crate) fn classify_changes_with_roots(
     stored: &std::collections::HashMap<bsl_search::FileKey, [u8; 32]>,
     current: &[FileStat],
     roots: Option<&bsl_search::WorkspaceRoots>,
-) -> WorkspaceDiff {
+) -> Option<WorkspaceDiff> {
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut seen = HashSet::with_capacity(current.len());
+    let mut walked_alias_keys = HashSet::new();
     for stat in current {
         let Some(key) = roots.and_then(|roots| stat.key(roots)) else {
             added.push(stat.path.clone());
             continue;
         };
+        if let Some(roots) = roots {
+            if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(
+                &stat.walked,
+                &stat.canonical,
+            ) {
+                if let Some(walked_key) = roots.root_of(&stat.walked, &stat.walked) {
+                    if walked_key != key {
+                        walked_alias_keys.insert(walked_key);
+                    }
+                }
+            }
+        }
         let hash = stat.persisted_content_hash();
         seen.insert(key.clone());
         match stored.get(&key) {
@@ -516,8 +531,21 @@ pub(crate) fn classify_changes_with_roots(
     }
     let mut removed = Vec::new();
     for key in stored.keys().filter(|key| !seen.contains(*key)) {
-        if let Some(path) = roots.and_then(|roots| roots.resolve(key)) {
-            removed.push(path.to_string_lossy().into_owned());
+        if let Some(roots) = roots {
+            // A removed file replaced by a symlink/junction that wins a live target's
+            // walked spelling changes that target's logical module/form ID while keeping
+            // its physical FileKey and content hash unchanged; fall back to a full rebuild.
+            if walked_alias_keys.contains(key) {
+                return None;
+            }
+            // Patch identities must keep the scan's canonical spelling even after a
+            // case-only rename on Windows/macOS, and never resolve into a different root.
+            let walked = roots.resolve_walked(key)?;
+            let text = walked.to_str()?;
+            if roots.root_of(&walked, &walked).as_ref() != Some(key) {
+                return None;
+            }
+            removed.push(text.to_owned());
         } else {
             removed.push(key.path.clone());
         }
@@ -525,7 +553,30 @@ pub(crate) fn classify_changes_with_roots(
     added.sort();
     modified.sort();
     removed.sort();
-    WorkspaceDiff { added, removed, modified }
+    Some(WorkspaceDiff { added, removed, modified })
+}
+
+pub(super) fn relative_event_path(
+    path: &Path,
+    workspace_root: &Path,
+    roots: Option<&bsl_search::WorkspaceRoots>,
+) -> String {
+    if let Some(relative) = stdx::path_exclusion::strip_within(path, workspace_root).or_else(|| {
+        roots
+            .and_then(|roots| stdx::path_exclusion::strip_within(path, roots.workspace_canonical()))
+    }) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    let Some(key) =
+        roots.and_then(|roots| roots.root_of(path, path).or_else(|| roots.key_of_path(path)))
+    else {
+        return "<unregistered>".to_owned();
+    };
+    if let Some(declared_rel) = roots.and_then(|roots| roots.declared_rel_from_workspace(&key)) {
+        return declared_rel;
+    }
+    let root_id = if key.root_id.is_empty() { "configuration" } else { &key.root_id };
+    format!("{root_id}/{}", key.path.replace('\\', "/"))
 }
 
 impl WorkspaceDiff {
@@ -1034,6 +1085,57 @@ pub(crate) fn classify_changes(
 #[cfg(test)]
 mod diff_tests {
     use super::*;
+
+    #[test]
+    fn removed_module_cannot_silently_move_to_a_nested_root() {
+        use bsl_search::WorkspaceRoots;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ext = root.join("ext");
+        let nested = ext.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let cf = root.join("cf");
+        std::fs::create_dir_all(&cf).unwrap();
+        let (previous, _) = WorkspaceRoots::build(&root, &cf, std::slice::from_ref(&ext));
+        for rel in ["Module.bsl", "Form.xml"] {
+            let path = nested.join(rel);
+            let key = previous.root_of(&path, &path).unwrap();
+            let stored = std::collections::HashMap::from([(key, [0; 32])]);
+            let (current, rejected) =
+                WorkspaceRoots::build(&root, &cf, &[ext.clone(), nested.clone()]);
+            assert!(rejected.is_empty());
+            assert!(
+                classify_changes_with_roots(&stored, &[], Some(&current)).is_none(),
+                "removed {rel} must refuse attribution when intercepted by a nested root"
+            );
+        }
+    }
+
+    #[test]
+    fn removed_file_winning_live_walked_alias_forces_full_rebuild() {
+        use bsl_search::WorkspaceRoots;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (roots, rejected) = WorkspaceRoots::build(&root, &root, &[]);
+        assert!(rejected.is_empty());
+
+        let removed_path = root.join("CommonModules/A/Ext/Module.bsl");
+        let live_path = root.join("CommonModules/Jobs/Ext/Module.bsl");
+        let removed_key = roots.root_of(&removed_path, &removed_path).unwrap();
+        let live_key = roots.root_of(&live_path, &live_path).unwrap();
+        let live_hash = [7u8; 32];
+        let stored =
+            std::collections::HashMap::from([(removed_key, [1u8; 32]), (live_key, live_hash)]);
+        let current = vec![FileStat {
+            walked: removed_path,
+            content_hash: Some(live_hash),
+            ..FileStat::for_test(&live_path.to_string_lossy(), 0, 0)
+        }];
+        assert!(
+            classify_changes_with_roots(&stored, &current, Some(&roots)).is_none(),
+            "removed key reclaimed as live target's walked alias must force a full rebuild"
+        );
+    }
 
     #[test]
     fn metadata_drift_is_seen_in_any_extension_spelling() {
