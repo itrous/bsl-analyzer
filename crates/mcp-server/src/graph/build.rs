@@ -10661,7 +10661,103 @@ extensions = [
                 .unwrap();
             assert_eq!(answer.edges.len(), 1, "two calls are one edge: {:?}", answer.edges);
             assert_eq!(answer.edges[0].call_sites_total, Some(2), "{:?}", answer.edges);
+
+            // Retargeting `&Вместо("М")` to `&Вместо("Н")` on disk without rebuilding must mark
+            // the stale edge to `М` as drifted rather than confirming `ПродолжитьВызов` for `М`.
+            write(
+                root,
+                &format!("cfe/{module}"),
+                "&Вместо(\"Н\")\nПроцедура Р_М()\nПродолжитьВызов();\nПродолжитьВызов();\nКонецПроцедуры\n",
+            );
+            let drifted = GraphDb::open(&database("added.db"))
+                .unwrap()
+                .neighbors(
+                    &asking_for_call_sites(&id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(drifted.edges.len(), 1, "{:?}", drifted.edges);
+            assert_eq!(
+                drifted.edges[0].call_sites_unavailable.as_deref(),
+                Some(ide::SOURCE_DRIFTED),
+                "{module}: retargeted &Вместо must drift: {:?}",
+                drifted.edges[0]
+            );
         }
+    }
+
+    /// Empty or NUL-containing `&Вместо(...)` targets must not leak into `unresolved_calls`, and
+    /// overwriting an ordinary call span with `ПродолжитьВызов()` must not confirm that edge.
+    #[test]
+    fn proceed_call_rejects_impossible_unresolved_names_and_unannotated_drift() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+        )
+        .unwrap();
+        for config in ["cf", "cfe"] {
+            write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+        }
+        write_common_module(
+            &root.join("cf"),
+            "Цель",
+            true,
+            "Процедура ДлинноеИмя() Экспорт\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
+            "Вызывающий",
+            true,
+            "Процедура П()\nЦель.ДлинноеИмя();\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cfe"),
+            "Вызывающий",
+            true,
+            "&Вместо(\"\")\nПроцедура Пустой()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"А\0Б\")\nПроцедура СНулём()\nПродолжитьВызов();\nКонецПроцедуры\n",
+        );
+
+        let db_path = root.join(".build/graph.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        build_whole_graph(root, &db_path, 1, &meta).expect("build");
+        let (_, _, _, unresolved) = dump_data(&db_path);
+        assert!(unresolved.is_empty(), "empty/NUL &Вместо targets must be skipped: {unresolved:?}");
+
+        // Overwrite `Цель.ДлинноеИмя()` with `ПродолжитьВызов()` of the exact same byte length
+        // in an ordinary non-interceptor method: call_sites must report source_drifted.
+        write_common_module(
+            &root.join("cf"),
+            "Вызывающий",
+            true,
+            "Процедура П()\nПродолжитьВызов();\nКонецПроцедуры\n",
+        );
+        let project = crate::graph::ProjectSnapshot::load(root);
+        let answer = GraphDb::open(&db_path)
+            .unwrap()
+            .neighbors(
+                &asking_for_call_sites("method/common/Вызывающий/П", ide::Direction::Out),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.edges.len(), 1, "{:?}", answer.edges);
+        assert_eq!(
+            answer.edges[0].call_sites_unavailable.as_deref(),
+            Some(ide::SOURCE_DRIFTED),
+            "ordinary call overwritten with ПродолжитьВызов must drift: {:?}",
+            answer.edges[0]
+        );
     }
 
     /// Two calls to one method from one body are ONE edge with TWO places, and each place

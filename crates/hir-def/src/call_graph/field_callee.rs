@@ -1,13 +1,13 @@
 use super::*;
 
-pub(super) struct DeadExprFilter {
+pub(crate) struct DeadExprFilter {
     all_dead: bool,
     dead_stmts: FxHashSet<crate::hir::StmtIdx>,
     enclosing: Box<[Option<cfg_types::StmtId>]>,
 }
 
 impl DeadExprFilter {
-    pub(super) fn new(body: &Body, method_env: crate::common_module_ref::EnvScope) -> Self {
+    pub(crate) fn new(body: &Body, method_env: crate::common_module_ref::EnvScope) -> Self {
         if method_env.is_dead() {
             return Self {
                 all_dead: true,
@@ -28,7 +28,7 @@ impl DeadExprFilter {
         Self { all_dead: false, dead_stmts, enclosing }
     }
 
-    pub(super) fn is_dead(&self, expr: ExprId) -> bool {
+    pub(crate) fn is_dead(&self, expr: ExprId) -> bool {
         if self.all_dead {
             return true;
         }

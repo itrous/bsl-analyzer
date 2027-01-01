@@ -17,7 +17,7 @@ use crate::{
 /// Append the `ПродолжитьВызов` calls of the module's `&Вместо` interceptors. Only a module
 /// that carries the annotation reads its syntax tree: the item tree keeps the annotation, not
 /// its target.
-pub(crate) fn collect_intercepted_calls(
+pub fn collect_intercepted_calls(
     db: &dyn DefDatabase,
     module: ModuleId,
     item_tree: &ItemTree,
@@ -41,7 +41,12 @@ pub(crate) fn collect_intercepted_calls(
         };
         let Some(lowered) = bodies.lower_result(method.key()) else { continue };
         let (body, source_map) = (lowered.body(), lowered.source_map());
+        let dead_filter =
+            crate::call_graph::DeadExprFilter::new(body, bodies.method_env_scope(method.key()));
         for (expr_id, expr) in body.exprs_iter() {
+            if dead_filter.is_dead(expr_id) {
+                continue;
+            }
             let Expr::Call { callee, .. } = expr else { continue };
             let Expr::Path(name) = body.expr_idx(*callee) else { continue };
             if is_proceed_with_call(name.as_str()) {
@@ -98,6 +103,7 @@ pub(crate) fn unanswered_intercepted_calls(
         _ => None,
     });
     calls
+        .filter(|name| !name.as_str().is_empty() && !name.as_str().contains('\0'))
         .filter(|name| original_method(db, module, |extended| find(extended, name)).is_none())
         .map(|name| (module, stdx::case::fold_lower_per_char(name.as_str())))
         .collect()

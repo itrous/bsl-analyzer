@@ -748,9 +748,8 @@ pub fn module_call_summary_query<'db>(
     let module_bodies = db.module_bodies_ref(module_id);
     let module_metadata = db.module_metadata(module_id);
 
-    let form_handlers: &[bsl_metadata::FormEventHandler] =
-        module_metadata.form.as_ref().map(|f| f.event_handlers.as_slice()).unwrap_or(&[]);
-
+    let form_handlers =
+        module_metadata.form.as_ref().map_or(&[][..], |f| f.event_handlers.as_slice());
     let mut summary = crate::call_graph::extract_call_summary_with_cancellation(
         item_tree,
         module_bodies,
@@ -758,8 +757,7 @@ pub fn module_call_summary_query<'db>(
         Some(&module_metadata),
         &mut || db.unwind_if_revision_cancelled(),
     );
-    let edges = &mut summary.call_edges;
-    collect_intercepted_calls(db, module_id, item_tree, module_bodies, edges);
+    collect_intercepted_calls(db, module_id, item_tree, module_bodies, &mut summary.call_edges);
     Arc::new(summary)
 }
 

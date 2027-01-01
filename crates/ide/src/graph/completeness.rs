@@ -14,6 +14,22 @@ pub fn reference_scope_for_path(path: &str) -> String {
     scope_for_path(path).unwrap_or_else(|| "file".to_owned())
 }
 
+/// If `method_src` is a single BSL method decorated with `&Вместо("<target>")` / `&Instead` /
+/// `&Around`, returns `<target>`. Used by call-site freshness checks so `ПродолжитьВызов`
+/// confirms an edge only when the caller still intercepts that edge's target.
+pub fn around_interceptor_target_in_source(method_src: &str) -> Option<String> {
+    let parse = parser::parse(method_src);
+    let mut methods = parse.syntax_node().children().filter(|node| {
+        matches!(node.kind(), syntax::SyntaxKind::PROCEDURE_DEF | syntax::SyntaxKind::FUNCTION_DEF)
+    });
+    let method = methods.next()?;
+    if methods.next().is_some() {
+        return None;
+    }
+    let interception = hir::interceptor_target(&method)?;
+    (interception.kind == hir::InterceptionKind::Around).then_some(interception.target)
+}
+
 /// Folded durable scope for a common or manager module path. Used for reverse references
 /// captured from semantic qualified calls; delegates NFC normalization and wire formatting
 /// to [`encode_folded_scope`].

@@ -727,11 +727,16 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         let form_handlers: &[bsl_metadata::FormEventHandler] =
             self.metadata.form.as_ref().map(|form| form.event_handlers.as_slice()).unwrap_or(&[]);
 
-        std::sync::Arc::new(hir::call_graph::extract_call_summary(
+        let mut summary =
+            hir::call_graph::extract_call_summary(&item_tree, &module_bodies, form_handlers);
+        hir::call_graph::collect_intercepted_calls(
+            &self.db,
+            module_id,
             &item_tree,
             &module_bodies,
-            form_handlers,
-        ))
+            &mut summary.call_edges,
+        );
+        std::sync::Arc::new(summary)
     }
 
     fn reaching_definitions(

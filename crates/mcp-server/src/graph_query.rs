@@ -97,7 +97,26 @@ fn names_whole(haystack: &str, needle: &str) -> bool {
 /// Whether a call expression is an interceptor's `ПродолжитьВызов(…)`: it calls the original
 /// method without naming it.
 fn is_proceed_call(slice: &str) -> bool {
-    slice.split_once('(').is_some_and(|(callee, _)| hir::is_proceed_with_call(callee.trim_end()))
+    slice.trim_end().ends_with(')')
+        && slice
+            .split_once('(')
+            .is_some_and(|(callee, _)| hir::is_proceed_with_call(callee.trim_end()))
+}
+
+/// Whether `from` is still an `&Вместо` interceptor targeting `to_name` at its stored source
+/// range on disk. Computed lazily so ordinary call sites never parse BSL.
+fn from_intercepts_target(text: &str, from: &StoredNode, to_name: &str) -> bool {
+    let Some((src_start, src_end)) = from.src_start.zip(from.src_end) else {
+        return false;
+    };
+    if !declaration_end_confirmed(text, src_start, src_end) {
+        return false;
+    }
+    let Some(method_src) = text.get(src_start as usize..src_end as usize) else {
+        return false;
+    };
+    ide::around_interceptor_target_in_source(method_src)
+        .is_some_and(|target| stdx::case::eq_ignore_case(&target, to_name))
 }
 
 /// Whether the stored declaration span still ends where a declaration ends.
@@ -1393,10 +1412,18 @@ impl GraphDb {
         // leaves nothing to check against, which is not the same as checking and passing.
         let confirmed = to_name.is_some_and(|name| {
             let needle = name.to_lowercase();
+            let mut intercepts: Option<bool> = None;
             !needle.is_empty()
-                && spans.iter().all(|(start, end)| {
-                    text.get(*start as usize..*end as usize).is_some_and(|slice| {
-                        names_whole(&slice.to_lowercase(), &needle) || is_proceed_call(slice)
+                && spans.iter().all(|&(start, end)| {
+                    text.get(start as usize..end as usize).is_some_and(|slice| {
+                        names_whole(&slice.to_lowercase(), &needle)
+                            || (is_proceed_call(slice)
+                                && from.src_start.zip(from.src_end).is_some_and(
+                                    |(src_start, src_end)| start >= src_start && end <= src_end,
+                                )
+                                && *intercepts.get_or_insert_with(|| {
+                                    from_intercepts_target(text, from, name)
+                                }))
                     })
                 })
         });
