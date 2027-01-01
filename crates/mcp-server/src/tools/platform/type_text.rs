@@ -2,10 +2,10 @@
 
 use std::fmt::Write;
 
-use bsl_platform::{PlatformDataInner, PlatformMethod, PlatformProperty, PlatformType};
+use bsl_platform::{PlatformDataInner, PlatformType};
 
 use super::constructor::{constructor_name, format_constructor};
-use super::{display_type_name, type_lookup_name};
+use super::{display_type_name, properties_of_type, type_lookup_name};
 
 pub(super) fn format_type_info(platform: &PlatformDataInner, pt: &PlatformType) -> String {
     let display_ru = display_type_name(&pt.name);
@@ -16,7 +16,7 @@ pub(super) fn format_type_info(platform: &PlatformDataInner, pt: &PlatformType) 
     format_constructors(&mut out, platform, &pt.name, lookup);
 
     let methods = platform.get_type_methods(lookup);
-    let properties = platform.get_type_properties(lookup);
+    let properties = properties_of_type(platform, pt, lookup);
     if methods.is_empty() {
         // Only call a type method-less if it also has no constructor or property surface —
         // otherwise the other sections carry its real API.
@@ -58,7 +58,13 @@ pub(super) fn format_type_info(platform: &PlatformDataInner, pt: &PlatformType) 
         "Подробная справка: `syntax_help` с name=\"{member}\", type_name=\"{}\".",
         display_type_name(lookup)
     );
-    if has_member_name_collision(&methods, &properties) {
+    let has_collision = !methods.is_empty()
+        && properties.iter().any(|property| {
+            (!property.name.is_empty() && platform.get_method(lookup, &property.name).is_some())
+                || (!property.english_name.is_empty()
+                    && platform.get_method(lookup, &property.english_name).is_some())
+        });
+    if has_collision {
         let _ = writeln!(
             out,
             "Если метод и свойство называются одинаково, по имени откроется метод; \
@@ -67,24 +73,6 @@ pub(super) fn format_type_info(platform: &PlatformDataInner, pt: &PlatformType) 
     }
 
     out
-}
-
-fn has_member_name_collision(
-    methods: &[&PlatformMethod],
-    properties: &[&PlatformProperty],
-) -> bool {
-    properties.iter().any(|property| {
-        methods.iter().any(|method| {
-            [property.name.as_str(), property.english_name.as_str()]
-                .into_iter()
-                .filter(|name| !name.is_empty())
-                .any(|prop_name| {
-                    stdx::case::eq_ignore_case(prop_name, &method.name)
-                        || (!method.english_name.is_empty()
-                            && stdx::case::eq_ignore_case(prop_name, &method.english_name))
-                })
-        })
-    })
 }
 
 /// Render a type's constructors (`Новый Тип(…)`). A type whose entire API is its

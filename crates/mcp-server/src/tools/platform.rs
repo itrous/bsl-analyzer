@@ -377,8 +377,7 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
                         .collect(),
                 ),
                 names(
-                    platform
-                        .get_type_properties(lookup)
+                    properties_of_type(platform, item, lookup)
                         .iter()
                         .map(|value| format!("{} / {}", value.name, value.english_name))
                         .collect(),
@@ -1446,6 +1445,27 @@ fn type_lookup_name<'a>(platform: &PlatformDataInner, ru: &'a str, en: &'a str) 
     }
 }
 
+/// Properties owned by `item`: uses the indexed `get_type_properties` fast path whenever
+/// `lookup` resolves back to `item`, falling back to an exact English-key match only when
+/// both names of `item` are shadowed by other types.
+fn properties_of_type<'a>(
+    platform: &'a PlatformDataInner,
+    item: &bsl_platform::PlatformType,
+    lookup: &str,
+) -> Vec<&'a bsl_platform::PlatformProperty> {
+    if platform.get_type(lookup).is_none_or(|resolved| {
+        stdx::case::eq_ignore_case(&resolved.english_name, &item.english_name)
+    }) {
+        platform.get_type_properties(lookup)
+    } else {
+        platform
+            .all_properties()
+            .iter()
+            .filter(|property| stdx::case::eq_ignore_case(&property.type_name, &item.english_name))
+            .collect()
+    }
+}
+
 fn type_card(
     platform: &PlatformDataInner,
     item: &bsl_platform::PlatformType,
@@ -1470,8 +1490,7 @@ fn type_card(
                 .map(|constructor| callable_from_constructor(platform, constructor))
                 .collect(),
             methods: platform.get_type_methods(lookup).into_iter().map(method_summary).collect(),
-            properties: platform
-                .get_type_properties(lookup)
+            properties: properties_of_type(platform, item, lookup)
                 .into_iter()
                 .map(|property| property_summary(platform, property))
                 .collect(),
@@ -2420,6 +2439,36 @@ mod tests {
             1
         );
         assert!(widget_text.contains("| Код | Code | Строка |"), "{widget_text}");
+    }
+
+    #[test]
+    fn a_type_keeps_its_own_properties_when_both_names_are_shadowed() {
+        let src = r#"{"types":[{"name":"Тёзка","english_name":"Widget","xdto_name":"WidgetX"},{"name":"Тёзка","english_name":"Peer"},{"name":"Widget","english_name":"Other"}],"properties":[{"id":1,"type_name":"Widget","name":"Свой","english_name":"Own"},{"id":2,"type_name":"Peer","name":"Чужой","english_name":"Foreign"}]}"#;
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            src.as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+        )
+        .expect("valid snapshot");
+        let platform = PlatformDataInner::from_help(help);
+        let (text, card) = super::syntax_help_card(&platform, "WidgetX", None).unwrap();
+        let properties =
+            serde_json::to_value(card).unwrap()["properties"].as_array().unwrap().clone();
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0]["english_name"], "Own");
+        assert!(text.contains("| Свой | Own |"), "{text}");
+        assert!(!text.contains("| Чужой | Foreign |"), "{text}");
+
+        let docs = build_reference_documents_from(&platform);
+        let doc = docs
+            .iter()
+            .find(|doc| doc.kind == "type" && doc.title == "Тёзка / Widget")
+            .expect("Widget document");
+        assert!(doc.body.contains("Свой / Own"), "{}", doc.body);
+        assert!(!doc.body.contains("Чужой / Foreign"), "{}", doc.body);
     }
 
     #[test]
