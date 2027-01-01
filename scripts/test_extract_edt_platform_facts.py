@@ -323,6 +323,18 @@ class DatesOfRenamedElements(unittest.TestCase):
         )
         self.assertIsNone(self.refusal(renamed, previous))
 
+        # Refining a kept overload's tail parameter type still pairs it with its own predecessor
+        # and does not let it masquerade as an extension of the shorter overload.
+        next(c for c in renamed["constructors"] if c["parameters"][-1]["name"] == "Вид")[
+            "parameters"
+        ][-1]["param_type"] = "Число"
+        extractor.carry_older_dates(renamed, previous, "8.3.8")
+        self.assertEqual(
+            {c["parameters"][-1]["name"]: c["min_version"] for c in renamed["constructors"]},
+            {"Вид": "8.3.17", "Путь": "8.3.8"},
+        )
+        self.assertIsNone(self.refusal(renamed, previous))
+
     def test_a_former_type_does_not_overwrite_constructor_optionality(self):
         ru = "ОписаниеОповещения"
         ctors = constructor("Имя", "Модуль", mandatory=2)
@@ -565,6 +577,16 @@ class DatesOfRenamedElements(unittest.TestCase):
             ctor["min_version"] = "8.3.27"
         extractor.carry_older_dates(typed_facts, typed_prev, "8.3.27")
         self.assertEqual([c["min_version"] for c in typed_facts["constructors"]], [None, "8.2"])
+
+        # An extended overload already claimed by its typed predecessor is not reused against
+        # a disappeared differently-typed sibling.
+        typed_prev["constructors"][0]["min_version"] = "8.0"
+        only_str = json.loads(json.dumps(typed_facts))
+        only_str["constructors"] = [only_str["constructors"][1]]
+        only_str["constructors"][0]["min_version"] = "8.3.27"
+        extractor.carry_older_dates(only_str, typed_prev, "8.3.27")
+        self.assertEqual(only_str["constructors"][0]["min_version"], "8.2")
+        self.assertIsNone(self.refusal(only_str, typed_prev))
 
     def test_the_gate_refuses_a_lost_date(self):
         file = [platform_type("File", "Файл", member("methods", "Exist", "Существует"))]
