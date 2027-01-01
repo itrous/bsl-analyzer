@@ -268,6 +268,27 @@ mod tests {
     }
 
     #[test]
+    fn an_element_older_than_the_oldest_archive_is_not_new() {
+        let source = r#"
+Процедура Тест()
+    Строки = Новый Массив;
+    Строки.Добавить(ТекущаяДата());
+    Запрос = Новый Запрос("ВЫБРАТЬ 1");
+    Запрос.Выполнить();
+    Сообщить(СтрДлина("текст"));
+    Части = СтрРазделить("a,b", ",");
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.6"));
+        assert!(reported.is_empty(), "{reported:?}");
+
+        let reported = newer(source, Some("8.3.5"));
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("СтрРазделить"), "{reported:?}");
+        assert!(reported[0].contains("8.3.6"), "{reported:?}");
+    }
+
+    #[test]
     fn an_element_renamed_in_english_only_is_not_new() {
         let source = r#"
 Процедура Тест()

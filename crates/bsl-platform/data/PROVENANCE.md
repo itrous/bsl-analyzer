@@ -30,7 +30,8 @@ interface facts only:
 - return and property types, read-only flags, iteration element types, XDTO
   names;
 - the platform version an entry appeared in (`min_version`, computed across all
-  21 EDT jars) and disappeared in (`removed_in`), plus its execution contexts;
+  21 EDT jars and the earlier dates of the platform help) and disappeared in
+  (`removed_in`), plus its execution contexts;
 - a synthesized signature line (`documentation.syntax`, e.g.
   `Добавить(<Значение>)`) built purely from parameter names.
 
@@ -39,12 +40,19 @@ available wherever its enumeration is, as in the platform help. The EDT model
 lists environments on every value and leaves some of them out.
 
 `min_version` follows the Russian name: an element EDT renamed in English only
-keeps the version it first appeared in, and 8.3.8, the oldest jar, stands for
-every earlier release. A constructor keeps the version of the shorter one it
-replaced if all the parameters added to it are optional. With `--verify-against`
-the extractor refuses a type, member, global function or constructor dated later
-than in the previous facts; a date before 8.3.8 counts as 8.3.8. An element EDT
-has renamed in English since is compared by its Russian name.
+keeps the version it first appeared in. A constructor keeps the version of the
+shorter one it replaced if all the parameters added to it are optional.
+
+An archive proves only that an element is no newer than its release, and the
+oldest jar is 8.3.8. The earlier dates come from the platform help: they were
+taken from the interface facts of the 8.5.4.2072 help (`platform_facts.json` at
+commit `3926843b7`), and `--verify-against` carries them over from the previous
+facts, so a rebuild needs that option. Of the two dates the earlier one is kept.
+1 066 records the oldest jar has and the help does not date have no `min_version`:
+when they appeared is unknown. The extractor refuses a type, member, global
+function or constructor dated later than in the previous facts, or one that lost
+its date. An element EDT has renamed in English since is compared by its Russian
+name.
 
 An asynchronous call returns `Обещание`: EDT names the result `Promise` or
 `$<value type>$Promise` and gives neither a Russian name. Two constructors of the
@@ -61,7 +69,7 @@ until an archive of their release arrives. The declared version of the file stay
 Because EDT model jars contain zero descriptive prose, `description`,
 `param_descriptions`, `examples`, `notes`, `see_also` and `keywords` never
 enter the pipeline. The file describes platform 8.5.1 (12.7 MB; 2 599 types,
-7 074 methods, 515 global functions, 460 constructors and 14 884 properties).
+7 074 methods, 515 global functions, 461 constructors and 14 884 properties).
 API entries present in 8.3.27 and removed in 8.5.1/8.5.4 are retained with
 explicit `removed_in` metadata (computed from EDT and supplemented in
 `platform_overlays.json`) so one binary serves 8.3.27 and 8.5.x targets

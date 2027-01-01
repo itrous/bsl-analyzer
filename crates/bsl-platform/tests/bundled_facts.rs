@@ -1770,6 +1770,29 @@ fn every_version_correction_resolves_to_a_built_in_record_served_with_its_date()
     }
 }
 
+/// The archives the facts are built from start at 8.3.8 and know `УправляемаяФорма` until
+/// 8.3.14, so these dates come from the platform help.
+#[test]
+fn dates_the_archives_do_not_know_come_from_the_platform_help() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    let type_date = |name: &str| data.get_type(name).unwrap().min_version.clone();
+    let form_date =
+        |name: &str| data.get_method("ClientApplicationForm", name).unwrap().min_version.clone();
+
+    assert_eq!(type_date("Массив").as_deref(), Some("8.0"));
+    assert_eq!(type_date("ФормаКлиентскогоПриложения").as_deref(), Some("8.2"));
+    assert_eq!(form_date("Закрыть").as_deref(), Some("8.2"));
+    assert_eq!(form_date("ПоказатьВыборИзСписка").as_deref(), Some("8.3.3"));
+    let function = data.get_global_function("СтрНайти").unwrap();
+    assert_eq!(function.min_version.as_deref(), Some("8.3.6"));
+
+    // The control: the archives date what is really new, and nothing dates `Произвольный`.
+    assert_eq!(type_date("ТокенДоступа").as_deref(), Some("8.3.21"));
+    assert_eq!(form_date("ВыбратьИзСпискаАсинх").as_deref(), Some("8.3.18"));
+    assert_eq!(type_date("Произвольный"), None);
+}
+
 /// The folded names of the functions the shipped passing attestation leaves out.
 fn shipped_unverified_functions() -> std::collections::BTreeSet<String> {
     use stdx::case::CaseExt;

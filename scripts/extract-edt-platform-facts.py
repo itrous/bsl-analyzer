@@ -8,7 +8,8 @@ Reads ONLY versioned `com._1c.g5.v8.dt.platform_v<ver>*.jar` archives (never
 Run `--verify-against <prev_facts.json> --overlays <platform_overlays.json>` to
 enforce the equivalence diff-gate across all attested member surfaces and
 8.3.27 / 8.5.1 platform coverage. Records the previous facts date later than the
-newest archive are carried over: EDT follows the platform with a delay.
+newest archive are carried over: EDT follows the platform with a delay. So are the
+dates earlier than the archives know: the oldest one is 8.3.8.
 """
 
 from __future__ import annotations
@@ -36,8 +37,7 @@ CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
 # its value (`$String$Promise`). None of them has a Russian name in the archives.
 PROMISE_RE = re.compile(r"(?:\$.+\$)?Promise")
 
-# The first platform version there is an EDT archive for.
-OLDEST_ARCHIVE = "8.3.8"
+SECTIONS = ("types", "methods", "properties", "global_functions", "constructors")
 
 
 def parse_version(path: Path) -> tuple[int, int, int] | None:
@@ -813,6 +813,168 @@ def owner_type_identity(
     return owner.lower() if ru_key in shared_ru else ru_key
 
 
+def leading_version(record: dict[str, Any]) -> str | None:
+    """`8.3.6` of `8.3.6 (в режиме совместимости с версией 8.3.6 и последующими)`."""
+    found = re.match(r"\d+(\.\d+)+", record.get("min_version") or "")
+    return found.group() if found else None
+
+
+def constructor_typed_signature(rec: dict[str, Any]) -> tuple[tuple[str, str, bool], ...]:
+    return tuple(
+        (
+            p["name"].lower(),
+            (p.get("param_type") or "").lower(),
+            bool(p.get("is_optional")),
+        )
+        for p in (rec.get("parameters") or [])
+    )
+
+
+def element_key(
+    section: str, rec: dict[str, Any], type_ru: dict[str, str], shared_ru: set[str]
+) -> tuple[Any, ...]:
+    """What tells an element from others: `[:3]` by its Russian name, all of it by both."""
+    owner = rec.get("type_name") or ""
+    if section == "constructors":
+        params = rec.get("parameters") or []
+        name: Any = tuple(p["name"].lower() for p in params)
+        en: Any = constructor_typed_signature(rec)
+    else:
+        en = (rec.get("english_name") or "").lower()
+        ru = rec["name"].lower()
+        name = en if section == "types" and ru in shared_ru else ru
+    return section, owner_type_identity(type_ru, shared_ru, owner), name, owner.lower(), en
+
+
+def pair_with_previous(
+    fact_keys: set[tuple[Any, ...]],
+    prev_keys: set[tuple[Any, ...]],
+    fact_ctor_req: dict[tuple[Any, ...], int],
+) -> tuple[dict[tuple[Any, ...], list[tuple[Any, ...]]], dict[tuple[Any, ...], list[tuple[Any, ...]]]]:
+    """Pair elements across two corpora with symmetric tier precedence on both sides.
+
+    An element matched at a stricter tier is claimed on both sides and never reused at a
+    looser tier: exact -> owner-renamed -> Russian-name-only -> typed constructor prefix
+    -> name-only constructor prefix.
+    """
+    fact_to_prev: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+    prev_to_fact: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+    rem_facts = set(fact_keys)
+    rem_prevs = set(prev_keys)
+
+    def link(fk: tuple[Any, ...], pk: tuple[Any, ...]) -> None:
+        fact_to_prev.setdefault(fk, []).append(pk)
+        prev_to_fact.setdefault(pk, []).append(fk)
+
+    def match_by(proj: Any) -> None:
+        by_prev: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+        for pk in rem_prevs:
+            by_prev.setdefault(proj(pk), []).append(pk)
+        claimed_f: set[tuple[Any, ...]] = set()
+        claimed_p: set[tuple[Any, ...]] = set()
+        for fk in rem_facts:
+            pks = by_prev.get(proj(fk))
+            if not pks:
+                continue
+            claimed_f.add(fk)
+            for pk in pks:
+                claimed_p.add(pk)
+                link(fk, pk)
+        rem_facts.difference_update(claimed_f)
+        rem_prevs.difference_update(claimed_p)
+
+    match_by(lambda k: (k[0], k[2], k[3], k[4]))
+    match_by(lambda k: (k[0], k[1], k[2], k[4]))
+    match_by(lambda k: k[:3])
+
+    def match_ctor_prefixes(typed: bool) -> None:
+        prev_by_owner: dict[str, list[tuple[Any, ...]]] = {}
+        for pk in rem_prevs:
+            if pk[0] == "constructors":
+                prev_by_owner.setdefault(pk[1], []).append(pk)
+        claimed_f: set[tuple[Any, ...]] = set()
+        claimed_p: set[tuple[Any, ...]] = set()
+        for fk in rem_facts:
+            if fk[0] != "constructors":
+                continue
+            req = fact_ctor_req[fk]
+            new_seq = fk[4] if typed else fk[2]
+            for pk in prev_by_owner.get(fk[1], ()):
+                old_seq = pk[4] if typed else pk[2]
+                if (
+                    len(old_seq) < len(new_seq)
+                    and new_seq[: len(old_seq)] == old_seq
+                    and req <= len(pk[2])
+                ):
+                    claimed_f.add(fk)
+                    claimed_p.add(pk)
+                    link(fk, pk)
+        rem_facts.difference_update(claimed_f)
+        rem_prevs.difference_update(claimed_p)
+
+    match_ctor_prefixes(typed=True)
+    match_ctor_prefixes(typed=False)
+    return fact_to_prev, prev_to_fact
+
+
+def carry_older_dates(facts: dict[str, Any], prev: dict[str, Any], oldest: str) -> int:
+    """Date the records by `prev` where it knows an earlier version than the archives do.
+
+    An archive only proves that an element is no newer than its release. What the
+    `oldest` one already has may date from any release before it, so a record `prev`
+    does not date either is left without a version: no date keeps the analyzer silent,
+    while a guess would call an element of 8.0 unavailable.
+    """
+    shared_ru = shared_russian_type_names(prev, facts)
+
+    def keyed(corpus: dict[str, Any]) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
+        type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
+        return [
+            (element_key(section, bare_method_name(dict(rec)), type_ru, shared_ru), rec)
+            if section == "methods"
+            else (element_key(section, rec, type_ru, shared_ru), rec)
+            for section in SECTIONS
+            for rec in corpus[section]
+        ]
+
+    prev_items = keyed(prev)
+    fact_items = keyed(facts)
+    prev_ver: dict[tuple[Any, ...], str | None] = {}
+    for key, rec in prev_items:
+        version = leading_version(rec)
+        if key not in prev_ver:
+            prev_ver[key] = version
+        elif version is not None and (
+            prev_ver[key] is None or version_tuple(version) < version_tuple(prev_ver[key])
+        ):
+            prev_ver[key] = version
+
+    fact_ctor_req: dict[tuple[Any, ...], int] = {}
+    for key, rec in fact_items:
+        if key[0] == "constructors":
+            req = mandatory_count(rec.get("parameters") or [])
+            fact_ctor_req[key] = min(fact_ctor_req.get(key, req), req)
+
+    fact_to_prev, _ = pair_with_previous(
+        {key for key, _ in fact_items}, set(prev_ver), fact_ctor_req
+    )
+
+    changed = 0
+    for key, rec in fact_items:
+        now = rec["min_version"]
+        dated_prev = [
+            prev_ver[pk] for pk in fact_to_prev.get(key, ()) if prev_ver[pk] is not None
+        ]
+        before = min(dated_prev, key=version_tuple, default=None)
+        if before is None:
+            before = None if now == oldest else now
+        elif now is not None and version_tuple(before) > version_tuple(now):
+            before = now
+        changed += before != now
+        rec["min_version"] = before
+    return changed
+
+
 def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str) -> int:
     """Append the records `prev` dates later than `latest`, the newest archive.
 
@@ -836,17 +998,7 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     def exact_key(section: str, rec: dict[str, Any]) -> tuple[Any, ...]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
-            return (
-                owner,
-                tuple(
-                    (
-                        p["name"].lower(),
-                        (p.get("param_type") or "").lower(),
-                        bool(p.get("is_optional")),
-                    )
-                    for p in (rec.get("parameters") or [])
-                ),
-            )
+            return (owner, constructor_typed_signature(rec))
         return (owner, (rec.get("name") or "").lower(), (rec.get("english_name") or "").lower())
 
     carried = 0
@@ -957,9 +1109,16 @@ def verify_equivalence(
     edt_p_by_t: dict[str, set[str]] = {}
     for p in facts["properties"]:
         edt_p_by_t.setdefault(p["type_name"], set()).add(p["english_name"].lower())
+    # The attested surface is that of the facts together with the members overlays add.
+    for rec in (overlays.get("removed_members") or []) + (
+        overlays.get("type_property_additions") or []
+    ):
+        by_type = edt_m_by_t if rec.get("kind") == "method" else edt_p_by_t
+        if "canonical_type" in rec:
+            by_type.setdefault(rec["canonical_type"], set()).add(rec["english_name"].lower())
 
     failures: list[str] = []
-    for att in overlays.get("type_member_surface_attestations", []):
+    for att in overlays.get("type_member_surface_attestations") or []:
         tn = att["type"]
         cands = edt_types_by_any.get(tn.lower(), [])
         if not cands:
@@ -998,65 +1157,75 @@ def verify_equivalence(
 
     def dates(
         corpus: dict[str, Any],
-    ) -> tuple[dict[tuple[str, ...], str], dict[tuple[str, ...], str], dict[tuple[str, ...], int]]:
+        *,
+        accept_suffix: bool = False,
+    ) -> tuple[
+        dict[tuple[Any, ...], str],
+        dict[tuple[Any, ...], str],
+        dict[tuple[Any, ...], int],
+        set[tuple[Any, ...]],
+        dict[tuple[Any, ...], int],
+    ]:
         type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
-        out: dict[tuple[str, ...], str] = {}
-        titles: dict[tuple[str, ...], str] = {}
-        ctor_mandatory: dict[tuple[str, ...], int] = {}
-        for section in ("types", "methods", "properties", "global_functions", "constructors"):
+        out: dict[tuple[Any, ...], str] = {}
+        titles: dict[tuple[Any, ...], str] = {}
+        ctor_mandatory: dict[tuple[Any, ...], int] = {}
+        undated: set[tuple[Any, ...]] = set()
+        undated_mandatory: dict[tuple[Any, ...], int] = {}
+        for section in SECTIONS:
             for rec in corpus[section]:
-                version = rec.get("min_version")
-                if not version or not re.fullmatch(r"\d+(\.\d+)*", version):
+                norm = bare_method_name(dict(rec)) if section == "methods" else rec
+                key = element_key(section, norm, type_ru, shared_ru)
+                raw_version = norm.get("min_version")
+                if accept_suffix:
+                    version = leading_version(norm)
+                else:
+                    version = (
+                        raw_version
+                        if raw_version and re.fullmatch(r"\d+(\.\d+)*", raw_version)
+                        else None
+                    )
+                if not version:
+                    undated.add(key)
+                    if section == "constructors":
+                        req = mandatory_count(norm.get("parameters") or [])
+                        undated_mandatory[key] = min(undated_mandatory.get(key, req), req)
                     continue
-                owner = rec.get("type_name") or ""
+                owner = norm.get("type_name") or ""
                 owner_ru = type_ru.get(owner.lower(), owner)
-                owner_id = owner_identity(type_ru, owner)
-                en = rec.get("english_name") or ""
                 if section == "constructors":
-                    params = rec.get("parameters") or []
-                    name_key: Any = tuple(p["name"].lower() for p in params)
+                    params = norm.get("parameters") or []
                     display = "(" + ", ".join(p["name"] for p in params) + ")"
                     title = f"{owner_ru}{display}" if owner_ru else display
                 else:
-                    ru_key = rec["name"].lower()
-                    name_key = en.lower() if (section == "types" and ru_key in shared_ru) else ru_key
-                    title = f"{owner_ru}.{rec['name']}" if owner_ru else rec["name"]
-                key = (section, owner_id, name_key, owner.lower(), en.lower())
+                    title = f"{owner_ru}.{norm['name']}" if owner_ru else norm["name"]
                 if key not in out or version_tuple(version) < version_tuple(out[key]):
                     out[key] = version
                     titles[key] = title
                 if section == "constructors":
                     req = mandatory_count(params)
                     ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
-        return out, titles, ctor_mandatory
+        return out, titles, ctor_mandatory, undated, undated_mandatory
 
-    now, _, now_mandatory = dates(facts)
-    previous, prev_titles, _ = dates(prev)
-    # One that EDT renamed in English is looked for by the Russian name, among the
-    # elements the previous facts do not have: a namesake they do have is another one.
-    renamed: dict[tuple[str, ...], str] = {}
-    prev_ctor_sigs = {k[:3] for k in previous if k[0] == "constructors"}
-    new_ctors: dict[str, list[tuple[tuple[str, ...], int, str]]] = {}
-    for key, version in now.items():
-        if key not in previous:
-            renamed[key[:3]] = max(renamed.get(key[:3], version), version, key=version_tuple)
-            if key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
-                new_ctors.setdefault(key[1], []).append((key[2], now_mandatory[key], version))
+    now, _, now_mandatory, undated, undated_mandatory = dates(facts)
+    previous, prev_titles, _, prev_undated, _ = dates(prev, accept_suffix=True)
+    fact_ctor_req = dict(undated_mandatory)
+    for key, req in now_mandatory.items():
+        fact_ctor_req[key] = min(fact_ctor_req.get(key, req), req)
+    _, prev_to_fact = pair_with_previous(
+        set(now) | undated, set(previous) | prev_undated, fact_ctor_req
+    )
     for key, before in sorted(previous.items()):
-        after = now.get(key) or renamed.get(key[:3])
-        if after is None and key[0] == "constructors":
-            old_params = key[2]
-            extended = [
-                version
-                for new_params, req, version in new_ctors.get(key[1], ())
-                if new_params[: len(old_params)] == old_params and req <= len(old_params)
-            ]
-            after = max(extended, key=version_tuple, default=None)
-        # The archives start later than the platform does, so an earlier date is
-        # reproduced as the first archive.
-        allowed = max(before, OLDEST_ARCHIVE, key=version_tuple)
-        if after and version_tuple(after) > version_tuple(allowed):
-            failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
+        matched = prev_to_fact.get(key)
+        if not matched:
+            continue
+        dated_after = [now[fk] for fk in matched if fk in now]
+        if dated_after:
+            after = max(dated_after, key=version_tuple)
+            if version_tuple(after) > version_tuple(before):
+                failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
+        else:
+            failures.append(f"{key[0]}: {prev_titles[key]} lost its date {before}")
 
     # 4. Verify that a constructor of the same canonical signature has not come to demand
     # more arguments (case-insensitive parameter names, matching by exact English owner
@@ -1102,7 +1271,7 @@ def verify_equivalence(
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
     print(
-        f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations', []))} "
+        f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations') or [])} "
         f"attested surfaces, {len(prev_ctor_types)} <=8.5.1 constructor types and the dates of "
         f"{len(now)} elements verified (0 regressions)."
     )
@@ -1133,6 +1302,8 @@ def main() -> None:
         previous = json.loads(args.verify_against.read_text())
         carried = carry_newer_records(facts, previous, version_str(jars[-1][0]))
         print(f"Carried over {carried} records newer than {version_str(jars[-1][0])}")
+        dated = carry_older_dates(facts, previous, version_str(jars[0][0]))
+        print(f"Dated {dated} records by the previous facts")
         verify_equivalence(facts, args.verify_against, args.overlays, prev_facts=previous)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(facts, ensure_ascii=False, indent=1) + "\n")
