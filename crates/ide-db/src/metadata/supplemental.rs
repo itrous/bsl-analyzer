@@ -1,5 +1,6 @@
 //! Lightweight per-root supplemental structure listings (`ReadObject`s and
-//! `ExternalDataSource`s) and point-lookup helpers for `metadata tree` / `metadata info`.
+//! `ExternalDataSource`s for `metadata tree` / `metadata info` and name lookup, plus
+//! file-name-listed collections for name lookup) and point-lookup helpers.
 //!
 //! Kept in its own submodule to avoid growing `metadata.rs` / `database.rs` monoliths and
 //! to compute all roots in one O(N) pass over `METADATA_SOURCE_ROOT` without reading
@@ -9,7 +10,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use base_db::SourceDatabase as _;
+use bsl_metadata::mdo_collections::{self, MdoCollectionInfo};
 use bsl_metadata::read_object::ReadObjectKind;
+use bsl_metadata::MdoType;
 use rustc_hash::FxHashMap;
 use stdx::case::CaseExt;
 
@@ -35,14 +38,48 @@ pub struct ExternalDataSourceEntry {
     pub main: vfs::FileId,
 }
 
+/// One object of a collection that has no listing but its file names (`StyleItems`,
+/// `XDTOPackages`, …).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CollectionObjectEntry {
+    pub collection: &'static MdoCollectionInfo,
+    pub name: String,
+    pub main: vfs::FileId,
+}
+
 /// Supplemental per-root structure listing derived from `METADATA_SOURCE_ROOT` paths without
-/// parsing XML: configuration header file, read objects, and external data sources not carried
-/// by `MetadataListingInput`.
+/// parsing XML: configuration header file, read objects, external data sources and other
+/// collections not carried by `MetadataListingInput`.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct RootSupplementalListing {
     pub header_file: Option<vfs::FileId>,
     pub read_objects: Vec<ReadObjectEntry>,
     pub external_data_sources: Vec<ExternalDataSourceEntry>,
+    pub collection_objects: Vec<CollectionObjectEntry>,
+}
+
+impl RootSupplementalListing {
+    /// Every object listed here: its collection, its name and the file that declares it.
+    pub fn objects(
+        &self,
+    ) -> impl Iterator<Item = (&'static MdoCollectionInfo, &str, vfs::FileId)> + '_ {
+        let read_objects = self.read_objects.iter().filter_map(|entry| {
+            let collection = mdo_collections::by_xml_dir_exact(entry.kind.collection())?;
+            Some((collection, entry.name.as_str(), entry.main))
+        });
+        let sources = mdo_collections::for_mdo_type(MdoType::ExternalDataSource);
+        read_objects
+            .chain(
+                self.external_data_sources
+                    .iter()
+                    .map(move |entry| (sources, entry.name.as_str(), entry.main)),
+            )
+            .chain(
+                self.collection_objects
+                    .iter()
+                    .map(|entry| (entry.collection, entry.name.as_str(), entry.main)),
+            )
+    }
 }
 
 fn workspace_supplemental_listings_heap(
@@ -57,6 +94,9 @@ fn workspace_supplemental_listings_heap(
             listing.external_data_sources.capacity(),
         );
         bytes += listing.external_data_sources.iter().map(|e| e.name.capacity()).sum::<usize>();
+        bytes +=
+            stdx::heap::vec_bytes::<CollectionObjectEntry>(listing.collection_objects.capacity());
+        bytes += listing.collection_objects.iter().map(|e| e.name.capacity()).sum::<usize>();
     }
     bytes
 }
@@ -65,6 +105,7 @@ fn is_supplemental_collection(segment: &str) -> bool {
     ReadObjectKind::parse(segment).is_some()
         || segment.eq_ignore_ascii_case("ExternalDataSources")
         || stdx::case::eq_ignore_case(segment, "ВнешниеИсточникиДанных")
+        || mdo_collections::listed_by_file_names(segment).is_some()
 }
 
 /// O(1) trailing-component pre-filter so non-header, non-supplemental files skip root matching.
@@ -133,11 +174,13 @@ fn push_supplemental_entry(
         || stdx::case::eq_ignore_case(first, "ВнешниеИсточникиДанных")
     {
         target.external_data_sources.push(ExternalDataSourceEntry { name, main: id });
+    } else if let Some(collection) = mdo_collections::listed_by_file_names(first) {
+        target.collection_objects.push(CollectionObjectEntry { collection, name, main: id });
     }
 }
 
 /// Scan `METADATA_SOURCE_ROOT` once for all non-external configured roots and collect their
-/// supplemental `ReadObject` and `ExternalDataSource` entries by path alone. Detects Designer vs
+/// supplemental entries by path alone. Detects Designer vs
 /// EDT headers in the same pass (zero `resolve_vfs_path_ci` scans), matches root ownership via
 /// `WorkspaceConfigsSnapshot::owner_of_path`, and does not read per-file `unreadable` flags.
 #[salsa::tracked(heap_size = workspace_supplemental_listings_heap, returns(clone))]
@@ -255,6 +298,14 @@ fn workspace_supplemental_listings(
         chosen.external_data_sources.sort_by(|a, b| {
             (a.name.fold_lower(), &a.name, a.main).cmp(&(b.name.fold_lower(), &b.name, b.main))
         });
+        chosen.collection_objects.sort_by(|a, b| {
+            (a.collection.xml_dir, a.name.fold_lower(), &a.name, a.main).cmp(&(
+                b.collection.xml_dir,
+                b.name.fold_lower(),
+                &b.name,
+                b.main,
+            ))
+        });
         let key = canonicalize_configuration_path(&snapshot.paths[idx].1.to_string_lossy());
         by_root.insert(key, Arc::new(chosen));
     }
@@ -294,8 +345,7 @@ fn parse_object_belonging_query(
 }
 
 impl crate::RootDatabaseImpl {
-    /// Supplemental structure listing (read objects and external data sources) for `root`,
-    /// derived from `METADATA_SOURCE_ROOT` paths without parsing XML.
+    /// Supplemental structure listing ([`RootSupplementalListing`]) for `root`, derived from `METADATA_SOURCE_ROOT` paths without parsing XML.
     pub fn root_supplemental_listing(&self, root: &Path) -> Arc<RootSupplementalListing> {
         let Some(meta_root) = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT) else {
             return Arc::new(RootSupplementalListing::default());

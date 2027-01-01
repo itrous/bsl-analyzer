@@ -11,12 +11,12 @@
 //! so the reverse-index rows stay identical across body creation, directory case renames, and
 //! multi-body extension overlays.
 
-use stdx::case::{fold_lower_per_char, CaseExt};
+use stdx::case::fold_lower_per_char;
 
-use super::GraphIndex;
+use super::{encode_folded_scope, GraphIndex};
 use crate::{
     call_graph::ModuleCallSummary, configs::ConfigsDatabase, name::Name, resolver::Resolver,
-    ModuleId,
+    ModuleId, ModuleKey,
 };
 
 /// The handler names `module` attaches and does not declare itself, skipping impossible names
@@ -50,7 +50,9 @@ pub(super) fn extract_idle_handler_refs(
     let scopes: Vec<String> = resolver
         .global_common_module_names(db)
         .into_iter()
-        .map(|name| format!("common/{}", name.as_str().fold_lower()))
+        .filter_map(|name| {
+            encode_folded_scope(&ModuleKey::Common { name: name.as_str().to_owned() })
+        })
         .collect();
     if scopes.is_empty() {
         return Vec::new();

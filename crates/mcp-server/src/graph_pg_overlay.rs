@@ -974,7 +974,7 @@ pub(crate) fn build_pg_graph_overlay(
                     )));
                 };
                 healed_scopes.push(scope.clone());
-                if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                if let Some(folded) = ide::folded_scope_for_path(&norm) {
                     if folded != scope {
                         healed_scopes.push(folded);
                     }
@@ -1049,7 +1049,7 @@ pub(crate) fn build_pg_graph_overlay(
                 }
                 if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
                     target_scopes.push(scope.clone());
-                    if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                    if let Some(folded) = ide::folded_scope_for_path(&norm) {
                         if folded != scope {
                             target_scopes.push(folded);
                         }
@@ -1060,7 +1060,7 @@ pub(crate) fn build_pg_graph_overlay(
         }
         for pair in &deleted_bsl {
             let Some(old_list) = old_methods_by_file.get(pair) else { continue };
-            target_scopes.extend(ide::folded_common_scope_for_path(&pair.1));
+            target_scopes.extend(ide::folded_scope_for_path(&pair.1));
             target_scopes.extend(ide::scope_for_path(&pair.1));
             moved_method_lowers.extend(old_list.iter().map(|(name, _)| name.clone()));
         }
@@ -1220,18 +1220,18 @@ pub(crate) fn build_pg_graph_overlay(
         }
 
         // Separate body-owned nodes (`method`/`module` with a file) vs aux/metadata nodes
-        // (`mdo`, `attribute`, `platform`, etc.), which stay unmasked in PG baseline.
-        let mut aux_ids: Vec<String> = Vec::new();
-        for row in &rows.nodes {
-            if row.file.is_none() || !is_body_node_kind(row.kind) {
-                aux_ids.push(row.id.clone());
-            }
-        }
-        aux_ids.sort();
-        aux_ids.dedup();
-        let existing_aux = adapter
-            .existing_node_ids(&snapshot.snapshot_id, &aux_ids)
-            .map_err(|e| anyhow::anyhow!("checking existing PG aux nodes: {e}"))?;
+        // (`mdo`, `attribute`, `platform`, etc.), which stay unmasked in PG baseline, and
+        // verify aux-object casing invariants against PG baseline before building the overlay.
+        let existing_aux = match completeness::existing_aux_and_check_casing(
+            adapter,
+            snapshot,
+            &rows,
+            &masked_pg_edges,
+            is_body_node_kind,
+        )? {
+            Ok(existing) => existing,
+            Err(reason) => return Ok(PgOverlayOutcome::Fallback(reason)),
+        };
 
         let mut seen_new_ids: HashSet<String> = HashSet::with_capacity(rows.nodes.len());
         for row in rows.nodes {

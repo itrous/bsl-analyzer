@@ -142,6 +142,25 @@ pub const ALL: &[MdoCollectionInfo] = &[
     entry("Interfaces", "Interface", "Интерфейс", "Интерфейсы", false),
 ];
 
+/// Collections without an [`MdoType`] whose objects still have a listing of their own.
+const LISTED_ELSEWHERE: &[&str] = &[
+    "WebServices",
+    "HTTPServices",
+    "IntegrationServices",
+    "DefinedTypes",
+    "CommonPictures",
+    "CommonCommands",
+    "FunctionalOptions",
+];
+
+/// The collection stored in `dir_name`, when nothing but the file names in that directory
+/// tells which objects it has. A search by name and a rename must read these too, or they
+/// answer as if the configuration had no such object.
+pub fn listed_by_file_names(dir_name: &str) -> Option<&'static MdoCollectionInfo> {
+    by_plural_name(&stdx::unicode::normalize_nfc(dir_name))
+        .filter(|info| info.mdo_type.is_none() && !LISTED_ELSEWHERE.contains(&info.xml_dir))
+}
+
 /// Canonical vocabulary entry for an [`MdoType`].
 pub fn for_mdo_type(mdo_type: MdoType) -> &'static MdoCollectionInfo {
     let idx = match mdo_type {
@@ -285,6 +304,20 @@ mod tests {
             assert!(en.insert(info.en_singular.fold_lower()), "dup en: {}", info.en_singular);
             assert!(ru_s.insert(info.ru_singular.fold_lower()), "dup ru_s: {}", info.ru_singular);
             assert!(ru_p.insert(info.ru_plural.fold_lower()), "dup ru_p: {}", info.ru_plural);
+        }
+    }
+
+    #[test]
+    fn a_collection_is_listed_by_file_names_only_without_a_listing_of_its_own() {
+        for dir in ["StyleItems", "styleitems", "ЭлементыСтиля", "Интерфеи\u{306}сы"]
+        {
+            assert!(listed_by_file_names(dir).is_some(), "{dir}");
+        }
+        for dir in LISTED_ELSEWHERE.iter().chain(&["Catalogs", "Roles", "StyleItem", "Forms"]) {
+            assert!(listed_by_file_names(dir).is_none(), "{dir}");
+        }
+        for dir in LISTED_ELSEWHERE {
+            assert!(by_xml_dir_exact(dir).is_some(), "{dir}");
         }
     }
 
