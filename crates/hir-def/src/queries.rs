@@ -11,6 +11,7 @@ use vfs::FileId;
 use crate::{
     body::ExternalRef,
     call_graph::{GraphNode, MethodDispatch, WorkspaceCallEdge},
+    intercepted_calls::{collect_intercepted_calls, resolve_intercepted_call},
     module_index::ModuleIndex,
     DefDatabase, ModuleBodies, ModuleData, ModuleId, WorkspaceMembers,
 };
@@ -95,7 +96,8 @@ mod heap_estimate {
                 name_bytes(object_name) + method_name.as_ref().map_or(0, name_bytes)
             }
             CallTarget::ThisObjectMethod { method_name }
-            | CallTarget::DynamicMethod { method_name, .. } => name_bytes(method_name),
+            | CallTarget::DynamicMethod { method_name, .. }
+            | CallTarget::InterceptedMethod { method_name } => name_bytes(method_name),
             CallTarget::RegisterMovement { register_name } => name_bytes(register_name),
             CallTarget::Local { .. } | CallTarget::Unresolved => 0,
         }
@@ -749,13 +751,16 @@ pub fn module_call_summary_query<'db>(
     let form_handlers: &[bsl_metadata::FormEventHandler] =
         module_metadata.form.as_ref().map(|f| f.event_handlers.as_slice()).unwrap_or(&[]);
 
-    Arc::new(crate::call_graph::extract_call_summary_with_cancellation(
+    let mut summary = crate::call_graph::extract_call_summary_with_cancellation(
         item_tree,
         module_bodies,
         form_handlers,
         Some(&module_metadata),
         &mut || db.unwind_if_revision_cancelled(),
-    ))
+    );
+    let edges = &mut summary.call_edges;
+    collect_intercepted_calls(db, module_id, item_tree, module_bodies, edges);
+    Arc::new(summary)
 }
 
 /// Manager-collection names (exact normalized spellings) shadowed by the typed main
@@ -932,6 +937,11 @@ pub fn resolved_module_summary_query<'db>(
                         edge.kind,
                     ),
                 }
+            }
+            CallTarget::InterceptedMethod { method_name } => {
+                resolve_intercepted_call(db, module_id, edge, |extended| {
+                    db.symbol_tree_ref(extended).find_method(method_name).map(|m| m.id.local_id)
+                })
             }
             // A `ЭтотОбъект` call that reached here is a platform object method
             // (local user methods were already resolved at extraction time).

@@ -3,7 +3,8 @@ use stdx::case::{fold_lower_per_char, CaseExt};
 
 use super::GraphIndex;
 use crate::{
-    call_graph::GraphNode, configs::ConfigsDatabase, name::Name, resolver::Resolver, BodySearch,
+    call_graph::GraphNode, configs::ConfigsDatabase,
+    intercepted_calls::unanswered_intercepted_calls, name::Name, resolver::Resolver, BodySearch,
     MethodId, ModuleId, ModuleKey,
 };
 
@@ -45,7 +46,9 @@ pub(super) fn extract_all_unresolved_refs(
 
     let resolver = Resolver::with_workspace_scope(module);
     let module_name_owner = db.has_config_root(module.file_id).then_some(module.file_id);
-    let mut located = Vec::new();
+    let mut located = unanswered_intercepted_calls(db, module, summary, |extended, name| {
+        index.find_method(extended, name).map(|m| m.local_id)
+    });
     let mut scoped = super::idle_handlers::extract_idle_handler_refs(db, module, summary, index);
 
     let mut push_located = |candidates: crate::resolver::CommonModuleCandidates, name: &Name| {

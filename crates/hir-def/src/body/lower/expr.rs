@@ -446,7 +446,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             check_write_log_event_call(ctx, node);
         }
 
-        if is_proceed_with_call_method(&name_lower) && !ctx.is_instead_method {
+        if crate::weaving::is_proceed_with_call(&name_lower) && !ctx.is_instead_method {
             ctx.emit(BodyDiagnostic::WrongUseFunctionProceedWithCall {
                 range: actual_callee.text_range(),
             });
@@ -1360,10 +1360,6 @@ fn extract_type_name_from_first_arg(node: &SyntaxNode) -> Option<String> {
     } else {
         None
     }
-}
-
-fn is_proceed_with_call_method(name_lower: &str) -> bool {
-    matches!(name_lower, "продолжитьвызов" | "proceedwithcall")
 }
 
 fn check_using_external_code_tools(

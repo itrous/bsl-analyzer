@@ -181,6 +181,8 @@ pub(crate) fn collect_called_methods(
             hir::call_graph::CallTarget::ManagerAccess { method_name: None, .. }
             | hir::call_graph::CallTarget::RegisterMovement { .. }
             | hir::call_graph::CallTarget::DynamicMethod { bare_receiver: false, .. }
+            // The original lives in the extended module, never in this one.
+            | hir::call_graph::CallTarget::InterceptedMethod { .. }
             | hir::call_graph::CallTarget::Unresolved => {}
         }
     }

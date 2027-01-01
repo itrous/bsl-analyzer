@@ -155,7 +155,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 47: `unresolved_calls` stores canonical folded scopes for common/manager modules, including
 // manager calls of objects without a manager module. Older graphs lack those rows or store
 // unfolded scopes, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 47;
+// 50: `ПродолжитьВызов` inside an `&Вместо` interceptor is a `call` edge to the method it
+// replaces. Older graphs lack those edges, and the `unresolved_calls` rows of the interceptors
+// without an original, for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 50;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -2898,7 +2901,7 @@ const REFRESH_AFFECTED_IN_DEGREE: &str = "INSERT INTO in_degree (id, degree)
 ///   gains a resolvable `name` (looked up in the `unresolved_calls` reverse index).
 ///   Excludes the changed modules themselves.
 /// - `Ok(None)` — not eligible: a first-wins name collision (invalid-BSL shadowing,
-///   old or new), or an added resolvable name on a module whose scope is not
+///   old or new), or an added exported name on a module whose scope is not
 ///   name-keyed (so its callers cannot be found). The caller must do a full rebuild.
 ///
 /// `sig_changed` pairs each changed module's normalised `(file_root_id, file_path)` key with its
@@ -3026,11 +3029,11 @@ fn plan_caller_delta(
             .symmetric_difference(&old_exported)
             .chain(profile.declared_lower.symmetric_difference(&old_declared))
             .collect();
-        let scope = ide::scope_for_path(file);
-        if gained && scope.is_none() {
+        if gained && ide::scope_for_path(file).is_none() {
             return Ok(None); // not name-keyed → its callers aren't indexable
         }
-        if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
+        if !moved.is_empty() {
+            let scope = ide::reference_scope_for_path(file);
             let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
