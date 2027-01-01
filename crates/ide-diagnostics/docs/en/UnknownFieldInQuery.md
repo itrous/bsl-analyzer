@@ -12,6 +12,10 @@ A path through a reference field is checked hop by hop: in `T.Field.SubField`, `
 
 The diagnostic stays silent whenever absence is not proven: the hop has a composite type, a defined type, `AnyRef` or a primitive type; the object does not resolve (including an object added by an extension); the object has open common attributes; the field is declared but may not exist (a conditional table field); or the path is longer than 10 hops. A first hop that is missing from the table still yields one finding and the rest of the path is not examined.
 
+The first part of a name is checked too: in `Name.Field`, `Name` is reported when it is neither the alias or table name of a visible source nor a field of one. Most often this is a misspelt alias. The range is `Name` alone.
+
+The first part is not checked when at least one visible source has an incomplete field model (a temporary table whose set of fields is not proven, a nested query, an enumeration, an unresolved object) or when the name may come from elsewhere: in the parameters of a virtual table, in `ORDER BY` and `TOTALS`, where the aliases of the result fields are available, in `INDEX BY`, where after a union the names of the first part apply, in a join condition while some sources of the query are not known yet, in a text with syntax errors, and in a text the module assembles from pieces.
+
 Two deliberate limits. The check is silent behind a field whose type is a characteristic value, because the metadata model does not distinguish it from a reference to the chart of characteristic types. And it goes past the first hop only where the first hop's type is a declared attribute of a metadata table; a column of a temporary table, a nested query or a `CAST` carries a type inferred from an expression (`CAST(... AS T).Field` is typed as `T`, not as `Field`), so absence is not proven along such a path.
 
 ## Examples
@@ -22,6 +26,14 @@ SELECT
     T.NoSuchField AS Value
 FROM
     AccumulationRegister.Goods AS T
+```
+
+A misspelt source alias (`Currency` instead of `Currencies`):
+```sdbl
+SELECT
+    Currency.Code AS Code
+FROM
+    Catalog.Currencies AS Currencies
 ```
 
 ## Sources
