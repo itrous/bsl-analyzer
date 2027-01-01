@@ -56,6 +56,24 @@ pub fn form_from_db(
     form_from_db_in(db, None, root_id, None, object_type, object_name, form_name)
 }
 
+fn unreadable_extension_reasons(
+    container: &str,
+    unreadable: &[(String, &'static str)],
+) -> Vec<Value> {
+    unreadable
+        .iter()
+        .map(|(id, code)| json!({"code": code, "origin": format!("{id}:{container}")}))
+        .collect()
+}
+
+fn unavailable_form_card(name: &str, root_id: &str, reasons: Vec<Value>) -> CallToolResult {
+    card(
+        format!("# Форма: {name}\n\nСодержимое недоступно."),
+        json!({"name": name, "form": null, "root_id": root_id}),
+        reasons,
+    )
+}
+
 pub(crate) fn form_from_db_in(
     db: &ide::RootDatabaseImpl,
     workspace_roots: Option<&bsl_search::WorkspaceRoots>,
@@ -65,7 +83,20 @@ pub(crate) fn form_from_db_in(
     object_name: Option<&str>,
     form_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = disk_probe::resolve_inspection_roots_for_owner(
+    let container = container(object_type, object_name, true)?;
+    let Some(name) = form_name else {
+        let roots = disk_probe::resolve_inspection_roots_for_listing(
+            db,
+            workspace_roots,
+            root_id,
+            exact_path,
+            object_type,
+            object_name,
+        )?;
+        return listing_for_owner(db, &roots, &container, "forms", object_type, object_name);
+    };
+    let name = segment(name)?;
+    let scope = disk_probe::resolve_inspection_roots_for_named_item(
         db,
         workspace_roots,
         root_id,
@@ -73,193 +104,214 @@ pub(crate) fn form_from_db_in(
         object_type,
         object_name,
     )?;
-    let container = container(object_type, object_name, true)?;
-    let names_no_root = root_id.is_none() && exact_path.is_none();
-    let Some(name) = form_name else {
-        let roots = if names_no_root {
-            disk_probe::with_extension_roots(db, workspace_roots, roots)
-        } else {
-            roots
-        };
-        return listing_for_owner(db, &roots, &container, "forms", object_type, object_name);
+    let (mut selected_root_id, mut roots, mut try_extensions, mut extra_unreadable) = match scope {
+        disk_probe::NamedInspectionScope::Roots { roots, try_extensions_on_miss } => {
+            (root_id.map(str::to_owned), roots, try_extensions_on_miss, Vec::new())
+        }
+        disk_probe::NamedInspectionScope::ExtensionsOnly => {
+            let lookup =
+                disk_probe::find_extension_declaring(db, workspace_roots, &container, name, true)?;
+            let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
+            let Some((id, path)) = lookup.sole else {
+                if let Some((first_id, _)) = lookup.unreadable.first() {
+                    return Ok(unavailable_form_card(name, first_id, unreadable));
+                }
+                return Err(McpError::invalid_params(
+                    format!("Form {name} not found in selected source scope"),
+                    None,
+                ));
+            };
+            let ext_roots =
+                disk_probe::resolve_inspection_roots(db, workspace_roots, Some(&id), Some(&path))?;
+            (Some(id), ext_roots, false, unreadable)
+        }
     };
-    let name = segment(name)?;
-    let fallback_root_id = root_id
-        .map(str::to_owned)
-        .or_else(|| (roots.len() == 1).then(|| roots[0].0.clone()))
-        .unwrap_or_default();
-    let origin_suffix = format!(":{container}/{name}");
-    let composition = db
-        .metadata_inspect_form(roots, &container, name)
-        .map_err(|error| McpError::internal_error(error, None))?;
-    let mut reasons = composition
-        .inspection_reasons()
-        .map(|(code, origin, detail)| match detail {
-            Some(detail) => json!({"code":code,"origin":origin,"detail":detail}),
-            None => json!({"code":code,"origin":origin}),
-        })
-        .collect::<Vec<_>>();
-    let Some((identity, view)) = composition.inspection() else {
-        if reasons.is_empty() {
-            if names_no_root {
-                if let Some((id, path)) =
-                    disk_probe::sole_extension_declaring(db, workspace_roots, &container, name)?
-                {
-                    return form_from_db_in(
+
+    loop {
+        let fallback_root_id = selected_root_id
+            .clone()
+            .or_else(|| (roots.len() == 1).then(|| roots[0].0.clone()))
+            .unwrap_or_default();
+        let origin_suffix = format!(":{container}/{name}");
+        let composition = db
+            .metadata_inspect_form(roots, &container, name)
+            .map_err(|error| McpError::internal_error(error, None))?;
+        let mut reasons = composition
+            .inspection_reasons()
+            .map(|(code, origin, detail)| match detail {
+                Some(detail) => json!({"code":code,"origin":origin,"detail":detail}),
+                None => json!({"code":code,"origin":origin}),
+            })
+            .collect::<Vec<_>>();
+        reasons.append(&mut extra_unreadable);
+        let Some((identity, view)) = composition.inspection() else {
+            if reasons.is_empty() && try_extensions {
+                let lookup = disk_probe::find_extension_declaring(
+                    db,
+                    workspace_roots,
+                    &container,
+                    name,
+                    true,
+                )?;
+                let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
+                if let Some((id, path)) = lookup.sole {
+                    roots = disk_probe::resolve_inspection_roots(
                         db,
                         workspace_roots,
                         Some(&id),
                         Some(&path),
-                        object_type,
-                        object_name,
-                        form_name,
-                    );
+                    )?;
+                    selected_root_id = Some(id);
+                    try_extensions = false;
+                    extra_unreadable = unreadable;
+                    continue;
+                }
+                if let Some((first_id, _)) = lookup.unreadable.first() {
+                    return Ok(unavailable_form_card(name, first_id, unreadable));
                 }
             }
-            return Err(McpError::invalid_params(
-                format!("Form {name} not found in selected source scope"),
-                None,
-            ));
-        }
-        let reason_root_id = root_id
-            .map(str::to_owned)
+            if reasons.is_empty() {
+                return Err(McpError::invalid_params(
+                    format!("Form {name} not found in selected source scope"),
+                    None,
+                ));
+            }
+            let reason_root_id = selected_root_id
+                .or_else(|| {
+                    composition
+                        .inspection_reasons()
+                        .last()
+                        .and_then(|(_, origin, _)| origin.strip_suffix(&origin_suffix))
+                        .map(str::to_owned)
+                })
+                .unwrap_or(fallback_root_id);
+            return Ok(unavailable_form_card(name, &reason_root_id, reasons));
+        };
+        let effective_root_id = selected_root_id
             .or_else(|| {
-                composition
-                    .inspection_reasons()
+                view.origins
                     .last()
-                    .and_then(|(_, origin, _)| origin.strip_suffix(&origin_suffix))
+                    .and_then(|origin| origin.strip_suffix(&origin_suffix))
                     .map(str::to_owned)
             })
             .unwrap_or(fallback_root_id);
+        if view.parameters.is_none() {
+            reasons.push(json!({"code":"form_parameters_unread","path":"/object/form/parameters"}));
+        }
+        if view.attributes.is_none() {
+            reasons.push(json!({"code":"form_attributes_unread","path":"/object/form/attributes"}));
+        }
+        for (index, parameter) in view.parameters.as_deref().unwrap_or_default().iter().enumerate()
+        {
+            let path = format!("/object/form/parameters/{index}/attr_type");
+            if let Some(ty) = &parameter.attr_type {
+                let mut type_reasons = Vec::new();
+                collect_type_reasons(ty, &path, &mut type_reasons);
+                reasons.extend(
+                    type_reasons.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
+                );
+            } else {
+                reasons.push(json!({"code":"parameter_type_unread","path":path}));
+            }
+        }
+        for (index, attribute) in view.attributes.as_deref().unwrap_or_default().iter().enumerate()
+        {
+            let path = format!("/object/form/attributes/{index}/attr_type");
+            if let Some(ty) = &attribute.attr_type {
+                let mut type_reasons = Vec::new();
+                collect_type_reasons(ty, &path, &mut type_reasons);
+                reasons.extend(
+                    type_reasons.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
+                );
+            } else {
+                reasons.push(json!({"code":"attribute_type_unread","path":path}));
+            }
+        }
+        let mut text = format!(
+            "# Форма: {name}\n\nТип: {}\nUUID: {}\n",
+            view.form_type,
+            if identity.uuid.is_nil() {
+                "недоступен".into()
+            } else {
+                identity.uuid.to_string()
+            }
+        );
+        text.push_str("\n## Параметры формы\n");
+        match &view.parameters {
+            None => text.push_str("unknown\n"),
+            Some(parameters) => {
+                for parameter in parameters {
+                    let _ = writeln!(
+                        text,
+                        "- {}: {} [{}]",
+                        parameter.name,
+                        parameter
+                            .attr_type
+                            .as_ref()
+                            .map(format_source_type)
+                            .unwrap_or_else(|| "unknown".into()),
+                        parameter.origin
+                    );
+                }
+            }
+        };
+        text.push_str("\n## Реквизиты формы\n");
+        match &view.attributes {
+            None => text.push_str("unknown\n"),
+            Some(attributes) => {
+                for attribute in attributes {
+                    let _ = writeln!(
+                        text,
+                        "- {}: {} [{}]\n  Choice/fill: {}",
+                        attribute.path.join("."),
+                        attribute
+                            .attr_type
+                            .as_ref()
+                            .map(format_source_type)
+                            .unwrap_or_else(|| "unknown".into()),
+                        attribute.type_origin.as_deref().unwrap_or("unknown"),
+                        json!(attribute.properties)
+                    );
+                }
+            }
+        }
+        text.push_str("\n## Элементы формы\n");
+        for element in &view.elements {
+            let _ = writeln!(
+                text,
+                "- {} ({}, id={}, parent={:?}, page={:?}) DataPath={} [{}]",
+                element.name,
+                element.kind,
+                element.id,
+                element.parent_id,
+                element.page,
+                element.data_path.as_deref().unwrap_or("unknown"),
+                element.origin
+            );
+            let _ = writeln!(text, "  Choice/fill: {}", json!(element.properties));
+        }
+        text.push_str("\n## Привязки\n");
+        for binding in &view.bindings {
+            let _ = writeln!(
+                text,
+                "- {} {:?}.{} → {} ({}) [{}]",
+                binding.owner_kind,
+                binding.owner,
+                binding.event,
+                binding.procedure,
+                binding.call_type.as_deref().unwrap_or("normal"),
+                binding.origin
+            );
+        }
+        if !reasons.is_empty() {
+            let _ = writeln!(text, "\nПолнота: partial; {}", json!(reasons));
+        }
         return Ok(card(
-            format!("# Форма: {name}\n\nСодержимое недоступно."),
-            json!({"name":name,"form":null,"root_id":reason_root_id}),
+            text,
+            json!({"name":name,"identity":identity,"form":view,"root_id":effective_root_id}),
             reasons,
         ));
-    };
-    let effective_root_id = root_id
-        .map(str::to_owned)
-        .or_else(|| {
-            view.origins
-                .last()
-                .and_then(|origin| origin.strip_suffix(&origin_suffix))
-                .map(str::to_owned)
-        })
-        .unwrap_or(fallback_root_id);
-    if view.parameters.is_none() {
-        reasons.push(json!({"code":"form_parameters_unread","path":"/object/form/parameters"}));
     }
-    if view.attributes.is_none() {
-        reasons.push(json!({"code":"form_attributes_unread","path":"/object/form/attributes"}));
-    }
-    for (index, parameter) in view.parameters.as_deref().unwrap_or_default().iter().enumerate() {
-        let path = format!("/object/form/parameters/{index}/attr_type");
-        if let Some(ty) = &parameter.attr_type {
-            let mut type_reasons = Vec::new();
-            collect_type_reasons(ty, &path, &mut type_reasons);
-            reasons.extend(
-                type_reasons.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
-            );
-        } else {
-            reasons.push(json!({"code":"parameter_type_unread","path":path}));
-        }
-    }
-    for (index, attribute) in view.attributes.as_deref().unwrap_or_default().iter().enumerate() {
-        let path = format!("/object/form/attributes/{index}/attr_type");
-        if let Some(ty) = &attribute.attr_type {
-            let mut type_reasons = Vec::new();
-            collect_type_reasons(ty, &path, &mut type_reasons);
-            reasons.extend(
-                type_reasons.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
-            );
-        } else {
-            reasons.push(json!({"code":"attribute_type_unread","path":path}));
-        }
-    }
-    let mut text = format!(
-        "# Форма: {name}\n\nТип: {}\nUUID: {}\n",
-        view.form_type,
-        if identity.uuid.is_nil() {
-            "недоступен".into()
-        } else {
-            identity.uuid.to_string()
-        }
-    );
-    text.push_str("\n## Параметры формы\n");
-    match &view.parameters {
-        None => text.push_str("unknown\n"),
-        Some(parameters) => {
-            for parameter in parameters {
-                let _ = writeln!(
-                    text,
-                    "- {}: {} [{}]",
-                    parameter.name,
-                    parameter
-                        .attr_type
-                        .as_ref()
-                        .map(format_source_type)
-                        .unwrap_or_else(|| "unknown".into()),
-                    parameter.origin
-                );
-            }
-        }
-    };
-    text.push_str("\n## Реквизиты формы\n");
-    match &view.attributes {
-        None => text.push_str("unknown\n"),
-        Some(attributes) => {
-            for attribute in attributes {
-                let _ = writeln!(
-                    text,
-                    "- {}: {} [{}]\n  Choice/fill: {}",
-                    attribute.path.join("."),
-                    attribute
-                        .attr_type
-                        .as_ref()
-                        .map(format_source_type)
-                        .unwrap_or_else(|| "unknown".into()),
-                    attribute.type_origin.as_deref().unwrap_or("unknown"),
-                    json!(attribute.properties)
-                );
-            }
-        }
-    }
-    text.push_str("\n## Элементы формы\n");
-    for element in &view.elements {
-        let _ = writeln!(
-            text,
-            "- {} ({}, id={}, parent={:?}, page={:?}) DataPath={} [{}]",
-            element.name,
-            element.kind,
-            element.id,
-            element.parent_id,
-            element.page,
-            element.data_path.as_deref().unwrap_or("unknown"),
-            element.origin
-        );
-        let _ = writeln!(text, "  Choice/fill: {}", json!(element.properties));
-    }
-    text.push_str("\n## Привязки\n");
-    for binding in &view.bindings {
-        let _ = writeln!(
-            text,
-            "- {} {:?}.{} → {} ({}) [{}]",
-            binding.owner_kind,
-            binding.owner,
-            binding.event,
-            binding.procedure,
-            binding.call_type.as_deref().unwrap_or("normal"),
-            binding.origin
-        );
-    }
-    if !reasons.is_empty() {
-        let _ = writeln!(text, "\nПолнота: partial; {}", json!(reasons));
-    }
-    Ok(card(
-        text,
-        json!({"name":name,"identity":identity,"form":view,"root_id":effective_root_id}),
-        reasons,
-    ))
 }
 
 fn listing_for_owner(
@@ -320,7 +372,20 @@ pub(crate) fn template_from_db_in(
     object_name: Option<&str>,
     template_name: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
-    let roots = disk_probe::resolve_inspection_roots_for_owner(
+    let container = container(object_type, object_name, false)?;
+    let Some(name) = template_name else {
+        let roots = disk_probe::resolve_inspection_roots_for_listing(
+            db,
+            workspace_roots,
+            root_id,
+            exact_path,
+            object_type,
+            object_name,
+        )?;
+        return listing_for_owner(db, &roots, &container, "templates", object_type, object_name);
+    };
+    let name = segment(name)?;
+    let scope = disk_probe::resolve_inspection_roots_for_named_item(
         db,
         workspace_roots,
         root_id,
@@ -328,241 +393,272 @@ pub(crate) fn template_from_db_in(
         object_type,
         object_name,
     )?;
-    let container = container(object_type, object_name, false)?;
-    let names_no_root = root_id.is_none() && exact_path.is_none();
-    let Some(name) = template_name else {
-        let roots = if names_no_root {
-            disk_probe::with_extension_roots(db, workspace_roots, roots)
-        } else {
-            roots
-        };
-        return listing_for_owner(db, &roots, &container, "templates", object_type, object_name);
+    let (mut roots, mut try_extensions, mut extra_unreadable) = match scope {
+        disk_probe::NamedInspectionScope::Roots { roots, try_extensions_on_miss } => {
+            (roots, try_extensions_on_miss, Vec::new())
+        }
+        disk_probe::NamedInspectionScope::ExtensionsOnly => {
+            let lookup =
+                disk_probe::find_extension_declaring(db, workspace_roots, &container, name, false)?;
+            let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
+            let Some((id, path)) = lookup.sole else {
+                if !unreadable.is_empty() {
+                    return Ok(card(
+                        format!("# Макет: {name}\n\nСодержимое недоступно."),
+                        json!({"name": name, "content": null}),
+                        unreadable,
+                    ));
+                }
+                return Err(McpError::invalid_params(
+                    format!("Template {name} not found in selected source scope"),
+                    None,
+                ));
+            };
+            let ext_roots =
+                disk_probe::resolve_inspection_roots(db, workspace_roots, Some(&id), Some(&path))?;
+            (ext_roots, false, unreadable)
+        }
     };
-    let name = segment(name)?;
     type TemplateCard = (String, Value, Vec<Value>);
-    let mut result: Option<TemplateCard> = None;
-    let mut proved: Option<(InspectionIdentity, TemplateCard)> = None;
-    let mut extra_reasons = Vec::new();
     let container_aliases = inspection_container_aliases(&container);
     let template_kind =
         if is_common_templates_container(&container) { "CommonTemplate" } else { "Template" };
-    for (label, root) in &roots {
-        let is_extension = db.is_extension_root(root);
-        let active_format = db.inspection_root_format(root);
-        let root_layouts: Vec<(String, bsl_metadata::source_layout::TemplateInspectionPaths)> =
-            container_aliases
-                .iter()
-                .flat_map(|alias| {
-                    template_inspection_layouts_for_format(alias, name, active_format)
-                        .into_iter()
-                        .map(move |layout| (alias.clone(), layout))
-                })
-                .collect();
-        let mut matched = None;
-        let mut unread_descriptor = false;
-        for (alias, layout) in &root_layouts {
-            let expected_owner = owner_kind_and_name_for_container(alias);
-            let Some(file) = db.inspection_file_id(root, &layout.descriptor.relative) else {
+    loop {
+        let mut result: Option<TemplateCard> = None;
+        let mut proved: Option<(InspectionIdentity, TemplateCard)> = None;
+        let mut extra_reasons = std::mem::take(&mut extra_unreadable);
+        for (label, root) in &roots {
+            let is_extension = db.is_extension_root(root);
+            let active_format = db.inspection_root_format(root);
+            let root_layouts: Vec<(String, bsl_metadata::source_layout::TemplateInspectionPaths)> =
+                container_aliases
+                    .iter()
+                    .flat_map(|alias| {
+                        template_inspection_layouts_for_format(alias, name, active_format)
+                            .into_iter()
+                            .map(move |layout| (alias.clone(), layout))
+                    })
+                    .collect();
+            let mut matched = None;
+            let mut unread_descriptor = false;
+            for (alias, layout) in &root_layouts {
+                let expected_owner = owner_kind_and_name_for_container(alias);
+                let Some(file) = db.inspection_file_id(root, &layout.descriptor.relative) else {
+                    continue;
+                };
+                if db.file_is_unread(file) {
+                    unread_descriptor = true;
+                    break;
+                }
+                let descriptor = db.file_text_ref(file);
+                if let Some(inline_name) = &layout.descriptor.inline_item {
+                    match db
+                        .edt_owner_inline_index(file)
+                        .lookup(template_kind, inline_name, is_extension, expected_owner)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                    {
+                        Some(id) => {
+                            matched = Some((file, layout, id));
+                            break;
+                        }
+                        None => continue,
+                    }
+                } else {
+                    let id = if is_extension {
+                        InspectionIdentity::from_extension_form_xml(descriptor, template_kind)
+                    } else {
+                        InspectionIdentity::from_xml(descriptor, template_kind)
+                    }
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    if !id.name.is_empty() && !stdx::case::eq_ignore_case(&id.name, name) {
+                        return Err(McpError::internal_error(
+                            format!(
+                                "Template descriptor name mismatch: expected {name}, got {}",
+                                id.name
+                            ),
+                            None,
+                        ));
+                    }
+                    matched = Some((file, layout, id));
+                    break;
+                }
+            }
+            let origin = format!("{label}:{container}/{name}");
+            if unread_descriptor {
+                extra_reasons.push(json!({
+                    "code": "template_descriptor_unavailable",
+                    "origin": origin,
+                }));
+                continue;
+            }
+            let Some((descriptor_file, layout, mut identity)) = matched else {
                 continue;
             };
-            if db.file_is_unread(file) {
-                unread_descriptor = true;
-                break;
+            let is_adopted = identity.object_belonging == bsl_metadata::ObjectBelonging::Adopted;
+            let adopts_proved =
+                is_adopted && proved.as_ref().is_some_and(|(base, _)| identity.adopts(base));
+            let proved_type = proved.as_ref().and_then(|(base, _)| base.template_type.as_deref());
+            let same_or_inherited_type = identity.template_type.is_none()
+                || identity.template_type.as_deref() == proved_type;
+            if identity.template_type.is_none() && adopts_proved {
+                identity.template_type = proved_type.map(str::to_owned);
             }
-            let descriptor = db.file_text_ref(file);
-            if let Some(inline_name) = &layout.descriptor.inline_item {
-                match db
-                    .edt_owner_inline_index(file)
-                    .lookup(template_kind, inline_name, is_extension, expected_owner)
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                {
-                    Some(id) => {
-                        matched = Some((file, layout, id));
-                        break;
-                    }
-                    None => continue,
-                }
-            } else {
-                let id = if is_extension {
-                    InspectionIdentity::from_extension_form_xml(descriptor, template_kind)
-                } else {
-                    InspectionIdentity::from_xml(descriptor, template_kind)
-                }
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                if !id.name.is_empty() && !stdx::case::eq_ignore_case(&id.name, name) {
-                    return Err(McpError::internal_error(
-                        format!(
-                            "Template descriptor name mismatch: expected {name}, got {}",
-                            id.name
-                        ),
-                        None,
-                    ));
-                }
-                matched = Some((file, layout, id));
-                break;
+            let exact_base_dir = db
+                .inspection_file_path(descriptor_file)
+                .and_then(|path| bsl_metadata::source_layout::descriptor_base_dir(&path));
+            enum TemplateContentRead {
+                Text(std::sync::Arc<str>),
+                Unread,
+                Absent,
             }
-        }
-        let origin = format!("{label}:{container}/{name}");
-        if unread_descriptor {
-            extra_reasons.push(json!({
-                "code": "template_descriptor_unavailable",
-                "origin": origin,
-            }));
-            continue;
-        }
-        let Some((descriptor_file, layout, mut identity)) = matched else {
-            continue;
-        };
-        let is_adopted = identity.object_belonging == bsl_metadata::ObjectBelonging::Adopted;
-        let adopts_proved =
-            is_adopted && proved.as_ref().is_some_and(|(base, _)| identity.adopts(base));
-        let proved_type = proved.as_ref().and_then(|(base, _)| base.template_type.as_deref());
-        let same_or_inherited_type =
-            identity.template_type.is_none() || identity.template_type.as_deref() == proved_type;
-        if identity.template_type.is_none() && adopts_proved {
-            identity.template_type = proved_type.map(str::to_owned);
-        }
-        let exact_base_dir = db
-            .inspection_file_path(descriptor_file)
-            .and_then(|path| bsl_metadata::source_layout::descriptor_base_dir(&path));
-        enum TemplateContentRead {
-            Text(std::sync::Arc<str>),
-            Unread,
-            Absent,
-        }
-        let read_template_content =
-            |candidate_layout: &bsl_metadata::source_layout::TemplateInspectionPaths| {
-                let Some(cand) =
-                    candidate_layout.content_for_type(identity.template_type.as_deref())
-                else {
-                    return TemplateContentRead::Absent;
-                };
-                let id = if let Some(dir) = &exact_base_dir {
-                    let Some(tail) =
-                        candidate_layout.relative_to_descriptor_dir_for(cand, Some(&identity.name))
+            let read_template_content =
+                |candidate_layout: &bsl_metadata::source_layout::TemplateInspectionPaths| {
+                    let Some(cand) =
+                        candidate_layout.content_for_type(identity.template_type.as_deref())
                     else {
                         return TemplateContentRead::Absent;
                     };
-                    db.inspection_file_id_in_exact_dir(dir, &tail)
-                } else {
-                    db.inspection_file_id(root, cand)
+                    let id = if let Some(dir) = &exact_base_dir {
+                        let Some(tail) = candidate_layout
+                            .relative_to_descriptor_dir_for(cand, Some(&identity.name))
+                        else {
+                            return TemplateContentRead::Absent;
+                        };
+                        db.inspection_file_id_in_exact_dir(dir, &tail)
+                    } else {
+                        db.inspection_file_id(root, cand)
+                    };
+                    match id {
+                        Some(file_id) if db.file_is_unread(file_id) => TemplateContentRead::Unread,
+                        Some(file_id) => {
+                            TemplateContentRead::Text(db.file_text_ref(file_id).clone())
+                        }
+                        None => TemplateContentRead::Absent,
+                    }
                 };
-                match id {
-                    Some(file_id) if db.file_is_unread(file_id) => TemplateContentRead::Unread,
-                    Some(file_id) => TemplateContentRead::Text(db.file_text_ref(file_id).clone()),
-                    None => TemplateContentRead::Absent,
+            let content_read = match read_template_content(layout) {
+                TemplateContentRead::Absent if layout.descriptor.inline_item.is_some() => {
+                    root_layouts
+                        .iter()
+                        .filter(|(_, sibling)| {
+                            sibling.descriptor.relative == layout.descriptor.relative
+                        })
+                        .find_map(|(_, sibling)| match read_template_content(sibling) {
+                            TemplateContentRead::Absent => None,
+                            other => Some(other),
+                        })
+                        .unwrap_or(TemplateContentRead::Absent)
                 }
+                other => other,
             };
-        let content_read = match read_template_content(layout) {
-            TemplateContentRead::Absent if layout.descriptor.inline_item.is_some() => root_layouts
-                .iter()
-                .filter(|(_, sibling)| sibling.descriptor.relative == layout.descriptor.relative)
-                .find_map(|(_, sibling)| match read_template_content(sibling) {
-                    TemplateContentRead::Absent => None,
-                    other => Some(other),
-                })
-                .unwrap_or(TemplateContentRead::Absent),
-            other => other,
-        };
-        if matches!(content_read, TemplateContentRead::Absent)
-            && adopts_proved
-            && same_or_inherited_type
-        {
-            if let Some((_, (prev_text, mut prev_obj, prev_reasons))) = proved.take() {
-                prev_obj["identity"] = json!(&identity);
-                prev_obj["origin"] = json!(&origin);
-                let inherited = (prev_text, prev_obj, prev_reasons);
-                proved = Some((identity, inherited.clone()));
-                result = Some(inherited);
-                continue;
+            if matches!(content_read, TemplateContentRead::Absent)
+                && adopts_proved
+                && same_or_inherited_type
+            {
+                if let Some((_, (prev_text, mut prev_obj, prev_reasons))) = proved.take() {
+                    prev_obj["identity"] = json!(&identity);
+                    prev_obj["origin"] = json!(&origin);
+                    let inherited = (prev_text, prev_obj, prev_reasons);
+                    proved = Some((identity, inherited.clone()));
+                    result = Some(inherited);
+                    continue;
+                }
             }
-        }
-        let content = match content_read {
-            TemplateContentRead::Text(text) => Some(text),
-            TemplateContentRead::Unread | TemplateContentRead::Absent => None,
-        };
-        let mut reasons = Vec::new();
-        let value = match (identity.template_type.as_deref(), content) {
-            (Some("DataCompositionSchema"), Some(text)) => {
-                bsl_metadata::xml_parser::content_inspection::parse_composition_inspection(
-                    &text, &origin,
-                )
-                .map(|value| json!({"composition":value}))
+            let content = match content_read {
+                TemplateContentRead::Text(text) => Some(text),
+                TemplateContentRead::Unread | TemplateContentRead::Absent => None,
+            };
+            let mut reasons = Vec::new();
+            let value = match (identity.template_type.as_deref(), content) {
+                (Some("DataCompositionSchema"), Some(text)) => {
+                    bsl_metadata::xml_parser::content_inspection::parse_composition_inspection(
+                        &text, &origin,
+                    )
+                    .map(|value| json!({"composition":value}))
+                }
+                (Some("SpreadsheetDocument"), Some(text)) => {
+                    bsl_metadata::xml_parser::content_inspection::parse_spreadsheet_inspection(
+                        &text, &origin,
+                    )
+                    .map(|value| json!({"spreadsheet":value}))
+                }
+                (kind, _) => {
+                    reasons.push(json!({
+                        "code":"template_representation_unavailable",
+                        "template_type":kind,
+                        "origin":origin,
+                    }));
+                    Ok(Value::Null)
+                }
             }
-            (Some("SpreadsheetDocument"), Some(text)) => {
-                bsl_metadata::xml_parser::content_inspection::parse_spreadsheet_inspection(
-                    &text, &origin,
-                )
-                .map(|value| json!({"spreadsheet":value}))
-            }
-            (kind, _) => {
+            .unwrap_or_else(|error| {
                 reasons.push(json!({
-                    "code":"template_representation_unavailable",
-                    "template_type":kind,
+                    "code":"template_content_unread",
+                    "detail":error.to_string(),
                     "origin":origin,
                 }));
-                Ok(Value::Null)
-            }
-        }
-        .unwrap_or_else(|error| {
-            reasons.push(json!({
-                "code":"template_content_unread",
-                "detail":error.to_string(),
-                "origin":origin,
-            }));
-            Value::Null
-        });
-        if let Some(paths) =
-            value.pointer("/composition/unsupported_paths").and_then(Value::as_array)
-        {
-            if !paths.is_empty() {
-                reasons.push(
+                Value::Null
+            });
+            if let Some(paths) =
+                value.pointer("/composition/unsupported_paths").and_then(Value::as_array)
+            {
+                if !paths.is_empty() {
+                    reasons.push(
                     json!({"code":"composition_content_unsupported","paths":paths,"origin":origin}),
                 );
+                }
+            }
+            let text = format!(
+                "# Макет: {name}\n\nИсточник: {origin}\nТип: {}\n\n{}\n",
+                identity.template_type.as_deref().unwrap_or("unknown"),
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
+            let obj = json!({"name":name,"identity":&identity,"content":value,"origin":origin});
+            let entry = (text, obj, reasons);
+            if !is_adopted || adopts_proved {
+                proved = Some((identity, entry.clone()));
+            }
+            result = Some(entry);
+        }
+        if let Some((text, object, mut reasons)) = result {
+            reasons.extend(extra_reasons);
+            return Ok(card(text, object, reasons));
+        }
+        if !extra_reasons.is_empty() {
+            return Ok(card(
+                format!("# Макет: {name}\n\nСодержимое недоступно."),
+                json!({"name":name,"content":null}),
+                extra_reasons,
+            ));
+        }
+        if try_extensions {
+            let lookup =
+                disk_probe::find_extension_declaring(db, workspace_roots, &container, name, false)?;
+            let unreadable = unreadable_extension_reasons(&container, &lookup.unreadable);
+            if let Some((id, path)) = lookup.sole {
+                roots = disk_probe::resolve_inspection_roots(
+                    db,
+                    workspace_roots,
+                    Some(&id),
+                    Some(&path),
+                )?;
+                try_extensions = false;
+                extra_unreadable = unreadable;
+                continue;
+            }
+            if !unreadable.is_empty() {
+                return Ok(card(
+                    format!("# Макет: {name}\n\nСодержимое недоступно."),
+                    json!({"name": name, "content": null}),
+                    unreadable,
+                ));
             }
         }
-        let text = format!(
-            "# Макет: {name}\n\nИсточник: {origin}\nТип: {}\n\n{}\n",
-            identity.template_type.as_deref().unwrap_or("unknown"),
-            serde_json::to_string_pretty(&value).unwrap_or_default()
-        );
-        let obj = json!({"name":name,"identity":&identity,"content":value,"origin":origin});
-        let entry = (text, obj, reasons);
-        if !is_adopted || adopts_proved {
-            proved = Some((identity, entry.clone()));
-        }
-        result = Some(entry);
-    }
-    if let Some((text, object, mut reasons)) = result {
-        reasons.extend(extra_reasons);
-        return Ok(card(text, object, reasons));
-    }
-    if !extra_reasons.is_empty() {
-        return Ok(card(
-            format!("# Макет: {name}\n\nСодержимое недоступно."),
-            json!({"name":name,"content":null}),
-            extra_reasons,
+        return Err(McpError::invalid_params(
+            format!("Template {name} not found in selected source scope"),
+            None,
         ));
     }
-    if names_no_root {
-        if let Some((id, path)) =
-            disk_probe::sole_extension_declaring(db, workspace_roots, &container, name)?
-        {
-            return template_from_db_in(
-                db,
-                workspace_roots,
-                Some(&id),
-                Some(&path),
-                object_type,
-                object_name,
-                template_name,
-            );
-        }
-    }
-    Err(McpError::invalid_params(
-        format!("Template {name} not found in selected source scope"),
-        None,
-    ))
 }
 
 #[cfg(test)]
@@ -1772,6 +1868,251 @@ mod tests {
             let several = ask(None, Some("Shared")).unwrap_err();
             assert!(several.message.contains("\"Extension\", \"Other\""), "{several:?}");
         }
+    }
+
+    #[test]
+    fn extension_only_workspace_without_base_reaches_forms_and_templates_without_root() {
+        let uuid = "10000000-0000-0000-0000-000000000031";
+        let form = |name| descriptor("Form", name, uuid, "<FormType>Managed</FormType>");
+        let template =
+            |name| descriptor("Template", name, uuid, "<TemplateType>TextDocument</TemplateType>");
+        let content = |field: &str| {
+            format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'>
+                    <ChildItems><InputField name='{field}' id='1'/></ChildItems>
+                    <Parameters/><Attributes/>
+                </Form>"
+            )
+        };
+        let mut files = Vec::new();
+        for (root, name) in [("ext", "Added"), ("ext", "Shared"), ("other", "Shared")] {
+            let owner = format!("{root}/Catalogs/Goods");
+            files.push((format!("{owner}/Forms/{name}.xml"), form(name)));
+            files.push((format!("{owner}/Forms/{name}/Ext/Form.xml"), content(root)));
+            files.push((format!("{owner}/Templates/{name}.xml"), template(name)));
+        }
+        let refs: Vec<_> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        let mut db = database(&refs);
+        db.set_all_config_paths(
+            vec![
+                (Some("Extension".into()), "/inspection/ext".into()),
+                (Some("Other".into()), "/inspection/other".into()),
+            ],
+            None,
+        );
+
+        for read in [form_from_db, template_from_db] {
+            let ask = |root, name| {
+                read(&db, root, "Catalog", Some("Goods"), name)
+                    .map(|answer| answer.structured_content.unwrap())
+            };
+            let listed = ask(None, None).unwrap();
+            let mut rows: Vec<_> = listed["object"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["root_id"].as_str().unwrap().to_owned(),
+                        row["name"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                [
+                    ("Extension".into(), "Added".into()),
+                    ("Extension".into(), "Shared".into()),
+                    ("Other".into(), "Shared".into()),
+                ]
+            );
+            assert_eq!(
+                ask(None, Some("Added")).unwrap(),
+                ask(Some("Extension"), Some("Added")).unwrap()
+            );
+            let several = ask(None, Some("Shared")).unwrap_err();
+            assert!(several.message.contains("\"Extension\", \"Other\""), "{several:?}");
+            assert!(ask(None, Some("Absent")).is_err());
+        }
+    }
+
+    #[test]
+    fn no_root_lookup_uses_nfc_point_presence_and_preserves_edt_incomplete_status() {
+        // NFD filename in Extension collides with NFC filename in Other.
+        let a = descriptor(
+            "Template",
+            "Отчёт",
+            "10000000-0000-0000-0000-000000000031",
+            "<TemplateType>TextDocument</TemplateType>",
+        );
+        let b = a.replace("000000000031", "000000000032");
+        let db_nfc = database(&[
+            ("ext/Catalogs/Goods/Templates/Отче\u{308}т.xml", &a),
+            ("other/Catalogs/Goods/Templates/Отчёт.xml", &b),
+        ]);
+        assert!(template_from_db(
+            &db_nfc,
+            Some("Extension"),
+            "Catalog",
+            Some("Goods"),
+            Some("Отчёт")
+        )
+        .is_ok());
+        assert!(template_from_db(&db_nfc, Some("Other"), "Catalog", Some("Goods"), Some("Отчёт"))
+            .is_ok());
+        let collision =
+            template_from_db(&db_nfc, None, "Catalog", Some("Goods"), Some("Отчёт")).unwrap_err();
+        assert!(collision.message.contains("\"Extension\", \"Other\""), "{collision:?}");
+
+        // EDT extension with unread owner `.mdo`: 0 other declaring extensions yields partial
+        // (`owner_descriptor_unread`), not `not found`; 1 other declaring extension yields that
+        // card marked `partial` with `owner_descriptor_unread`.
+        let base_cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Base</name></m:Configuration>";
+        let ext_cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Ext</name></m:Configuration>";
+        let other_cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Other</name></m:Configuration>";
+        let base_owner = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000040'><name>Goods</name></mdclass:Catalog>";
+        let ext_owner = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000090'><name>Goods</name><forms uuid='10000000-0000-0000-0000-000000000091'><name>Dialog</name></forms></mdclass:Catalog>";
+        let other_owner = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000092'><name>Goods</name><forms uuid='10000000-0000-0000-0000-000000000093'><name>OtherForm</name></forms><templates uuid='10000000-0000-0000-0000-000000000094'><name>OtherTpl</name><templateType>TextDocument</templateType></templates></mdclass:Catalog>";
+        let other_form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems/><Parameters/><Attributes/></Form>";
+        let mut db_edt = database(&[
+            ("base/Configuration/Configuration.mdo", base_cfg),
+            ("base/Catalogs/Goods/Goods.mdo", base_owner),
+            ("ext/Configuration/Configuration.mdo", ext_cfg),
+            ("ext/Catalogs/Goods/Goods.mdo", ext_owner),
+            ("other/Configuration/Configuration.mdo", other_cfg),
+            ("other/Catalogs/Goods/Goods.mdo", other_owner),
+            ("other/Catalogs/Goods/Forms/OtherForm/Form.form", other_form_xml),
+        ]);
+        db_edt.set_file_unreadable(FileId::from_raw(103));
+
+        type Reader = fn(
+            &ide::RootDatabaseImpl,
+            Option<&str>,
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> Result<CallToolResult, McpError>;
+        for (read, item) in
+            [(form_from_db as Reader, "Dialog"), (template_from_db as Reader, "Dialog")]
+        {
+            let body = read(&db_edt, None, "Catalog", Some("Goods"), Some(item))
+                .expect("unreadable extension owner must return partial, not not-found")
+                .structured_content
+                .unwrap();
+            assert_eq!(body["completeness"]["status"], "partial", "{body}");
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert!(
+                reasons.iter().any(|r| r["code"] == "owner_descriptor_unread"
+                    && r["origin"].as_str().is_some_and(|o| o.starts_with("Extension:"))),
+                "{reasons:?}"
+            );
+        }
+
+        for (read, item) in
+            [(form_from_db as Reader, "OtherForm"), (template_from_db as Reader, "OtherTpl")]
+        {
+            let body = read(&db_edt, None, "Catalog", Some("Goods"), Some(item))
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(body["completeness"]["status"], "partial", "{body}");
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert!(
+                reasons.iter().any(|r| r["code"] == "owner_descriptor_unread"
+                    && r["origin"].as_str().is_some_and(|o| o.starts_with("Extension:"))),
+                "{reasons:?}"
+            );
+        }
+
+        // EDT extension owner `.mdo` with an unnamed sibling `<forms/>`: point lookup still finds
+        // the valid named form even though `names_checked` fails on the malformed sibling.
+        let sibling_bad_owner = "<mdclass:Catalog xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000090'><name>Goods</name><forms uuid='10000000-0000-0000-0000-000000000095'/><forms uuid='10000000-0000-0000-0000-000000000091'><name>Dialog</name></forms></mdclass:Catalog>";
+        let db_sibling = database(&[
+            ("base/Configuration/Configuration.mdo", base_cfg),
+            ("base/Catalogs/Goods/Goods.mdo", base_owner),
+            ("ext/Configuration/Configuration.mdo", ext_cfg),
+            ("ext/Catalogs/Goods/Goods.mdo", sibling_bad_owner),
+            ("ext/Catalogs/Goods/Forms/Dialog/Form.form", other_form_xml),
+        ]);
+        let found = form_from_db(&db_sibling, None, "Catalog", Some("Goods"), Some("Dialog"))
+            .expect("point lookup must succeed despite unnamed sibling form")
+            .structured_content
+            .unwrap();
+        assert_eq!(found["object"]["root_id"], "Extension");
+    }
+
+    #[test]
+    fn no_root_handles_common_items_and_isolates_external_owners() {
+        let uuid = "10000000-0000-0000-0000-000000000031";
+        let common_form =
+            descriptor("CommonForm", "ExtCommon", uuid, "<FormType>Managed</FormType>");
+        let common_tpl = descriptor(
+            "CommonTemplate",
+            "ExtCommonTpl",
+            uuid,
+            "<TemplateType>TextDocument</TemplateType>",
+        );
+        let form_xml = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems/><Parameters/><Attributes/></Form>";
+        let db = database(&[
+            ("ext/CommonForms/ExtCommon.xml", &common_form),
+            ("ext/CommonForms/ExtCommon/Ext/Form.xml", form_xml),
+            ("ext/CommonTemplates/ExtCommonTpl.xml", &common_tpl),
+        ]);
+
+        let forms =
+            form_from_db(&db, None, "CommonForm", None, None).unwrap().structured_content.unwrap();
+        assert_eq!(forms["object"]["items"][0]["root_id"], "Extension");
+        assert_eq!(forms["object"]["items"][0]["name"], "ExtCommon");
+        let form_card = form_from_db(&db, None, "CommonForm", None, Some("ExtCommon"))
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(form_card["object"]["root_id"], "Extension");
+
+        let tpls = template_from_db(&db, None, "CommonTemplate", None, None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(tpls["object"]["items"][0]["root_id"], "Extension");
+        assert_eq!(tpls["object"]["items"][0]["name"], "ExtCommonTpl");
+        assert!(template_from_db(&db, None, "CommonTemplate", None, Some("ExtCommonTpl")).is_ok());
+
+        // ExternalDataProcessor must stay isolated from extension roots.
+        let epf_form = descriptor("Form", "EpfForm", uuid, "<FormType>Managed</FormType>");
+        let ext_form = descriptor("Form", "LeakForm", uuid, "<FormType>Managed</FormType>");
+        let mut db_ext = database(&[
+            ("epf/ExternalDataProcessors/Tool/Forms/EpfForm.xml", &epf_form),
+            ("epf/ExternalDataProcessors/Tool/Forms/EpfForm/Ext/Form.xml", form_xml),
+            ("ext/ExternalDataProcessors/Tool/Forms/LeakForm.xml", &ext_form),
+        ]);
+        let mut snapshot = ide::WorkspaceConfigsSnapshot::from_paths(vec![
+            (None, "/inspection/base".into()),
+            (Some("Extension".into()), "/inspection/ext".into()),
+            (Some("ToolEpf".into()), "/inspection/epf".into()),
+        ]);
+        snapshot.kinds[2] =
+            ide::WorkspaceRootKind::External(bsl_metadata::ExternalObjectKind::DataProcessor);
+        db_ext.set_workspace_configs_snapshot(snapshot);
+        let epf_list = form_from_db(&db_ext, None, "ExternalDataProcessor", Some("Tool"), None)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let names: Vec<_> = epf_list["object"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["EpfForm"]);
+        assert!(form_from_db(
+            &db_ext,
+            None,
+            "ExternalDataProcessor",
+            Some("Tool"),
+            Some("LeakForm")
+        )
+        .is_err());
     }
 
     #[test]
