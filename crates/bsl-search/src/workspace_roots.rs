@@ -313,6 +313,11 @@ impl WorkspaceRoots {
         !self.extension_roots.is_empty()
     }
 
+    /// Declared extension roots as `(qualifier, declared, canonical)`, including nested extensions.
+    pub fn extension_roots(&self) -> &[(String, PathBuf, PathBuf)] {
+        &self.extension_roots
+    }
+
     /// Match `path` against ALL registered roots — both configuration/non-extension roots
     /// and extension roots (including extensions nested under `CONFIGURATION_ROOT_ID`) —
     /// ranking canonical spellings against canonical roots first and falling back to declared

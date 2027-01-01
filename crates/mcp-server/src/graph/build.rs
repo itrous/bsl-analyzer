@@ -10705,13 +10705,20 @@ extensions = [
             &root.join("cf"),
             "Цель",
             true,
-            "Процедура ДлинноеИмя() Экспорт\nКонецПроцедуры\n",
+            "Процедура ДлинноеИмя1() Экспорт\nКонецПроцедуры\n",
         );
         write_common_module(
             &root.join("cf"),
             "Вызывающий",
             true,
-            "Процедура П()\nЦель.ДлинноеИмя();\nКонецПроцедуры\n",
+            "Процедура П()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
+            "Ядро",
+            true,
+            "Процедура Цель(Цель) Экспорт\nКонецПроцедуры\n\
+             Процедура ДлинноеИмя1() Экспорт\nКонецПроцедуры\n",
         );
         write_common_module(
             &root.join("cfe"),
@@ -10720,6 +10727,22 @@ extensions = [
             "&Вместо(\"\")\nПроцедура Пустой()\nПродолжитьВызов();\nКонецПроцедуры\n\
              &Вместо(\"А\0Б\")\nПроцедура СНулём()\nПродолжитьВызов();\nКонецПроцедуры\n",
         );
+        write_common_module(
+            &root.join("cfe"),
+            "Ядро",
+            true,
+            "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n\
+             &Вместо(\"Цель\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n    ПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n",
+        );
+
+        assert_eq!(
+            "Цель.ДлинноеИмя1()".len(),
+            "ПродолжитьВызов()".len(),
+            "replacement must keep exact byte offsets"
+        );
+        assert_eq!("Цель".len(), "Иное".len(), "target rename must keep exact byte offsets");
 
         let db_path = root.join(".build/graph.db");
         fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -10734,7 +10757,7 @@ extensions = [
         let (_, _, _, unresolved) = dump_data(&db_path);
         assert!(unresolved.is_empty(), "empty/NUL &Вместо targets must be skipped: {unresolved:?}");
 
-        // Overwrite `Цель.ДлинноеИмя()` with `ПродолжитьВызов()` of the exact same byte length
+        // Overwrite `Цель.ДлинноеИмя1()` with `ПродолжитьВызов()` of the exact same byte length
         // in an ordinary non-interceptor method: call_sites must report source_drifted.
         write_common_module(
             &root.join("cf"),
@@ -10742,22 +10765,70 @@ extensions = [
             true,
             "Процедура П()\nПродолжитьВызов();\nКонецПроцедуры\n",
         );
+        // Same-byte drift inside an `&Вместо` extension module:
+        // 1) `Расш_Перехват`: ordinary call to another base module (`Цель.ДлинноеИмя1()`) replaced
+        //    with `ПродолжитьВызов()` of identical byte length -> must NOT confirm stale edge to `Цель`;
+        // 2) `Расш_Аргумент`: `&Вместо("Цель")` renamed to `&Вместо("Иное")` while argument `Цель`
+        //    remains inside `ПродолжитьВызов(Цель)` -> must drift;
+        // 3) `Расш_Коммент`: `    ПродолжитьВызов();` commented out as `//  ПродолжитьВызов();`
+        //    keeping identical byte offsets -> must drift.
+        write_common_module(
+            &root.join("cfe"),
+            "Ядро",
+            true,
+            "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"Иное\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n//  ПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n",
+        );
         let project = crate::graph::ProjectSnapshot::load(root);
-        let answer = GraphDb::open(&db_path)
-            .unwrap()
+        let db = GraphDb::open(&db_path).unwrap();
+        let assert_drifted = |method_id: &str, why: &str| {
+            let answer = db
+                .neighbors(
+                    &asking_for_call_sites(method_id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.edges.len(), 1, "{why}: {:?}", answer.edges);
+            assert_eq!(
+                answer.edges[0].call_sites_unavailable.as_deref(),
+                Some(ide::SOURCE_DRIFTED),
+                "{why}: {:?}",
+                answer.edges[0]
+            );
+        };
+        assert_drifted(
+            "method/common/Вызывающий/П",
+            "ordinary call overwritten with same-byte ПродолжитьВызов must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Перехват",
+            "call to another base module overwritten with same-byte ПродолжитьВызов must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Аргумент",
+            "&Вместо target rename must drift even when old target stays in ПродолжитьВызов(arg)",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Коммент",
+            "commented-out ПродолжитьВызов at identical byte offsets must drift",
+        );
+        let live = db
             .neighbors(
-                &asking_for_call_sites("method/common/Вызывающий/П", ide::Direction::Out),
+                &asking_for_call_sites("method/ext/Р/common/Ядро/Расш_Живой", ide::Direction::Out),
                 project.search_roots.as_ref(),
             )
             .unwrap()
             .unwrap();
-        assert_eq!(answer.edges.len(), 1, "{:?}", answer.edges);
-        assert_eq!(
-            answer.edges[0].call_sites_unavailable.as_deref(),
-            Some(ide::SOURCE_DRIFTED),
-            "ordinary call overwritten with ПродолжитьВызов must drift: {:?}",
-            answer.edges[0]
+        assert_eq!(live.edges.len(), 1, "{:?}", live.edges);
+        assert!(
+            live.edges[0].call_sites_unavailable.is_none(),
+            "unchanged &Вместо ПродолжитьВызов must stay confirmed: {:?}",
+            live.edges[0]
         );
+        assert_eq!(live.edges[0].call_sites_total, Some(1));
     }
 
     /// Two calls to one method from one body are ONE edge with TWO places, and each place
