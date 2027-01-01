@@ -228,6 +228,8 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить(Имя + "; выбрать файл из каталога как шаблон");"#,
         r#"	Сообщить(Имя + "; выбрать сумму > 0 из списка");"#,
         r#"	Сообщить(Имя + "; выбрать значение из списка, выбрать период из календаря");"#,
+        r#"	Сообщить(?(Флаг, "Выбрать файл", "Выбрать папку") + "; выбрать режим из списка");"#,
+        r#"	Возврат Новый Запрос(?(Флаг, "ВЫБРАТЬ 1 КАК Один // ", "ВЫБРАТЬ 2 КАК Два // ") + "; ВЫБРАТЬ Номер ИЗ ВТ КАК Т");"#,
     ] {
         let source = method(prose);
         assert!(
@@ -262,6 +264,21 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
     assert!(
         diagnostics_of(&split_kak, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{split_kak}"
+    );
+    let split_kak_before_dynamic = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка КА\" + \"К\" + Имя);",
+    );
+    assert!(
+        diagnostics_of(&split_kak_before_dynamic, DiagnosticCode::AssignAliasFieldsInQuery)
+            .is_empty(),
+        "{split_kak_before_dynamic}"
+    );
+    let split_refs = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка ССЫЛ\" + \"КА Справочник.Валюты КАК ЭтоВалюта ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&split_refs, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{split_refs}"
     );
     let split_like = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБ\" + \"НО &Маска КАК Совпало ИЗ Справочник.Валюты КАК Т\");",
@@ -382,6 +399,14 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&temp_table_after_semicolon, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{temp_table_after_semicolon}"
+    );
+    let catalog_table_after_semicolon =
+        method("\tВозврат Новый Запрос(Имя + \"; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т\");");
+    assert_eq!(
+        diagnostics_of(&catalog_table_after_semicolon, DiagnosticCode::AssignAliasFieldsInQuery)
+            .len(),
+        1,
+        "{catalog_table_after_semicolon}"
     );
     // An implicit alias split across adjacent string literals in a constant concatenation
     // receives `КАК ` right before the first piece of the alias (never between `+` and the

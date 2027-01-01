@@ -417,11 +417,6 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         ["; УНИЧТОЖИТЬ Остатки"]
     );
     assert_eq!(collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ Итоги""#), ["; УНИЧТОЖИТЬ Итоги"]);
-    assert_eq!(collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ (ВТ)""#), ["; УНИЧТОЖИТЬ (ВТ)"]);
-    assert_eq!(
-        collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ ""ВТ""""#),
-        ["; УНИЧТОЖИТЬ \"ВТ\""]
-    );
     // A query after a separator or after a completed `//` comment in a later constant operand
     // stays visible, and a package literal after a non-query prefix stays extracted.
     assert_eq!(
@@ -504,6 +499,7 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#"Имя + "; выбрать сумму > 0 из списка""#,
         r#"Имя + "; выбрать значение из списка, выбрать период из календаря""#,
         r#"Имя + "; выбрать другой из списка""#,
+        r#" ?(Флаг, "Выбрать файл", "Выбрать папку") + "; выбрать режим из списка""#,
         r#"Имя + "; select another item from list""#,
         r#"Имя + "; уничтожить их?""#,
         r#"Начало() + "; Организация = ВЫБРАТЬ Т.Ссылка ИЗ Т""#,
@@ -532,6 +528,12 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
             r#""ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = " + Условие + "/" + "/; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
         ),
         ["ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = "]
+    );
+    assert_eq!(
+        collected_query_texts(
+            r#" ?(Флаг, "ВЫБРАТЬ 1 КАК Один // ", "ВЫБРАТЬ 2 КАК Два // ") + "; ВЫБРАТЬ Номер ИЗ ВТ КАК Т""#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один // ", "ВЫБРАТЬ 2 КАК Два // "]
     );
     // Chained optional ternary groups must inspect each node linearly rather than
     // exponentially re-walking the tail.

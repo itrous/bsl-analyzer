@@ -26,7 +26,10 @@
 //! does not imply absence of an attestation — the attestation documents
 //! are authoritative on scope.
 
+mod classify;
 mod strings_mode;
+
+pub use classify::is_sdbl_non_alias_keyword;
 
 use logos::Logos;
 use smol_str::SmolStr;

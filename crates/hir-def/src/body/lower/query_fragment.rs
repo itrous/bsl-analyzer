@@ -5,6 +5,8 @@
 //! is substituted before execution. The platform executes the assembled text, never the
 //! literal alone, so the literal's own parse errors say nothing about the query.
 
+mod word_flow;
+
 use lexer::sdbl::skip_sdbl_trivia;
 use parser_error::ParseError;
 use stdx::case::CaseExt;
@@ -16,14 +18,15 @@ use syntax::sdbl_query::{
 use syntax::{SyntaxKind, SyntaxNode};
 use text_size::{TextRange, TextSize};
 
+use self::word_flow::{tail_word_flow, WordFlow};
+
 use super::utils::{
     has_foreign_markers, has_sdbl_package_member, has_sdbl_package_member_tokens, is_query_opener,
-    is_sdbl_non_alias_keyword, looks_like_sdbl, mask_swallowed_prefix,
-    split_first_significant_word,
+    looks_like_sdbl, mask_swallowed_prefix, split_first_significant_word,
 };
 
 /// The place of a string literal in a concatenation.
-pub(super) enum ConcatRole {
+enum ConcatRole {
     /// Not an operand of `+`.
     Alone,
     /// The first literal of a concatenation all of whose operands are constant strings; the
@@ -33,13 +36,18 @@ pub(super) enum ConcatRole {
     Tail,
     /// An operand of a concatenation with a value known only at run time.
     /// `opening_kind` classifies what the enclosing concatenation starts with; `preceding` holds
-    /// the consecutive constant operands immediately before this literal with no run-time operand
-    /// between them; `right_flow` describes how the operand(s) immediately following this literal
-    /// continue the trailing word.
-    Dynamic { opening_kind: OpeningKind, preceding: Vec<ConcatPiece>, right_flow: WordFlow },
+    /// the constant operands (or constant-branch `?()`) immediately before this literal;
+    /// `right_flow` describes how the operand(s) immediately following this literal continue the
+    /// trailing word.
+    Dynamic { opening_kind: OpeningKind, preceding: PrecedingPieces, right_flow: WordFlow },
 }
 
-pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
+enum PrecedingPieces {
+    Pieces(Vec<ConcatPiece>),
+    TernaryBranches(Vec<ConcatPiece>, Vec<ConcatPiece>),
+}
+
+fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     // Walk up once through enclosing `+` chains and `?()` branches, collecting each distinct
     // `+` chain's operand list at most once to compute `opening_kind`, `preceding`, and
     // `right_flow`.
@@ -47,7 +55,7 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     let mut crossed_ternary = false;
     let mut saw_concat = false;
     let mut right_flow = WordFlow::identity();
-    let mut preceding = Vec::new();
+    let mut preceding = PrecedingPieces::Pieces(Vec::new());
     let mut outer_operands = Vec::new();
     loop {
         let top = unwrap_up(&current);
@@ -69,9 +77,22 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
                     while start > 0 && constant_piece(&operands[start - 1]).is_some() {
                         start -= 1;
                     }
-                    preceding = operands[start..pos].iter().filter_map(constant_piece).collect();
+                    let tail: Vec<_> =
+                        operands[start..pos].iter().filter_map(constant_piece).collect();
+                    preceding = if start > 0 {
+                        match ternary_constant_branches(&operands[start - 1]) {
+                            Some((mut left, mut right)) => {
+                                left.extend(tail.iter().cloned());
+                                right.extend(tail);
+                                PrecedingPieces::TernaryBranches(left, right)
+                            }
+                            None => PrecedingPieces::Pieces(tail),
+                        }
+                    } else {
+                        PrecedingPieces::Pieces(tail)
+                    };
                 }
-                if !right_flow.open.is_empty() {
+                if right_flow.has_open() {
                     right_flow = right_flow.compose(tail_word_flow(&operands[pos + 1..]));
                 }
             }
@@ -100,149 +121,6 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     }
     let opening_kind = classify_operands_opening(&outer_operands, 0);
     ConcatRole::Dynamic { opening_kind, preceding, right_flow }
-}
-
-const MAX_FLOW_SUFFIXES: usize = 8;
-const MAX_FLOW_SUFFIX_BYTES: usize = 64;
-
-/// Static summary of how expressions right of a literal can continue a trailing identifier.
-#[derive(Default)]
-pub(super) struct WordFlow {
-    closed: Vec<String>,
-    open: Vec<String>,
-    has_delim: bool,
-    has_dynamic: bool,
-}
-
-impl WordFlow {
-    fn identity() -> Self {
-        Self { open: vec![String::new()], ..Self::default() }
-    }
-
-    fn is_open_boundary(&self) -> bool {
-        self.has_dynamic || !self.closed.is_empty() || self.open.iter().any(|s| !s.is_empty())
-    }
-
-    fn push_suffix(dst: &mut Vec<String>, value: String, overflow: &mut bool) {
-        if value.len() > MAX_FLOW_SUFFIX_BYTES {
-            *overflow = true;
-        } else if !dst.contains(&value) {
-            if dst.len() < MAX_FLOW_SUFFIXES {
-                dst.push(value);
-            } else {
-                *overflow = true;
-            }
-        }
-    }
-
-    fn compose(self, next: WordFlow) -> WordFlow {
-        if self.open.is_empty() {
-            return self;
-        }
-        let (mut closed, mut open) = (self.closed, Vec::new());
-        let (mut has_delim, mut has_dynamic) =
-            (self.has_delim, self.has_dynamic || next.has_dynamic);
-        for prefix in &self.open {
-            if next.has_delim {
-                if prefix.is_empty() {
-                    has_delim = true;
-                } else {
-                    Self::push_suffix(&mut closed, prefix.clone(), &mut has_dynamic);
-                }
-            }
-            for suffix in &next.closed {
-                Self::push_suffix(&mut closed, format!("{prefix}{suffix}"), &mut has_dynamic);
-            }
-            for suffix in &next.open {
-                Self::push_suffix(&mut open, format!("{prefix}{suffix}"), &mut has_dynamic);
-            }
-        }
-        WordFlow { closed, open, has_delim, has_dynamic }
-    }
-
-    fn union(mut self, other: WordFlow) -> WordFlow {
-        self.has_delim |= other.has_delim;
-        self.has_dynamic |= other.has_dynamic;
-        for suffix in other.closed {
-            Self::push_suffix(&mut self.closed, suffix, &mut self.has_dynamic);
-        }
-        for suffix in other.open {
-            Self::push_suffix(&mut self.open, suffix, &mut self.has_dynamic);
-        }
-        self
-    }
-
-    fn trailing_word_splits_keyword(&self, value: &str) -> bool {
-        let last_word_start = value
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map_or(0, |idx| idx + value[idx..].chars().next().map_or(1, char::len_utf8));
-        let last_word = &value[last_word_start..];
-        !last_word.is_empty()
-            && self
-                .closed
-                .iter()
-                .chain(self.open.iter().filter(|s| !s.is_empty()))
-                .any(|suffix| is_sdbl_non_alias_keyword(&format!("{last_word}{suffix}")))
-    }
-}
-
-fn tail_word_flow(operands: &[SyntaxNode]) -> WordFlow {
-    let mut flow = WordFlow::identity();
-    for operand in operands {
-        if flow.open.is_empty() {
-            break;
-        }
-        flow = flow.compose(expr_word_flow(operand));
-    }
-    flow
-}
-
-fn expr_word_flow(expr: &SyntaxNode) -> WordFlow {
-    let expr = unwrap_down(expr);
-    if is_concatenation(&expr) {
-        let mut inner = Vec::new();
-        collect_operands(&expr, &mut inner);
-        return tail_word_flow(&inner);
-    }
-    if expr.kind() == SyntaxKind::TERNARY_EXPR {
-        let mut branches = active_children(&expr).skip(1);
-        return match (branches.next(), branches.next()) {
-            (Some(then_br), Some(else_br)) => {
-                expr_word_flow(&then_br).union(expr_word_flow(&else_br))
-            }
-            _ => WordFlow { has_dynamic: true, ..WordFlow::default() },
-        };
-    }
-    match constant_piece(&expr) {
-        Some(ConcatPiece::Char(..)) => WordFlow { has_delim: true, ..WordFlow::default() },
-        Some(ConcatPiece::Literal(lit)) => {
-            let Some(text) = extract_string_literal(&lit) else {
-                return WordFlow { has_dynamic: true, ..WordFlow::default() };
-            };
-            if text.is_empty() {
-                return WordFlow::identity();
-            }
-            let ident_len: usize = text
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .map(char::len_utf8)
-                .sum();
-            let mut flow = WordFlow::default();
-            if ident_len == 0 {
-                flow.has_delim = true;
-            } else if ident_len == text.len() {
-                WordFlow::push_suffix(&mut flow.open, text, &mut flow.has_dynamic);
-            } else {
-                WordFlow::push_suffix(
-                    &mut flow.closed,
-                    text[..ident_len].to_owned(),
-                    &mut flow.has_dynamic,
-                );
-            }
-            flow
-        }
-        None => WordFlow { has_dynamic: true, ..WordFlow::default() },
-    }
 }
 
 fn first_literal(pieces: &[ConcatPiece]) -> Option<&SyntaxNode> {
@@ -353,14 +231,60 @@ fn single_literal_source(
     }
 }
 
+fn constant_pieces_of(expr: &SyntaxNode) -> Option<Vec<ConcatPiece>> {
+    let expr = unwrap_down(expr);
+    if is_concatenation(&expr) {
+        let mut inner = Vec::new();
+        collect_operands(&expr, &mut inner);
+        inner.iter().map(constant_piece).collect()
+    } else {
+        constant_piece(&expr).map(|piece| vec![piece])
+    }
+}
+
+fn ternary_constant_branches(expr: &SyntaxNode) -> Option<(Vec<ConcatPiece>, Vec<ConcatPiece>)> {
+    let expr = unwrap_down(expr);
+    if expr.kind() != SyntaxKind::TERNARY_EXPR {
+        return None;
+    }
+    let mut branches = active_children(&expr).skip(1);
+    let left = constant_pieces_of(&branches.next()?)?;
+    let right = constant_pieces_of(&branches.next()?)?;
+    Some((left, right))
+}
+
 /// Uses the SDBL lexer on `preceding + value` to verify that `value` still holds an active
 /// SDBL query rather than being swallowed by an unclosed `//` comment, string literal, or
-/// split token started in the immediately preceding constant operands.
+/// split token started in the immediately preceding constant operands (or both branches of a
+/// preceding constant `?()`).
 ///
 /// Returns `Some(swallowed_len)` where `value[..swallowed_len]` is the prefix of `value`
 /// absorbed by a token that began inside `preceding` (0 when none), or `None` when no active
 /// SDBL package member remains after that prefix.
 fn active_prefix_after_preceding(
+    preceding: &PrecedingPieces,
+    value: &str,
+    known_query_opening: bool,
+    allow_drop: bool,
+) -> Option<usize> {
+    match preceding {
+        PrecedingPieces::Pieces(pieces) => {
+            active_prefix_after_pieces(pieces, value, known_query_opening, allow_drop)
+        }
+        PrecedingPieces::TernaryBranches(left, right) => {
+            match (
+                active_prefix_after_pieces(left, value, known_query_opening, allow_drop),
+                active_prefix_after_pieces(right, value, known_query_opening, allow_drop),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
+        }
+    }
+}
+
+fn active_prefix_after_pieces(
     preceding: &[ConcatPiece],
     value: &str,
     known_query_opening: bool,
@@ -401,7 +325,7 @@ fn active_prefix_after_preceding(
     Some(active_offset.saturating_sub(prefix_len))
 }
 
-pub(super) enum OpeningKind {
+enum OpeningKind {
     Unknown,
     NonQuery,
     Query(String),
@@ -422,6 +346,7 @@ fn classify_operands_opening(operands: &[SyntaxNode], depth: u8) -> OpeningKind 
 }
 
 fn classify_expr_opening(expr: &SyntaxNode, depth: u8) -> OpeningKind {
+    // shortcut: caps nested ternary opening inspection at depth 4; deeper trees fall back to Unknown.
     if depth >= 4 {
         return OpeningKind::Unknown;
     }
@@ -440,12 +365,10 @@ fn classify_expr_opening(expr: &SyntaxNode, depth: u8) -> OpeningKind {
             classify_expr_opening(&then_br, depth + 1),
             classify_expr_opening(&else_br, depth + 1),
         ) {
-            (OpeningKind::Query(a), OpeningKind::Query(b)) => {
-                if looks_like_sdbl(&a) && looks_like_sdbl(&b) {
-                    OpeningKind::Query(a)
-                } else {
-                    OpeningKind::Query(String::from("ВЫБРАТЬ "))
-                }
+            (OpeningKind::Query(a), OpeningKind::Query(b))
+                if looks_like_sdbl(&a) && looks_like_sdbl(&b) =>
+            {
+                OpeningKind::Query(a)
             }
             (OpeningKind::NonQuery, OpeningKind::NonQuery) => OpeningKind::NonQuery,
             _ => OpeningKind::Unknown,

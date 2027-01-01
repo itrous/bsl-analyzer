@@ -31,8 +31,8 @@ pub struct SdblQueryInfo {
     pub right_boundary_open: bool,
 
     /// Whether a statically known following operand merges with the trailing word of
-    /// `query_text` to form an SDBL vocabulary word (e.g. `Т.Ссылка КА` + `К`,
-    /// `Т.Код ПОДОБ` + `НО`, `СПЕЦСИМ` + `ВОЛ`).
+    /// `query_text` to form an SDBL clause/operator keyword that cannot be an implicit alias
+    /// (e.g. `Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` + `НО`, `СПЕЦСИМ` + `ВОЛ`, `ССЫЛ` + `КА`).
     pub right_word_splits_keyword: bool,
 }
 
@@ -67,7 +67,7 @@ pub struct SdblQuery {
     pub right_boundary_open: bool,
 
     /// Whether a statically known following operand merges with the trailing word of
-    /// `query_text` to form an SDBL vocabulary word.
+    /// `query_text` to form an SDBL clause/operator keyword that cannot be an implicit alias.
     pub right_word_splits_keyword: bool,
 }
 

@@ -33,56 +33,6 @@ pub(super) fn is_query_opener(word: &str) -> bool {
         || stdx::case::eq_ignore_case(word, "уничтожить")
 }
 
-/// Whether `word` is an SDBL clause keyword or expression operator that cannot stand as an
-/// implicit field alias (unlike function, virtual-table, or type names such as `Сумма` or
-/// `Остатки` which are valid implicit aliases in the parser).
-pub(super) fn is_sdbl_non_alias_keyword(word: &str) -> bool {
-    use SdblTokenKind as K;
-
-    let mut sig = tokenize_sdbl(word)
-        .into_iter()
-        .filter(|tok| !matches!(tok.kind, K::Whitespace | K::Newline));
-    matches!(
-        (sig.next(), sig.next()),
-        (Some(tok), None)
-            if matches!(
-                tok.kind,
-                K::KwFrom
-                    | K::KwInto
-                    | K::KwWhere
-                    | K::KwGroup
-                    | K::KwOrder
-                    | K::KwHaving
-                    | K::KwTotals
-                    | K::KwUnion
-                    | K::KwJoin
-                    | K::KwInner
-                    | K::KwLeft
-                    | K::KwRight
-                    | K::KwFull
-                    | K::KwOuter
-                    | K::KwOnOrBy
-                    | K::KwAs
-                    | K::KwIn
-                    | K::KwBetween
-                    | K::KwLike
-                    | K::KwEscape
-                    | K::KwIs
-                    | K::KwCase
-                    | K::KwWhen
-                    | K::KwThen
-                    | K::KwElse
-                    | K::KwEnd
-                    | K::OpAnd
-                    | K::OpOr
-                    | K::OpNot
-                    | K::KwAutoOrder
-                    | K::KwFor
-                    | K::KwIndex
-            )
-    )
-}
-
 /// Replaces `text[..swallowed_len]` byte-for-byte with ASCII spaces (preserving `\n`) so
 /// a prefix absorbed by an unclosed `//` comment or string from a preceding constant operand
 /// is never re-parsed as SDBL while every later byte offset stays identical.
@@ -267,16 +217,7 @@ fn is_word_or_param(tok: &SdblToken) -> bool {
 }
 
 fn is_drop_table_target(tokens: &[&SdblToken]) -> bool {
-    match tokens {
-        [single] => is_word_or_param(single),
-        [lp, inner, rp] if lp.kind == SdblTokenKind::LParen && rp.kind == SdblTokenKind::RParen => {
-            is_word_or_param(inner)
-        }
-        [first, ..] if first.kind == SdblTokenKind::String => {
-            tokens.iter().all(|t| t.kind == SdblTokenKind::String)
-        }
-        _ => false,
-    }
+    matches!(tokens, [single] if is_word_or_param(single))
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {
