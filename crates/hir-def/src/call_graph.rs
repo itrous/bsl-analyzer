@@ -16,7 +16,9 @@ use intern::NormName;
 
 mod field_callee;
 
-pub use crate::intercepted_calls::{collect_intercepted_calls, confirm_around_proceed_call_sites};
+pub use crate::intercepted_calls::{
+    collect_intercepted_calls, confirm_around_proceed_call_sites, slice_is_bare_proceed_call,
+};
 use field_callee::resolve_inline_common_module_calls;
 pub use field_callee::{
     body_has_field_call, extract_body_qualified_module_calls, shadowed_field_bases,

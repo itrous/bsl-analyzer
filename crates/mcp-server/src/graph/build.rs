@@ -10709,9 +10709,16 @@ extensions = [
         );
         write_common_module(
             &root.join("cf"),
+            "ProceedWithCall",
+            true,
+            "Процедура Считать() Экспорт\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
             "Вызывающий",
             true,
-            "Процедура П()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n",
+            "Процедура П()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n\
+             Процедура ОбычныйМодуль()\nProceedWithCall.Считать();\nКонецПроцедуры\n",
         );
         write_common_module(
             &root.join("cf"),
@@ -10764,7 +10771,8 @@ extensions = [
             &root.join("cf"),
             "Вызывающий",
             true,
-            "Процедура П()\nПродолжитьВызов();\nКонецПроцедуры\n",
+            "Процедура П()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             Процедура ОбычныйМодуль()\nProceedWithCall.Считать();\nКонецПроцедуры\n",
         );
         // Same-byte drift inside an `&Вместо` extension module:
         // 1) `Расш_Перехват`: ordinary call to another base module (`Цель.ДлинноеИмя1()`) replaced
@@ -10837,6 +10845,52 @@ extensions = [
             live.edges[0]
         );
         assert_eq!(live.edges[0].call_sites_total, Some(1));
+
+        // A qualified call on a common module literally named `ProceedWithCall` is an ordinary
+        // call, NOT a bare `ПродолжитьВызов(...)` call, so its call site must stay confirmed.
+        let qualified = db
+            .neighbors(
+                &asking_for_call_sites(
+                    "method/common/Вызывающий/ОбычныйМодуль",
+                    ide::Direction::Out,
+                ),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(qualified.edges.len(), 1, "{:?}", qualified.edges);
+        assert!(
+            qualified.edges[0].call_sites_unavailable.is_none(),
+            "qualified ProceedWithCall.Считать() must stay confirmed: {:?}",
+            qualified.edges[0]
+        );
+        assert_eq!(qualified.edges[0].call_sites_total, Some(1));
+
+        // Inverted declaration bounds in a corrupted SQLite row must report source_drifted
+        // rather than panicking when building `TextRange`.
+        drop(db);
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "UPDATE nodes SET src_start = 2, src_end = 1 WHERE id = 'method/ext/Р/common/Ядро/Расш_Живой'",
+                [],
+            )
+            .unwrap();
+        let db = GraphDb::open(&db_path).unwrap();
+        let corrupted = db
+            .neighbors(
+                &asking_for_call_sites("method/ext/Р/common/Ядро/Расш_Живой", ide::Direction::Out),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(corrupted.edges.len(), 1, "{:?}", corrupted.edges);
+        assert_eq!(
+            corrupted.edges[0].call_sites_unavailable.as_deref(),
+            Some(ide::SOURCE_DRIFTED),
+            "inverted src_start/src_end must report source_drifted without panicking: {:?}",
+            corrupted.edges[0]
+        );
     }
 
     /// Two calls to one method from one body are ONE edge with TWO places, and each place

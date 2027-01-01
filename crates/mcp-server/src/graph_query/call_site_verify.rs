@@ -8,14 +8,6 @@ use syntax::TextRange;
 
 use super::{names_whole, StoredNode};
 
-/// Whether `slice` begins with the `ПродолжитьВызов` / `ProceedWithCall` identifier, regardless
-/// of comments or whitespace between the identifier and `(`.
-fn starts_with_proceed_ident(slice: &str) -> bool {
-    let trimmed = slice.trim_start();
-    let end = trimmed.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(trimmed.len());
-    hir::is_proceed_with_call(&trimmed[..end])
-}
-
 fn pairing_roots(
     roots: &bsl_search::WorkspaceRoots,
     canonical: bool,
@@ -78,6 +70,9 @@ fn proceed_sites_confirmed(
     let Some((src_start, src_end)) = from.src_start.zip(from.src_end) else {
         return false;
     };
+    if src_start >= src_end || (src_end as usize) > text.len() {
+        return false;
+    }
     let method_range = TextRange::new(src_start.into(), src_end.into());
     hir::call_graph::confirm_around_proceed_call_sites(text, method_range, &to.name, proceed_ranges)
 }
@@ -99,10 +94,13 @@ pub(super) fn call_sites_confirmed(
     }
     let mut proceed_ranges = Vec::new();
     for &(start, end) in spans {
+        if start >= end || (end as usize) > text.len() {
+            return false;
+        }
         let Some(slice) = text.get(start as usize..end as usize) else {
             return false;
         };
-        if starts_with_proceed_ident(slice) {
+        if hir::call_graph::slice_is_bare_proceed_call(slice) {
             proceed_ranges.push(TextRange::new(start.into(), end.into()));
         } else if !names_whole(&slice.to_lowercase(), &needle) {
             return false;

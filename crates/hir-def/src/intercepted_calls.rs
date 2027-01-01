@@ -71,6 +71,25 @@ pub fn collect_intercepted_calls(
     }
 }
 
+/// Whether `slice` starts with a bare `ПродолжитьВызов` / `ProceedWithCall` call
+/// (`IDENT` followed — skipping BSL trivia — by `(`), as opposed to a qualified call on a
+/// receiver with that name (`ProceedWithCall.Method()`).
+pub fn slice_is_bare_proceed_call(slice: &str) -> bool {
+    let trimmed = slice.trim_start();
+    let ident_end =
+        trimmed.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(trimmed.len());
+    if !is_proceed_with_call(&trimmed[..ident_end]) {
+        return false;
+    }
+    let mut tokens = lexer::tokenize(trimmed).into_iter().filter(|t| !t.kind.is_trivia());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    first.kind == lexer::TokenKind::Ident
+        && is_proceed_with_call(&first.text)
+        && matches!(tokens.next().map(|t| t.kind), Some(lexer::TokenKind::LParen))
+}
+
 /// Whether `file_text` still parses a single `&Вместо("<expected_target>")` method at exact
 /// `method_range` whose lowered live `ПродолжитьВызов` / `ProceedWithCall` calls cover every
 /// file-relative byte range in `call_ranges`.
