@@ -50,8 +50,8 @@ mod indexability;
 pub use indexability::unshadowed_platform_global_calls_for_policy;
 pub(crate) use indexability::{
     builtin_first_arg_callees, closed_platform_type_candidate, eval_binary_op_type,
-    eval_narrow_rhs, eval_unary_op_type, expand_aliased_rebound_names, is_proven_non_indexable,
-    value_may_hold_open_result, value_may_hold_open_result_with_index,
+    eval_narrow_rhs, eval_unary_op_type, is_proven_non_indexable, value_may_hold_open_result,
+    value_may_hold_open_result_with_index,
 };
 #[path = "infer_module_variables.rs"]
 mod module_variables;

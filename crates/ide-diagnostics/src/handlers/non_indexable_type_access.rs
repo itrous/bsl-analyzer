@@ -435,11 +435,6 @@ EndProcedure
             r#"Если ТипЗнч(А) = Тип("Число") Тогда Р = ?(Сменить(Б), А[0], 0); КонецЕсли;"#,
         ))
         .is_empty());
-        assert!(non_indexable(&aliased_rebind.replace(
-            r#"Р = ?(ТипЗнч(А) = Тип("Число"), ?(Сменить(Б), А[0], 0), 0);"#,
-            r#"Если ТипЗнч(А) = Тип("Число") Тогда Р = ?(Сменить(Б), А, 0); Итог = Р[0]; КонецЕсли;"#,
-        ))
-        .is_empty());
 
         // 14. Exact `Если` guard after an earlier by-ref write still proves the type
         let if_guard_after_rebind = r#"

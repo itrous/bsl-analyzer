@@ -702,13 +702,20 @@ impl<'a> DocumentedValues<'a> {
                     if check_mutating_calls && sol.not_undefined_mutating_calls.contains(&expr) {
                         return true;
                     }
-                    sol.rebound_calls.get(&expr).is_some_and(|names| {
-                        names.iter().any(|n| {
-                            n == &folded
-                                || ((is_by_ref || is_own_module) && sol.by_ref_params.contains(n))
-                                || (is_by_ref && sol.own_module_vars.contains(n))
+                    if sol
+                        .rebound_calls
+                        .get(&expr)
+                        .is_some_and(|names| names.iter().any(|n| n == &folded))
+                    {
+                        return true;
+                    }
+                    (is_by_ref || is_own_module)
+                        && sol.arg_rebound_calls.get(&expr).is_some_and(|names| {
+                            names.iter().any(|n| {
+                                sol.by_ref_params.contains(n)
+                                    || (is_by_ref && sol.own_module_vars.contains(n))
+                            })
                         })
-                    })
                 },
             );
         }

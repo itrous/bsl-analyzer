@@ -541,7 +541,11 @@ impl NameCandidate {
     /// sort first would hide one of them by accident.
     fn identity(&self) -> (NameCategory, String, Option<FileId>) {
         if let Some(place) = self.place {
-            return (self.category, self.display.fold_lower(), Some(place.file_id));
+            return (
+                self.category,
+                metadata_listing::placed_identity_key(self.category, &self.display),
+                Some(place.file_id),
+            );
         }
         // A candidate with a place is identified by its NAME IN ITS FILE, not by
         // its `symbol`. Both say the same thing — a module holds one member of a
@@ -776,7 +780,7 @@ const MODULE_INDEX: ProviderShape = ProviderShape {
 
 const METADATA_LISTING: ProviderShape = ProviderShape {
     id: ProviderId::MetadataListing,
-    serves: &[NameCategory::MetadataObject, NameCategory::CommonModule],
+    serves: &[NameCategory::MetadataObject, NameCategory::CommonModule, NameCategory::Form],
     needs_workspace: true,
     supplies_location: true,
 };
@@ -813,6 +817,7 @@ struct PathPlaces<'a> {
     /// searched: confining the lookup to one of them places half the answers and
     /// silently leaves the other half unaddressed.
     roots: [RootPlaces; 2],
+    graph_ids: metadata_listing::GraphIdPlaces,
 }
 
 /// One root's lazily-resolved path lookup.
@@ -858,7 +863,8 @@ impl RootPlaces {
 
 impl<'a> PathPlaces<'a> {
     fn new(db: &'a RootDatabaseImpl) -> Self {
-        Self { db, roots: [RootPlaces::new(ROOT), RootPlaces::new(METADATA_ROOT)] }
+        let roots = [RootPlaces::new(ROOT), RootPlaces::new(METADATA_ROOT)];
+        Self { db, roots, graph_ids: Default::default() }
     }
 
     fn of(&mut self, path: &str) -> Option<NamePlace> {
@@ -968,9 +974,7 @@ impl<'q> Merge<'q> {
                 // Before `accepts`: a path IS a place, and a caller asking only
                 // for locatable candidates must not lose one for having said so
                 // in the other of the two ways.
-                if let Some(path) = candidate.source_path.take() {
-                    candidate.place = candidate.place.or_else(|| placed.of(&path));
-                }
+                metadata_listing::settle_place(&mut placed, &mut candidate);
                 candidate
             })
             .filter(|c| self.accepts(c))
@@ -1604,6 +1608,138 @@ mod tests {
             .collect();
 
         assert_eq!(files, [0, 1].into_iter().collect(), "{:?}", found.candidates);
+    }
+
+    /// One object `Проба` in every collection the listing input has no family for, so only the
+    /// files of the metadata root tell it is there. Each collection comes with its file.
+    fn db_with_file_listed_objects(
+        edt: bool,
+    ) -> (RootDatabaseImpl, Vec<(&'static bsl_metadata::mdo_collections::MdoCollectionInfo, FileId)>)
+    {
+        use bsl_metadata::mdo_collections;
+
+        let root = std::path::PathBuf::from("/ws");
+        let header =
+            if edt { "/ws/Configuration/Configuration.mdo" } else { "/ws/Configuration.xml" };
+        let mut file_set = FileSet::new();
+        file_set.insert(FileId(0), VfsPath::new(header));
+        let kinds: Vec<_> = mdo_collections::ALL
+            .iter()
+            .filter(|info| match info.mdo_type {
+                Some(kind) => kind == bsl_metadata::MdoType::ExternalDataSource,
+                None => !["WebServices", "HTTPServices", "IntegrationServices", "DefinedTypes"]
+                    .contains(&info.xml_dir),
+            })
+            .enumerate()
+            .map(|(i, info)| {
+                let file = FileId(i as u32 + 1);
+                let name = if edt { "Проба/Проба.mdo" } else { "Проба.xml" };
+                let path = format!("/ws/{}/{name}", info.xml_dir);
+                file_set.insert(file, VfsPath::new(path.as_str()));
+                (info, file)
+            })
+            .collect();
+        let mut db = RootDatabaseImpl::default();
+        let files: Vec<FileId> = file_set.iter().collect();
+        db.set_source_root(ROOT, SourceRoot::new_local(FileSet::new()));
+        db.set_source_root(METADATA_ROOT, SourceRoot::new_metadata(file_set));
+        for file in files {
+            db.set_file_source_root(file, METADATA_ROOT);
+            db.set_file_text(file, "<MetaDataObject/>");
+        }
+        db.set_all_config_paths(vec![(None, root.clone())], None);
+        db.set_metadata_listing(&root.to_string_lossy(), MetadataListingData::default());
+        (db, kinds)
+    }
+
+    /// A kind the listing leaves out is not a gap a reader can see: the provider answers
+    /// `answered`, and the zero looks proven.
+    #[test]
+    fn an_object_of_every_kind_is_found_by_its_name() {
+        for edt in [false, true] {
+            let (db, kinds) = db_with_file_listed_objects(edt);
+            assert!(kinds.len() >= 22, "the vocabulary shrank: {}", kinds.len());
+
+            for (info, file) in &kinds {
+                for kind in [info.ru_singular, info.en_singular] {
+                    let name = format!("{kind}.Проба");
+                    let found = look(&db, &NameQuery::new(&name, 20));
+                    let files: Vec<_> =
+                        found.candidates.iter().filter_map(|c| Some(c.place?.file_id)).collect();
+                    assert_eq!(files, [*file], "{name}, edt: {edt}: {:?}", found.candidates);
+                }
+            }
+
+            let short = look(&db, &NameQuery::new("Проба", 100).requiring_location());
+            assert_eq!(short.total, kinds.len(), "edt: {edt}: {:?}", short.candidates);
+        }
+    }
+
+    /// The graph has no file for these two, so nothing but the resident can tell that its
+    /// row and the listing's row are one object.
+    #[test]
+    fn a_graph_node_without_a_file_meets_the_listed_object() {
+        let (db, kinds) = db_with_file_listed_objects(false);
+        for (id, category, dir) in [
+            ("form/common/проба", NameCategory::Form, "CommonForms"),
+            ("mdo/ExternalDataSource/Проба", NameCategory::MetadataObject, "ExternalDataSources"),
+        ] {
+            let row = NameCandidate::new("Проба", category, NameMatchTier::Name, ProviderId::Graph)
+                .with_graph_id(id);
+            let source = FakeSource::answering(ProviderId::Graph, vec![row], 1);
+
+            let query = NameQuery::new("Проба", 100).requiring_location();
+            let found = lookup_names(&db, &query, &[&source]);
+
+            assert_eq!(found.total, kinds.len(), "{id}: {:?}", found.candidates);
+            let (_, file) = kinds.iter().find(|(info, _)| info.xml_dir == dir).unwrap();
+            let merged = found.candidates.iter().find(|c| c.graph_id.is_some()).unwrap();
+            assert_eq!(merged.place, Some(NamePlace::whole_file(*file)), "{id}");
+            assert_eq!(merged.graph_id.as_deref(), Some(id));
+        }
+    }
+
+    /// Graph ids preserve the on-disk spelling, while the supplemental listing normalizes
+    /// names to NFC. Canonically equivalent spellings must still meet as one candidate.
+    #[test]
+    fn a_decomposed_graph_form_meets_its_nfc_listed_object() {
+        let mut db = db_with_files(&[]);
+        let mut fs = FileSet::new();
+        fs.insert(FileId(1), VfsPath::new("/ws/CommonForms/Настрои\u{306}ки.xml"));
+        db.set_source_root(METADATA_ROOT, SourceRoot::new_metadata(fs));
+        db.set_file_source_root(FileId(1), METADATA_ROOT);
+        db.set_file_text(FileId(1), "<MetaDataObject/>");
+        db.set_all_config_paths(vec![(None, "/ws".into())], None);
+        db.set_metadata_listing("/ws", MetadataListingData::default());
+
+        let row = NameCandidate::new(
+            "Настрои\u{306}ки",
+            NameCategory::Form,
+            NameMatchTier::Substring,
+            ProviderId::Graph,
+        )
+        .with_graph_id("form/common/Настрои\u{306}ки");
+        let source = FakeSource::answering(ProviderId::Graph, vec![row], 1);
+
+        let q = NameQuery::new("Настро", 20).with_categories(&[NameCategory::Form]);
+        let found = lookup_names(&db, &q, &[&source]);
+        assert_eq!(found.total, 1, "{:?}", found.candidates);
+        assert_eq!(found.candidates[0].place, Some(NamePlace::whole_file(FileId(1))));
+        assert_eq!(found.candidates[0].graph_id.as_deref(), Some("form/common/Настрои\u{306}ки"));
+    }
+
+    /// BSL declarations in one file follow HIR's byte-level case-folded equality rather than
+    /// filesystem NFC equivalence, so canonically equivalent method names stay distinct.
+    #[test]
+    fn bsl_declarations_with_nfc_equivalent_names_stay_distinct() {
+        let db = db_with_files(&[(
+            "/ws/CommonModules/М/Ext/Module.bsl",
+            "Процедура Test\u{ac00}() Экспорт\nКонецПроцедуры\n\
+             Процедура Test\u{1100}\u{1161}() Экспорт\nКонецПроцедуры\n",
+        )]);
+        let found =
+            look(&db, &NameQuery::new("Test", 20).with_categories(&[NameCategory::ModuleMethod]));
+        assert_eq!(found.total, 2, "{:?}", found.candidates);
     }
 
     /// Narrowing the question is not trimming the answer: the providers that

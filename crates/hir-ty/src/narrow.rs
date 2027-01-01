@@ -2530,7 +2530,6 @@ fn call_rebound_names(
                 }
             }
         }
-        crate::infer::expand_aliased_rebound_names(body, module_vars, &mut names);
         let mut has_module_mutating = false;
         let mut has_not_undefined_mutating = false;
         if track_mutating_calls {

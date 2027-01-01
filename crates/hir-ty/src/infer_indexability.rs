@@ -564,36 +564,6 @@ pub(crate) fn builtin_first_arg_callees(
         .collect()
 }
 
-/// Expands direct `MayWrite` rebound names with potential aliases in the same body:
-/// writing a by-reference parameter may alias another by-reference parameter (`Тест(Х, Х)`)
-/// or a module-level variable (`Тест(МодПерем)`), and writing a module-level variable may
-/// alias a by-reference parameter.
-pub(crate) fn expand_aliased_rebound_names(
-    body: &Body,
-    module_vars: &FxHashSet<Name>,
-    names: &mut FxHashSet<Name>,
-) {
-    if names.is_empty() {
-        return;
-    }
-    let by_ref: Vec<Name> = body
-        .params()
-        .filter(|&p| !body.binding(p).is_val)
-        .map(|p| Name::new(NormName::intern(body.binding(p).name.as_str()).as_str()))
-        .collect();
-    if by_ref.is_empty() {
-        return;
-    }
-    let touches_by_ref = by_ref.iter().any(|p| names.contains(p));
-    let touches_module = module_vars.iter().any(|m| names.contains(m));
-    if touches_by_ref {
-        names.extend(by_ref.iter().cloned());
-        names.extend(module_vars.iter().cloned());
-    } else if touches_module {
-        names.extend(by_ref);
-    }
-}
-
 /// Whether `expr` contains a `Call` or `MethodCall` (including inside `New` arguments).
 /// Constructors (`Expr::New`) themselves cannot rebind variables (`possible_writes::rebinding`
 /// returns `Cannot`), so `Новый Массив(1)` without call arguments preserves active guards.

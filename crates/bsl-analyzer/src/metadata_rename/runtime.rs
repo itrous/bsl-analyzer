@@ -2022,7 +2022,7 @@ mod tests {
         for (file, reason) in [
             ("cf/Roles/Кладовщик/Ext/Rights.xml", "Xml UnsupportedSurface"),
             ("cf/Ext/HomePageWorkArea.xml", "UnindexedSource"),
-            ("cf/StyleItems/Фон.xml", "UnindexedSource"),
+            ("cf/StyleItems/Фон.xml", "Xml UnsupportedSurface"),
             ("cf/CommonModules/Сломанный/Ext/Module.bsl", "Reference ParseErrors"),
         ] {
             assert_eq!(problems_at(&preview, file), [reason], "{preview:#}");
