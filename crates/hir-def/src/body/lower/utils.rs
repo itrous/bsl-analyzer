@@ -1,4 +1,4 @@
-use lexer::sdbl::{tokenize_sdbl, SdblTokenKind};
+use lexer::sdbl::{skip_sdbl_trivia, tokenize_sdbl, SdblToken, SdblTokenKind};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -48,60 +48,95 @@ pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> 
         .any(|member| is_sdbl_package_member(member, known_query_opening))
 }
 
-fn is_sdbl_package_member(tokens: &[lexer::sdbl::SdblToken], known_query_opening: bool) -> bool {
-    let mut sig = tokens.iter().map(|t| t.kind).filter(|k| {
-        !matches!(k, SdblTokenKind::Whitespace | SdblTokenKind::Newline | SdblTokenKind::Comment)
-    });
-    match sig.next() {
-        Some(SdblTokenKind::KwDrop) => {
-            matches!(sig.next(), Some(SdblTokenKind::Ident | SdblTokenKind::Parameter))
-                && sig.next().is_none()
-        }
-        Some(SdblTokenKind::KwSelect) => {
+fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bool {
+    let sig: Vec<&SdblToken> = tokens
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.kind,
+                SdblTokenKind::Whitespace | SdblTokenKind::Newline | SdblTokenKind::Comment
+            )
+        })
+        .collect();
+    let Some(first) = sig.first() else {
+        return false;
+    };
+    let rest = &sig[1..];
+    match first.kind {
+        SdblTokenKind::KwDrop => {
             if known_query_opening {
-                sig.any(|k| {
-                    matches!(
-                        k,
-                        SdblTokenKind::KwAs
-                            | SdblTokenKind::KwFrom
-                            | SdblTokenKind::KwWhere
-                            | SdblTokenKind::KwJoin
-                            | SdblTokenKind::KwUnion
-                            | SdblTokenKind::KwGroup
-                            | SdblTokenKind::KwOrder
-                            | SdblTokenKind::KwHaving
-                            | SdblTokenKind::KwInto
-                    )
-                })
+                !rest.is_empty()
             } else {
-                let (mut has_from, mut has_as_or_where, mut has_strong_marker) =
-                    (false, false, false);
-                for k in sig {
-                    match k {
-                        SdblTokenKind::KwFrom => has_from = true,
-                        SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
-                        SdblTokenKind::Dot
-                        | SdblTokenKind::Star
-                        | SdblTokenKind::Parameter
-                        | SdblTokenKind::KwInto
+                is_drop_table_target(rest)
+            }
+        }
+        SdblTokenKind::KwSelect => {
+            let has_clause_kw = rest.iter().any(|t| {
+                matches!(
+                    t.kind,
+                    SdblTokenKind::KwAs
+                        | SdblTokenKind::KwFrom
+                        | SdblTokenKind::KwWhere
                         | SdblTokenKind::KwJoin
+                        | SdblTokenKind::KwUnion
                         | SdblTokenKind::KwGroup
                         | SdblTokenKind::KwOrder
                         | SdblTokenKind::KwHaving
-                        | SdblTokenKind::KwUnion
-                        | SdblTokenKind::KwTotals
-                        | SdblTokenKind::KwDistinct
-                        | SdblTokenKind::KwTop
-                        | SdblTokenKind::KwAllowed
-                        | SdblTokenKind::KwIndex => has_strong_marker = true,
-                        _ => {}
-                    }
-                    if has_strong_marker || (has_from && has_as_or_where) {
-                        return true;
-                    }
-                }
-                false
+                        | SdblTokenKind::KwInto
+                )
+            });
+            if !has_clause_kw {
+                return false;
             }
+            if known_query_opening {
+                return true;
+            }
+            let (mut has_from, mut has_as_or_where, mut has_strong_marker) = (false, false, false);
+            for (idx, tok) in rest.iter().enumerate() {
+                match tok.kind {
+                    SdblTokenKind::KwFrom => has_from = true,
+                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
+                    SdblTokenKind::Dot if idx > 0 && rest[idx - 1].kind.is_mdo_root() => {
+                        has_strong_marker = true;
+                    }
+                    SdblTokenKind::Star
+                    | SdblTokenKind::Parameter
+                    | SdblTokenKind::KwInto
+                    | SdblTokenKind::KwJoin
+                    | SdblTokenKind::KwGroup
+                    | SdblTokenKind::KwOrder
+                    | SdblTokenKind::KwHaving
+                    | SdblTokenKind::KwUnion
+                    | SdblTokenKind::KwTotals
+                    | SdblTokenKind::KwDistinct
+                    | SdblTokenKind::KwTop
+                    | SdblTokenKind::KwAllowed
+                    | SdblTokenKind::KwIndex => has_strong_marker = true,
+                    _ => {}
+                }
+                if has_strong_marker || (has_from && has_as_or_where) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_word_or_param(tok: &SdblToken) -> bool {
+    tok.kind == SdblTokenKind::Parameter
+        || tok.text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+}
+
+fn is_drop_table_target(tokens: &[&SdblToken]) -> bool {
+    match tokens {
+        [single] => is_word_or_param(single),
+        [lp, inner, rp] if lp.kind == SdblTokenKind::LParen && rp.kind == SdblTokenKind::RParen => {
+            is_word_or_param(inner)
+        }
+        [first, ..] if first.kind == SdblTokenKind::String => {
+            tokens.iter().all(|t| t.kind == SdblTokenKind::String)
         }
         _ => false,
     }
@@ -145,21 +180,6 @@ fn has_sdbl_keyword(s: &str) -> bool {
 
 fn is_word_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'.')
-}
-
-/// Skips leading whitespace and SDBL `//` line comments.
-pub(super) fn skip_sdbl_trivia(mut remaining: &str) -> &str {
-    loop {
-        remaining = remaining.trim_start();
-        if remaining.starts_with("//") {
-            match remaining.find('\n') {
-                Some(pos) => remaining = &remaining[pos + 1..],
-                None => return "",
-            }
-        } else {
-            return remaining;
-        }
-    }
 }
 
 /// Whether anything besides whitespace, `//` comments and `;` batch separators follows

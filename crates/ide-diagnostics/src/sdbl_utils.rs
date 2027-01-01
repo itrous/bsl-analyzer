@@ -499,26 +499,15 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
             usize::from(range.end()) >= query_info.query_text.len()
         }
-        sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { range, .. } => {
-            // A field standing at the very end of an incomplete fragment may receive its `КАК`
-            // alias (or expression tail) from the following concatenated operand.
-            tail_is_sdbl_trivia(query_info.query_text.get(usize::from(range.end())..).unwrap_or(""))
+        sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { field_name: None, range, .. } => {
+            // A field without an alias standing at the very end of an incomplete fragment may
+            // receive its `КАК` alias (or expression tail) from the following concatenated operand.
+            lexer::sdbl::skip_sdbl_trivia(
+                query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
+            )
+            .is_empty()
         }
         _ => false,
-    }
-}
-
-fn tail_is_sdbl_trivia(mut tail: &str) -> bool {
-    loop {
-        tail = tail.trim_start();
-        if let Some(after_comment) = tail.strip_prefix("//") {
-            match after_comment.find('\n') {
-                Some(nl) => tail = &after_comment[nl + 1..],
-                None => return true,
-            }
-        } else {
-            return tail.is_empty();
-        }
     }
 }
 

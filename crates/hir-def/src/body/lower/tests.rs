@@ -402,10 +402,32 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         collected_query_texts(r#""УНИЧТОЖИТЬ; ВЫБРАТЬ 1" + Конец()"#),
         ["УНИЧТОЖИТЬ; ВЫБРАТЬ 1"]
     );
-    // A DROP after a dynamic SELECT body is recognized even when the opening has only `ВЫБРАТЬ`.
+    // A DROP after a dynamic SELECT body is recognized even when the opening has only `ВЫБРАТЬ`,
+    // including temporary table names that collide with SDBL vocabulary (`Остатки`, `Итоги`).
     assert_eq!(
         collected_query_texts(r#""ВЫБРАТЬ " + ПоляИТаблица() + "; УНИЧТОЖИТЬ ВТ""#),
         ["; УНИЧТОЖИТЬ ВТ"]
+    );
+    assert_eq!(
+        collected_query_texts(r#""ВЫБРАТЬ " + ПоляИТаблица() + "; УНИЧТОЖИТЬ Остатки""#),
+        ["; УНИЧТОЖИТЬ Остатки"]
+    );
+    assert_eq!(
+        collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ Остатки""#),
+        ["; УНИЧТОЖИТЬ Остатки"]
+    );
+    assert_eq!(collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ Итоги""#), ["; УНИЧТОЖИТЬ Итоги"]);
+    assert_eq!(collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ (ВТ)""#), ["; УНИЧТОЖИТЬ (ВТ)"]);
+    assert_eq!(
+        collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ ""ВТ""""#),
+        ["; УНИЧТОЖИТЬ \"ВТ\""]
+    );
+    // A query after a separator in a later constant operand after an unknown opening stays visible.
+    assert_eq!(
+        collected_query_texts(
+            r#"Начало() + " ИЗ Т" + "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
+        ),
+        ["; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
     );
     // A trailing `//` comment in the opening does not swallow the following piece.
     assert_eq!(
@@ -424,6 +446,8 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#"Начало() + "; выбрать склад вручную""#,
         r#"Начало() + "; выбрать склад; список взят из базы""#,
         r#"Имя + "; выбрать файл из каталога""#,
+        r#"Имя + "; выбрать файл из каталога.""#,
+        r#"Имя + "; выбрать файл.txt, чтобы продолжить""#,
         r#"Имя + "; выбрать другой из списка""#,
         r#"Имя + "; select another item from list""#,
         r#"Имя + "; уничтожить их?""#,
@@ -439,13 +463,13 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
     ] {
         assert!(collected_query_texts(value).is_empty(), "{value}");
     }
-    // Adjacent constant operands form one constant run, so a `//` comment or string started in
-    // the first operand keeps swallowing a `; ВЫБРАТЬ ...` in the next operand.
+    // A `//` comment started in the immediately preceding constant operand swallows the next
+    // literal so `; ВЫБРАТЬ ...` inside that comment is not extracted as a separate query.
     assert_eq!(
         collected_query_texts(
             r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#
         ),
-        ["ВЫБРАТЬ 1 КАК Один // ; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т\n"]
+        ["ВЫБРАТЬ 1 КАК Один // "]
     );
 }
 

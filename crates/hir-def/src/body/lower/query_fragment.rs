@@ -5,6 +5,7 @@
 //! is substituted before execution. The platform executes the assembled text, never the
 //! literal alone, so the literal's own parse errors say nothing about the query.
 
+use lexer::sdbl::skip_sdbl_trivia;
 use parser_error::ParseError;
 use stdx::case::CaseExt;
 use syntax::ast_utils::active_children;
@@ -16,8 +17,7 @@ use syntax::{SyntaxKind, SyntaxNode};
 use text_size::{TextRange, TextSize};
 
 use super::utils::{
-    has_sdbl_package_member, is_query_opener, looks_like_sdbl, skip_sdbl_trivia,
-    split_first_significant_word,
+    has_sdbl_package_member, is_query_opener, looks_like_sdbl, split_first_significant_word,
 };
 
 /// The place of a string literal in a concatenation.
@@ -27,12 +27,13 @@ pub(super) enum ConcatRole {
     /// The first operand of a concatenation all of whose operands are constant strings; the
     /// pieces are the operands in order.
     Head(Vec<ConcatPiece>),
-    /// A later operand of a constant run: its text is part of the run head's.
+    /// A later operand of an all-constant concatenation: its text is part of the head's.
     Tail,
-    /// The first literal of a maximal constant run inside a dynamic concatenation.
-    /// `opening` holds the constant operands before the first run-time operand (empty when
-    /// `run` itself is that prefix or the concatenation opens dynamically).
-    Dynamic { opening: Vec<ConcatPiece>, run: Vec<ConcatPiece> },
+    /// An operand of a concatenation with a value known only at run time.
+    /// `opening` holds the constant operands at the start of the enclosing concatenation
+    /// before the first run-time operand; `preceding` holds the consecutive constant operands
+    /// immediately before this literal with no run-time operand between them.
+    Dynamic { opening: Vec<ConcatPiece>, preceding: Vec<ConcatPiece> },
 }
 
 pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
@@ -68,34 +69,28 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
             ConcatRole::Tail
         };
     }
-    let Some(run_root) = inner_root else {
-        return ConcatRole::Dynamic { opening, run: vec![ConcatPiece::Literal(literal.clone())] };
+    let preceding = match inner_root {
+        Some(run_root) => {
+            let mut run_operands = Vec::new();
+            let operands = if run_root == outer_root {
+                &outer_operands
+            } else {
+                collect_operands(&run_root, &mut run_operands);
+                &run_operands
+            };
+            if let Some(pos) = operands.iter().position(|op| op == literal) {
+                let mut start = pos;
+                while start > 0 && constant_piece(&operands[start - 1]).is_some() {
+                    start -= 1;
+                }
+                operands[start..pos].iter().filter_map(constant_piece).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        None => Vec::new(),
     };
-    let mut run_operands = Vec::new();
-    let same_root = run_root == outer_root;
-    let operands = if same_root {
-        &outer_operands
-    } else {
-        collect_operands(&run_root, &mut run_operands);
-        &run_operands
-    };
-    let Some(pos) = operands.iter().position(|op| op == literal) else {
-        return ConcatRole::Dynamic { opening, run: vec![ConcatPiece::Literal(literal.clone())] };
-    };
-    let mut start = pos;
-    while start > 0 && constant_piece(&operands[start - 1]).is_some() {
-        start -= 1;
-    }
-    let mut end = pos + 1;
-    while end < operands.len() && constant_piece(&operands[end]).is_some() {
-        end += 1;
-    }
-    let run: Vec<_> = operands[start..end].iter().filter_map(constant_piece).collect();
-    if first_literal(&run) != Some(literal) {
-        return ConcatRole::Tail;
-    }
-    let opening = if same_root && start == 0 { Vec::new() } else { opening };
-    ConcatRole::Dynamic { opening, run }
+    ConcatRole::Dynamic { opening, preceding }
 }
 
 fn first_literal(pieces: &[ConcatPiece]) -> Option<&SyntaxNode> {
@@ -112,8 +107,8 @@ pub(super) struct ExtractedQuerySource {
     pub(super) dynamic: bool,
 }
 
-/// Extracts the SDBL query text and source mapping for a string literal (or its constant run)
-/// when the literal holds a query or a package fragment with a query after `;`.
+/// Extracts the SDBL query text and source mapping for a string literal when it holds a
+/// query or a package fragment with a query after `;`.
 pub(super) fn extract_query_source(
     node: &SyntaxNode,
     value: &str,
@@ -132,24 +127,9 @@ pub(super) fn extract_query_source(
         ConcatRole::Alone => {
             looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false))
         }
-        ConcatRole::Dynamic { opening, run } => {
-            if run.len() > 1 {
-                // Decode text only first so non-query runs never build a per-char LiteralTextMap.
-                let plain = concat_plain_text(&run)?;
-                if !holds_query(&opening, &plain) {
-                    return None;
-                }
-                let (text, map) = extract_concatenated_text(&run)?;
-                Some(ExtractedQuerySource {
-                    text,
-                    quote_corrections: Vec::new(),
-                    literal_map: Some(map),
-                    dynamic: true,
-                })
-            } else {
-                holds_query(&opening, value).then(|| single_literal_source(node, value, torn, true))
-            }
-        }
+        ConcatRole::Dynamic { opening, preceding } => (holds_query(&opening, value)
+            && !leaves_comment_or_string_open(&preceding))
+        .then(|| single_literal_source(node, value, torn, true)),
     }
 }
 
@@ -183,15 +163,65 @@ fn single_literal_source(
     }
 }
 
-fn concat_plain_text(pieces: &[ConcatPiece]) -> Option<String> {
-    let mut text = String::new();
-    for piece in pieces {
+/// Whether the immediately preceding constant operands end inside an unclosed SDBL `//`
+/// comment or `"..."` string literal, so the following operand is still part of that token
+/// rather than independent SDBL syntax.
+fn leaves_comment_or_string_open(preceding: &[ConcatPiece]) -> bool {
+    if preceding.is_empty() {
+        return false;
+    }
+    let (mut in_string, mut in_comment, mut pending_quote, mut pending_slash) =
+        (false, false, false, false);
+    let mut feed = |ch: char| {
+        if pending_quote {
+            pending_quote = false;
+            if ch == '"' {
+                // `""` inside an SDBL string is an escaped quote; stay in string.
+                return;
+            }
+            in_string = false;
+        }
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            return;
+        }
+        if in_string {
+            if ch == '"' {
+                pending_quote = true;
+            }
+            return;
+        }
+        if pending_slash {
+            pending_slash = false;
+            if ch == '/' {
+                in_comment = true;
+                return;
+            }
+        }
+        match ch {
+            '"' => in_string = true,
+            '/' => pending_slash = true,
+            _ => {}
+        }
+    };
+    for piece in preceding {
         match piece {
-            ConcatPiece::Literal(node) => text.push_str(&extract_string_literal(node)?),
-            ConcatPiece::Char(ch, _) => text.push(*ch),
+            ConcatPiece::Literal(node) => {
+                if let Some(part) = extract_string_literal(node) {
+                    for ch in part.chars() {
+                        feed(ch);
+                    }
+                }
+            }
+            ConcatPiece::Char(ch, _) => feed(*ch),
         }
     }
-    Some(text)
+    if pending_quote {
+        in_string = false;
+    }
+    in_string || in_comment
 }
 
 enum OpeningKind {

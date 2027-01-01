@@ -212,8 +212,11 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
     // Plain user-facing messages starting with `;` after a dynamic value are not SDBL queries.
     for prose in [
         r#"	Сообщить(Имя + "; выбрать файл из каталога");"#,
+        r#"	Сообщить(Имя + "; выбрать файл из каталога.");"#,
+        r#"	Сообщить(Имя + "; выбрать файл.txt, чтобы продолжить");"#,
         r#"	Сообщить(Имя + "; выбрать другой из списка");"#,
         r#"	Сообщить(Имя + "; уничтожить их?");"#,
+        r#"	Сообщить("Не удалось пользователю " + Имя + " выбрать файл " + "из каталога");"#,
     ] {
         let source = method(prose);
         assert!(
@@ -223,13 +226,21 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
     }
 
     // A field standing at the very end of an incomplete piece may get its `КАК` alias from the
-    // following dynamic operand.
+    // following dynamic operand; an alias already written without `КАК` stays reported.
     let trailing_field = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка\" + ?(Флаг, \" КАК Валюта\", \" КАК Ссылка\") + \" ИЗ Справочник.Валюты КАК Т\");",
     );
     assert!(
         diagnostics_of(&trailing_field, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{trailing_field}"
+    );
+    let implicit_alias_at_end = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Ссылка Валюта \" + ?(Флаг, \"ИЗ Справочник.Валюты КАК Т\", \"ИЗ Справочник.Товары КАК Т\"));",
+    );
+    assert_eq!(
+        diagnostics_of(&implicit_alias_at_end, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{implicit_alias_at_end}"
     );
 }
 
