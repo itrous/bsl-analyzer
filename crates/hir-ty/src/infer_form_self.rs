@@ -160,9 +160,8 @@ impl InferenceContext<'_> {
         {
             return BareNameOrigin::FormMember;
         }
-        if crate::this_object_attr::resolve_this_object_member(self.db, resolver, name).is_some()
-            || crate::this_object_attr::resolve_this_record_set_member(self.db, resolver, name)
-                .is_some()
+        if crate::this_object_attr::is_writable_this_object_member(self.db, resolver, name)
+            || crate::this_object_attr::is_writable_this_record_set_member(self.db, resolver, name)
         {
             return BareNameOrigin::ObjectMember;
         }
