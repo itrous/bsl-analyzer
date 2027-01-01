@@ -2069,8 +2069,16 @@ pub(crate) fn compute_body_patch_with_metadata(
             dynamic_queries: summary.dynamic_queries,
         }
     } else if changed_modules.is_empty() {
+        let declared_names = if !effective_changed_paths.is_empty() {
+            all_modules
+                .first()
+                .map(|m| ide::graph_index::DeclaredNames::collect(&open_batch(&[*m])))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         ide::ReprojectedRows {
-            declared_names: Default::default(),
+            declared_names,
             nodes: Vec::new(),
             edges: Vec::new(),
             sig_hashes: FxHashMap::default(),
