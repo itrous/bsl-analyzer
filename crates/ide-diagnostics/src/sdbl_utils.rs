@@ -591,6 +591,8 @@ impl SdblQueryCache {
 ///   before execution/escape;
 /// - `QueryToMissingMetadata`: suppresses when a whole segment of the table path is substituted
 ///   by `СтрЗаменить`/`СтрШаблон` with no unmodified copy escaping;
+/// - `UnknownFieldInQuery` (`UnknownSource`): suppresses when the literal is modified before
+///   reaching a query, return value, or call with no unmodified copy executing or escaping;
 /// - `UnionFieldCountMismatch`: suppresses when an unaliased parameter has a placeholder
 ///   replacement pattern in the same method.
 pub(crate) fn suppressed_for_rule(

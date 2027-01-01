@@ -133,6 +133,37 @@ impl BitSet {
     }
 }
 
+/// Flow-sensitive facts about a string literal holding an SDBL query in a single body
+/// (method, module code, or spliced extension body).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryLiteralFlowFacts {
+    /// Whether the literal is rewritten in-place from its holder before the original text is
+    /// executed or escapes (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a helper call
+    /// reading the holder back into the same holder).
+    pub rewritten_anywhere: bool,
+    /// Whether the literal is modified (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a
+    /// helper call) before reaching a `Запрос` / `Query` text, return value, or call, with no
+    /// unmodified copy executing or escaping.
+    pub modified_before_use: bool,
+    /// Sorted `key_range` spans in this literal that reach a `Запрос` / `Query` constructor or
+    /// `<q>.Текст` / `<q>.Text` assignment.
+    pub attested_ranges: Box<[(u32, u32)]>,
+    /// Sorted `key_range` spans in this literal whose `match_range` flows through at least one
+    /// matching `СтрЗаменить` or `СтрШаблон` substitution within this body with no unmodified
+    /// copy escaping on any reachable path.
+    pub rewritten_ranges: Box<[(u32, u32)]>,
+}
+
+impl QueryLiteralFlowFacts {
+    pub fn is_range_attested(&self, start: u32, end: u32) -> bool {
+        self.attested_ranges.binary_search(&(start, end)).is_ok()
+    }
+
+    pub fn is_range_rewritten(&self, start: u32, end: u32) -> bool {
+        self.rewritten_ranges.binary_search(&(start, end)).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LitOrigin {
     pub(crate) spans: BitSet,
@@ -143,6 +174,7 @@ pub(crate) struct LitOrigin {
     pub(crate) rewritten_branch_lits: BitSet,
     pub(crate) const_str: Option<Arc<str>>,
     pub(crate) must_string: bool,
+    pub(crate) may_be_empty: bool,
 }
 
 impl LitOrigin {
@@ -157,6 +189,7 @@ impl LitOrigin {
             rewritten_branch_lits: BitSet::default(),
             const_str,
             must_string: true,
+            may_be_empty: text.is_empty(),
         }
     }
 
@@ -173,6 +206,7 @@ impl LitOrigin {
         self.non_verbatim_lits = BitSet::default();
         self.const_str = None;
         self.must_string = false;
+        self.may_be_empty = false;
         !self.whole_lits.is_empty()
     }
 
@@ -184,7 +218,7 @@ impl LitOrigin {
     }
 
     pub(crate) fn has_facts(&self) -> bool {
-        self.has_origin_facts() || self.const_str.is_some()
+        self.has_origin_facts() || self.const_str.is_some() || self.may_be_empty
     }
 
     pub(crate) fn work_weight(&self) -> usize {
@@ -196,6 +230,7 @@ impl LitOrigin {
             .saturating_add(self.non_verbatim_lits.word_len())
             .saturating_add(self.rewritten_branch_lits.word_len())
             .saturating_add(usize::from(self.const_str.is_some()))
+            .saturating_add(usize::from(self.may_be_empty))
     }
 
     pub(crate) fn union_in_place(&mut self, other: &Self) {
@@ -209,6 +244,7 @@ impl LitOrigin {
             self.const_str = None;
         }
         self.must_string &= other.must_string;
+        self.may_be_empty |= other.may_be_empty;
     }
 }
 
@@ -255,6 +291,47 @@ impl AbsVal {
         self.non_target_whole_lits.union_in_place(&other.non_target_whole_lits);
         self.is_query &= other.is_query;
         self.is_fresh_query &= other.is_fresh_query;
+    }
+}
+
+pub(crate) enum OwnedAssignTarget {
+    Var(String),
+    QueryText(String),
+}
+
+impl OwnedAssignTarget {
+    pub(crate) fn as_ref(&self) -> AssignTarget<'_> {
+        match self {
+            Self::Var(v) => AssignTarget::Var(v.as_str()),
+            Self::QueryText(v) => AssignTarget::QueryText(v.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignTarget<'a> {
+    Var(&'a str),
+    QueryText(&'a str),
+}
+
+impl<'a> AssignTarget<'a> {
+    pub(crate) fn var(self) -> &'a str {
+        match self {
+            Self::Var(v) | Self::QueryText(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AssignRewriteCtx<'a> {
+    pub(crate) target: Option<AssignTarget<'a>>,
+    pub(crate) flow_lits: Option<&'a BitSet>,
+    pub(crate) byref_target: Option<AssignTarget<'a>>,
+}
+
+impl AssignRewriteCtx<'_> {
+    pub(crate) fn without_flow(self) -> Self {
+        Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
     }
 }
 
@@ -505,6 +582,7 @@ impl FlowObservations {
     }
 
     pub(crate) fn escape_whole_origin(&mut self, origin: &LitOrigin) {
+        self.modified_used_lits.union_in_place(&origin.modified_lits);
         for lit_idx in origin.whole_lits.iter() {
             if !origin.rewritten_branch_lits.contains(lit_idx) {
                 self.unrewritten_escaped_lits.insert(lit_idx);

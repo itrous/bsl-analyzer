@@ -443,6 +443,33 @@ pub(crate) fn slice_has_str_template_placeholder(slice: &str, value_args: usize)
     false
 }
 
+/// Whether `tpl` substitutes placeholder `slot` (`%slot` or `%(slot)`) inside non-empty
+/// surrounding text (as opposed to returning the argument verbatim or ignoring it).
+pub(crate) fn str_template_embeds_slot(tpl: &str, slot: usize) -> bool {
+    let bytes = tpl.as_bytes();
+    let mut i = 0;
+    let mut found = false;
+    let mut match_len = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                i += 2;
+                continue;
+            }
+            if let Some((num, len)) = hir_def::parse_str_template_placeholder(bytes, i) {
+                if num == slot {
+                    found = true;
+                    match_len = len;
+                }
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found && tpl.trim().len() > match_len
+}
+
 pub(crate) fn bounded_str_replace(
     hay: &str,
     from: &str,

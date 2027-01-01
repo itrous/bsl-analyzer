@@ -281,7 +281,6 @@ impl<'a> Scope<'a> {
                     && frame.tables.len() == frame.declared_sources
                     && frame.tables.values().all(is_closed)
             })
-            && self.find_table(head).is_none()
             && !head_matches_visible
             && !self.is_inaccessible_alias(head)
     }
