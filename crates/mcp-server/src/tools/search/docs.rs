@@ -1,4 +1,4 @@
-use super::acquire::{engine_lock_poisoned_error, try_acquire_engine};
+use super::acquire::{engine_lock_poisoned_error, try_acquire_engine, AdmittedEngineGuard};
 use super::gating::{
     ensure_reference_baseline_runtime_ready, external_baseline_mcp_error,
     map_reference_baseline_resolution,
@@ -12,12 +12,10 @@ use super::status::docs_not_ready;
 use super::types::{AcquireFailure, SearchFailure};
 use super::wait::{embed_unless_cancelled, Withdrawn};
 use crate::baseline::{BaselineCall, ConfiguredBaselineStatus, ExternalBaselineService};
-use bsl_search::{
-    lexical_hits_for_resolved_view, EmbeddingFailure, SearchEngine, SearchError, SearchHit,
-};
+use bsl_search::{lexical_hits_for_resolved_view, EmbeddingFailure, SearchError, SearchHit};
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -39,7 +37,7 @@ fn engine_guard<'a>(
     engine: &'a crate::state::SharedSearchEngine,
     cancel: &CancellationToken,
     action: &str,
-) -> Result<Result<MutexGuard<'a, Option<SearchEngine>>, CallToolResult>, SearchFailure> {
+) -> Result<Result<AdmittedEngineGuard<'a>, CallToolResult>, SearchFailure> {
     match try_acquire_engine(engine, cancel) {
         Ok(guard) => Ok(Ok(guard)),
         Err(AcquireFailure::Poisoned) => Err(engine_lock_poisoned_error().into()),
