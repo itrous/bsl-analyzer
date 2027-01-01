@@ -819,6 +819,17 @@ def leading_version(record: dict[str, Any]) -> str | None:
     return found.group() if found else None
 
 
+def constructor_typed_signature(rec: dict[str, Any]) -> tuple[tuple[str, str, bool], ...]:
+    return tuple(
+        (
+            p["name"].lower(),
+            (p.get("param_type") or "").lower(),
+            bool(p.get("is_optional")),
+        )
+        for p in (rec.get("parameters") or [])
+    )
+
+
 def element_key(
     section: str, rec: dict[str, Any], type_ru: dict[str, str], shared_ru: set[str]
 ) -> tuple[Any, ...]:
@@ -827,14 +838,7 @@ def element_key(
     if section == "constructors":
         params = rec.get("parameters") or []
         name: Any = tuple(p["name"].lower() for p in params)
-        en: Any = tuple(
-            (
-                p["name"].lower(),
-                (p.get("param_type") or "").lower(),
-                bool(p.get("is_optional")),
-            )
-            for p in params
-        )
+        en: Any = constructor_typed_signature(rec)
     else:
         en = (rec.get("english_name") or "").lower()
         ru = rec["name"].lower()
@@ -887,18 +891,21 @@ def carry_older_dates(facts: dict[str, Any], prev: dict[str, Any], oldest: str) 
     }
     owner_renamed_known: dict[tuple[Any, ...], str | None] = {}
     short_known: dict[tuple[Any, ...], str] = {}
-    unmatched_ctors: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    unmatched_ctors: dict[
+        str, list[tuple[tuple[str, ...], tuple[tuple[str, str, bool], ...], str | None]]
+    ] = {}
     for key, rec in prev_items:
         if (key[:1] + key[2:]) in fact_exact:
             continue
         version = leading_version(rec)
         ork = (key[0], key[1], key[2], key[4])
         keep_earlier(owner_renamed_known, ork, version)
-        if version is None or ork in fact_unmatched_owner_renamed:
+        if ork in fact_unmatched_owner_renamed:
             continue
-        short_known[key[:3]] = min(short_known.get(key[:3], version), version, key=version_tuple)
         if key[0] == "constructors":
-            unmatched_ctors.setdefault(key[1], []).append((key[2], version))
+            unmatched_ctors.setdefault(key[1], []).append((key[2], key[4], version))
+        if version is not None:
+            short_known[key[:3]] = min(short_known.get(key[:3], version), version, key=version_tuple)
 
     changed = 0
     for key, rec in fact_items:
@@ -912,16 +919,32 @@ def carry_older_dates(facts: dict[str, Any], prev: dict[str, Any], oldest: str) 
         else:
             before = short_known.get(key[:3])
             if before is None and key[0] == "constructors":
-                new_params = key[2]
+                new_params, new_sig = key[2], key[4]
                 req = mandatory_count(rec.get("parameters") or [])
-                prefixes = [
+                candidates = unmatched_ctors.get(key[1], ())
+                typed_prefixes = [
                     ver
-                    for old_params, ver in unmatched_ctors.get(key[1], ())
-                    if len(old_params) < len(new_params)
-                    and new_params[: len(old_params)] == old_params
+                    for old_params, old_sig, ver in candidates
+                    if len(old_sig) < len(new_sig)
+                    and new_sig[: len(old_sig)] == old_sig
                     and req <= len(old_params)
                 ]
-                before = min(prefixes, key=version_tuple, default=None)
+                if typed_prefixes:
+                    before = min(
+                        (v for v in typed_prefixes if v is not None),
+                        key=version_tuple,
+                        default=None,
+                    )
+                else:
+                    name_prefixes = [
+                        ver
+                        for old_params, _, ver in candidates
+                        if len(old_params) < len(new_params)
+                        and new_params[: len(old_params)] == old_params
+                        and req <= len(old_params)
+                        and ver is not None
+                    ]
+                    before = min(name_prefixes, key=version_tuple, default=None)
         if before is None:
             before = None if now == oldest else now
         elif now is not None and version_tuple(before) > version_tuple(now):
@@ -954,17 +977,7 @@ def carry_newer_records(facts: dict[str, Any], prev: dict[str, Any], latest: str
     def exact_key(section: str, rec: dict[str, Any]) -> tuple[Any, ...]:
         owner = (rec.get("type_name") or "").lower()
         if section == "constructors":
-            return (
-                owner,
-                tuple(
-                    (
-                        p["name"].lower(),
-                        (p.get("param_type") or "").lower(),
-                        bool(p.get("is_optional")),
-                    )
-                    for p in (rec.get("parameters") or [])
-                ),
-            )
+            return (owner, constructor_typed_signature(rec))
         return (owner, (rec.get("name") or "").lower(), (rec.get("english_name") or "").lower())
 
     carried = 0
@@ -1174,57 +1187,100 @@ def verify_equivalence(
         return out, titles, ctor_mandatory, undated, undated_mandatory
 
     now, _, now_mandatory, undated, undated_mandatory = dates(facts)
-    previous, prev_titles, _, _, _ = dates(prev, accept_suffix=True)
+    previous, prev_titles, _, prev_undated, _ = dates(prev, accept_suffix=True)
     # One that EDT renamed in English is looked for by the Russian name, among the
     # elements the previous facts do not have: a namesake they do have is another one.
-    prev_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in previous}
+    prev_all = set(previous) | prev_undated
+    prev_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in prev_all}
     owner_renamed: dict[tuple[Any, ...], str] = {}
     renamed: dict[tuple[Any, ...], str] = {}
-    prev_ctor_sigs = {k[:3] for k in previous if k[0] == "constructors"}
-    new_ctors: dict[str, list[tuple[tuple[str, ...], int, str]]] = {}
+    new_ctors: dict[
+        str, list[tuple[tuple[str, ...], tuple[tuple[str, str, bool], ...], int, str]]
+    ] = {}
     for key, version in now.items():
-        if key not in previous:
+        if key not in prev_all:
             ork = (key[0], key[1], key[2], key[4])
             owner_renamed[ork] = max(owner_renamed.get(ork, version), version, key=version_tuple)
             if ork not in prev_owner_renamed:
                 renamed[key[:3]] = max(
                     renamed.get(key[:3], version), version, key=version_tuple
                 )
-            if key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
-                new_ctors.setdefault(key[1], []).append((key[2], now_mandatory[key], version))
-    undated_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in undated if k not in previous}
+                if key[0] == "constructors":
+                    new_ctors.setdefault(key[1], []).append(
+                        (key[2], key[4], now_mandatory[key], version)
+                    )
+    undated_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in undated if k not in prev_all}
     undated_renamed = {
         k[:3]
         for k in undated
-        if k not in previous and (k[0], k[1], k[2], k[4]) not in prev_owner_renamed
+        if k not in prev_all and (k[0], k[1], k[2], k[4]) not in prev_owner_renamed
     }
-    undated_new_ctors: dict[str, list[tuple[tuple[str, ...], int]]] = {}
+    undated_new_ctors: dict[
+        str, list[tuple[tuple[str, ...], tuple[tuple[str, str, bool], ...], int]]
+    ] = {}
     for key in undated:
-        if key not in previous and key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
-            undated_new_ctors.setdefault(key[1], []).append((key[2], undated_mandatory[key]))
+        if (
+            key not in prev_all
+            and key[0] == "constructors"
+            and (key[0], key[1], key[2], key[4]) not in prev_owner_renamed
+        ):
+            undated_new_ctors.setdefault(key[1], []).append((key[2], key[4], undated_mandatory[key]))
     for key, before in sorted(previous.items()):
         ork = (key[0], key[1], key[2], key[4])
-        after = now.get(key) or owner_renamed.get(ork) or renamed.get(key[:3])
-        if after is None and key[0] == "constructors":
-            old_params = key[2]
-            extended = [
+        after: str | None = None
+        lost = False
+        if key in now:
+            after = now[key]
+        elif key in undated:
+            lost = True
+        elif ork in owner_renamed:
+            after = owner_renamed[ork]
+        elif ork in undated_owner_renamed:
+            lost = True
+        elif key[:3] in renamed:
+            after = renamed[key[:3]]
+        elif key[:3] in undated_renamed:
+            lost = True
+        elif key[0] == "constructors":
+            old_params, old_sig = key[2], key[4]
+            typed_dated = [
                 version
-                for new_params, req, version in new_ctors.get(key[1], ())
-                if new_params[: len(old_params)] == old_params and req <= len(old_params)
+                for new_params, new_sig, req, version in new_ctors.get(key[1], ())
+                if len(old_sig) < len(new_sig)
+                and new_sig[: len(old_sig)] == old_sig
+                and req <= len(old_params)
             ]
-            after = max(extended, key=version_tuple, default=None)
+            typed_undated = any(
+                len(old_sig) < len(new_sig)
+                and new_sig[: len(old_sig)] == old_sig
+                and req <= len(old_params)
+                for new_params, new_sig, req in undated_new_ctors.get(key[1], ())
+            )
+            if typed_dated:
+                after = max(typed_dated, key=version_tuple)
+            elif typed_undated:
+                lost = True
+            else:
+                name_dated = [
+                    version
+                    for new_params, _, req, version in new_ctors.get(key[1], ())
+                    if len(old_params) < len(new_params)
+                    and new_params[: len(old_params)] == old_params
+                    and req <= len(old_params)
+                ]
+                if name_dated:
+                    after = max(name_dated, key=version_tuple)
+                else:
+                    lost = any(
+                        len(old_params) < len(new_params)
+                        and new_params[: len(old_params)] == old_params
+                        and req <= len(old_params)
+                        for new_params, _, req in undated_new_ctors.get(key[1], ())
+                    )
         if after and version_tuple(after) > version_tuple(before):
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
-        elif after is None:
-            lost = key in undated or ork in undated_owner_renamed or key[:3] in undated_renamed
-            if not lost and key[0] == "constructors":
-                old_params = key[2]
-                lost = any(
-                    new_params[: len(old_params)] == old_params and req <= len(old_params)
-                    for new_params, req in undated_new_ctors.get(key[1], ())
-                )
-            if lost:
-                failures.append(f"{key[0]}: {prev_titles[key]} lost its date {before}")
+        elif lost:
+            failures.append(f"{key[0]}: {prev_titles[key]} lost its date {before}")
 
     # 4. Verify that a constructor of the same canonical signature has not come to demand
     # more arguments (case-insensitive parameter names, matching by exact English owner

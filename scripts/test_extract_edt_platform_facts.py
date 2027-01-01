@@ -538,6 +538,34 @@ class DatesOfRenamedElements(unittest.TestCase):
         extractor.carry_older_dates(opt_empty, prev_empty, "8.3.8")
         self.assertEqual(opt_empty["constructors"][0]["min_version"], "8.0")
 
+        # Two overloads sharing parameter names keep their distinct dates when extended.
+        typed_prev = self.facts(("8.3.27", [platform_type("Manager", "Менеджер")]))
+        typed_prev["constructors"] = [
+            dict(
+                id=i,
+                type_name="Manager",
+                min_version=ver,
+                parameters=[dict(name="Режим", param_type=param_type, is_optional=False)],
+            )
+            for i, (param_type, ver) in enumerate([("Число", "8.0"), ("Строка", "8.2")])
+        ]
+        typed_facts = json.loads(json.dumps(typed_prev))
+        for ctor in typed_facts["constructors"]:
+            ctor["parameters"].append(dict(name="Вид", is_optional=True))
+        self.assertIsNone(self.refusal(typed_facts, typed_prev))
+        for ctor in typed_facts["constructors"]:
+            ctor["min_version"] = "8.3.27"
+        extractor.carry_older_dates(typed_facts, typed_prev, "8.3.27")
+        self.assertEqual([c["min_version"] for c in typed_facts["constructors"]], ["8.0", "8.2"])
+        self.assertIsNone(self.refusal(typed_facts, typed_prev))
+
+        # An undated exact predecessor must not borrow its typed sibling's date on extension.
+        typed_prev["constructors"][0]["min_version"] = None
+        for ctor in typed_facts["constructors"]:
+            ctor["min_version"] = "8.3.27"
+        extractor.carry_older_dates(typed_facts, typed_prev, "8.3.27")
+        self.assertEqual([c["min_version"] for c in typed_facts["constructors"]], [None, "8.2"])
+
     def test_the_gate_refuses_a_lost_date(self):
         file = [platform_type("File", "Файл", member("methods", "Exist", "Существует"))]
         facts = self.facts(("8.3.8", file), ("8.3.27", file))
@@ -562,6 +590,22 @@ class DatesOfRenamedElements(unittest.TestCase):
         prev_method = json.loads(json.dumps(facts))
         prev_method["methods"][0]["min_version"] = "8.0"
         self.assertIn("methods: Файл.Существует lost its date 8.0", self.refusal(undated_method, prev_method))
+
+        # A surviving undated namesake is not a rename of a disappeared dated sibling.
+        only_get = self.facts(("8.3.27", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))]))
+        prev_pair = json.loads(json.dumps(only_get))
+        prev_pair["methods"][0]["min_version"] = None
+        prev_pair["methods"].append(dict(prev_pair["methods"][0], id=1, english_name="Fetch", min_version="8.0"))
+        extractor.carry_older_dates(only_get, prev_pair, "8.3.27")
+        self.assertIsNone(self.refusal(only_get, prev_pair))
+
+        # A new dated namesake does not mask an exact record losing its date.
+        prev_suffixed = self.facts(("8.3.27", [platform_type("Key", "Ключ", member("methods", "Get", "Получить"))]))
+        prev_suffixed["methods"][0]["min_version"] = "8.0 (в режиме совместимости)"
+        masked = json.loads(json.dumps(prev_suffixed))
+        masked["methods"][0]["min_version"] = None
+        masked["methods"].append(dict(masked["methods"][0], id=1, english_name="Fetch", min_version="8.0"))
+        self.assertIn("methods: Ключ.Получить lost its date 8.0", self.refusal(masked, prev_suffixed) or "")
 
     def test_the_attested_surface_includes_the_members_overlays_add(self):
         facts = self.facts(("8.3.27", [platform_type("Form", "Форма", member("properties", "Title", "Заголовок"))]))
