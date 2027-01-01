@@ -1,0 +1,402 @@
+use std::collections::{BTreeSet, VecDeque};
+
+use cfg::{CfgVertex, ControlFlowGraph};
+use hir_def::body::Body;
+use hir_def::hir::{Expr, ExprIdx, Stmt};
+use hir_def::IdConversion;
+use petgraph::graph::NodeIndex;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::super::{walk_expr, walk_stmt_subexprs};
+use super::aliases::AliasState;
+use super::places::{Place, Places};
+use super::AddressCall;
+
+struct SlotAliases {
+    must: BTreeSet<Place>,
+    extra_may: Vec<Place>,
+}
+
+fn copy_source(places: &Places, body: &Body, value: ExprIdx) -> Option<Place> {
+    matches!(body.expr_idx(value), Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. })
+        .then(|| places.by_expr.get(&value).copied().flatten())
+        .flatten()
+}
+
+/// Collects places that participate in container/index aliasing (parts of `.field`/`[]`
+/// places, compound places with matching field/index heads, and their backward copy sources)
+/// so scalar copies never inflate reaching-alias tracking.
+fn container_places(places: &Places, body: &Body) -> FxHashSet<Place> {
+    let mut tracked = FxHashSet::default();
+    for shape in &places.shapes {
+        for &part in &shape.parts {
+            if !places.shape(part).head.starts_with('=') {
+                tracked.insert(part);
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return tracked;
+    }
+    let compound_heads: FxHashSet<&str> = tracked
+        .iter()
+        .filter_map(|&p| {
+            let shape = places.shape(p);
+            (!shape.parts.is_empty()).then_some(shape.head.as_str())
+        })
+        .collect();
+    if !compound_heads.is_empty() {
+        for (idx, shape) in places.shapes.iter().enumerate() {
+            if !shape.parts.is_empty() && compound_heads.contains(shape.head.as_str()) {
+                tracked.insert(idx as Place);
+            }
+        }
+    }
+    let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
+    for (_, stmt) in body.stmts_iter() {
+        let Stmt::Assign { target, value } = stmt else { continue };
+        let Some(target_place) = places.by_expr.get(target).copied().flatten() else { continue };
+        if let Some(src) = copy_source(places, body, *value) {
+            sources_of[target_place as usize].push(src);
+        }
+    }
+    let mut worklist: Vec<Place> = tracked.iter().copied().collect();
+    while let Some(target) = worklist.pop() {
+        for &src in &sources_of[target as usize] {
+            if tracked.insert(src) {
+                worklist.push(src);
+            }
+        }
+    }
+    tracked
+}
+
+fn apply_reaching_alias(
+    places: &Places,
+    body: &Body,
+    stmt: &Stmt,
+    tracked: &FxHashSet<Place>,
+    tracked_named_through: &[Vec<Place>],
+    aliases: &mut AliasState,
+) {
+    let Stmt::Assign { target, value } = stmt else { return };
+    let Some(target_place) = places.by_expr.get(target).copied().flatten() else { return };
+    if !tracked.contains(&target_place) {
+        return;
+    }
+    let source = copy_source(places, body, *value).filter(|src| tracked.contains(src));
+    aliases.apply_assign(target_place, source, tracked_named_through, places);
+}
+
+/// Forward reaching container/index must- and may-aliases per CFG block entry, so backward
+/// liveness can strong-kill definite slot aliases and weak-update conditional aliases without
+/// tracking unrelated scalar copies.
+fn reaching_aliases(
+    places: &Places,
+    cfg: &ControlFlowGraph,
+    body: &Body,
+    tracked: &FxHashSet<Place>,
+    tracked_named_through: &[Vec<Place>],
+) -> FxHashMap<NodeIndex, AliasState> {
+    let mut block_in: FxHashMap<NodeIndex, AliasState> = FxHashMap::default();
+    if tracked.is_empty() {
+        return block_in;
+    }
+    let mut block_out: FxHashMap<NodeIndex, AliasState> = FxHashMap::default();
+    let entry = cfg.start();
+    let mut worklist: VecDeque<NodeIndex> = cfg.reverse_postorder().into_iter().collect();
+    let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+    let max_visits = cfg.vertices().count().max(1).saturating_mul(32);
+    let mut visits = 0usize;
+    let mut converged = true;
+
+    while let Some(block_idx) = worklist.pop_front() {
+        in_worklist.remove(&block_idx);
+        visits += 1;
+        if visits > max_visits {
+            converged = false;
+            break;
+        }
+        let mut state: Option<AliasState> = (entry == Some(block_idx)).then(AliasState::default);
+        for (pred_idx, edge) in cfg.incoming_edges(block_idx) {
+            if !edge.is_executable() {
+                continue;
+            }
+            if let Some(pred_out) = block_out.get(&pred_idx) {
+                match &mut state {
+                    Some(merged) => merged.fold_in_place(pred_out),
+                    None => state = Some(pred_out.clone()),
+                }
+            }
+        }
+        let Some(mut state) = state else { continue };
+        block_in.insert(block_idx, state.clone());
+        match cfg.vertex(block_idx) {
+            Some(CfgVertex::BasicBlock(block)) => {
+                for &stmt_id in block.statements() {
+                    apply_reaching_alias(
+                        places,
+                        body,
+                        body.stmt_idx(stmt_id.to_idx()),
+                        tracked,
+                        tracked_named_through,
+                        &mut state,
+                    );
+                }
+            }
+            Some(CfgVertex::ForHeader(v)) => {
+                let targets = places.binding_places(body, v.loop_var);
+                if targets.iter().any(|t| tracked.contains(t)) {
+                    state.overwrite_direct(&targets, places);
+                }
+            }
+            Some(CfgVertex::ForEachHeader(v)) => {
+                let targets = places.binding_places(body, v.loop_var);
+                if targets.iter().any(|t| tracked.contains(t)) {
+                    state.overwrite_direct(&targets, places);
+                }
+            }
+            _ => {}
+        }
+        if block_out.get(&block_idx) != Some(&state) {
+            block_out.insert(block_idx, state);
+            for (succ_idx, edge) in cfg.outgoing_edges(block_idx) {
+                if edge.is_executable() && in_worklist.insert(succ_idx) {
+                    worklist.push_back(succ_idx);
+                }
+            }
+        }
+    }
+    if !converged {
+        for state in block_in.values_mut() {
+            state.same.clear();
+        }
+    }
+    block_in
+}
+
+/// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, the places
+/// that can hold an address flowing into an upcoming temp-storage operation (`Read`,
+/// `Release`, `Put`, or `Check { proves_address: true }`). Uses forward `reaching_aliases` so
+/// writes through a definite container alias strong-kill earlier overwritten values while
+/// conditional aliases weak-update without pulling in post-call reuses.
+pub(super) fn live_call_places(
+    places: &Places,
+    cfg: &ControlFlowGraph,
+    body: &Body,
+    calls: &FxHashMap<ExprIdx, AddressCall>,
+    named_through: &[Vec<Place>],
+) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+    let tracked = container_places(places, body);
+    let tracked_named_through: Vec<Vec<Place>> = if tracked.is_empty() {
+        Vec::new()
+    } else {
+        named_through
+            .iter()
+            .map(|entries| entries.iter().copied().filter(|p| tracked.contains(p)).collect())
+            .collect()
+    };
+    let aliases_in = reaching_aliases(places, cfg, body, &tracked, &tracked_named_through);
+    let add_call_arg = |expr: ExprIdx, live: &mut BTreeSet<Place>| {
+        let arg = match calls.get(&expr).copied() {
+            Some(
+                AddressCall::Read(e)
+                | AddressCall::Release(e)
+                | AddressCall::Put(e)
+                | AddressCall::Check { address: e, proves_address: true },
+            ) => e,
+            _ => return,
+        };
+        if let Some(Some(place)) = places.by_expr.get(&arg) {
+            live.insert(*place);
+        }
+    };
+    let add_call_args_in_expr = |root: ExprIdx, live: &mut BTreeSet<Place>| {
+        walk_expr(body, root, &mut |expr| add_call_arg(expr, live));
+    };
+
+    let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+    let mut worklist: VecDeque<NodeIndex> = cfg.postorder_from_exit().into_iter().collect();
+    let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+    let max_visits = cfg.vertices().count().max(1).saturating_mul(64);
+    let mut visits = 0usize;
+
+    while let Some(block_idx) = worklist.pop_front() {
+        in_worklist.remove(&block_idx);
+        visits += 1;
+        if visits > max_visits {
+            break;
+        }
+        let mut live = BTreeSet::new();
+        for (succ_idx, edge) in cfg.outgoing_edges(block_idx) {
+            if !edge.is_executable() {
+                continue;
+            }
+            if let Some(succ_in) = block_in.get(&succ_idx) {
+                live.extend(succ_in.iter().copied());
+            }
+        }
+        match cfg.vertex(block_idx) {
+            Some(CfgVertex::BasicBlock(block)) => {
+                let stmts = block.statements();
+                let mut block_slot_aliases: Option<FxHashMap<usize, SlotAliases>> = None;
+                for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
+                    let stmt = body.stmt_idx(stmt_id.to_idx());
+                    if !live.is_empty() {
+                        if let Stmt::Assign { target, value } = stmt {
+                            if let Some(target_place) =
+                                places.by_expr.get(target).copied().flatten()
+                            {
+                                let copy_src = copy_source(places, body, *value);
+                                let slot_entry = if !tracked.is_empty()
+                                    && !places.shape(target_place).parts.is_empty()
+                                {
+                                    let table = block_slot_aliases.get_or_insert_with(|| {
+                                        let mut cur =
+                                            aliases_in.get(&block_idx).cloned().unwrap_or_default();
+                                        let mut table = FxHashMap::default();
+                                        for (pos, &sid) in stmts.iter().enumerate() {
+                                            let s = body.stmt_idx(sid.to_idx());
+                                            if let Stmt::Assign { target: t, .. } = s {
+                                                if let Some(tp) =
+                                                    places.by_expr.get(t).copied().flatten()
+                                                {
+                                                    if !places.shape(tp).parts.is_empty()
+                                                        && (!cur.same.is_empty()
+                                                            || !cur.may_alias.is_empty())
+                                                    {
+                                                        let must =
+                                                            cur.must_slot_aliases(tp, places);
+                                                        let extra_may: Vec<Place> = cur
+                                                            .may_slot_targets(tp, places)
+                                                            .into_iter()
+                                                            .filter(|a| !must.contains(a))
+                                                            .collect();
+                                                        if must.len() > 1 || !extra_may.is_empty() {
+                                                            table.insert(
+                                                                pos,
+                                                                SlotAliases { must, extra_may },
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            apply_reaching_alias(
+                                                places,
+                                                body,
+                                                s,
+                                                &tracked,
+                                                &tracked_named_through,
+                                                &mut cur,
+                                            );
+                                        }
+                                        table
+                                    });
+                                    table.get(&stmt_pos)
+                                } else {
+                                    None
+                                };
+                                match slot_entry {
+                                    Some(SlotAliases { must: must_aliases, extra_may }) => {
+                                        let strong_affected: Vec<Place> = live
+                                            .iter()
+                                            .copied()
+                                            .filter(|&p| {
+                                                must_aliases.iter().any(|&a| places.mentions(p, a))
+                                            })
+                                            .collect();
+                                        for p in &strong_affected {
+                                            live.remove(p);
+                                        }
+                                        if let Some(src) = copy_src {
+                                            for p in strong_affected {
+                                                for &alias in must_aliases {
+                                                    if places.mentions(p, alias) {
+                                                        if let Some(renamed) =
+                                                            places.renamed(p, alias, src)
+                                                        {
+                                                            live.insert(renamed);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !extra_may.is_empty() {
+                                                let weak_add: Vec<Place> = extra_may
+                                                    .iter()
+                                                    .copied()
+                                                    .flat_map(|alias| {
+                                                        live.iter()
+                                                            .copied()
+                                                            .filter(move |&p| {
+                                                                places.mentions(p, alias)
+                                                            })
+                                                            .filter_map(move |p| {
+                                                                places.renamed(p, alias, src)
+                                                            })
+                                                    })
+                                                    .collect();
+                                                live.extend(weak_add);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        let direct_affected: Vec<Place> = live
+                                            .iter()
+                                            .copied()
+                                            .filter(|&p| places.mentions(p, target_place))
+                                            .collect();
+                                        for p in &direct_affected {
+                                            live.remove(p);
+                                        }
+                                        if let Some(src) = copy_src {
+                                            for p in direct_affected {
+                                                if let Some(renamed) =
+                                                    places.renamed(p, target_place, src)
+                                                {
+                                                    live.insert(renamed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    walk_stmt_subexprs(body, stmt_id, &mut |expr| {
+                        add_call_arg(expr, &mut live);
+                    });
+                }
+            }
+            Some(CfgVertex::ForHeader(v)) => {
+                let targets = places.binding_places(body, v.loop_var);
+                live.retain(|&p| !places.mentions_any(p, &targets));
+            }
+            Some(CfgVertex::ForEachHeader(v)) => {
+                let targets = places.binding_places(body, v.loop_var);
+                live.retain(|&p| !places.mentions_any(p, &targets));
+            }
+            Some(CfgVertex::Conditional(v)) => {
+                add_call_args_in_expr(v.condition.to_idx(), &mut live);
+            }
+            Some(CfgVertex::WhileHeader(v)) => {
+                add_call_args_in_expr(v.condition.to_idx(), &mut live);
+            }
+            Some(CfgVertex::LoopEntry(v)) => {
+                for &root in v.roots().iter().rev() {
+                    add_call_args_in_expr(root.to_idx(), &mut live);
+                }
+            }
+            _ => {}
+        }
+        let prev = block_in.entry(block_idx).or_default();
+        if *prev != live {
+            *prev = live;
+            for (pred_idx, edge) in cfg.incoming_edges(block_idx) {
+                if edge.is_executable() && in_worklist.insert(pred_idx) {
+                    worklist.push_back(pred_idx);
+                }
+            }
+        }
+    }
+    block_in
+}

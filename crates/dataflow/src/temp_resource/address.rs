@@ -3,6 +3,7 @@
 
 mod aliases;
 mod compact;
+mod liveness;
 mod places;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,8 @@ use self::aliases::{
     relevant_same_key, slot_aliases_with, stable_targets, AliasState,
 };
 use self::compact::{collapse_vec, greedy_fold_to_limit, group_and_fold, normalize_vec};
-use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
+use self::liveness::live_call_places;
+use self::places::{Place, Places, EXTERNALLY_OWNED};
 use super::{walk_expr, walk_stmt_subexprs};
 use crate::{DataflowSolver, Lattice, Transfer};
 
@@ -87,8 +89,8 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
-    let live_in = places.live_call_places(cfg, body, &calls);
     let named_through = places.named_through();
+    let live_in = live_call_places(&places, cfg, body, &calls, &named_through);
     let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone() });
     let transfer = AddressTransfer { calls, places, named_through, live_in, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
@@ -504,11 +506,11 @@ fn compact_envs(
     greedy_fold_to_limit(
         envs,
         |a, b| {
-            let (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges) =
+            let (lost_call_backup, lost_call_partners, lost_kept_edges, lost_edges) =
                 a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
-            (lost_call_backup, lost_call_edges, lost_kept_edges, lost_owned, lost_edges)
+            (lost_call_backup, lost_call_partners, lost_kept_edges, lost_owned, lost_edges)
         },
         EnvState::fold_in_place,
         EnvState::dominated_by,
@@ -565,14 +567,14 @@ fn compact_reads(
                 .saturating_sub(2 * a.kept.intersection(&b.kept).count());
             let lost_holders = (a.holders.len() + b.holders.len())
                 .saturating_sub(2 * a.holders.intersection(&b.holders).count());
-            let (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges) =
+            let (lost_call_backup, lost_call_partners, lost_kept_edges, lost_edges) =
                 a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             (
                 loses_all_kept,
                 lost_kept_owners,
                 lost_holders,
                 lost_call_backup,
-                lost_call_edges,
+                lost_call_partners,
                 lost_kept_edges,
                 lost_edges,
             )
@@ -898,12 +900,7 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
 
     fn transfer_loop_var_bind(&self, loop_var: BindingId, state: &mut Addresses, body: &Body) {
         let Some(analysis) = &mut state.0 else { return };
-        let name = body.binding(loop_var).name.as_str();
-        let targets: Vec<_> = [local_name(name), state_name(name)]
-            .into_iter()
-            .filter_map(|head| self.places.numbers.get(&Shape { head, parts: Vec::new() }))
-            .copied()
-            .collect();
+        let targets = self.places.binding_places(body, loop_var);
         for env in &mut analysis.envs {
             env.overwrite_direct(&targets, &self.places);
         }

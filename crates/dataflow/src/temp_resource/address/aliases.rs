@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 
 use super::places::{Place, Places, Shape};
 
-pub(super) type AliasSet = BTreeSet<(Place, Place)>;
+type AliasSet = BTreeSet<(Place, Place)>;
 
 /// Must- and may-alias relations on a path family.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,12 +37,13 @@ impl AliasState {
         other.same == self.same && self.may_alias.is_subset(&other.may_alias)
     }
 
-    /// Cost `(lost_call_backup, lost_call_edges, lost_kept_edges, lost_same_edges)` of folding
+    /// Cost `(lost_call_backup, lost_call_partners, lost_kept_edges, lost_same_edges)` of folding
     /// `self` with `other`, computed in linear time over the places present in `same`.
     /// A live call place that is itself kept requires a distinct backup kept partner
-    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_edges` also preserves local aliases
-    /// of a live call place (such as `АдресСхемы = Основной / Резервный`) before they are copied
-    /// into state.
+    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_partners` counts live call places
+    /// that have a partner on both sides yet become isolated in the intersection, preserving
+    /// mutually exclusive local aliases (such as `АдресСхемы = Основной / Резервный`) without
+    /// penalizing one-sided optional copies.
     pub(super) fn merge_cost(
         &self,
         other: &Self,
@@ -56,7 +57,7 @@ impl AliasState {
             }
         }
         let mut merged_call_backup = 0usize;
-        let mut merged_call_edges = 0usize;
+        let mut lost_call_partners = 0usize;
         let mut merged_kept_edges = 0usize;
         let mut merged_edges = 0usize;
         let mut overlaps: FxHashMap<usize, (usize, usize, usize, usize)> = FxHashMap::default();
@@ -79,11 +80,10 @@ impl AliasState {
                 }
             }
             for &(count, kept_count, non_kept_calls, kept_calls) in overlaps.values() {
-                if count > 1 {
+                if count == 1 {
+                    lost_call_partners += non_kept_calls + kept_calls;
+                } else if count > 1 {
                     merged_edges += count - 1;
-                    if non_kept_calls > 0 || kept_calls > 0 {
-                        merged_call_edges += count - 1;
-                    }
                     if kept_count >= 1 {
                         merged_kept_edges += count - 1;
                         merged_call_backup += non_kept_calls;
@@ -97,14 +97,48 @@ impl AliasState {
         let lost_call_backup = (call_backup_count(&self.same, kept, live_calls)
             + call_backup_count(&other.same, kept, live_calls))
         .saturating_sub(2 * merged_call_backup);
-        let lost_call_edges = (call_edges(&self.same, live_calls)
-            + call_edges(&other.same, live_calls))
-        .saturating_sub(2 * merged_call_edges);
         let lost_kept_edges = (kept_edges(&self.same, kept) + kept_edges(&other.same, kept))
             .saturating_sub(2 * merged_kept_edges);
         let lost_edges =
             (same_edges(&self.same) + same_edges(&other.same)).saturating_sub(2 * merged_edges);
-        (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges)
+        (lost_call_backup, lost_call_partners, lost_kept_edges, lost_edges)
+    }
+
+    pub(super) fn apply_assign(
+        &mut self,
+        target: Place,
+        source: Option<Place>,
+        named_through: &[Vec<Place>],
+        places: &Places,
+    ) {
+        let must_targets: Vec<Place> = self.must_slot_aliases(target, places).into_iter().collect();
+        if let Some(src) = source {
+            if self.must_aliases(target, places).contains(&src) {
+                return;
+            }
+        }
+        let may_targets = self.may_slot_targets(target, places);
+        let gen_targets = stable_targets(&must_targets, &may_targets, places);
+        let must_copies = source
+            .map(|src| {
+                compute_must_copies(
+                    src,
+                    &gen_targets,
+                    &may_targets,
+                    &self.same,
+                    named_through,
+                    places,
+                )
+            })
+            .unwrap_or_default();
+        self.apply_updates(
+            source,
+            &must_targets,
+            &may_targets,
+            &must_copies,
+            named_through,
+            places,
+        );
     }
 
     pub(super) fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
@@ -185,13 +219,6 @@ fn same_edges(same: &[BTreeSet<Place>]) -> usize {
 fn kept_edges(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
     same.iter()
         .filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p)))
-        .map(|group| group.len() - 1)
-        .sum()
-}
-
-fn call_edges(same: &[BTreeSet<Place>], live_calls: &BTreeSet<Place>) -> usize {
-    same.iter()
-        .filter(|group| group.len() > 1 && group.iter().any(|p| live_calls.contains(p)))
         .map(|group| group.len() - 1)
         .sum()
 }
@@ -325,7 +352,7 @@ fn apply_same_updates(
     same.sort();
 }
 
-pub(super) fn may_group_in(aliases: &AliasSet, place: Place) -> BTreeSet<Place> {
+fn may_group_in(aliases: &AliasSet, place: Place) -> BTreeSet<Place> {
     let mut group = BTreeSet::from([place]);
     for &(a, b) in aliases {
         if a == place {

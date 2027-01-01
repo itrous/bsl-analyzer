@@ -1561,6 +1561,60 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Optional logged local copies of a kept address do not outvote branch-dependent state
+    // container choices (`Цель = Кэш / Настройки`) before the address is stored through `Цель`.
+    let state_logs: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nВариант{i} = АдресСхемы;\nСообщить(Вариант{i});\nКонецЕсли;\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг",
+            &format!(
+                "{state_logs}\
+                 Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+                 Цель.Сохраненный = АдресСхемы;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 АдресСхемы = Неопределено;"
+            )
+        ),
+        0
+    );
+
+    // Overwriting a field through a definite container alias (`Копия = Пакет; Пакет.Адрес = Другой`)
+    // kills earlier writes to that slot so overwritten values do not outvote another read's owners.
+    let overwritten_writes: String =
+        (1..=4).map(|i| format!("Пакет.Адрес = Ист{i};\nСообщить(Пакет.Адрес);\n")).collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Пакет, Адрес, Другой",
+            &format!(
+                "Копия = Пакет;\n\
+                 {return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 {overwritten_writes}\
+                 Пакет.Адрес = Другой;\n\
+                 Д2 = ПолучитьИзВременногоХранилища(Копия.Адрес);\n\
+                 УдалитьИзВременногоХранилища(Копия.Адрес);\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);"
+            )
+        ),
+        0
+    );
+
+    // Long straight-line blocks of scalar local copies complete without building alias snapshots.
+    let many_scalar_copies: String = (1..=300).map(|i| format!("Вариант{i} = Адрес;\n")).collect();
+    assert_eq!(
+        reported(
+            "Адрес",
+            &format!("{many_scalar_copies}Д = ПолучитьИзВременногоХранилища(Адрес);")
+        ),
+        1
+    );
 }
 
 #[test]
