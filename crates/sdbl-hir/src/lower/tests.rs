@@ -5123,3 +5123,323 @@ mod condition_index_coverage {
         assert_eq!(fields[0].ty, crate::SdblType::Boolean);
     }
 }
+
+/// `Имя.Поле` where `Имя` names no source (issue #1067), and every legal reading of the first
+/// part, which has to stay silent.
+mod unknown_source {
+    use bsl_metadata::{
+        tabular_section::{TabularSection, TabularSectionAttribute},
+        xml_parser::{parse_catalog_xml, parse_information_register_xml},
+        Attribute, AttributeType, Configuration, MdoType, MetadataObject,
+    };
+
+    use crate::diagnostics::SdblDiagnostic;
+
+    fn catalog(name: &str) -> MetadataObject {
+        parse_catalog_xml(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-000000000000">
+        <Properties>
+            <Name>{name}</Name>
+            <CodeLength>9</CodeLength>
+            <DescriptionLength>25</DescriptionLength>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#
+        ))
+        .unwrap()
+    }
+
+    fn configuration() -> Configuration {
+        let mut currencies = catalog("Валюты");
+        currencies.add_attribute(Attribute {
+            name: "Страна".to_string(),
+            name_en: None,
+            attr_type: AttributeType::Ref {
+                mdo_type: MdoType::Catalog,
+                name: "Страны".to_string(),
+            },
+        });
+        let mut rates = TabularSection::new(Default::default(), "Курсы");
+        rates.set_attributes(vec![TabularSectionAttribute::new(
+            Default::default(),
+            "Курс",
+            AttributeType::Number { precision: 10, scale: 4 },
+        )]);
+        currencies.add_tabular_section(rates);
+
+        let mut config = Configuration::new("TestConfig");
+        config.add_metadata_object(currencies);
+        config.add_metadata_object(catalog("Страны"));
+        config.add_metadata_object(MetadataObject::new(MdoType::Enum, "Виды"));
+        let rates_register = parse_information_register_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<InformationRegister uuid="59f8d329-f39c-4999-b470-ae9fc74511ac">
+<Properties>
+    <Name>КурсыВалют</Name>
+    <InformationRegisterPeriodicity>Day</InformationRegisterPeriodicity>
+    <WriteMode>Independent</WriteMode>
+</Properties>
+<ChildObjects>
+<Dimension uuid="532f2a7f-4c1e-4a49-8281-3c21232da2d7"><Properties><Name>Валюта</Name></Properties></Dimension>
+</ChildObjects>
+</InformationRegister></MetaDataObject>"#,
+        )
+        .unwrap();
+        config.add_register(rates_register);
+        config
+    }
+
+    /// The text under every `UnknownSource`, which must be the reported name itself.
+    fn unknown_sources(query: &str) -> Vec<String> {
+        let ast = parser::parse_sdbl(query);
+        let package = super::lower_sdbl_to_hir(&ast, Some(std::sync::Arc::new(configuration())));
+        package
+            .all_diagnostics()
+            .filter_map(|diag| match diag {
+                SdblDiagnostic::UnknownSource { name, range } => {
+                    let text = &query[usize::from(range.start())..usize::from(range.end())];
+                    assert_eq!(text, name);
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_silent(cases: &[(&str, &str)]) {
+        for (label, query) in cases {
+            assert!(
+                !parser::parse_sdbl(query).has_errors(),
+                "[{label}] the fixture must parse: {query}"
+            );
+            assert_eq!(unknown_sources(query), Vec::<String>::new(), "[{label}] {query}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_alias_is_reported_in_both_languages() {
+        assert_eq!(
+            unknown_sources("ВЫБРАТЬ Валюта.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            ["Валюта"]
+        );
+        assert_eq!(
+            unknown_sources("SELECT Currency.Code AS Code FROM Catalog.Валюты AS Currencies"),
+            ["Currency"]
+        );
+    }
+
+    #[test]
+    fn a_misspelt_alias_is_reported_in_every_clause_that_reads_the_sources() {
+        for query in [
+            "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты ГДЕ Валюта.Код = \"1\"",
+            "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты СГРУППИРОВАТЬ ПО Валюта.Код",
+            "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Страны ПО Валюта.Страна = Страны.Ссылка",
+            "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Страны КАК Страны ГДЕ Страны.Ссылка В (ВЫБРАТЬ Валюта.Страна ИЗ Справочник.Валюты КАК Валюты)",
+            "ВЫБРАТЬ П.К КАК К ИЗ (ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты) КАК П",
+            "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Валюта.Код КАК К ИЗ ВТ КАК Валюты",
+            "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Валюта.Место КАК К ИЗ ВТ",
+        ] {
+            assert!(!parser::parse_sdbl(query).has_errors(), "the fixture must parse: {query}");
+            assert_eq!(unknown_sources(query), ["Валюта"], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_alias_is_reported_beside_an_optional_join() {
+        for query in [
+            "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Страны ПО Валюты.Страна = Страны.Ссылка}",
+            "ВЫБРАТЬ Страны.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Страны ПО Валюта.Страна = Страны.Ссылка}",
+            "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ГДЕ Валюты.Код}",
+            "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ГДЕ Соединение = 1}",
+        ] {
+            assert!(!parser::parse_sdbl(query).has_errors(), "the fixture must parse: {query}");
+            assert_eq!(unknown_sources(query), ["Валюта"], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_two_part_mdo_kind_name_is_not_a_full_table_path() {
+        let q = "ВЫБРАТЬ Документ.Ссылка ИЗ Справочник.Валюты КАК Документы";
+        assert!(!parser::parse_sdbl(q).has_errors());
+        assert_eq!(unknown_sources(q), ["Документ"]);
+    }
+
+    #[test]
+    fn derived_table_does_not_see_fields_of_outer_sources_in_either_join_order() {
+        let derived = "(ВЫБРАТЬ Страна.Код КАК К ИЗ Справочник.Страны КАК С) КАК П";
+        let outer = "Справочник.Валюты КАК Т";
+        for (left, right) in [(derived, outer), (outer, derived)] {
+            let query = format!("ВЫБРАТЬ П.К ИЗ {left} ВНУТРЕННЕЕ СОЕДИНЕНИЕ {right} ПО ИСТИНА");
+            assert!(!parser::parse_sdbl(&query).has_errors());
+            assert_eq!(unknown_sources(&query), ["Страна"], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_a_source_is_silent() {
+        assert_silent(&[
+            ("alias", "ВЫБРАТЬ Валюты.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            ("alias in another case", "ВЫБРАТЬ вАЛЮТЫ.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            ("alias with contextual Unicode case", "SELECT οσ.Code FROM Catalog.Валюты AS ΟΣ"),
+            (
+                "unaliased temp table",
+                "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ ВТ.Место КАК К ИЗ ВТ",
+            ),
+            ("name of an unaliased table", "ВЫБРАТЬ Валюты.Код КАК Код ИЗ Справочник.Валюты"),
+            ("full name", "ВЫБРАТЬ Справочник.Валюты.Код КАК Код ИЗ Справочник.Валюты"),
+            (
+                "alias of an optional join",
+                "ВЫБРАТЬ Места.Код КАК К ИЗ Справочник.Валюты КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Места ПО Т.Страна = Места.Ссылка} ГДЕ Места.Код = \"1\"",
+            ),
+            (
+                "alias of an optional join inside an optional join",
+                "ВЫБРАТЬ Дальше.Код КАК К ИЗ Справочник.Валюты КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Места ПО Т.Страна = Места.Ссылка {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Дальше ПО Т.Страна = Дальше.Ссылка}}",
+            ),
+            (
+                "alias of a join in a block that is kept verbatim",
+                "ВЫБРАТЬ Места.Код КАК К ИЗ Справочник.Валюты КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Места ПО Т.Страна = Места.Ссылка И {(Места.Код = &К)}}",
+            ),
+            (
+                "alias of a join in a verbatim block inside an optional join",
+                "ВЫБРАТЬ Дальше.Код КАК К ИЗ Справочник.Валюты КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Места ПО Т.Страна = Места.Ссылка {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Дальше ПО Т.Страна = Дальше.Ссылка И {(Дальше.Код = &К)}}}",
+            ),
+            (
+                "alias of an optional join of a nested query",
+                "ВЫБРАТЬ Места.К КАК К ИЗ Справочник.Валюты КАК Т {ЛЕВОЕ СОЕДИНЕНИЕ (ВЫБРАТЬ С.Код КАК К ИЗ Справочник.Страны КАК С) КАК Места ПО ИСТИНА}",
+            ),
+            (
+                "alias of the enclosing query",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Страны КАК Внеш ГДЕ Внеш.Ссылка В (ВЫБРАТЬ Т.Страна ИЗ Справочник.Валюты КАК Т ГДЕ Т.Страна = Внеш.Ссылка)",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_field_of_a_source_is_silent() {
+        assert_silent(&[
+            ("standard field", "ВЫБРАТЬ Ссылка.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            ("attribute", "ВЫБРАТЬ Страна.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            (
+                "grouping field",
+                "ВЫБРАТЬ Страна.Код КАК К ИЗ Справочник.Валюты КАК Валюты СГРУППИРОВАТЬ ПО Страна.Код",
+            ),
+            ("tabular section", "ВЫБРАТЬ Курсы.Курс КАК К ИЗ Справочник.Валюты КАК Валюты"),
+            (
+                "nested table",
+                "ВЫБРАТЬ Валюты.Курсы.(НомерСтроки, Курс) ИЗ Справочник.Валюты КАК Валюты",
+            ),
+            (
+                "field of the enclosing query",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты ГДЕ Валюты.Страна В (ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Страны КАК Т ГДЕ Т.Код = Страна.Код)",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_read_from_the_sources_is_silent() {
+        assert_silent(&[
+            (
+                "ЗНАЧЕНИЕ",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Т ГДЕ Т.Страна = ЗНАЧЕНИЕ(Справочник.Страны.ПустаяСсылка)",
+            ),
+            (
+                "output in УПОРЯДОЧИТЬ ПО",
+                "ВЫБРАТЬ Т.Страна КАК Место ИЗ Справочник.Валюты КАК Т УПОРЯДОЧИТЬ ПО Место.Код",
+            ),
+            (
+                "output of the first part of a union",
+                "ВЫБРАТЬ Т.Страна КАК Место ИЗ Справочник.Валюты КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Т.Страна ИЗ Справочник.Валюты КАК Т УПОРЯДОЧИТЬ ПО Место.Код",
+            ),
+            (
+                "source of the first part of a union in ИНДЕКСИРОВАТЬ ПО",
+                "ВЫБРАТЬ Валюты.Код КАК К ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Валюты ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Страны.Код ИЗ Справочник.Страны КАК Страны ИНДЕКСИРОВАТЬ ПО Валюты.Код",
+            ),
+            (
+                "output in ИТОГИ",
+                "ВЫБРАТЬ Т.Страна КАК Место, 1 КАК Ч ИЗ Справочник.Валюты КАК Т ИТОГИ СУММА(Ч) ПО Место.Код",
+            ),
+            (
+                "parameters of a virtual table",
+                "ВЫБРАТЬ 1 КАК П ИЗ РегистрСведений.КурсыВалют.СрезПоследних(, Валюта.Код = \"1\" И Опечатка.Код = \"1\") КАК Т",
+            ),
+            (
+                "parameters of a joined virtual table",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.КурсыВалют.СрезПоследних(, Опечатка.Код = \"1\") КАК Т ПО ИСТИНА",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn sources_that_are_not_all_known_prove_nothing() {
+        assert_silent(&[
+            (
+                "field of a temporary table",
+                "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Место.Код КАК К ИЗ ВТ КАК Б",
+            ),
+            (
+                "temporary table with unproven fields",
+                "ВЫБРАТЬ * ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Опечатка.Код КАК К ИЗ ВТ КАК Б",
+            ),
+            (
+                "temporary table of another package",
+                "ВЫБРАТЬ Опечатка.Код КАК К ИЗ ВТ КАК Б",
+            ),
+            (
+                "nested query",
+                "ВЫБРАТЬ Опечатка.Код КАК К ИЗ (ВЫБРАТЬ Т.Страна КАК Место ИЗ Справочник.Валюты КАК Т) КАК Б",
+            ),
+            ("missing object", "ВЫБРАТЬ Опечатка.Код КАК К ИЗ Справочник.НетТакого КАК Т"),
+            ("object without a field model", "ВЫБРАТЬ Опечатка.Код КАК К ИЗ Перечисление.Виды КАК Т"),
+            (
+                "one incomplete source among complete ones",
+                "ВЫБРАТЬ Опечатка.Код КАК К ИЗ Справочник.Валюты КАК А, Перечисление.Виды КАК Б",
+            ),
+            ("unaliased tabular section", "ВЫБРАТЬ Опечатка.Курс КАК К ИЗ Справочник.Валюты.Курсы"),
+            ("no sources", "ВЫБРАТЬ Опечатка.Код КАК К"),
+            (
+                "join of the second source",
+                "ВЫБРАТЬ Места.Код КАК К ИЗ Справочник.Валюты КАК А, Справочник.Валюты КАК Б ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Места ПО Б.Страна = Места.Ссылка",
+            ),
+            (
+                "source of a nested join",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК А ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Валюты КАК Б ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны ПО Б.Страна = Страны.Ссылка ПО А.Страна = Страны.Ссылка",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_hidden_outer_alias_is_not_an_unknown_source_too() {
+        let query = "ВЫБРАТЬ П.К КАК К ИЗ Справочник.Страны КАК Внеш ВНУТРЕННЕЕ СОЕДИНЕНИЕ \
+                     (ВЫБРАТЬ Т.Код КАК К ИЗ Справочник.Валюты КАК Т ГДЕ Т.Страна = Внеш.Ссылка) \
+                     КАК П ПО ИСТИНА";
+        assert_eq!(unknown_sources(query), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_text_with_syntax_errors_and_a_missing_configuration_prove_nothing() {
+        let broken = "ВЫБРАТЬ Валюта.Код, Валюты. ИЗ Справочник.Валюты КАК Валюты";
+        assert!(parser::parse_sdbl(broken).has_errors());
+        assert_eq!(unknown_sources(broken), Vec::<String>::new());
+
+        let ast = parser::parse_sdbl("ВЫБРАТЬ Валюта.Код КАК Код ИЗ Справочник.Валюты КАК Валюты");
+        assert!(!super::lower_sdbl_to_hir(&ast, None)
+            .all_diagnostics()
+            .any(|diag| matches!(diag, SdblDiagnostic::UnknownSource { .. })));
+    }
+
+    #[test]
+    fn graph_lowering_reports_no_unknown_source_and_keeps_the_same_queries() {
+        let ast = parser::parse_sdbl("ВЫБРАТЬ Валюта.Код КАК Код ИЗ Справочник.Валюты КАК Валюты");
+        let config = configuration();
+        let graph = crate::lower_sdbl_to_hir_for_graph(&ast, Some(&config));
+        let full = crate::lower_sdbl_to_hir_with_resolver(&ast, Some(&config));
+
+        assert!(!graph
+            .all_diagnostics()
+            .any(|diag| matches!(diag, SdblDiagnostic::UnknownSource { .. })));
+        let (graph, full) = (&graph.queries()[0].hir, &full.queries()[0].hir);
+        assert_eq!((&graph.select, &graph.from), (&full.select, &full.from));
+    }
+}

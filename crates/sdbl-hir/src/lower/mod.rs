@@ -1,6 +1,7 @@
 mod chained_in;
 mod clauses;
 mod context;
+mod declared_sources;
 mod diagnostics;
 #[cfg(test)]
 mod document_journal_tests;
@@ -571,7 +572,8 @@ impl LoweringContext<'_> {
             crate::source_map::TokenCategory::ClauseKeyword,
         );
 
-        self.scope.set_declared_aliases(from_clause::declared_source_aliases(query.from_clause()));
+        let (aliases, source_count) = declared_sources::declared_sources(query.from_clause());
+        self.scope.set_declared_sources(aliases, source_count);
         let from = self.lower_from_clause(query.from_clause());
 
         for table in &from {
