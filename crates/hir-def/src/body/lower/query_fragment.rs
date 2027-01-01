@@ -5,9 +5,6 @@
 //! is substituted before execution. The platform executes the assembled text, never the
 //! literal alone, so the literal's own parse errors say nothing about the query.
 
-mod word_flow;
-
-use lexer::sdbl::skip_sdbl_trivia;
 use parser_error::ParseError;
 use stdx::case::CaseExt;
 use syntax::ast_utils::active_children;
@@ -18,116 +15,24 @@ use syntax::sdbl_query::{
 use syntax::{SyntaxKind, SyntaxNode};
 use text_size::{TextRange, TextSize};
 
-use self::word_flow::{tail_word_flow, WordFlow};
-
 use super::utils::{
-    has_foreign_markers, has_sdbl_package_member, has_sdbl_package_member_tokens, is_query_opener,
-    looks_like_sdbl, mask_swallowed_prefix, split_first_significant_word,
+    is_query_opener, looks_like_sdbl, mask_swallowed_prefix, package_members, skip_sdbl_trivia,
+    split_first_significant_word,
 };
 
 /// The place of a string literal in a concatenation.
 enum ConcatRole {
     /// Not an operand of `+`.
     Alone,
-    /// The first literal of a concatenation all of whose operands are constant strings; the
+    /// The first operand of a concatenation all of whose operands are constant strings; the
     /// pieces are the operands in order.
     Head(Vec<ConcatPiece>),
-    /// A later literal of an all-constant concatenation: its text is part of the head's.
+    /// A later operand of such a concatenation: its text is part of the head's.
     Tail,
-    /// An operand of a concatenation with a value known only at run time.
-    /// `opening_kind` classifies what the enclosing concatenation starts with; `preceding` holds
-    /// the constant operands (or constant-branch `?()`) immediately before this literal;
-    /// `right_flow` describes how the operand(s) immediately following this literal continue the
-    /// trailing word.
-    Dynamic { opening_kind: OpeningKind, preceding: PrecedingPieces, right_flow: WordFlow },
-}
-
-enum PrecedingPieces {
-    Pieces(Vec<ConcatPiece>),
-    TernaryBranches(Vec<ConcatPiece>, Vec<ConcatPiece>),
-}
-
-fn concat_role(literal: &SyntaxNode) -> ConcatRole {
-    // Walk up once through enclosing `+` chains and `?()` branches, collecting each distinct
-    // `+` chain's operand list at most once to compute `opening_kind`, `preceding`, and
-    // `right_flow`.
-    let mut current = literal.clone();
-    let mut crossed_ternary = false;
-    let mut saw_concat = false;
-    let mut right_flow = WordFlow::identity();
-    let mut preceding = PrecedingPieces::Pieces(Vec::new());
-    let mut outer_operands = Vec::new();
-    loop {
-        let top = unwrap_up(&current);
-        let Some(parent) = top.parent() else { break };
-        if is_concatenation(&parent) {
-            let mut root = parent.clone();
-            loop {
-                let root_top = unwrap_up(&root);
-                match root_top.parent() {
-                    Some(p) if is_concatenation(&p) => root = p,
-                    _ => break,
-                }
-            }
-            let mut operands = Vec::new();
-            collect_operands(&root, &mut operands);
-            if let Some(pos) = operands.iter().position(|op| op == &current) {
-                if !crossed_ternary && !saw_concat {
-                    let mut start = pos;
-                    while start > 0 && constant_piece(&operands[start - 1]).is_some() {
-                        start -= 1;
-                    }
-                    let tail: Vec<_> =
-                        operands[start..pos].iter().filter_map(constant_piece).collect();
-                    preceding = if start > 0 {
-                        match ternary_constant_branches(&operands[start - 1]) {
-                            Some((mut left, mut right)) => {
-                                left.extend(tail.iter().cloned());
-                                right.extend(tail);
-                                PrecedingPieces::TernaryBranches(left, right)
-                            }
-                            None => PrecedingPieces::Pieces(tail),
-                        }
-                    } else {
-                        PrecedingPieces::Pieces(tail)
-                    };
-                }
-                if right_flow.has_open() {
-                    right_flow = right_flow.compose(tail_word_flow(&operands[pos + 1..]));
-                }
-            }
-            outer_operands = operands;
-            saw_concat = true;
-            current = root;
-        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
-        {
-            crossed_ternary = true;
-            current = parent;
-        } else {
-            break;
-        }
-    }
-    if !saw_concat {
-        return ConcatRole::Alone;
-    }
-    // A `?()` operand is no constant piece: its branch is chosen at run time.
-    let opening: Vec<_> = outer_operands.iter().map_while(constant_piece).collect();
-    if opening.len() == outer_operands.len() {
-        return if first_literal(&opening) == Some(literal) {
-            ConcatRole::Head(opening)
-        } else {
-            ConcatRole::Tail
-        };
-    }
-    let opening_kind = classify_operands_opening(&outer_operands, 0);
-    ConcatRole::Dynamic { opening_kind, preceding, right_flow }
-}
-
-fn first_literal(pieces: &[ConcatPiece]) -> Option<&SyntaxNode> {
-    pieces.iter().find_map(|piece| match piece {
-        ConcatPiece::Literal(node) => Some(node),
-        ConcatPiece::Char(..) => None,
-    })
+    /// An operand of a concatenation with a value known only at run time. `opening` holds the
+    /// constant operands the assembled text starts with; `preceding` holds the consecutive
+    /// constant operands immediately before this literal with no run-time operand between them.
+    Dynamic { opening: Vec<ConcatPiece>, preceding: Vec<ConcatPiece> },
 }
 
 pub(super) struct ExtractedQuerySource {
@@ -135,18 +40,17 @@ pub(super) struct ExtractedQuerySource {
     pub(super) quote_corrections: Vec<(usize, usize)>,
     pub(super) literal_map: Option<LiteralTextMap>,
     pub(super) dynamic: bool,
-    pub(super) right_boundary_open: bool,
-    pub(super) right_word_splits_keyword: bool,
 }
 
 /// Extracts the SDBL query text and source mapping for a string literal when it holds a
-/// query or a package fragment with a query after `;`.
+/// query or a dynamic package piece with a query after `;`.
 pub(super) fn extract_query_source(
     node: &SyntaxNode,
     value: &str,
     torn: Option<(String, LiteralTextMap)>,
 ) -> Option<ExtractedQuerySource> {
-    match concat_role(node) {
+    let maybe_dynamic = looks_like_sdbl(value) || value.contains(';');
+    match concat_role(node, maybe_dynamic)? {
         ConcatRole::Tail => None,
         ConcatRole::Head(pieces) => extract_concatenated_text(&pieces)
             .filter(|(text, _)| looks_like_sdbl(text))
@@ -155,25 +59,17 @@ pub(super) fn extract_query_source(
                 quote_corrections: Vec::new(),
                 literal_map: Some(map),
                 dynamic: false,
-                right_boundary_open: false,
-                right_word_splits_keyword: false,
             }),
-        ConcatRole::Alone => looks_like_sdbl(value)
-            .then(|| single_literal_source(node, value, torn, false, false, false)),
-        ConcatRole::Dynamic { opening_kind, preceding, right_flow } => {
-            let (known_query_opening, allow_drop) = classify_dynamic_query(&opening_kind, value)?;
-            let swallowed_len =
-                active_prefix_after_preceding(&preceding, value, known_query_opening, allow_drop)?;
-            let right_boundary_open = right_flow.is_open_boundary();
-            let right_word_splits_keyword = right_flow.trailing_word_splits_keyword(value);
-            let mut source = single_literal_source(
-                node,
-                value,
-                torn,
-                true,
-                right_boundary_open,
-                right_word_splits_keyword,
-            );
+        ConcatRole::Alone => {
+            looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false))
+        }
+        ConcatRole::Dynamic { opening, preceding } => {
+            let swallowed_len = swallowed_prefix_len(&preceding, value);
+            let active = value.get(swallowed_len..).unwrap_or("");
+            if !holds_query(&opening, active) {
+                return None;
+            }
+            let mut source = single_literal_source(node, value, torn, true);
             if swallowed_len > 0 {
                 // Ensure positions map via byte-indexed `LiteralTextMap` before replacing the
                 // commented/quoted prefix with ASCII spaces of the exact same byte length.
@@ -198,8 +94,6 @@ fn single_literal_source(
     value: &str,
     torn: Option<(String, LiteralTextMap)>,
     dynamic: bool,
-    right_boundary_open: bool,
-    right_word_splits_keyword: bool,
 ) -> ExtractedQuerySource {
     match torn {
         Some((text, map)) => ExtractedQuerySource {
@@ -207,8 +101,6 @@ fn single_literal_source(
             quote_corrections: Vec::new(),
             literal_map: Some(map),
             dynamic,
-            right_boundary_open,
-            right_word_splits_keyword,
         },
         None => match extract_sdbl_literal(node) {
             Some(extracted) => ExtractedQuerySource {
@@ -216,89 +108,128 @@ fn single_literal_source(
                 quote_corrections: extracted.quote_corrections,
                 literal_map: extracted.literal_map,
                 dynamic,
-                right_boundary_open,
-                right_word_splits_keyword,
             },
             None => ExtractedQuerySource {
                 text: value.to_owned(),
                 quote_corrections: Vec::new(),
                 literal_map: None,
                 dynamic,
-                right_boundary_open,
-                right_word_splits_keyword,
             },
         },
     }
 }
 
-fn constant_pieces_of(expr: &SyntaxNode) -> Option<Vec<ConcatPiece>> {
-    let expr = unwrap_down(expr);
-    if is_concatenation(&expr) {
-        let mut inner = Vec::new();
-        collect_operands(&expr, &mut inner);
-        inner.iter().map(constant_piece).collect()
-    } else {
-        constant_piece(&expr).map(|piece| vec![piece])
+fn has_enclosing_concatenation(node: &SyntaxNode) -> bool {
+    let mut current = node.clone();
+    loop {
+        let top = unwrap_up(&current);
+        let Some(parent) = top.parent() else { return false };
+        if is_concatenation(&parent) {
+            return true;
+        }
+        if parent.kind() != SyntaxKind::TERNARY_EXPR || is_ternary_condition(&parent, &top) {
+            return false;
+        }
+        current = parent;
     }
 }
 
-fn ternary_constant_branches(expr: &SyntaxNode) -> Option<(Vec<ConcatPiece>, Vec<ConcatPiece>)> {
-    let expr = unwrap_down(expr);
-    if expr.kind() != SyntaxKind::TERNARY_EXPR {
+fn concat_role(literal: &SyntaxNode, maybe_dynamic: bool) -> Option<ConcatRole> {
+    // Fast O(1) exit for literals that cannot be a dynamic query piece: unless directly inside
+    // a `+` chain (where they could be the head of an all-constant concatenation), no walk up
+    // through enclosing `?()` chains is needed.
+    if !maybe_dynamic && !unwrap_up(literal).parent().is_some_and(|p| is_concatenation(&p)) {
         return None;
     }
-    let mut branches = active_children(&expr).skip(1);
-    let left = constant_pieces_of(&branches.next()?)?;
-    let right = constant_pieces_of(&branches.next()?)?;
-    Some((left, right))
-}
-
-/// Uses the SDBL lexer on `preceding + value` to verify that `value` still holds an active
-/// SDBL query rather than being swallowed by an unclosed `//` comment, string literal, or
-/// split token started in the immediately preceding constant operands (or both branches of a
-/// preceding constant `?()`).
-///
-/// Returns `Some(swallowed_len)` where `value[..swallowed_len]` is the prefix of `value`
-/// absorbed by a token that began inside `preceding` (0 when none), or `None` when no active
-/// SDBL package member remains after that prefix.
-fn active_prefix_after_preceding(
-    preceding: &PrecedingPieces,
-    value: &str,
-    known_query_opening: bool,
-    allow_drop: bool,
-) -> Option<usize> {
-    match preceding {
-        PrecedingPieces::Pieces(pieces) => {
-            active_prefix_after_pieces(pieces, value, known_query_opening, allow_drop)
-        }
-        PrecedingPieces::TernaryBranches(left, right) => {
-            match (
-                active_prefix_after_pieces(left, value, known_query_opening, allow_drop),
-                active_prefix_after_pieces(right, value, known_query_opening, allow_drop),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
+    let mut current = literal.clone();
+    let mut root = None;
+    let mut outer_operands: Option<Vec<SyntaxNode>> = None;
+    let mut preceding = Vec::new();
+    let mut at_prefix_edge = true;
+    loop {
+        let top = unwrap_up(&current);
+        let Some(parent) = top.parent() else { break };
+        if is_concatenation(&parent) {
+            let mut chain_root = parent.clone();
+            loop {
+                let chain_top = unwrap_up(&chain_root);
+                match chain_top.parent() {
+                    Some(p) if is_concatenation(&p) => chain_root = p,
+                    _ => break,
+                }
             }
+            if maybe_dynamic && at_prefix_edge {
+                let mut operands = Vec::new();
+                collect_operands(&chain_root, &mut operands);
+                if let Some(pos) = operands.iter().position(|op| op == &current) {
+                    let mut start = pos;
+                    while start > 0 && constant_piece(&operands[start - 1]).is_some() {
+                        start -= 1;
+                    }
+                    if start < pos {
+                        let mut outer: Vec<_> =
+                            operands[start..pos].iter().filter_map(constant_piece).collect();
+                        outer.append(&mut preceding);
+                        preceding = outer;
+                    }
+                    at_prefix_edge = start == 0;
+                } else {
+                    at_prefix_edge = false;
+                }
+                outer_operands = Some(operands);
+            } else {
+                outer_operands = None;
+            }
+            root = Some(chain_root.clone());
+            current = chain_root;
+        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
+        {
+            if !maybe_dynamic {
+                if has_enclosing_concatenation(&parent) {
+                    return None;
+                }
+                break;
+            }
+            current = parent;
+        } else {
+            break;
         }
+    }
+    let Some(root) = root else { return Some(ConcatRole::Alone) };
+    let operands = outer_operands.unwrap_or_else(|| {
+        let mut ops = Vec::new();
+        collect_operands(&root, &mut ops);
+        ops
+    });
+    // A `?()` operand is no constant piece: its branch is chosen at run time.
+    let pieces: Vec<_> = operands.iter().map_while(constant_piece).collect();
+    if pieces.len() < operands.len() {
+        return maybe_dynamic.then_some(ConcatRole::Dynamic { opening: pieces, preceding });
+    }
+    let first_literal = pieces.iter().find_map(|piece| match piece {
+        ConcatPiece::Literal(node) => Some(node),
+        ConcatPiece::Char(..) => None,
+    });
+    if first_literal == Some(literal) {
+        Some(ConcatRole::Head(pieces))
+    } else {
+        Some(ConcatRole::Tail)
     }
 }
 
-fn active_prefix_after_pieces(
-    preceding: &[ConcatPiece],
-    value: &str,
-    known_query_opening: bool,
-    allow_drop: bool,
-) -> Option<usize> {
+/// Uses the SDBL lexer on `preceding + value` to find how many leading bytes of `value` are
+/// absorbed by an unclosed `//` comment, string literal, or split token started in the
+/// immediately preceding constant operands.
+fn swallowed_prefix_len(preceding: &[ConcatPiece], value: &str) -> usize {
     if preceding.is_empty() {
-        return Some(0);
+        return 0;
     }
     let mut combined = String::new();
     for piece in preceding {
         match piece {
             ConcatPiece::Literal(node) => {
                 let Some(part) = extract_string_literal(node) else {
-                    return Some(0);
+                    return 0;
                 };
                 combined.push_str(&part);
             }
@@ -317,134 +248,42 @@ fn active_prefix_after_pieces(
             start_idx += 1;
         }
     }
-    let remaining = &tokens[start_idx..];
-    if !has_sdbl_package_member_tokens(remaining, known_query_opening, allow_drop) {
-        return None;
-    }
-    let active_offset = remaining.first().map_or(combined.len(), |tok| tok.offset);
-    Some(active_offset.saturating_sub(prefix_len))
+    let active_offset = tokens.get(start_idx).map_or(combined.len(), |tok| tok.offset);
+    active_offset.saturating_sub(prefix_len)
 }
 
-enum OpeningKind {
-    Unknown,
-    NonQuery,
-    Query(String),
-}
-
-fn classify_operands_opening(operands: &[SyntaxNode], depth: u8) -> OpeningKind {
-    let leading: Vec<_> = operands.iter().map_while(constant_piece).collect();
-    if !leading.is_empty() {
-        match classify_opening(&leading) {
-            OpeningKind::Unknown => {}
-            decided => return decided,
-        }
-    }
-    let Some(first_dynamic) = operands.get(leading.len()) else {
-        return OpeningKind::Unknown;
-    };
-    classify_expr_opening(first_dynamic, depth)
-}
-
-fn classify_expr_opening(expr: &SyntaxNode, depth: u8) -> OpeningKind {
-    // shortcut: caps nested ternary opening inspection at depth 4; deeper trees fall back to Unknown.
-    if depth >= 4 {
-        return OpeningKind::Unknown;
-    }
-    let expr = unwrap_down(expr);
-    if is_concatenation(&expr) {
-        let mut inner = Vec::new();
-        collect_operands(&expr, &mut inner);
-        return classify_operands_opening(&inner, depth + 1);
-    }
-    if expr.kind() == SyntaxKind::TERNARY_EXPR {
-        let mut branches = active_children(&expr).skip(1);
-        let (Some(then_br), Some(else_br)) = (branches.next(), branches.next()) else {
-            return OpeningKind::Unknown;
-        };
-        return match (
-            classify_expr_opening(&then_br, depth + 1),
-            classify_expr_opening(&else_br, depth + 1),
-        ) {
-            (OpeningKind::Query(a), OpeningKind::Query(b))
-                if looks_like_sdbl(&a) && looks_like_sdbl(&b) =>
-            {
-                OpeningKind::Query(a)
-            }
-            (OpeningKind::NonQuery, OpeningKind::NonQuery) => OpeningKind::NonQuery,
-            _ => OpeningKind::Unknown,
-        };
-    }
-    constant_piece(&expr).map_or(OpeningKind::Unknown, |piece| classify_opening(&[piece]))
-}
-
-fn classify_opening(pieces: &[ConcatPiece]) -> OpeningKind {
-    let mut text = String::new();
-    let mut first_word_checked = false;
-    for piece in pieces {
-        match piece {
-            ConcatPiece::Literal(node) => {
-                let Some(part) = extract_string_literal(node) else {
-                    return OpeningKind::Unknown;
-                };
-                text.push_str(&part);
-            }
-            ConcatPiece::Char(ch, _) => text.push(*ch),
-        }
-        if !first_word_checked {
-            let word = split_first_significant_word(&text).0;
-            if !word.is_empty() {
-                let may_continue = text
-                    .chars()
-                    .last()
-                    .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | ',' | ';'));
-                if !may_continue {
-                    if !is_query_opener(word) {
-                        return OpeningKind::NonQuery;
-                    }
-                    first_word_checked = true;
-                }
-            }
-        }
-    }
-    let word = split_first_significant_word(&text).0;
-    if word.is_empty() {
-        OpeningKind::Unknown
-    } else if is_query_opener(word) {
-        OpeningKind::Query(text)
-    } else {
-        OpeningKind::NonQuery
-    }
-}
-
-/// Returns `Some((known_query_opening, allow_drop))` when a literal concatenated with a
-/// run-time value holds a query, or `None` otherwise; `opening_kind` classifies what the
-/// assembled text opens with.
+/// Whether a literal concatenated with a run-time value holds a query; `opening` is what the
+/// assembled text is known to open with.
 ///
-/// Any literal that already passes [`looks_like_sdbl`] is kept unconditionally. A literal that
-/// does not start with a query keyword is examined only when it contains `;` (a package piece
-/// opening with a separator or with the end of an earlier query): when the opening is unknown,
-/// candidate members after `;` must carry non-prose SDBL structure so ordinary messages like
-/// `Имя + " не найден; выбрать sample.csv из каталога как шаблон"` are never misread as queries.
-fn classify_dynamic_query(opening_kind: &OpeningKind, piece: &str) -> Option<(bool, bool)> {
+/// The first word of the literal does not settle the question: a piece of a package may open
+/// with a separator or with the end of an earlier query. But ordinary text has a `;` followed by
+/// a word of the query language too ("не найден; выбрать другой из списка"). So the parts of a
+/// piece count only in a text that opens with a query, or, when its beginning is known only at
+/// run time, in a piece that opens with a separator itself.
+// shortcut: syntactic heuristic on top of `looks_like_sdbl` — does not run CFG/dataflow to
+// assemble runtime values, does not reject prose starting directly with `; выбрать ... из ...`
+// when the opening is unknown, and does not track split tokens across an open right seam;
+// upgrade to CFG-backed query-text assembly if corpus false positives warrant it.
+fn holds_query(opening: &[ConcatPiece], piece: &str) -> bool {
     if looks_like_sdbl(piece) {
-        return Some((true, true));
+        return true;
     }
     if !piece.contains(';') {
-        return None;
+        return false;
     }
-    match opening_kind {
-        OpeningKind::Query(opening_text) => {
-            let in_package = looks_like_sdbl(opening_text)
-                || skip_sdbl_trivia(piece).starts_with(';')
-                || looks_like_sdbl(&format!("{opening_text}\n{piece}"));
-            (in_package && has_sdbl_package_member(piece, true, true)).then_some((true, true))
+    let opening = extract_concatenated_text(opening)
+        .map(|(text, _)| text)
+        .filter(|text| !split_first_significant_word(text).0.is_empty());
+    let in_package = match opening {
+        Some(opening) => {
+            looks_like_sdbl(&format!("{opening}\n{piece}"))
+                || (is_query_opener(split_first_significant_word(&opening).0)
+                    && skip_sdbl_trivia(piece).starts_with(';'))
         }
-        OpeningKind::NonQuery => None,
-        OpeningKind::Unknown => {
-            let allow_drop = skip_sdbl_trivia(piece).starts_with(';');
-            has_sdbl_package_member(piece, false, allow_drop).then_some((false, allow_drop))
-        }
-    }
+        None => skip_sdbl_trivia(piece).starts_with(';'),
+    };
+    // Last, so that ordinary text of any length is not split into words of the query language.
+    in_package && package_members(piece).any(looks_like_sdbl)
 }
 
 /// Whether the literal is not the text a query executes: it carries template placeholders or
@@ -899,4 +738,43 @@ fn normalized(node: &SyntaxNode) -> String {
         }
     }
     text.fold_lower()
+}
+
+/// Placeholders a template carries for text substituted before execution — `#Имя`, `%1`,
+/// `%Имя%`, `[Имя]` — and the single quote WQL and SQL texts delimit strings with. None of them
+/// is part of the query language: outside a string and a comment of the query the platform
+/// rejects each, `'20200101'` included (8.3.17 and 8.3.27).
+fn has_foreign_markers(query_text: &str) -> bool {
+    let mut chars = query_text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                // A string of the query: `""` inside it is one quote.
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '#' | '%' | '[' => {
+                if chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                    return true;
+                }
+            }
+            '\'' => return true,
+            _ => {}
+        }
+    }
+    false
 }

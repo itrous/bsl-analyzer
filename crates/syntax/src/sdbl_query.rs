@@ -24,16 +24,6 @@ pub struct SdblQueryInfo {
     /// later by concatenation or substitution, or carries placeholders. Its parse
     /// errors are those of the piece, not of a query the platform executes.
     pub incomplete: bool,
-
-    /// Whether a following operand or later write may continue an identifier standing
-    /// at the very end of `query_text`, so a token reaching `query_text.len()` may be
-    /// only a prefix of the runtime name or keyword.
-    pub right_boundary_open: bool,
-
-    /// Whether a statically known following operand merges with the trailing word of
-    /// `query_text` to form an SDBL clause/operator keyword that cannot be an implicit alias
-    /// (e.g. `Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` + `НО`, `СПЕЦСИМ` + `ВОЛ`, `ССЫЛ` + `КА`).
-    pub right_word_splits_keyword: bool,
 }
 
 /// The parsed query of one string literal without the literal's position —
@@ -60,15 +50,6 @@ pub struct SdblQuery {
     /// later by concatenation or substitution, or carries placeholders. Its parse
     /// errors are those of the piece, not of a query the platform executes.
     pub incomplete: bool,
-
-    /// Whether a following operand or later write may continue an identifier standing
-    /// at the very end of `query_text`, so a resolved table reaching `query_text.len()`
-    /// may be only a prefix of the runtime name.
-    pub right_boundary_open: bool,
-
-    /// Whether a statically known following operand merges with the trailing word of
-    /// `query_text` to form an SDBL clause/operator keyword that cannot be an implicit alias.
-    pub right_word_splits_keyword: bool,
 }
 
 impl SdblQuery {
@@ -91,8 +72,6 @@ impl SdblQueryInfo {
             error_ranges_in_bsl: query.error_ranges_in_bsl.clone(),
             literal_map: query.literal_map.clone(),
             incomplete: query.incomplete,
-            right_boundary_open: query.right_boundary_open,
-            right_word_splits_keyword: query.right_word_splits_keyword,
         }
     }
 
@@ -111,8 +90,6 @@ impl SdblQueryInfo {
             error_ranges_in_bsl,
             literal_map: None,
             incomplete: false,
-            right_boundary_open: false,
-            right_word_splits_keyword: false,
         }
     }
 

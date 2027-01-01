@@ -155,6 +155,8 @@ impl LoweringContext<'_> {
         let register_table = register_table_of_path(&parts);
         let is_virtual = is_parameterized_virtual_table(&parts);
 
+        let (_metadata, resolved) = self.resolve_table(&parts, table_ref.syntax().text_range());
+
         let ident_ranges: Vec<TextRange> = table_ref
             .syntax()
             .children_with_tokens()
@@ -165,15 +167,6 @@ impl LoweringContext<'_> {
                 _ => None,
             })
             .collect();
-
-        let object_truncated = self
-            .truncated_right_edge
-            .is_some_and(|edge| ident_ranges.get(1).is_some_and(|range| range.end() >= edge));
-        let (_metadata, resolved) = if object_truncated {
-            (None, None)
-        } else {
-            self.resolve_table(&parts, table_ref.syntax().text_range())
-        };
 
         if let Some(
             ResolvedTable::Metadata { mdo_type, name, .. }

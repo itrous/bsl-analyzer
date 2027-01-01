@@ -1,4 +1,4 @@
-use lexer::sdbl::{skip_sdbl_trivia, tokenize_sdbl, SdblToken, SdblTokenKind};
+use lexer::sdbl::{tokenize_sdbl, SdblTokenKind};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -46,178 +46,20 @@ pub(super) fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
     text.replace_range(..limit, &prefix);
 }
 
-/// Placeholders a template carries for text substituted before execution — `#Имя`, `%1`,
-/// `%Имя%`, `[Имя]` — and the single quote WQL and SQL texts delimit strings with. None of them
-/// is part of the query language: outside a string and a comment of the query the platform
-/// rejects each, `'20200101'` included (8.3.17 and 8.3.27).
-pub(super) fn has_foreign_markers(query_text: &str) -> bool {
-    let mut chars = query_text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                // A string of the query: `""` inside it is one quote.
-                while let Some(c) = chars.next() {
-                    if c == '"' {
-                        if chars.peek() == Some(&'"') {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-            }
-            '#' | '%' | '[' => {
-                if chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
-                    return true;
-                }
-            }
-            '\'' => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether any `;`-separated member of `text` is an SDBL query.
-///
-/// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
-/// Every `SELECT` member must carry at least one clause keyword (`AS`, `FROM`, `WHERE`, `JOIN`,
-/// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
-/// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
-/// false, `SELECT` must also carry a non-prose SDBL marker (an adjacent metadata-root qualifier
-/// `MdoRoot.Name`, `*`, `&param`, a structural query clause/modifier, or a literal immediately
-/// followed by `AS`/`КАК`), and `DROP` must name a single table target (accepted only when
-/// `allow_drop` is true).
-pub(super) fn has_sdbl_package_member(
-    text: &str,
-    known_query_opening: bool,
-    allow_drop: bool,
-) -> bool {
-    has_sdbl_package_member_tokens(&tokenize_sdbl(text), known_query_opening, allow_drop)
-}
-
-/// Token-slice variant of [`has_sdbl_package_member`] so callers that already tokenized a
-/// wider SDBL prefix can inspect the remaining tokens without re-lexing.
-pub(super) fn has_sdbl_package_member_tokens(
-    tokens: &[SdblToken],
-    known_query_opening: bool,
-    allow_drop: bool,
-) -> bool {
-    tokens
-        .split(|tok| tok.kind == SdblTokenKind::Semicolon)
-        .any(|member| is_sdbl_package_member(member, known_query_opening, allow_drop))
-}
-
-fn is_sdbl_package_member(
-    tokens: &[SdblToken],
-    known_query_opening: bool,
-    allow_drop: bool,
-) -> bool {
-    let sig: Vec<&SdblToken> = tokens
-        .iter()
-        .filter(|t| {
-            !matches!(
-                t.kind,
-                SdblTokenKind::Whitespace | SdblTokenKind::Newline | SdblTokenKind::Comment
-            )
+/// The parts of a query text between `;` separators. The lexer tells a separator from a `;`
+/// inside a string or a `//` comment.
+pub(super) fn package_members(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    tokenize_sdbl(text)
+        .into_iter()
+        .filter(|token| token.kind == SdblTokenKind::Semicolon)
+        .map(|token| token.offset)
+        .chain([text.len()])
+        .map(move |end| {
+            let member = &text[start..end];
+            start = end + 1;
+            member
         })
-        .collect();
-    let Some(first) = sig.first() else {
-        return false;
-    };
-    let rest = &sig[1..];
-    match first.kind {
-        SdblTokenKind::KwDrop => {
-            if known_query_opening {
-                !rest.is_empty()
-            } else {
-                allow_drop && is_drop_table_target(rest)
-            }
-        }
-        SdblTokenKind::KwSelect => {
-            let has_clause_kw = rest.iter().any(|t| {
-                matches!(
-                    t.kind,
-                    SdblTokenKind::KwAs
-                        | SdblTokenKind::KwFrom
-                        | SdblTokenKind::KwWhere
-                        | SdblTokenKind::KwJoin
-                        | SdblTokenKind::KwUnion
-                        | SdblTokenKind::KwGroup
-                        | SdblTokenKind::KwOrder
-                        | SdblTokenKind::KwHaving
-                        | SdblTokenKind::KwInto
-                )
-            });
-            if !has_clause_kw {
-                return false;
-            }
-            if known_query_opening {
-                return true;
-            }
-            for (idx, tok) in rest.iter().enumerate() {
-                match tok.kind {
-                    SdblTokenKind::KwAs
-                        if idx > 0
-                            && matches!(
-                                rest[idx - 1].kind,
-                                SdblTokenKind::Decimal
-                                    | SdblTokenKind::Float
-                                    | SdblTokenKind::String
-                                    | SdblTokenKind::LitTrue
-                                    | SdblTokenKind::LitFalse
-                                    | SdblTokenKind::LitNull
-                                    | SdblTokenKind::LitUndefined
-                            ) =>
-                    {
-                        return true;
-                    }
-                    SdblTokenKind::Dot
-                        if idx > 0
-                            && rest[idx - 1].kind.is_mdo_root()
-                            && rest[idx - 1].offset + rest[idx - 1].text.len() == tok.offset
-                            && rest.get(idx + 1).is_some_and(|next| {
-                                tok.offset + tok.text.len() == next.offset && is_word_or_param(next)
-                            }) =>
-                    {
-                        return true;
-                    }
-                    SdblTokenKind::Star
-                    | SdblTokenKind::Parameter
-                    | SdblTokenKind::KwInto
-                    | SdblTokenKind::KwJoin
-                    | SdblTokenKind::KwGroup
-                    | SdblTokenKind::KwOrder
-                    | SdblTokenKind::KwHaving
-                    | SdblTokenKind::KwUnion
-                    | SdblTokenKind::KwTotals
-                    | SdblTokenKind::KwDistinct
-                    | SdblTokenKind::KwTop
-                    | SdblTokenKind::KwAllowed
-                    | SdblTokenKind::KwIndex => return true,
-                    _ => {}
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn is_word_or_param(tok: &SdblToken) -> bool {
-    tok.kind == SdblTokenKind::Parameter
-        || tok.text.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
-}
-
-fn is_drop_table_target(tokens: &[&SdblToken]) -> bool {
-    matches!(tokens, [single] if is_word_or_param(single))
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {
@@ -258,6 +100,21 @@ fn has_sdbl_keyword(s: &str) -> bool {
 
 fn is_word_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'(' | b')' | b'.')
+}
+
+/// Skips leading whitespace and SDBL `//` line comments.
+pub(super) fn skip_sdbl_trivia(mut remaining: &str) -> &str {
+    loop {
+        remaining = remaining.trim_start();
+        if remaining.starts_with("//") {
+            match remaining.find('\n') {
+                Some(pos) => remaining = &remaining[pos + 1..],
+                None => return "",
+            }
+        } else {
+            return remaining;
+        }
+    }
 }
 
 /// Whether anything besides whitespace, `//` comments and `;` batch separators follows

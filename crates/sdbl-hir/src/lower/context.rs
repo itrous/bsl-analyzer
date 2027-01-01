@@ -28,30 +28,18 @@ pub struct LoweringContext<'a> {
     /// Virtual-table call ranges (with their slot names) in the current query whose condition
     /// parameter slot is empty while another parameter is filled.
     pub(super) empty_condition_vt_ranges: Vec<(text_size::TextRange, Vec<String>)>,
-
-    /// When lowering a dynamic fragment with an open right seam for graph extraction,
-    /// a two-part table reference whose object name reaches this byte offset may be only a
-    /// prefix of the runtime table name and is left unresolved.
-    pub(super) truncated_right_edge: Option<text_size::TextSize>,
 }
 
 impl<'a> LoweringContext<'a> {
     pub fn new(resolver: Option<&'a dyn QueryMetadataResolver>) -> Self {
-        Self::with_mode(resolver, false, None)
+        Self::with_mode(resolver, false)
     }
 
-    pub(super) fn new_for_graph(
-        resolver: Option<&'a dyn QueryMetadataResolver>,
-        truncated_right_edge: Option<text_size::TextSize>,
-    ) -> Self {
-        Self::with_mode(resolver, true, truncated_right_edge)
+    pub(super) fn new_for_graph(resolver: Option<&'a dyn QueryMetadataResolver>) -> Self {
+        Self::with_mode(resolver, true)
     }
 
-    fn with_mode(
-        resolver: Option<&'a dyn QueryMetadataResolver>,
-        graph_only: bool,
-        truncated_right_edge: Option<text_size::TextSize>,
-    ) -> Self {
+    fn with_mode(resolver: Option<&'a dyn QueryMetadataResolver>, graph_only: bool) -> Self {
         Self {
             scope: match resolver {
                 Some(resolver) => Scope::new_with_resolver(resolver),
@@ -63,7 +51,6 @@ impl<'a> LoweringContext<'a> {
             graph_only,
             syntax_clean: false,
             empty_condition_vt_ranges: Vec::new(),
-            truncated_right_edge,
         }
     }
 

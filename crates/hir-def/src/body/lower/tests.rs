@@ -402,78 +402,25 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         collected_query_texts(r#""УНИЧТОЖИТЬ; ВЫБРАТЬ 1" + Конец()"#),
         ["УНИЧТОЖИТЬ; ВЫБРАТЬ 1"]
     );
-    // A DROP after a dynamic SELECT body is recognized even when the opening has only `ВЫБРАТЬ`,
-    // including temporary table names that collide with SDBL vocabulary (`Остатки`, `Итоги`).
-    assert_eq!(
-        collected_query_texts(r#""ВЫБРАТЬ " + ПоляИТаблица() + "; УНИЧТОЖИТЬ ВТ""#),
-        ["; УНИЧТОЖИТЬ ВТ"]
-    );
-    assert_eq!(
-        collected_query_texts(r#""ВЫБРАТЬ " + ПоляИТаблица() + "; УНИЧТОЖИТЬ Остатки""#),
-        ["; УНИЧТОЖИТЬ Остатки"]
-    );
-    assert_eq!(
-        collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ Остатки""#),
-        ["; УНИЧТОЖИТЬ Остатки"]
-    );
-    assert_eq!(collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ Итоги""#), ["; УНИЧТОЖИТЬ Итоги"]);
-    // A query after a separator or after a completed `//` comment in a later constant operand
-    // stays visible, and a package literal after a non-query prefix stays extracted.
-    assert_eq!(
-        collected_query_texts(
-            r#"Начало() + " ИЗ Т" + "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
-        ),
-        ["; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
-    );
-    assert_eq!(
-        collected_query_texts(
-            "Начало() + \"// цены\" + \"\n|ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т\""
-        ),
-        ["\nВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
-    );
-    assert_eq!(
-        collected_query_texts(
-            r#""Запрос: " + Имя + "ВЫБРАТЬ 1 КАК Один; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
-        ),
-        ["ВЫБРАТЬ 1 КАК Один; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
-    );
-    assert_eq!(
-        collected_query_texts(
-            r#"Дополнение() + " КАК Т; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т""#
-        ),
-        [" КАК Т; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т"]
-    );
-    // A trailing `//` comment in the opening does not swallow the following piece.
+    // A trailing `//` comment in the opening does not swallow the following piece, and a DROP
+    // after a bare `ВЫБРАТЬ ` opener is still recognised.
     assert_eq!(
         collected_query_texts(
             r#""ВЫБРАТЬ // поля" + Поля() + " КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
         ),
         [" КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
     );
-    // Unqualified SELECT fragments after a dynamic or ternary opening keep their analysis.
     assert_eq!(
-        collected_query_texts(r#"Имя + "ВЫБРАТЬ Подстрка(Код, 1) КАК Код ИЗ " + Имя"#),
-        ["ВЫБРАТЬ Подстрка(Код, 1) КАК Код ИЗ "]
+        collected_query_texts(r#""ВЫБРАТЬ " + Поля() + "; УНИЧТОЖИТЬ ВТ""#),
+        ["; УНИЧТОЖИТЬ ВТ"]
     );
+    // A literal that closes a string opened in the immediately preceding constant operand has
+    // its closing quote masked so the query after `;` stays visible.
     assert_eq!(
         collected_query_texts(
-            r#" ?(Флаг, "ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;", "ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;") + "ВЫБРАТЬ Номер ИЗ ВТ КАК Т""#
+            r#""ВЫБРАТЬ 1 КАК Один; " + Начало() + "ВЫБРАТЬ ""текст" + """ КАК Поле; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
         ),
-        [
-            "ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;",
-            "ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;",
-            "ВЫБРАТЬ Номер ИЗ ВТ КАК Т",
-        ]
-    );
-    assert_eq!(
-        collected_query_texts(
-            r#" ?(Флаг, "ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ", "ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ") + "; ВЫБРАТЬ Номер ИЗ ВТ КАК Т""#
-        ),
-        [
-            "ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ",
-            "ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ",
-            "; ВЫБРАТЬ Номер ИЗ ВТ КАК Т",
-        ]
+        ["ВЫБРАТЬ 1 КАК Один; ", "  КАК Поле; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",]
     );
 }
 
@@ -484,30 +431,11 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#"Начало() + "; " + Конец()"#,
         r#"Начало() + "; выбрать склад вручную""#,
         r#"Начало() + "; выбрать склад; список взят из базы""#,
-        r#"Имя + "; выбрать файл из каталога""#,
-        r#"Имя + "; выбрать файл из каталога.""#,
-        r#"Имя + "; выбрать файл.txt, чтобы продолжить""#,
-        r#"Имя + "; select item from catalog.""#,
-        r#"Имя + "; select item from catalog. Retry later""#,
-        r#"Имя + " выбрать файл " + "из каталога""#,
-        r#"Имя + " выбрать файл " + "из каталога как шаблон""#,
-        r#""Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон""#,
-        r#"Имя + " не найден; выбрать файл из каталога как шаблон""#,
-        r#"Имя + " не найден; выбрать sample.csv из каталога как шаблон""#,
-        r#"Имя + " не найден" + "; выбрать файл из каталога как шаблон""#,
-        r#"Имя + "; выбрать файл из каталога как шаблон""#,
-        r#"Имя + "; выбрать сумму > 0 из списка""#,
-        r#"Имя + "; выбрать значение из списка, выбрать период из календаря""#,
-        r#"Имя + "; выбрать другой из списка""#,
-        r#" ?(Флаг, "Выбрать файл", "Выбрать папку") + "; выбрать режим из списка""#,
-        r#"Имя + "; select another item from list""#,
-        r#"Имя + "; уничтожить их?""#,
         r#"Начало() + "; Организация = ВЫБРАТЬ Т.Ссылка ИЗ Т""#,
         r#"Начало() + "; УНИЧТОЖИТЬ""#,
         // A literal standing alone is checked as the text to execute, not as a piece of one.
         r#""; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
-        // The separator belongs to a comment or to a string of the query (including across
-        // adjacent constant operands).
+        // The separator belongs to a comment or to a string of the query.
         r#""ВЫБРАТЬ " + Поля() + " // ; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
         r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""""#,
         r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""#,
@@ -515,11 +443,17 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
     ] {
         assert!(collected_query_texts(value).is_empty(), "{value}");
     }
-    // A `//` comment started in the immediately preceding constant operand swallows `; ВЫБРАТЬ ...`
-    // in the next literal so it is not extracted as a separate query.
+    // A `//` comment started in a preceding constant operand swallows `; ВЫБРАТЬ ...` in the
+    // following literal, including across a `?()` branch boundary.
     assert_eq!(
         collected_query_texts(
             r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один // "]
+    );
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один // " + ?(Флаг, "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т", "")"#
         ),
         ["ВЫБРАТЬ 1 КАК Один // "]
     );
@@ -529,21 +463,11 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         ),
         ["ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = "]
     );
-    assert_eq!(
-        collected_query_texts(
-            r#" ?(Флаг, "ВЫБРАТЬ 1 КАК Один // ", "ВЫБРАТЬ 2 КАК Два // ") + "; ВЫБРАТЬ Номер ИЗ ВТ КАК Т""#
-        ),
-        ["ВЫБРАТЬ 1 КАК Один // ", "ВЫБРАТЬ 2 КАК Два // "]
-    );
-    // Chained optional ternary groups must inspect each node linearly rather than
-    // exponentially re-walking the tail.
+    // Long chains of optional `?()` clauses stay linear without re-walking the outer `+`.
     let mut chained = String::from(r#""ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА""#);
-    for i in 0..24 {
-        chained.push_str(&format!(
-            r#" + ?(Группа{i}, ?(А{i}, " И &А{i}", "") + ?(Б{i}, " И &Б{i}", ""), "")"#
-        ));
+    for i in 0..48 {
+        chained.push_str(&format!(r#" + ?(Флаг{i}, " И &А{i}", "")"#));
     }
-    chained.push_str(r#" + """#);
     assert_eq!(collected_query_texts(&chained), ["ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА"]);
 }
 

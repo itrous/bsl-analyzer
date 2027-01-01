@@ -30,8 +30,8 @@ pub use hir::{
 };
 pub use lower::{
     chained_in_predicate_ranges, for_update_clause_range, for_update_keyword_range,
-    lower_sdbl_to_hir, lower_sdbl_to_hir_for_graph, lower_sdbl_to_hir_for_graph_with_right_edge,
-    lower_sdbl_to_hir_with_resolver, SdblLowerResult,
+    lower_sdbl_to_hir, lower_sdbl_to_hir_for_graph, lower_sdbl_to_hir_with_resolver,
+    SdblLowerResult,
 };
 pub use position_detector::detect_sdbl_at_position;
 pub use scope::Scope;

@@ -26,10 +26,7 @@
 //! does not imply absence of an attestation — the attestation documents
 //! are authoritative on scope.
 
-mod classify;
 mod strings_mode;
-
-pub use classify::is_sdbl_non_alias_keyword;
 
 use logos::Logos;
 use smol_str::SmolStr;
@@ -1090,50 +1087,6 @@ pub enum SdblTokenKind {
     Error,
 }
 
-impl SdblTokenKind {
-    /// Whether this token is a 1C metadata-object table root (`Справочник`, `Catalog`, …).
-    pub fn is_mdo_root(self) -> bool {
-        use SdblTokenKind as K;
-        matches!(
-            self,
-            K::MdoCatalog
-                | K::MdoDocument
-                | K::MdoDocumentJournal
-                | K::MdoInformationRegister
-                | K::MdoAccumulationRegister
-                | K::MdoAccountingRegister
-                | K::MdoCalculationRegister
-                | K::MdoChartOfAccounts
-                | K::MdoChartOfCalculationTypes
-                | K::MdoChartOfCharacteristicTypes
-                | K::MdoExchangePlan
-                | K::MdoEnum
-                | K::MdoBusinessProcess
-                | K::MdoTask
-                | K::MdoConstant
-                | K::MdoConstants
-                | K::MdoSequence
-                | K::MdoFilterCriterion
-                | K::MdoExternalDataSource
-        )
-    }
-}
-
-/// Skips leading whitespace and SDBL `//` line comments.
-pub fn skip_sdbl_trivia(mut remaining: &str) -> &str {
-    loop {
-        remaining = remaining.trim_start();
-        if let Some(after_comment) = remaining.strip_prefix("//") {
-            match after_comment.find('\n') {
-                Some(pos) => remaining = &after_comment[pos + 1..],
-                None => return "",
-            }
-        } else {
-            return remaining;
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdblToken {
     pub kind: SdblTokenKind,
@@ -1185,10 +1138,31 @@ pub fn is_sdbl_vocabulary_word(word: &str) -> bool {
         .into_iter()
         .filter(|token| !matches!(token.kind, K::Whitespace | K::Newline));
     match (significant.next(), significant.next()) {
-        (Some(token), None) => {
-            !matches!(token.kind, K::Ident | K::PeriodTenDays | K::PeriodHalfYear)
-                && !token.kind.is_mdo_root()
-        }
+        (Some(token), None) => !matches!(
+            token.kind,
+            K::Ident
+                | K::PeriodTenDays
+                | K::PeriodHalfYear
+                | K::MdoCatalog
+                | K::MdoDocument
+                | K::MdoDocumentJournal
+                | K::MdoInformationRegister
+                | K::MdoAccumulationRegister
+                | K::MdoAccountingRegister
+                | K::MdoCalculationRegister
+                | K::MdoChartOfAccounts
+                | K::MdoChartOfCalculationTypes
+                | K::MdoChartOfCharacteristicTypes
+                | K::MdoExchangePlan
+                | K::MdoEnum
+                | K::MdoBusinessProcess
+                | K::MdoTask
+                | K::MdoConstant
+                | K::MdoConstants
+                | K::MdoSequence
+                | K::MdoFilterCriterion
+                | K::MdoExternalDataSource
+        ),
         _ => false,
     }
 }

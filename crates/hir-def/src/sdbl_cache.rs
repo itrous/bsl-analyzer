@@ -157,8 +157,7 @@ pub(crate) fn lower_body_queries(
 
 /// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
 /// metadata-column source maps, and SDBL diagnostics while keeping the lowered
-/// `SdblHir` tables, attributes, dereference chains, and referenced objects identical
-/// (leaving a table whose object name reaches an open right concatenation seam unresolved).
+/// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
 pub(crate) fn lower_body_queries_for_graph(
     db: &dyn ConfigsDatabase,
     file_id: FileId,
@@ -172,15 +171,7 @@ pub(crate) fn lower_body_queries_for_graph(
         let resolver_ref = *resolver_ref.get_or_insert_with(|| {
             db.file_has_visible_config(file_id).then_some(&resolver as &dyn QueryMetadataResolver)
         });
-        let right_edge = query
-            .right_boundary_open
-            .then(|| syntax::TextSize::try_from(query.query_text.len()).ok())
-            .flatten();
-        result.push(sdbl_hir::lower_sdbl_to_hir_for_graph_with_right_edge(
-            sdbl_ast,
-            resolver_ref,
-            right_edge,
-        ));
+        result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref));
     }
     result
 }

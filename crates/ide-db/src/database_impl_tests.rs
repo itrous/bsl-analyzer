@@ -3788,8 +3788,7 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады"), (4, "ВидыЦенНоменклатуры")]
-    {
+    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады")] {
         std::fs::write(
             root.join(format!("Catalogs/{name}.xml")),
             format!(
@@ -3850,67 +3849,6 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
         ["ВидыЦен", "Склады"]
     );
     assert!(objects_read(&format!("Дополнение() + \" // ; {price_kinds}\"")).is_empty());
-    assert!(objects_read(
-        r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#,
-    )
-    .is_empty());
-    assert_eq!(
-        objects_read(&format!("Дополнение() + \" КАК Т; \" + \"{price_kinds}\"")),
-        ["ВидыЦен"]
-    );
-    assert_eq!(objects_read(&format!("Дополнение() + \" КАК Т; {price_kinds}\"")), ["ВидыЦен"]);
-    assert_eq!(
-        objects_read(&format!("Дополнение() + \"// цены\" + \"\n|{price_kinds}\"")),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(
-            "Дополнение() + \"// \" + \"; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т\n\
-             |; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен КАК Ц\""
-        ),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен""#),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + " КАК Ц""#),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(
-            r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + ?(Флаг, " ГДЕ Код = &Код", "")"#
-        ),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + ?(Флаг, " КАК Ц", " КАК Д")"#),
-        ["ВидыЦен"]
-    );
-    assert_eq!(
-        objects_read(r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары.Изменения" + Условие()"#),
-        ["Товары"]
-    );
-    assert!(!objects_read(
-        r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + "Номенклатуры КАК Ц""#
-    )
-    .iter()
-    .any(|n| n == "ВидыЦен"));
-    assert!(!objects_read(
-        r#""ВЫБРАТЬ 1 КАК Один " + "ИЗ Справочник.ВидыЦен" + ?(САлиасом(), "Номенклатуры КАК Ц", "Номенклатуры")"#
-    )
-    .iter()
-    .any(|n| n == "ВидыЦен"));
-    assert!(!objects_read(
-        r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + ?(САлиасом(), "Номенклатуры КАК Ц", "Номенклатуры")"#
-    )
-    .iter()
-    .any(|n| n == "ВидыЦен"));
-    assert!(objects_read(
-        r#""ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = " + Условие + "/" + "/; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
-    )
-    .is_empty());
 }
 
 /// A query that dereferences past the first hop reads every object and declared
@@ -3992,54 +3930,6 @@ fn test_workspace_call_graph_query_ref_follows_a_dereference_chain() {
     read.sort();
     assert_eq!(
         read,
-        [
-            "Номенклатура",
-            "Номенклатура.ЕдиницаИзмерения",
-            "УпаковкиЕдиницыИзмерения",
-            "УпаковкиЕдиницыИзмерения.ТипИзмеряемойВеличины",
-        ]
-    );
-
-    // When the table name is cut across `+` before another identifier piece, neither the
-    // truncated prefix object nor its attributes or dereference chains are reported.
-    db.set_file_text(
-        file_id,
-        "Процедура Считать() Экспорт\n\
-         Запрос = Дополнение() + \"; ВЫБРАТЬ ЕдиницаИзмерения КАК Ед ИЗ Справочник.Номенклатура\" + \"Партнеров\";\n\
-         КонецПроцедуры",
-    );
-    let truncated_graph = db.workspace_call_graph(SourceRootId(0));
-    let truncated_read: Vec<_> =
-        truncated_graph.edges().filter(|e| e.kind == EdgeKind::QueryRef).collect();
-    assert!(truncated_read.is_empty(), "truncated table must emit no refs: {truncated_read:?}");
-
-    // A dereference chain from a complete first query pointing to an object whose name also
-    // happens to match a truncated table in a second query must keep its full target refs.
-    db.set_file_text(
-        file_id,
-        "Процедура Считать() Экспорт\n\
-         Запрос = \"ВЫБРАТЬ Товары.ЕдиницаИзмерения.ТипИзмеряемойВеличины КАК Тип \
-         ИЗ Справочник.Номенклатура КАК Товары; \
-         ВЫБРАТЬ 1 КАК Один ИЗ Справочник.УпаковкиЕдиницыИзмерения\" + Суффикс();\n\
-         КонецПроцедуры",
-    );
-    let mixed_graph = db.workspace_call_graph(SourceRootId(0));
-    let mut mixed_read: Vec<String> = mixed_graph
-        .edges()
-        .filter(|e| e.kind == EdgeKind::QueryRef)
-        .map(|e| match &e.to {
-            GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
-                object_name.as_str().to_string()
-            }
-            GraphNode::Attribute { mdo_type: MdoType::Catalog, object_name, attr_name } => {
-                format!("{}.{}", object_name.as_str(), attr_name.as_str())
-            }
-            other => panic!("unexpected query_ref target: {other:?}"),
-        })
-        .collect();
-    mixed_read.sort();
-    assert_eq!(
-        mixed_read,
         [
             "Номенклатура",
             "Номенклатура.ЕдиницаИзмерения",

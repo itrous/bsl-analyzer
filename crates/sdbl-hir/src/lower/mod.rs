@@ -58,7 +58,7 @@ pub fn lower_sdbl_to_hir_with_resolver(
     sdbl_ast: &Parse<syntax::SyntaxNode>,
     resolver: Option<&dyn QueryMetadataResolver>,
 ) -> crate::hir::SdblPackage {
-    lower_sdbl_to_hir_impl(sdbl_ast, resolver, false, None)
+    lower_sdbl_to_hir_impl(sdbl_ast, resolver, false)
 }
 
 /// Lower SDBL for graph edge extraction: produces the exact same `SdblHir`
@@ -69,25 +69,13 @@ pub fn lower_sdbl_to_hir_for_graph(
     sdbl_ast: &Parse<syntax::SyntaxNode>,
     resolver: Option<&dyn QueryMetadataResolver>,
 ) -> crate::hir::SdblPackage {
-    lower_sdbl_to_hir_impl(sdbl_ast, resolver, true, None)
-}
-
-/// Graph-only lowering that leaves any table reference whose MDO object-name token reaches
-/// `truncated_right_edge` unresolved so a truncated prefix at an open concatenation seam
-/// never emits false table, attribute, or dereference edges.
-pub fn lower_sdbl_to_hir_for_graph_with_right_edge(
-    sdbl_ast: &Parse<syntax::SyntaxNode>,
-    resolver: Option<&dyn QueryMetadataResolver>,
-    truncated_right_edge: Option<text_size::TextSize>,
-) -> crate::hir::SdblPackage {
-    lower_sdbl_to_hir_impl(sdbl_ast, resolver, true, truncated_right_edge)
+    lower_sdbl_to_hir_impl(sdbl_ast, resolver, true)
 }
 
 fn lower_sdbl_to_hir_impl(
     sdbl_ast: &Parse<syntax::SyntaxNode>,
     resolver: Option<&dyn QueryMetadataResolver>,
     graph_only: bool,
-    truncated_right_edge: Option<text_size::TextSize>,
 ) -> crate::hir::SdblPackage {
     let _span = tracing::debug_span!("lower_sdbl_to_hir").entered();
 
@@ -99,7 +87,7 @@ fn lower_sdbl_to_hir_impl(
     };
 
     let mut ctx = if graph_only {
-        LoweringContext::new_for_graph(resolver, truncated_right_edge)
+        LoweringContext::new_for_graph(resolver)
     } else {
         LoweringContext::new(resolver)
     };

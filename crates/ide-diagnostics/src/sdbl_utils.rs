@@ -58,7 +58,7 @@ pub fn sdbl_dialect_attested(query_text: &str) -> bool {
             .iter()
             .find(|following| !is_trivia(following.kind))
             .is_some_and(|following| following.kind == SdblTokenKind::Dot);
-        if is_prefix && token.kind.is_mdo_root() {
+        if is_prefix && is_query_table_root(token.kind) {
             return true;
         }
         if token.kind != SdblTokenKind::Ident
@@ -76,7 +76,7 @@ fn has_cyrillic(text: &str) -> bool {
 
 fn is_query_table_root_word(word: &str) -> bool {
     let tokens = tokenize_sdbl(word);
-    tokens.len() == 1 && tokens[0].kind.is_mdo_root()
+    tokens.len() == 1 && is_query_table_root(tokens[0].kind)
 }
 
 fn is_non_ident_sdbl_word(word: &str) -> bool {
@@ -383,6 +383,32 @@ fn is_trivia(kind: SdblTokenKind) -> bool {
     matches!(kind, SdblTokenKind::Whitespace | SdblTokenKind::Newline | SdblTokenKind::Comment)
 }
 
+fn is_query_table_root(kind: SdblTokenKind) -> bool {
+    use SdblTokenKind as S;
+    matches!(
+        kind,
+        S::MdoCatalog
+            | S::MdoDocument
+            | S::MdoEnum
+            | S::MdoChartOfCharacteristicTypes
+            | S::MdoChartOfAccounts
+            | S::MdoChartOfCalculationTypes
+            | S::MdoInformationRegister
+            | S::MdoAccumulationRegister
+            | S::MdoAccountingRegister
+            | S::MdoCalculationRegister
+            | S::MdoBusinessProcess
+            | S::MdoTask
+            | S::MdoExternalDataSource
+            | S::MdoConstant
+            | S::MdoConstants
+            | S::MdoSequence
+            | S::MdoDocumentJournal
+            | S::MdoExchangePlan
+            | S::MdoFilterCriterion
+    )
+}
+
 pub fn dispatch_simple(
     config: &DiagnosticsConfig,
     code: DiagnosticCode,
@@ -472,27 +498,6 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         | sdbl_hir::SdblDiagnostic::UnknownField { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
             usize::from(range.end()) >= query_info.query_text.len()
-        }
-        sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { field_name, range, .. } => {
-            match field_name {
-                None => {
-                    // A field without an alias standing at the very end of an incomplete fragment
-                    // may receive its `КАК` alias (or expression tail) from the following
-                    // concatenated operand.
-                    lexer::sdbl::skip_sdbl_trivia(
-                        query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
-                    )
-                    .is_empty()
-                }
-                Some(_) => {
-                    // Suppress only when a statically known following operand merges with the
-                    // trailing word at the seam to form an SDBL clause/operator keyword that
-                    // cannot be an implicit alias (e.g. `Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` +
-                    // `НО`, `СПЕЦСИМ` + `ВОЛ`, `ССЫЛ` + `КА`).
-                    query_info.right_word_splits_keyword
-                        && usize::from(range.end()) >= query_info.query_text.len()
-                }
-            }
         }
         _ => false,
     }
