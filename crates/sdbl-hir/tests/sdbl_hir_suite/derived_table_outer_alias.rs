@@ -580,8 +580,8 @@ fn every_branch_of_a_derived_union_is_closed_and_the_branches_do_not_leak_into_e
     let lowered = typed(query);
 
     // Only the second branch names the outer alias. `Л` belongs to the first branch alone and
-    // is declared in no enclosing query, so it is neither reported nor resolved: had the first
-    // branch's frame stayed open, `Л.НетТакогоПоля` would be an unknown field of `Склады`.
+    // is declared in no enclosing query, so it is an unknown source and is not resolved: had the
+    // first branch's frame stayed open, `Л.НетТакогоПоля` would be an unknown field of `Склады`.
     assert_eq!(lowered.unavailable(), ["Внеш"]);
     assert_eq!(lowered.others(), Vec::<(&str, String)>::new());
 }

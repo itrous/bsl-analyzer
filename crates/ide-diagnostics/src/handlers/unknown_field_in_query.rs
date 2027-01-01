@@ -24,20 +24,25 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::UnknownField { table_name, field_name, range } = diag {
-        let code = DiagnosticCode::UnknownFieldInQuery;
-        diagnostics.push(Diagnostic {
-            code,
-            message: format!(
-                "Поле \"{}\" не найдено в таблице \"{}\" запроса",
-                field_name, table_name
-            ),
-            severity: config.severity(code),
-            range: mapper.map_range(*range, query_text),
-            tags: config.tags(code),
-            fixes: vec![],
-        });
-    }
+    let (message, range) = match diag {
+        sdbl_hir::SdblDiagnostic::UnknownField { table_name, field_name, range } => (
+            format!("Поле \"{}\" не найдено в таблице \"{}\" запроса", field_name, table_name),
+            range,
+        ),
+        sdbl_hir::SdblDiagnostic::UnknownSource { name, range } => {
+            (sdbl_hir::unknown_source_message(name), range)
+        }
+        _ => return,
+    };
+    let code = DiagnosticCode::UnknownFieldInQuery;
+    diagnostics.push(Diagnostic {
+        code,
+        message,
+        severity: config.severity(code),
+        range: mapper.map_range(*range, query_text),
+        tags: config.tags(code),
+        fixes: vec![],
+    });
 }
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
@@ -403,6 +408,43 @@ mod tests {
                   message: Поле "НетТакогоПоля" не найдено в таблице "Справочник.Справочник1" запроса
                   severity: Blocker"#]],
         );
+    }
+
+    #[test]
+    fn positive_misspelt_source_alias() {
+        check_with_designer(
+            "ВЫБРАТЬ Товар.Код ИЗ Справочник.Справочник1 КАК Товары",
+            expect![[r#"
+                UnknownFieldInQuery @ 3:29..3:34
+                  message: Имя "Товар" не найдено ни среди источников запроса, ни среди их полей
+                  severity: Blocker"#]],
+        );
+        check_with_designer(
+            "SELECT Item.Code FROM Catalog.Справочник1 AS Items",
+            expect![[r#"
+                UnknownFieldInQuery @ 3:28..3:32
+                  message: Имя "Item" не найдено ни среди источников запроса, ни среди их полей
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn negative_field_of_the_source_without_its_alias() {
+        check_with_designer(
+            "ВЫБРАТЬ Ссылка.Код, ТабличнаяЧасть1.НомерСтроки ИЗ Справочник.Справочник1 КАК Товары",
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn negative_source_joined_by_a_later_part_of_the_text() {
+        let query = "\"ВЫБРАТЬ Склады.Код ИЗ Справочник.Справочник1 КАК Товары\"";
+        for module in [
+            format!("Процедура Тест(Соединение)\n    Запрос = Новый Запрос({query} + Соединение);\nКонецПроцедуры"),
+            format!("Процедура Тест(Соединение)\n    Запрос = Новый Запрос;\n    Запрос.Текст = {query};\n    Запрос.Текст = Запрос.Текст + Соединение;\nКонецПроцедуры"),
+        ] {
+            check_module_with_designer(&module, expect![[r#""#]]);
+        }
     }
 
     #[test]
