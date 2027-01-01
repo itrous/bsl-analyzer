@@ -24,6 +24,11 @@ pub struct SdblQueryInfo {
     /// later by concatenation or substitution, or carries placeholders. Its parse
     /// errors are those of the piece, not of a query the platform executes.
     pub incomplete: bool,
+
+    /// Whether a following operand or later write may continue an identifier standing
+    /// at the very end of `query_text`, so a token reaching `query_text.len()` may be
+    /// only a prefix of the runtime name or keyword.
+    pub right_boundary_open: bool,
 }
 
 /// The parsed query of one string literal without the literal's position —
@@ -77,6 +82,7 @@ impl SdblQueryInfo {
             error_ranges_in_bsl: query.error_ranges_in_bsl.clone(),
             literal_map: query.literal_map.clone(),
             incomplete: query.incomplete,
+            right_boundary_open: query.right_boundary_open,
         }
     }
 
@@ -95,6 +101,7 @@ impl SdblQueryInfo {
             error_ranges_in_bsl,
             literal_map: None,
             incomplete: false,
+            right_boundary_open: false,
         }
     }
 

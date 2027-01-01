@@ -120,19 +120,10 @@ fn next_operand_may_continue_ident(literal: &SyntaxNode) -> bool {
             let mut operands = Vec::new();
             collect_operands(&root, &mut operands);
             if let Some(pos) = operands.iter().position(|op| op == &current) {
-                for next in &operands[pos + 1..] {
-                    match constant_piece(next) {
-                        Some(ConcatPiece::Char(..)) => return false,
-                        Some(ConcatPiece::Literal(next_lit)) => {
-                            let Some(text) = extract_string_literal(&next_lit) else {
-                                return true;
-                            };
-                            if let Some(first) = text.chars().next() {
-                                return first.is_alphanumeric() || first == '_';
-                            }
-                        }
-                        None => return true,
-                    }
+                match tail_may_continue_ident(&operands[pos + 1..]) {
+                    Continuation::Continues => return true,
+                    Continuation::Delimited => return false,
+                    Continuation::Empty => {}
                 }
             }
             current = root;
@@ -142,6 +133,67 @@ fn next_operand_may_continue_ident(literal: &SyntaxNode) -> bool {
         } else {
             return false;
         }
+    }
+}
+
+enum Continuation {
+    /// May start with an identifier character (or is statically unknown).
+    Continues,
+    /// Guaranteed to start with a non-identifier character (whitespace, punctuation, newline).
+    Delimited,
+    /// Evaluates to the empty string, so the operand after it decides.
+    Empty,
+}
+
+fn tail_may_continue_ident(operands: &[SyntaxNode]) -> Continuation {
+    for (idx, operand) in operands.iter().enumerate() {
+        match expr_continuation(operand, &operands[idx + 1..]) {
+            Continuation::Continues => return Continuation::Continues,
+            Continuation::Delimited => return Continuation::Delimited,
+            Continuation::Empty => {}
+        }
+    }
+    Continuation::Empty
+}
+
+fn expr_continuation(expr: &SyntaxNode, rest: &[SyntaxNode]) -> Continuation {
+    let expr = unwrap_down(expr);
+    if is_concatenation(&expr) {
+        let mut inner = Vec::new();
+        collect_operands(&expr, &mut inner);
+        return match tail_may_continue_ident(&inner) {
+            Continuation::Empty => tail_may_continue_ident(rest),
+            other => other,
+        };
+    }
+    if expr.kind() == SyntaxKind::TERNARY_EXPR {
+        let mut branches = active_children(&expr).skip(1);
+        let (Some(then_br), Some(else_br)) = (branches.next(), branches.next()) else {
+            return Continuation::Continues;
+        };
+        let mut any_empty = false;
+        for branch in [then_br, else_br] {
+            match expr_continuation(&branch, rest) {
+                Continuation::Continues => return Continuation::Continues,
+                Continuation::Empty => any_empty = true,
+                Continuation::Delimited => {}
+            }
+        }
+        return if any_empty { Continuation::Empty } else { Continuation::Delimited };
+    }
+    match constant_piece(&expr) {
+        Some(ConcatPiece::Char(..)) => Continuation::Delimited,
+        Some(ConcatPiece::Literal(lit)) => {
+            let Some(text) = extract_string_literal(&lit) else {
+                return Continuation::Continues;
+            };
+            match text.chars().next() {
+                Some(first) if first.is_alphanumeric() || first == '_' => Continuation::Continues,
+                Some(_) => Continuation::Delimited,
+                None => Continuation::Empty,
+            }
+        }
+        None => Continuation::Continues,
     }
 }
 
@@ -183,8 +235,24 @@ pub(super) fn extract_query_source(
         }
         ConcatRole::Dynamic { opening, preceding, right_boundary_open } => {
             let known_query_opening = classify_dynamic_query(&opening, value)?;
-            active_after_preceding(&preceding, value, known_query_opening)
-                .then(|| single_literal_source(node, value, torn, true, right_boundary_open))
+            let swallowed_len =
+                active_prefix_after_preceding(&preceding, value, known_query_opening)?;
+            let mut source = single_literal_source(node, value, torn, true, right_boundary_open);
+            if swallowed_len > 0 {
+                // Ensure positions map via byte-indexed `LiteralTextMap` before replacing the
+                // commented/quoted prefix with ASCII spaces of the exact same byte length.
+                if source.literal_map.is_none() {
+                    if let Some((text, map)) =
+                        extract_concatenated_text(&[ConcatPiece::Literal(node.clone())])
+                    {
+                        source.text = text;
+                        source.quote_corrections.clear();
+                        source.literal_map = Some(map);
+                    }
+                }
+                mask_swallowed_prefix(&mut source.text, swallowed_len);
+            }
+            Some(source)
         }
     }
 }
@@ -223,23 +291,40 @@ fn single_literal_source(
     }
 }
 
+/// Replaces `text[..swallowed_len]` byte-for-byte with ASCII spaces (preserving `\n`) so
+/// a prefix absorbed by an unclosed `//` comment or string from a preceding constant operand
+/// is never re-parsed as SDBL while every later byte offset stays identical.
+fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
+    let limit = swallowed_len.min(text.len());
+    if limit == 0 || !text.is_char_boundary(limit) {
+        return;
+    }
+    let prefix: String =
+        text.as_bytes()[..limit].iter().map(|&b| if b == b'\n' { '\n' } else { ' ' }).collect();
+    text.replace_range(..limit, &prefix);
+}
+
 /// Uses the SDBL lexer on `preceding + value` to verify that `value` still holds an active
 /// SDBL query rather than being swallowed by an unclosed `//` comment, string literal, or
 /// split token started in the immediately preceding constant operands.
-fn active_after_preceding(
+///
+/// Returns `Some(swallowed_len)` where `value[..swallowed_len]` is the prefix of `value`
+/// absorbed by a token that began inside `preceding` (0 when none), or `None` when no active
+/// SDBL package member remains after that prefix.
+fn active_prefix_after_preceding(
     preceding: &[ConcatPiece],
     value: &str,
     known_query_opening: bool,
-) -> bool {
+) -> Option<usize> {
     if preceding.is_empty() {
-        return true;
+        return Some(0);
     }
     let mut combined = String::new();
     for piece in preceding {
         match piece {
             ConcatPiece::Literal(node) => {
                 let Some(part) = extract_string_literal(node) else {
-                    return true;
+                    return Some(0);
                 };
                 combined.push_str(&part);
             }
@@ -249,8 +334,21 @@ fn active_after_preceding(
     let prefix_len = combined.len();
     combined.push_str(value);
     let tokens = lexer::sdbl::tokenize_sdbl(&combined);
-    let start_idx = tokens.partition_point(|tok| tok.offset < prefix_len);
-    has_sdbl_package_member_tokens(&tokens[start_idx..], known_query_opening)
+    let mut start_idx = tokens.partition_point(|tok| tok.offset < prefix_len);
+    if start_idx > 0 && tokens[start_idx - 1].kind == lexer::sdbl::SdblTokenKind::String {
+        while tokens
+            .get(start_idx)
+            .is_some_and(|tok| tok.kind == lexer::sdbl::SdblTokenKind::String)
+        {
+            start_idx += 1;
+        }
+    }
+    let remaining = &tokens[start_idx..];
+    if !has_sdbl_package_member_tokens(remaining, known_query_opening) {
+        return None;
+    }
+    let active_offset = remaining.first().map_or(combined.len(), |tok| tok.offset);
+    Some(active_offset.saturating_sub(prefix_len))
 }
 
 enum OpeningKind {
@@ -302,26 +400,29 @@ fn classify_opening(pieces: &[ConcatPiece]) -> OpeningKind {
 /// holds a query, or `None` otherwise; `opening` is what the assembled text is known to open with.
 ///
 /// The first word of the literal does not settle the question: a piece of a package may open
-/// with a separator or with the end of an earlier query. Ordinary text can also hold `;`
-/// followed by words of the query language, so parts of a piece count only when the assembled
-/// text opens with a query, or — if the beginning is unknown — when the piece opens with `;`
-/// and a member carries SDBL structure beyond plain prose.
+/// with a separator or with the end of an earlier query. Ordinary text can also hold words of
+/// the query language (`Имя + "выбрать нужный файл из каталога"` or `"; выбрать файл из каталога"`),
+/// so when the opening is not known to be a query, candidate members must carry unambiguous SDBL
+/// structure; a concatenation known to open with non-query text (`"SET NOCOUNT ON"`, `"Файл "`)
+/// is never treated as a `;`-package unless the literal itself opens with a query keyword.
 fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str) -> Option<bool> {
-    if looks_like_sdbl(piece) {
-        return Some(true);
-    }
-    if !piece.contains(';') {
-        return None;
-    }
     match classify_opening(opening) {
-        OpeningKind::NonQuery => None,
         OpeningKind::Query(opening_text) => {
+            if looks_like_sdbl(piece) {
+                return Some(true);
+            }
+            if !piece.contains(';') {
+                return None;
+            }
             let in_package = looks_like_sdbl(&opening_text)
                 || skip_sdbl_trivia(piece).starts_with(';')
                 || looks_like_sdbl(&format!("{opening_text}\n{piece}"));
             (in_package && has_sdbl_package_member(piece, true)).then_some(true)
         }
-        OpeningKind::Unknown => (skip_sdbl_trivia(piece).starts_with(';')
+        OpeningKind::NonQuery => {
+            (looks_like_sdbl(piece) && has_sdbl_package_member(piece, false)).then_some(false)
+        }
+        OpeningKind::Unknown => ((looks_like_sdbl(piece) || piece.contains(';'))
             && has_sdbl_package_member(piece, false))
         .then_some(false),
     }

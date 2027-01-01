@@ -222,6 +222,8 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить("Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон");"#,
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога");"#,
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + "выбрать нужный файл из каталога");"#,
+        r#"	Сообщить("Ошибка: " + Имя + "выбрать товар цена из списка");"#,
     ] {
         let source = method(prose);
         assert!(
@@ -246,6 +248,15 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&implicit_alias_at_end, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{implicit_alias_at_end}"
+    );
+    // A `КАК` keyword split across adjacent literals (`КА` + `К`) must not be misread as an
+    // implicit alias at the open right seam.
+    let split_kak = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Дополнение() + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка КА\" + \"К Ссылка ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&split_kak, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{split_kak}"
     );
     // An implicit alias split across adjacent string literals in a constant concatenation
     // receives `КАК ` right before the first piece of the alias (never between `+` and the

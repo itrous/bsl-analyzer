@@ -184,6 +184,45 @@ pub(crate) fn lower_body_queries_for_graph(
     result
 }
 
+/// Drops resolved tables, attribute reads, and dereference chains whose MDO object name
+/// (`parts.len() <= 2`) ends right at an open concatenation seam (`right_edge`), where a
+/// following operand may continue the identifier into a different metadata object.
+pub(crate) fn drop_truncated_right_edge_refs(
+    resolved: &mut Vec<&sdbl_hir::TableRef>,
+    attrs: &mut Vec<sdbl_hir::AttributeRead>,
+    chains: &mut Vec<(bsl_metadata::MdoType, String, Vec<String>)>,
+    right_edge: Option<syntax::TextSize>,
+) {
+    use stdx::case::CaseExt;
+
+    let Some(edge) = right_edge else { return };
+    let is_truncated = |table: &&sdbl_hir::TableRef| {
+        table.parts.len() <= 2 && !table.is_virtual_table && table.range.end() >= edge
+    };
+    let mut complete = rustc_hash::FxHashSet::default();
+    let mut truncated = rustc_hash::FxHashSet::default();
+    for table in resolved.iter() {
+        let key = match table.metadata.as_ref() {
+            Some(
+                sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
+                | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. },
+            ) => (*mdo_type, name.fold_lower()),
+            _ => continue,
+        };
+        if is_truncated(table) {
+            truncated.insert(key);
+        } else {
+            complete.insert(key);
+        }
+    }
+    resolved.retain(|table| !is_truncated(table));
+    truncated.retain(|key| !complete.contains(key));
+    if !truncated.is_empty() {
+        attrs.retain(|attr| !truncated.contains(&(attr.mdo_type, attr.object_name.fold_lower())));
+        chains.retain(|(mdo_type, name, _)| !truncated.contains(&(*mdo_type, name.fold_lower())));
+    }
+}
+
 pub type MethodSdblHir = Arc<Vec<(ExprId, Arc<sdbl_hir::SdblPackage>)>>;
 
 fn method_sdbl_hir_heap(v: &MethodSdblHir) -> usize {

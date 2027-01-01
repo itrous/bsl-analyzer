@@ -3858,8 +3858,16 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
         objects_read(&format!("Дополнение() + \" КАК Т; \" + \"{price_kinds}\"")),
         ["ВидыЦен"]
     );
+    assert_eq!(objects_read(&format!("Дополнение() + \" КАК Т; {price_kinds}\"")), ["ВидыЦен"]);
     assert_eq!(
         objects_read(&format!("Дополнение() + \"// цены\" + \"\n|{price_kinds}\"")),
+        ["ВидыЦен"]
+    );
+    assert_eq!(
+        objects_read(
+            "Дополнение() + \"// \" + \"; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т\n\
+             |; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен КАК Ц\""
+        ),
         ["ВидыЦен"]
     );
     assert_eq!(
@@ -3869,6 +3877,20 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
     assert_eq!(
         objects_read(r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + " КАК Ц""#),
         ["ВидыЦен"]
+    );
+    assert_eq!(
+        objects_read(
+            r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + ?(Флаг, " ГДЕ Код = &Код", "")"#
+        ),
+        ["ВидыЦен"]
+    );
+    assert_eq!(
+        objects_read(r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + ?(Флаг, " КАК Ц", " КАК Д")"#),
+        ["ВидыЦен"]
+    );
+    assert_eq!(
+        objects_read(r#""ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары.Изменения" + Условие()"#),
+        ["Товары"]
     );
     assert!(!objects_read(
         r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + "Номенклатуры КАК Ц""#
@@ -3977,6 +3999,19 @@ fn test_workspace_call_graph_query_ref_follows_a_dereference_chain() {
             "УпаковкиЕдиницыИзмерения.ТипИзмеряемойВеличины",
         ]
     );
+
+    // When the table name is cut across `+` before another identifier piece, neither the
+    // truncated prefix object nor its attributes or dereference chains are reported.
+    db.set_file_text(
+        file_id,
+        "Процедура Считать() Экспорт\n\
+         Запрос = Дополнение() + \"; ВЫБРАТЬ ЕдиницаИзмерения КАК Ед ИЗ Справочник.Номенклатура\" + \"Партнеров\";\n\
+         КонецПроцедуры",
+    );
+    let truncated_graph = db.workspace_call_graph(SourceRootId(0));
+    let truncated_read: Vec<_> =
+        truncated_graph.edges().filter(|e| e.kind == EdgeKind::QueryRef).collect();
+    assert!(truncated_read.is_empty(), "truncated table must emit no refs: {truncated_read:?}");
 }
 
 /// Past the first hop a dereference chain follows the same rules as the first hop: a

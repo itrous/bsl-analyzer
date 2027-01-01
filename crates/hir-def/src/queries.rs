@@ -1305,6 +1305,12 @@ fn push_package_query_refs(
         query.hir.collect_dereference_chains(&mut chains);
         query.hir.collect_referenced_objects(&mut referenced);
     }
+    crate::sdbl_cache::drop_truncated_right_edge_refs(
+        &mut resolved,
+        &mut attrs,
+        &mut chains,
+        truncated_right_edge,
+    );
     let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
     let has_config = db.file_has_visible_config(module.file_id);
     // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ`/`ССЫЛКА` is a read when the configuration
@@ -1319,8 +1325,7 @@ fn push_package_query_refs(
     });
     let tables = resolved
         .into_iter()
-        .filter(|(_, range)| truncated_right_edge.is_none_or(|edge| range.end() < edge))
-        .filter_map(|(table, _)| match table {
+        .filter_map(|table| match table.metadata.as_ref()? {
             sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
             | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. } => {
                 Some((*mdo_type, name.clone()))

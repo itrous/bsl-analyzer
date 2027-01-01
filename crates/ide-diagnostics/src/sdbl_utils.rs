@@ -499,13 +499,20 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
             usize::from(range.end()) >= query_info.query_text.len()
         }
-        sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { field_name: None, range, .. } => {
-            // A field without an alias standing at the very end of an incomplete fragment may
-            // receive its `КАК` alias (or expression tail) from the following concatenated operand.
-            lexer::sdbl::skip_sdbl_trivia(
-                query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
-            )
-            .is_empty()
+        sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { field_name, range, .. } => {
+            if field_name.is_none() {
+                // A field without an alias standing at the very end of an incomplete fragment may
+                // receive its `КАК` alias (or expression tail) from the following concatenated operand.
+                lexer::sdbl::skip_sdbl_trivia(
+                    query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
+                )
+                .is_empty()
+            } else {
+                // An apparent implicit alias touching an open right seam with no trailing trivia
+                // (e.g. `Т.Ссылка КА` + `К Ссылка`) may be a prefix of `КАК`/`AS` split across `+`.
+                query_info.right_boundary_open
+                    && usize::from(range.end()) >= query_info.query_text.len()
+            }
         }
         _ => false,
     }
