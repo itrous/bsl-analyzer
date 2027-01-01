@@ -65,7 +65,7 @@ impl GraphState {
     fn local_facts(&self) -> debt::Facts {
         let terminal = self.lease_is_terminal();
         let (status, reload) = {
-            let inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
+            let inner = state::lock_recover(&self.inner);
             (inner.status.clone(), inner.published.as_ref().map(|p| p.reload.clone()))
         };
         debt::Facts {
@@ -100,7 +100,7 @@ impl GraphState {
     }
 
     /// Whether the scheduler already has a build running or owed (retry, forced reload,
-    /// marks, fresh change, or a held-ownership recheck) without consulting the disk lease.
+    /// marks, fresh change, or recovery probe) without consulting the disk lease.
     fn has_scheduled_build(&self) -> bool {
         let facts = self.local_facts();
         if facts.terminal || facts.stopping {
@@ -110,12 +110,12 @@ impl GraphState {
             return true;
         }
         let now = self.now();
-        let debt = self.debt.lock().unwrap_or_else(|poison| poison.into_inner());
+        let debt = state::lock_recover(&self.debt);
         let standing = debt.standing(now, facts);
         debt::is_live(standing.failed)
             || debt::is_live(standing.forced)
             || debt::is_live(standing.marks)
             || debt::is_live(standing.change)
-            || debt.held_until(now).is_some()
+            || debt::is_live(standing.recovery)
     }
 }
