@@ -45,6 +45,14 @@ use form_self_members::{
 #[path = "infer_guarded_calls.rs"]
 mod guarded_calls;
 use guarded_calls::{guarded_global_call, guarded_module_call};
+#[path = "infer_indexability.rs"]
+mod indexability;
+pub use indexability::unshadowed_platform_global_calls_for_policy;
+pub(crate) use indexability::{
+    builtin_first_arg_callees, closed_platform_type_candidate, eval_binary_op_type,
+    eval_narrow_rhs, eval_unary_op_type, is_proven_non_indexable, value_may_hold_open_result,
+    value_may_hold_open_result_with_index,
+};
 #[path = "infer_module_variables.rs"]
 mod module_variables;
 pub(crate) use module_variables::OpenArgSuppressions;
@@ -326,7 +334,7 @@ fn platform_types_surface_attested(
 /// standalone `PlatformObject` of such a type does not carry configuration
 /// metadata, mixed-in extensions, or form module exports, and is never a closed
 /// receiver.
-fn platform_object_surface_is_closed(
+pub(crate) fn platform_object_surface_is_closed(
     platform: &bsl_platform::PlatformData,
     name: &str,
     surface: MemberSurface,
@@ -553,7 +561,7 @@ pub struct InferenceContext<'db> {
     body_loop_vars: std::cell::OnceCell<FxHashMap<NormName, Vec<StmtIdx>>>,
     /// Lazily built batch statement-read index for the body's executable reaching definitions,
     /// avoiding repeated block prefix replays when expanding in-place index writes.
-    executable_stmt_reads: std::cell::OnceCell<dataflow::reaching_defs::StatementReadIndex>,
+    executable_stmt_reads: std::cell::OnceCell<Arc<dataflow::reaching_defs::StatementReadIndex>>,
     /// Whether the body contains any `Попытка` statement (and therefore may have
     /// possible-failure exception edges not crossed by plain reaching definitions).
     body_has_try: bool,
@@ -1288,6 +1296,7 @@ impl<'db> InferenceContext<'db> {
             InferenceDiagnostic::UnresolvedBareCall { expr, .. } => *expr,
             InferenceDiagnostic::MismatchedArgCount { call_expr, .. } => *call_expr,
             InferenceDiagnostic::TypeMismatch { expr, .. }
+            | InferenceDiagnostic::WrongTypeFunctionUsage { expr, .. }
             | InferenceDiagnostic::PropertyAssignmentTypeMismatch { expr, .. } => *expr,
             InferenceDiagnostic::UnresolvedField { expr, .. } => *expr,
             InferenceDiagnostic::UnresolvedMetadataPath { expr, .. } => *expr,
@@ -1508,6 +1517,8 @@ impl<'db> InferenceContext<'db> {
             self.spreadsheet_style_constructors(&local_writes)
         };
         let open_result = self.returns_open_value();
+        let open_result_calls =
+            if query_facts_incomplete { Box::default() } else { self.finish_open_result_calls() };
         let open_arg_suppressions = if query_facts_incomplete {
             OpenArgSuppressions::default()
         } else {
@@ -1574,6 +1585,7 @@ impl<'db> InferenceContext<'db> {
             return_expr_ids: self.return_expr_ids,
             form_data_metadata_calls,
             spreadsheet_style_constructors,
+            open_result_calls,
             open_result,
             open_arg_suppressions,
             platform_type_ctor_calls: self.platform_type_ctor_calls,
@@ -3037,49 +3049,12 @@ impl<'db> InferenceContext<'db> {
             }
         }
 
-        match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                let lhs_kind = self.db.lookup_type(lhs_ty);
-                let rhs_kind = self.db.lookup_type(rhs_ty);
-                if op == BinaryOp::Add
-                    && (matches!(lhs_kind, TypeKind::String(_))
-                        || matches!(rhs_kind, TypeKind::String(_)))
-                {
-                    self.db.string(None, false)
-                } else if matches!(lhs_kind, TypeKind::Number(_))
-                    && matches!(rhs_kind, TypeKind::Number(_))
-                {
-                    self.db.number(None, None)
-                } else {
-                    self.db.unknown()
-                }
-            }
-
-            BinaryOp::Eq
-            | BinaryOp::Neq
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge => self.db.boolean(),
-
-            BinaryOp::And | BinaryOp::Or => self.db.boolean(),
-        }
+        eval_binary_op_type(self.db, op, lhs_ty, rhs_ty).unwrap_or_else(|| self.db.unknown())
     }
 
     fn infer_unary_op(&mut self, expr: ExprId, op: UnaryOp) -> TypeId {
         let expr_ty = self.infer_expr(expr);
-
-        match op {
-            UnaryOp::Neg | UnaryOp::Plus => {
-                let kind = self.db.lookup_type(expr_ty);
-                if matches!(kind, TypeKind::Number(_)) {
-                    self.db.number(None, None)
-                } else {
-                    self.db.unknown()
-                }
-            }
-            UnaryOp::Not => self.db.boolean(),
-        }
+        eval_unary_op_type(self.db, op, expr_ty).unwrap_or_else(|| self.db.unknown())
     }
 
     /// The plural as the SOURCE spells it, for a receiver literally written

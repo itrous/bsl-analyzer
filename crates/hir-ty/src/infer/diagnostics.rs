@@ -77,6 +77,16 @@ pub enum InferenceDiagnostic {
         from_doc_comment: bool,
     },
 
+    /// Platform global `Тип(x)` / `Type(x)` called with a proven non-string argument,
+    /// where `ТипЗнч(x)` / `TypeOf(x)` was intended instead.
+    WrongTypeFunctionUsage {
+        expr: ExprId,
+        callee: ExprId,
+        expected: TypeId,
+        actual: TypeId,
+        is_english: bool,
+    },
+
     /// A known writable platform property rejects part of the assigned value's type.
     PropertyAssignmentTypeMismatch {
         expr: ExprId,

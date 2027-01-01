@@ -547,6 +547,48 @@ impl AnalysisProvider for SalsaProvider<'_> {
         )
     }
 
+    fn policy_platform_global_calls(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        hir::unshadowed_platform_global_calls_for_policy(
+            self.db,
+            file_id,
+            owner,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
+    fn union_member_issues(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> Vec<hir::UnionMemberIssue> {
+        hir::union_member_issues(
+            self.db,
+            file_id,
+            owner,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
+    fn non_indexable_accesses(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> Vec<hir::NonIndexableAccess> {
+        hir::non_indexable_accesses(
+            self.db,
+            file_id,
+            owner,
+            self.effective_for(file_id),
+            self.weaving_for(file_id),
+        )
+    }
+
     fn owner_compilation_modes(
         &self,
         file_id: FileId,
@@ -555,7 +597,6 @@ impl AnalysisProvider for SalsaProvider<'_> {
         let (eff, weav) = (self.effective_for(file_id), self.weaving_for(file_id));
         hir::routed_owner_compilation_modes(self.db, file_id, owner, eff, weav)
     }
-
     fn platform_call_effects(
         &self,
         file_id: FileId,
@@ -700,6 +741,13 @@ impl AnalysisProvider for SalsaProvider<'_> {
         file_id: FileId,
         owner: DefWithBodyId,
     ) -> Arc<Vec<InferenceDiagnostic>> {
+        let effective = self.effective_for(file_id);
+        let weaving = self.weaving_for(file_id);
+        if effective.is_some() || weaving.is_some() {
+            return Arc::new(hir::routed_body_arg_diagnostics(
+                self.db, file_id, owner, effective, weaving,
+            ));
+        }
         match owner {
             DefWithBodyId::Method(local_id) => {
                 let method_id = MethodId { module: ModuleId::new(file_id), local_id };

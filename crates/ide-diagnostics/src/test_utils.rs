@@ -832,6 +832,30 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         ide_db::SalsaProvider::new(&self.db, None).unshadowed_platform_global_calls(file_id, owner)
     }
 
+    fn policy_platform_global_calls(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        ide_db::SalsaProvider::new(&self.db, None).policy_platform_global_calls(file_id, owner)
+    }
+
+    fn union_member_issues(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> Vec<hir::UnionMemberIssue> {
+        ide_db::SalsaProvider::new(&self.db, None).union_member_issues(file_id, owner)
+    }
+
+    fn non_indexable_accesses(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> Vec<hir::NonIndexableAccess> {
+        ide_db::SalsaProvider::new(&self.db, None).non_indexable_accesses(file_id, owner)
+    }
+
     fn owner_compilation_modes(
         &self,
         file_id: vfs::FileId,
@@ -839,7 +863,6 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
     ) -> hir::execution_env::CompilationModes {
         ide_db::SalsaProvider::new(&self.db, None).owner_compilation_modes(file_id, owner)
     }
-
     fn text_comparison_facts(
         &self,
         file_id: vfs::FileId,

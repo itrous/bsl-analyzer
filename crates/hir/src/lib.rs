@@ -30,9 +30,10 @@ pub use hir_ty::{
 };
 pub use hir_ty::{
     catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
-    owner_compilation_modes, owner_possible_env_modes, resolve_static_strings,
-    routed_owner_compilation_modes, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
-    StaticStringValue, TyLoweringContext,
+    non_indexable_accesses, owner_compilation_modes, owner_possible_env_modes,
+    resolve_static_strings, routed_owner_compilation_modes, union_member_issues,
+    unshadowed_platform_global_calls, unshadowed_platform_global_calls_for_policy, BodyFlow,
+    NonIndexableAccess, ProjectCatchLog, StaticStringValue, TyLoweringContext, UnionMemberIssue,
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
 pub use hir_ty::{is_form_items_collection_ty, FORM_ITEMS_TYPE_EN, FORM_ITEMS_TYPE_RU};
@@ -239,7 +240,7 @@ pub use hir_def::{
 };
 pub use hir_ty::arg_diagnostics::{
     file_arg_diagnostics, method_arg_diagnostics_query, module_code_arg_diagnostics_query,
-    set_arg_diagnostics_lru_capacity,
+    routed_body_arg_diagnostics, set_arg_diagnostics_lru_capacity,
 };
 pub use hir_ty::calc_register_write_flow::{
     calculation_register_repeated_full_writes, RepeatedCalculationRegisterWrite,

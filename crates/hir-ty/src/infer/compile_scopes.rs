@@ -629,6 +629,7 @@ pub(crate) fn active_local_bindings_for_preproc(
 pub(crate) fn module_variable_names(
     db: &dyn HirDatabase,
     file_id: FileId,
+    paired_base: Option<hir_def::ModuleId>,
     body: &Body,
     dead_stmts: &FxHashSet<StmtIdx>,
 ) -> SharedModuleVars {
@@ -643,11 +644,15 @@ pub(crate) fn module_variable_names(
         return SharedModuleVars::default();
     }
     let mut out = SharedModuleVars::default();
-    let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, file_id));
-    for var_name in declared.iter() {
-        if !unconditional_locals.contains(var_name) && referenced.contains(var_name) {
-            out.call_mutable.insert(Name::new(var_name.as_str()));
-            out.own_by_norm.insert(*var_name);
+    let files = std::iter::once(file_id)
+        .chain(paired_base.map(|base| base.file_id).filter(|&f| f != file_id));
+    for f in files {
+        let declared = hir_def::module_variable_names_query(db, base_db::FileIdInput::new(db, f));
+        for var_name in declared.iter() {
+            if !unconditional_locals.contains(var_name) && referenced.contains(var_name) {
+                out.call_mutable.insert(Name::new(var_name.as_str()));
+                out.own_by_norm.insert(*var_name);
+            }
         }
     }
     let resolver = hir_def::resolver::Resolver::for_module(hir_def::ModuleId::new(file_id));

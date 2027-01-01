@@ -60,7 +60,7 @@ pub(crate) struct TextCompilation {
     pub(super) declared_local_names: FxHashSet<NormName>,
 }
 
-pub(super) fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
+pub(crate) fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
     hir_def::module_interface::torn_method_names_query(db, base_db::FileIdInput::new(db, file))
 }
 

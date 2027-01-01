@@ -616,6 +616,12 @@ fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 /// or the merge would strip a finding no base-aware pass republishes.
 fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut result = collect_inference_diagnostics(ctx);
+    // Argument diagnostics (`MismatchedArgCount`, `TypeMismatch`, `WrongTypeFunctionUsage`, etc.)
+    // depend on call resolution, which a paired base module can shadow or retype.
+    result.extend(body::for_each_body_context(
+        ctx,
+        hir_inference_dispatch::collect_body_arg_diagnostics,
+    ));
     result.extend(handlers::missing_notify_handler::check(ctx));
     result.extend(handlers::unused_local_variable::check(ctx));
     if !ctx.is_disabled_with_metadata(DiagnosticCode::UnusedLocalVariable) {
@@ -628,6 +634,24 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         result.extend(body::for_each_body_context(
             ctx,
             handlers::type_name_compared_as_text::check_body,
+        ));
+    }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::NonRecommendedPlatformMethod) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::non_recommended_platform_method::check_body,
+        ));
+    }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UnionMemberPartiallyAvailable) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::union_member_partially_available::check_body,
+        ));
+    }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::NonIndexableTypeAccess) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::non_indexable_type_access::check_body,
         ));
     }
     // The base can shadow `Тип`/`Type` inside `Тип("...")` / `Новый(Тип("..."))` and

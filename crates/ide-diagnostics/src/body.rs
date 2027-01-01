@@ -71,6 +71,9 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnusedLocalVariable,
+    DiagnosticCode::UnionMemberPartiallyAvailable,
+    DiagnosticCode::NonRecommendedPlatformMethod,
+    DiagnosticCode::NonIndexableTypeAccess,
     DiagnosticCode::AwaitOutsideAsync,
 ];
 
@@ -136,6 +139,9 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::query_parameter_source_without_into::check_body(ctx, &mut acc);
         handlers::query_totals_in_value_table_into::check_body(ctx, &mut acc);
         handlers::unused_local_variable::check_body(ctx, &mut acc);
+        handlers::union_member_partially_available::check_body(ctx, &mut acc);
+        handlers::non_recommended_platform_method::check_body(ctx, &mut acc);
+        handlers::non_indexable_type_access::check_body(ctx, &mut acc);
         handlers::await_outside_async::check_body(ctx, &mut acc);
     }
     acc

@@ -261,6 +261,7 @@ LineLength = { maxLineLength = 120 }
 | `NestedFunctionInParameters` | `allowedMethodNames` | `НСтр,NStr,ПредопределенноеЗначение,PredefinedValue` |
 | `NestedStatements` | `maxAllowedLevel` | `4` |
 | `NonExportMethodsInApiRegion` | `skipAnnotatedMethods` | `false` |
+| `NonRecommendedPlatformMethod` | `nonRecommendedMethods` | `[]` |
 | `NumberOfKeysInStructureConstructor` | `maxKeysCount` | `3` |
 | `NumberOfOptionalParams` | `maxOptionalParamsCount` | `3` |
 | `NumberOfParams` | `maxParamsCount` | `7` |
