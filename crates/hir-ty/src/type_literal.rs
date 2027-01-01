@@ -16,7 +16,7 @@ use la_arena::Idx;
 type ExprIdx = Idx<Expr>;
 
 /// Строковый литерал, записанный прямо в позиции имени типа.
-pub(crate) fn bare_string_literal(body: &Body, expr: ExprIdx) -> Option<&str> {
+pub fn bare_string_literal(body: &Body, expr: ExprIdx) -> Option<&str> {
     match body.expr_idx(expr) {
         Expr::Literal(Literal::String(text)) => Some(text),
         _ => None,
@@ -26,7 +26,7 @@ pub(crate) fn bare_string_literal(body: &Body, expr: ExprIdx) -> Option<&str> {
 /// Строковый литерал внутри `Тип("X")` / `Type("X")` вместе с именем вызываемого
 /// как оно записано: платформенную `Тип` перекрывает более близкое объявление, и
 /// решать это может только тот, кто видит область видимости.
-pub(crate) fn type_ctor_literal(body: &Body, expr: ExprIdx) -> Option<(&Name, &str)> {
+pub fn type_ctor_literal(body: &Body, expr: ExprIdx) -> Option<(&Name, &str)> {
     let Expr::Call { callee, args } = body.expr_idx(expr) else {
         return None;
     };
@@ -43,4 +43,22 @@ pub(crate) fn type_ctor_literal(body: &Body, expr: ExprIdx) -> Option<(&Name, &s
         Expr::Literal(Literal::String(text)) => Some((callee_name, text)),
         _ => None,
     }
+}
+
+/// Имя типа из первого аргумента `Новый(...)`: либо строковый литерал
+/// (`Новый("Массив")`), либо вызов платформенной `Тип("Массив")` / `Type("Array")`,
+/// если это имя не перекрыто в области видимости.
+pub fn constructed_type_name(
+    body: &Body,
+    arg: ExprIdx,
+    is_shadowed: impl FnOnce(&Name) -> bool,
+) -> Option<&str> {
+    if let Some(text) = bare_string_literal(body, arg) {
+        return Some(text.trim());
+    }
+    let (callee, text) = type_ctor_literal(body, arg)?;
+    if is_shadowed(callee) {
+        return None;
+    }
+    Some(text.trim())
 }

@@ -5,23 +5,18 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::AllFunctionPathMustHaveReturn,
     DiagnosticCode::BeginTransactionBeforeTryCatch,
     DiagnosticCode::BuiltinFunctionNameAsDeclaration,
-    DiagnosticCode::CodeAfterAsyncCall,
     DiagnosticCode::CommitTransactionOutsideTryCatch,
     DiagnosticCode::CommonModuleAssign,
     DiagnosticCode::DeletingCollectionItem,
-    DiagnosticCode::DeprecatedPlatformApi,
     DiagnosticCode::DeprecatedMethodCall,
     DiagnosticCode::EmptyCodeBlock,
     DiagnosticCode::EmptyStatement,
     DiagnosticCode::ExecuteExternalCode,
     DiagnosticCode::ExtraCommas,
-    DiagnosticCode::FileSystemAccess,
-    DiagnosticCode::FormDataToValue,
     DiagnosticCode::FunctionNameStartsWithGet,
     DiagnosticCode::FunctionOutParameter,
     DiagnosticCode::FunctionReturnsSamePrimitive,
     DiagnosticCode::FunctionShouldHaveReturn,
-    DiagnosticCode::GetFormMethod,
     DiagnosticCode::GlobalContextMethodCollision8312,
     DiagnosticCode::IfElseDuplicatedCodeBlock,
     DiagnosticCode::IfElseDuplicatedCondition,
@@ -30,7 +25,6 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MisplacedLoopControl,
     DiagnosticCode::MissedRequiredParameter,
     DiagnosticCode::OneStatementPerLine,
-    DiagnosticCode::OSUsersMethod,
     DiagnosticCode::ProcedureReturnsValue,
     DiagnosticCode::ReservedWordAsMethodName,
     DiagnosticCode::RedundantAccessToObject,
@@ -39,23 +33,18 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::SelfInsertion,
     DiagnosticCode::SemicolonPresence,
     DiagnosticCode::StyleElementConstructors,
-    DiagnosticCode::TempFilesDir,
     DiagnosticCode::TernaryOperatorUsage,
     DiagnosticCode::ThisObjectAssign,
     DiagnosticCode::TooManyReturns,
     DiagnosticCode::TryNumber,
     DiagnosticCode::UnaryPlusInConcatenation,
     DiagnosticCode::UnsafeFindByCode,
-    DiagnosticCode::UnsafeSafeModeMethodCall,
     DiagnosticCode::UsageWriteLogEvent,
     DiagnosticCode::UseLessForEach,
     DiagnosticCode::IteratorCollidesCollection,
-    DiagnosticCode::UseSystemInformation,
     DiagnosticCode::UsingCancelParameter,
     DiagnosticCode::UsingExternalCodeTools,
     DiagnosticCode::UsingGoto,
-    DiagnosticCode::UsingModalWindows,
-    DiagnosticCode::UsingObjectNotAvailableUnix,
     DiagnosticCode::UsingSynchronousCalls,
     DiagnosticCode::UsingThisForm,
     DiagnosticCode::WrongUseFunctionProceedWithCall,
@@ -76,31 +65,42 @@ pub fn collect_body_hir_diagnostics(ctx: &BodyContext, acc: &mut Vec<Diagnostic<
 }
 
 /// `UsingSynchronousCalls` asks the module's call summary whether the caller
-/// is a handler — a file-wide, positional question — so it is the one lowering
-/// diagnostic dispatched from the file view rather than per body.
+/// is a handler — a file-wide, positional question — so it runs from the file
+/// view over every lowered body rather than per body.
 pub fn collect_module_hir_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     if ctx.config.is_disabled(DiagnosticCode::UsingSynchronousCalls) {
         return Vec::new();
     }
     let module_bodies = ctx.module_bodies();
-    module_bodies
-        .all_diagnostics()
-        .iter()
-        .filter_map(|(owner, body_diag)| match body_diag {
-            BodyDiagnostic::UsingSynchronousCalls { method_name, replacement, range } => {
-                handlers::using_synchronous_calls::from_hir(
+    let module = ModuleId::new(ctx.file_id);
+    let mut out = Vec::new();
+    let mut scan_body = |owner: DefWithBodyId, lower: hir::LowerResultAt<'_>| {
+        let method_id = dispatch_method_id(owner, module);
+        crate::platform_body_checks::for_each_synchronous_call(
+            &lower.result.body,
+            &lower.result.source_map,
+            |method_name, replacement, local_range| {
+                if let Some(diag) = handlers::using_synchronous_calls::from_hir(
                     handlers::using_synchronous_calls::SyncCallCandidate {
-                        method_id: dispatch_method_id(*owner, ModuleId::new(ctx.file_id)),
+                        method_id,
                         method_name,
                         replacement,
-                        range: *range,
+                        range: local_range.lift(lower.base),
                     },
                     ctx,
-                )
-            }
-            _ => None,
-        })
-        .collect()
+                ) {
+                    out.push(diag);
+                }
+            },
+        );
+    };
+    for (local_id, lower) in module_bodies.iter_lower_results() {
+        scan_body(DefWithBodyId::Method(local_id), lower);
+    }
+    if let Some(module_code) = module_bodies.module_code_result() {
+        scan_body(DefWithBodyId::ModuleCode, module_code);
+    }
+    out
 }
 
 /// The method whose lowering diagnostics these are; `None` for module code,
@@ -130,21 +130,6 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::SelfAssign { range } => handlers::self_assign::from_hir(*range, ctx),
         BodyDiagnostic::MissingReturn { range } => {
             handlers::all_function_path_must_have_return::from_hir(*range, &method_id?, ctx)
-        }
-        BodyDiagnostic::DeprecatedMethod { name, range } => {
-            handlers::deprecated_method::from_hir(name, *range, ctx)
-        }
-        BodyDiagnostic::DeprecatedCurrentDate { name, range } => {
-            handlers::deprecated_current_date::from_hir(name, *range, ctx)
-        }
-        BodyDiagnostic::DeprecatedFind { name, range } => {
-            handlers::deprecated_find::from_hir(name, *range, ctx)
-        }
-        BodyDiagnostic::DeprecatedMessage { name, range } => {
-            handlers::deprecated_message::from_hir(name, *range, ctx)
-        }
-        BodyDiagnostic::DeprecatedTypeManagedForm { type_name, range } => {
-            handlers::deprecated_type_managed_form::from_hir(type_name, *range, ctx)
         }
         BodyDiagnostic::BeginTransactionBeforeTryCatch {
             method_name,
@@ -185,9 +170,6 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::IfElseDuplicatedCodeBlock { range } => {
             handlers::if_else_duplicated_code_block::from_hir(*range, ctx)
         }
-        BodyDiagnostic::CodeAfterAsyncCall { method_name, range } => {
-            handlers::code_after_async_call::from_hir(method_name, *range, ctx)
-        }
         BodyDiagnostic::CommitTransactionOutsideTryCatch { method_name, callee_range, range } => {
             handlers::commit_transaction_outside_try_catch::from_hir(
                 method_name,
@@ -223,28 +205,10 @@ pub fn dispatch_hir_diagnostic(
             handlers::deleting_collection_item::from_hir(collection_text, *range, ctx)
         }
         BodyDiagnostic::SelfInsertion { range } => handlers::self_insertion::from_hir(*range, ctx),
-        BodyDiagnostic::DeprecatedAttribute8312 { name, kind, owner, range } => {
-            handlers::deprecated_attributes_8312::from_hir(
-                name,
-                *kind,
-                owner.as_deref(),
-                *range,
-                ctx,
-            )
-        }
         BodyDiagnostic::ExecuteExternalCode { range } => {
             handlers::execute_external_code::from_hir(*range, ctx)
         }
         BodyDiagnostic::ExtraCommas { range } => handlers::extra_commas::from_hir(*range, ctx),
-        BodyDiagnostic::FileSystemAccess { range } => {
-            handlers::file_system_access::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::FormDataToValue { range } => {
-            handlers::form_data_to_value::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::GetFormMethod { method_name, range } => {
-            handlers::get_form_method::from_hir(method_name, *range, ctx)
-        }
         BodyDiagnostic::GlobalContextMethodCollision8312 { method_name, range } => {
             handlers::global_context_method_collision8312::from_hir(method_name, *range, ctx)
         }
@@ -272,7 +236,6 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::OneStatementPerLine { range, overlap_envs } => {
             handlers::one_statement_per_line::from_hir(*range, *overlap_envs, ctx)
         }
-        BodyDiagnostic::OSUsersMethod { range } => handlers::os_users_method::from_hir(*range, ctx),
         BodyDiagnostic::ProcedureReturnsValue { range } => {
             handlers::procedure_returns_value::from_hir(*range, ctx)
         }
@@ -288,9 +251,6 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::StyleElementConstructors { type_name, range } => {
             handlers::style_element_constructors::from_hir(type_name, *range, ctx)
         }
-        BodyDiagnostic::TempFilesDir { name, range } => {
-            handlers::temp_files_dir::from_hir(name, *range, ctx)
-        }
         BodyDiagnostic::TernaryOperatorUsage { range } => {
             handlers::ternary_operator_usage::from_hir(*range, ctx)
         }
@@ -299,9 +259,6 @@ pub fn dispatch_hir_diagnostic(
         }
         BodyDiagnostic::UnaryPlusInConcatenation { range } => {
             handlers::unary_plus_in_concatenation::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::UseSystemInformation { range } => {
-            handlers::use_system_information::from_hir(*range, ctx)
         }
         BodyDiagnostic::UsingCancelParameter { range } => {
             handlers::using_cancel_parameter::from_hir(*range, ctx)
@@ -313,11 +270,6 @@ pub fn dispatch_hir_diagnostic(
         BodyDiagnostic::LabelWithoutGoto { name, range } => {
             handlers::using_goto::label_from_hir(name, *range, ctx)
         }
-        BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
-            handlers::using_modal_windows::from_hir(method_name, replacement, *range, ctx)
-        }
-        // Dispatched from the file view: see `collect_module_hir_diagnostics`.
-        BodyDiagnostic::UsingSynchronousCalls { .. } => None,
         BodyDiagnostic::UsingThisForm { range } => handlers::using_this_form::from_hir(*range, ctx),
         BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => {
             handlers::wrong_use_function_proceed_with_call::from_hir(*range, ctx)
@@ -345,12 +297,6 @@ pub fn dispatch_hir_diagnostic(
             handlers::this_object_assign::from_hir(*range, ctx)
         }
         BodyDiagnostic::TryNumber { range } => handlers::try_number::from_hir(*range, ctx),
-        BodyDiagnostic::UsingObjectNotAvailableUnix { type_name, range } => {
-            handlers::using_object_not_available_unix::from_hir(type_name, *range, ctx)
-        }
-        BodyDiagnostic::UnsafeSafeModeMethodCall { range } => {
-            handlers::unsafe_safe_mode_method_call::from_hir(*range, ctx)
-        }
         BodyDiagnostic::UselessForEach { iterator_name, range } => {
             handlers::useless_for_each::from_hir(iterator_name, *range, ctx)
         }

@@ -448,3 +448,95 @@ fn value_origin_does_not_prove_a_reference_write_through_mixed_receivers() {
         hir::ValueOrigin::Unproven(hir::Unproven::RewriteDirectionUnknown)
     );
 }
+
+#[test]
+fn platform_call_proof_ignores_mobile_only_shadow_in_ordinary_application_module() {
+    let mut fixture = Fixture::new("Процедура Test()\nКонецПроцедуры");
+    let ord = fixture.body(
+        "own",
+        "Ext/OrdinaryApplicationModule.bsl",
+        "Процедура Test()\n\
+         \tТ = Тип(\"Число\");\n\
+         КонецПроцедуры\n\
+         #Если МобильноеПриложениеКлиент Тогда\n\
+         Функция Тип(Имя)\n\
+         \tВозврат Имя;\n\
+         КонецФункции\n\
+         #КонецЕсли",
+    );
+    assert_eq!(fixture.names(ord, "Test"), ["Тип"]);
+}
+
+#[test]
+fn bare_string_new_does_not_populate_platform_type_ctor_calls() {
+    let fixture = Fixture::new(
+        "Процедура Test()\n\
+         \tА = Новый(\"СистемнаяИнформация\");\n\
+         КонецПроцедуры",
+    );
+    let owner = fixture.owner(fixture.caller, "Test");
+    let DefWithBodyId::Method(local_id) = owner else { unreachable!() };
+    let method = hir::MethodId { module: ModuleId::new(fixture.caller), local_id };
+    let res =
+        hir::HirDatabase::infer_method(&fixture.db, hir::MethodIdInput::new(&fixture.db, method));
+    assert!(res.platform_type_ctor_calls.is_empty());
+}
+
+#[test]
+fn compile_env_scope_separates_mobile_only_write_from_else_read() {
+    use hir::{HirDatabase, TypeKernelDb, TypeKind};
+
+    let f = Fixture::new(
+        "Процедура Test()\n\
+         Х = \"строка\";\n\
+         #Если МобильноеПриложениеСервер Тогда\n\
+         Х = 1;\n\
+         #Иначе\n\
+         Итог = Х;\n\
+         #КонецЕсли\n\
+         КонецПроцедуры",
+    );
+    let DefWithBodyId::Method(local_id) = f.owner(f.caller, "Test") else { unreachable!() };
+    let m = hir::MethodId { module: ModuleId::new(f.caller), local_id };
+    let r = f.db.infer_method(hir::MethodIdInput::new(&f.db, m));
+    assert!(
+        matches!(f.db.lookup_type(r.var_types["итог"]), TypeKind::String(_)),
+        "write inside #Если МобильноеПриложениеСервер must not bleed into #Иначе read"
+    );
+}
+
+#[test]
+fn value_origin_keeps_reference_write_in_mobile_only_owner() {
+    let mut fixture = Fixture::new(
+        "#Если МобильноеПриложениеСервер Тогда\n\
+         Процедура Test(О)\n\
+         \tПерем Имя;\n\
+         \tМ = Сервис;\n\
+         \tИмя = Строка(ТипЗнч(О));\n\
+         \tМ.Сменить(Имя);\n\
+         \tИтог = Имя;\n\
+         КонецПроцедуры\n\
+         #КонецЕсли",
+    );
+    fixture.module(
+        "base",
+        "Сервис",
+        false,
+        "Процедура Сменить(Арг) Экспорт\n\tАрг = 1;\nКонецПроцедуры",
+    );
+    let owner = fixture.owner(fixture.caller, "Test");
+    let DefWithBodyId::Method(key) = owner else { unreachable!() };
+    let bodies = fixture.db.module_bodies(ModuleId::new(fixture.caller));
+    let body = bodies.body(key).unwrap();
+    let read = body
+        .exprs_iter()
+        .filter_map(|(id, expr)| {
+            matches!(expr, Expr::Path(name) if name.as_str() == "Имя").then_some(id)
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        hir::value_origin_of(&fixture.db, fixture.caller, owner, read),
+        hir::ValueOrigin::Unproven(hir::Unproven::Rewritten)
+    );
+}

@@ -8,16 +8,48 @@
 //! two names are also re-exported at the crate root. Everything else lives under
 //! `hir::platform_facts`.
 
+pub use bsl_platform::capability::{
+    CapabilityEntry, Category as CapabilityCategory, EntryKind as CapabilityEntryKind,
+};
 pub use bsl_platform::deprecation::{
     CompatibilityBucket, DeprecationEntry, DisplayKind, ElementKind, LifecycleGroup, Lookup,
 };
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
 pub use hir_ty::this_object::conflicts_with_own_type_method;
+pub use hir_ty::type_literal::{bare_string_literal, constructed_type_name, type_ctor_literal};
 
 use bsl_platform::PlatformDataInner;
 use hir_ty::form_self::{FORM_TYPE_NAME, ORDINARY_FORM_TYPE_NAME};
-use stdx::case::fold_lower_per_char;
+use stdx::case::{fold_lower_per_char, CaseExt};
+
+/// The capability registry entry matching `(category, kind, name)`, if any.
+pub fn capability_entry(
+    category: CapabilityCategory,
+    kind: CapabilityEntryKind,
+    name: &str,
+) -> Option<&'static CapabilityEntry> {
+    bsl_platform::capability::registry().lookup(category, kind, name)
+}
+
+/// Replacement spelling (in the input's language) for a global-method capability
+/// entry (e.g. modal or synchronous calls).
+pub fn capability_replacement(category: CapabilityCategory, name: &str) -> Option<&'static str> {
+    let lower = name.fold_lower();
+    let entry = bsl_platform::capability::registry().lookup_lc(
+        category,
+        CapabilityEntryKind::GlobalMethod,
+        &lower,
+    )?;
+    let replacement = entry.replacement?;
+    if lower == entry.ru.fold_lower() {
+        return Some(replacement.ru);
+    }
+    if lower == entry.en.fold_lower() {
+        return Some(replacement.en);
+    }
+    None
+}
 
 /// The deprecation registry entry that matches `query`, if any.
 pub fn deprecated_entry(query: Lookup<'_>) -> Option<&'static DeprecationEntry> {
@@ -95,6 +127,34 @@ mod tests {
         let registered_entry = registry.lookup(Lookup::global_method("ТекущаяДата")).unwrap();
         assert!(std::ptr::eq(entry, registered_entry));
         assert!(std::ptr::eq(deprecated_entries(), registry.entries()));
+    }
+
+    #[test]
+    fn the_capability_projection_serves_membership_and_replacements() {
+        assert!(capability_entry(
+            CapabilityCategory::TemporaryFilesDirectory,
+            CapabilityEntryKind::GlobalMethod,
+            "КаталогВременныхФайлов",
+        )
+        .is_some());
+        assert!(capability_entry(
+            CapabilityCategory::AsyncCall,
+            CapabilityEntryKind::GlobalMethod,
+            "ПоказатьВводЧисла",
+        )
+        .is_some());
+        assert_eq!(
+            capability_replacement(CapabilityCategory::ModalWindow, "ОткрытьФормуМодально"),
+            Some("ОткрытьФорму"),
+        );
+        assert_eq!(
+            capability_replacement(CapabilityCategory::SynchronousCall, "DoQueryBox"),
+            Some("ShowQueryBox"),
+        );
+        assert_eq!(
+            capability_replacement(CapabilityCategory::ModalWindow, "НетТакойФункцииXYZ"),
+            None
+        );
     }
 
     #[test]

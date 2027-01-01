@@ -1,27 +1,7 @@
 use syntax::{SyntaxKind, SyntaxNode};
 
-pub(crate) struct ControlFlowAnalysis {
-    pub has_return: bool,
-    pub call_stmts: Vec<SyntaxNode>,
-}
-
-pub(crate) fn analyze_control_flow(stmt_list: &SyntaxNode) -> ControlFlowAnalysis {
-    let mut has_return = false;
-    let mut call_stmts = Vec::new();
-
-    for node in stmt_list.descendants() {
-        match node.kind() {
-            SyntaxKind::RETURN_STMT => {
-                has_return = true;
-            }
-            SyntaxKind::CALL_STMT => {
-                call_stmts.push(node);
-            }
-            _ => {}
-        }
-    }
-
-    ControlFlowAnalysis { has_return, call_stmts }
+pub(crate) fn has_return_stmt(stmt_list: &SyntaxNode) -> bool {
+    stmt_list.descendants().any(|node| node.kind() == SyntaxKind::RETURN_STMT)
 }
 
 pub(crate) fn is_statement_node(node: &SyntaxNode) -> bool {

@@ -45,7 +45,7 @@ pub mod deprecated_message;
 pub mod deprecated_method;
 pub mod deprecated_method_call;
 pub mod deprecated_platform_api;
-mod deprecated_platform_facts;
+pub(crate) mod deprecated_platform_facts;
 pub mod deprecated_type_managed_form;
 pub mod disable_safe_mode;
 pub mod doc_comment_collection_item_type;

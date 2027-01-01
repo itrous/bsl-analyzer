@@ -674,6 +674,15 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Possible desktop and mobile compilation modes for `owner`.
+    fn owner_compilation_modes(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        hir::execution_env::ModeEnvs::ALL.possible_modes()
+    }
+
     /// Call effects proved for expression IDs in the active body.
     fn platform_call_effects(
         &self,

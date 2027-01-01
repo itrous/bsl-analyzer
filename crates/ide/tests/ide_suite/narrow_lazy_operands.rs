@@ -755,3 +755,26 @@ fn not_undefined_guard_after_by_ref_call_does_not_resurrect_pre_call_undefined()
         "after Подготовить(Индекс) rebinds Индекс, Индекс <> Неопределено must not fall back to pre-call Неопределено"
     );
 }
+
+#[test]
+fn mobile_runtime_in_mixed_preproc_method_is_not_dropped_during_narrowing() {
+    let text = format!(
+        "{MODULE}\n\
+//- /test.bsl\n\
+#Если ВебКлиент Или МобильноеПриложениеКлиент Тогда\n\
+Процедура Тест()\n\
+    Индекс = Неопределено;\n\
+    #Если Не МобильноеПриложениеКлиент Тогда\n\
+    Индекс = 5;\n\
+    #КонецЕсли\n\
+    {USE};\n\
+КонецПроцедуры\n\
+#КонецЕсли\n"
+    );
+    let (db, id) = setup(&text);
+    assert_eq!(
+        mismatches(&db, id).len(),
+        1,
+        "on the МобильноеПриложениеКлиент path Индекс stays Неопределено and must report TypeMismatch"
+    );
+}

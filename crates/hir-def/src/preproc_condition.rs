@@ -216,20 +216,14 @@ impl PreprocCondition {
         self.eval_with_symbol(&|sym| sym.eval(env, server))
     }
 
-    /// Whether every symbol in this condition is modelled by `(EnvFlags, server)` (no
-    /// mobile-app-only, unrecognized, or malformed sub-expressions).
-    pub fn is_env_modelled(&self) -> bool {
+    /// Whether every symbol in this condition is modelled by desktop `(EnvFlags, server)` and
+    /// mobile-app runtimes (no unrecognized or malformed sub-expressions).
+    pub fn is_mode_modelled(&self) -> bool {
         match self {
-            PreprocCondition::Symbol(sym) => !matches!(
-                sym,
-                PreprocSymbol::MobileAppClient
-                    | PreprocSymbol::MobileAppServer
-                    | PreprocSymbol::MobileStandaloneServer
-                    | PreprocSymbol::Unrecognized
-            ),
-            PreprocCondition::Not(inner) => inner.is_env_modelled(),
+            PreprocCondition::Symbol(sym) => !matches!(sym, PreprocSymbol::Unrecognized),
+            PreprocCondition::Not(inner) => inner.is_mode_modelled(),
             PreprocCondition::And(lhs, rhs) | PreprocCondition::Or(lhs, rhs) => {
-                lhs.is_env_modelled() && rhs.is_env_modelled()
+                lhs.is_mode_modelled() && rhs.is_mode_modelled()
             }
             PreprocCondition::Unknown => false,
         }
@@ -267,6 +261,44 @@ impl PreprocCondition {
             | PreprocSymbol::MobileStandaloneServer => Some(sym == runtime),
             _ => Some(false),
         })
+    }
+
+    /// Narrow `remaining_definite` and `remaining_possible` mobile runtimes for one
+    /// `#Если`/`#ИначеЕсли` branch in a single pass, returning `(branch_definite, branch_possible)`.
+    pub fn narrow_mobile_branch(
+        &self,
+        remaining_definite: &mut u8,
+        remaining_possible: &mut u8,
+    ) -> (u8, u8) {
+        let mut def = 0u8;
+        let mut poss = 0u8;
+        for (bit, runtime) in crate::execution_env::MOBILE_RUNTIMES {
+            if ((*remaining_definite | *remaining_possible) & bit) == 0 {
+                continue;
+            }
+            match self.eval_mobile_app(runtime) {
+                Some(true) => {
+                    def |= *remaining_definite & bit;
+                    *remaining_definite &= !bit;
+                    poss |= *remaining_possible & bit;
+                    *remaining_possible &= !bit;
+                }
+                Some(false) => {}
+                None => {
+                    *remaining_definite &= !bit;
+                    poss |= *remaining_possible & bit;
+                }
+            }
+        }
+        (def, poss)
+    }
+
+    /// Narrow `remaining` mobile runtimes for a `#Если`/`#ИначеЕсли` branch,
+    /// returning the mobile runtimes in which this branch may compile and
+    /// removing definite matches from `remaining`.
+    pub fn possible_branch_mobile(&self, remaining: &mut u8) -> u8 {
+        let mut unused = 0u8;
+        self.narrow_mobile_branch(&mut unused, remaining).1
     }
 
     /// The condition is false under every valuation of its symbols, whatever

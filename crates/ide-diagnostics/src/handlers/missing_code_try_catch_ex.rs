@@ -1226,4 +1226,110 @@ EndProcedure
               severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn standalone_caller_and_thin_client_server_crossing_respect_mobile_modes() {
+        let standalone = format!(
+            "Процедура Проверить()\n\
+             Попытка\n\
+             Х = 1 / 0;\n\
+             Исключение\n\
+             Учесть(\"сбой\");\n\
+             КонецПопытки;\n\
+             КонецПроцедуры\n\
+             Процедура Учесть(Текст)\n\
+             #Если Сервер Тогда\n\
+             Х = 1;\n\
+             #КонецЕсли\n\
+             {WRITES};\n\
+             КонецПроцедуры"
+        );
+        assert!(crate::test_utils::check_diagnostics_for(
+            &standalone,
+            DiagnosticCode::MissingCodeTryCatchEx,
+        )
+        .is_empty());
+
+        let thin_to_mobile_srv = format!(
+            "#Если ТонкийКлиент Тогда\n\
+             &НаКлиенте\n\
+             Процедура Проверить()\n\
+             Попытка\n\
+             Х = 1 / 0;\n\
+             Исключение\n\
+             Учесть(\"сбой\");\n\
+             КонецПопытки;\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n\
+             &НаСервере\n\
+             Процедура Учесть(Текст)\n\
+             #Если МобильноеПриложениеСервер Тогда\n\
+             {WRITES};\n\
+             #КонецЕсли\n\
+             КонецПроцедуры"
+        );
+        let ds = crate::test_utils::check_cfe_at_with_unreadable(
+            "Documents/Док/Forms/ФормаДокумента/Ext/Form/Module.bsl",
+            &thin_to_mobile_srv,
+            test_fixture::CfeFixtureBuilder::new("").build(),
+            &[],
+            crate::diagnostics,
+        );
+        assert_eq!(
+            ds.iter().filter(|d| d.code == DiagnosticCode::MissingCodeTryCatchEx).count(),
+            1
+        );
+
+        let mobile_only_standalone = format!(
+            "#Если МобильноеПриложениеКлиент Тогда\n\
+             Процедура Проверить()\n\
+             Попытка\n\
+             Х = 1 / 0;\n\
+             Исключение\n\
+             Учесть(\"сбой\");\n\
+             КонецПопытки;\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n\
+             Процедура Учесть(Текст)\n\
+             #Если Сервер Тогда\n\
+             {WRITES};\n\
+             #КонецЕсли\n\
+             КонецПроцедуры"
+        );
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                &mobile_only_standalone,
+                DiagnosticCode::MissingCodeTryCatchEx,
+            )
+            .len(),
+            1
+        );
+
+        let elsif_mobile_client = format!(
+            "Процедура Проверить()\n\
+             Попытка\n\
+             Х = 1 / 0;\n\
+             Исключение\n\
+             #Если Клиент Тогда\n\
+             Учесть(\"сбой\");\n\
+             #КонецЕсли\n\
+             КонецПопытки;\n\
+             КонецПроцедуры\n\
+             Процедура Учесть(Текст)\n\
+             #Если ТонкийКлиент Или ВебКлиент Или МобильныйКлиент Или ТолстыйКлиентОбычноеПриложение Или ТолстыйКлиентУправляемоеПриложение Тогда\n\
+             Возврат;\n\
+             #ИначеЕсли Сервер Тогда\n\
+             {WRITES};\n\
+             #КонецЕсли\n\
+             КонецПроцедуры"
+        );
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                &elsif_mobile_client,
+                DiagnosticCode::MissingCodeTryCatchEx,
+            )
+            .len(),
+            1
+        );
+    }
 }

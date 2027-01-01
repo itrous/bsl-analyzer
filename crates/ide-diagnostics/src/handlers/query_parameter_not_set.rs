@@ -462,6 +462,75 @@ mod tests {
         );
         let count = diags.iter().filter(|d| d.code == DiagnosticCode::QueryParameterNotSet).count();
         assert_eq!(count, 0, "dead method must stay silent: {diags:?}");
+
+        let mobile_excluded = "#Если Не МобильноеПриложениеСервер Тогда\n\
+                               Процедура Тест()\n\
+                               Перем З;\n\
+                               З = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");\n\
+                               #Если МобильноеПриложениеСервер Тогда\n\
+                               З.Выполнить();\n\
+                               #КонецЕсли\n\
+                               КонецПроцедуры\n\
+                               #КонецЕсли\n";
+        let mut mobile_builder = test_fixture::CfeFixtureBuilder::new("");
+        mobile_builder.add_base_module("Caller", mobile_excluded);
+        let mobile_diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            mobile_excluded,
+            mobile_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |_, ctx| crate::diagnostics(ctx),
+        );
+        let mobile_count =
+            mobile_diags.iter().filter(|d| d.code == DiagnosticCode::QueryParameterNotSet).count();
+        assert_eq!(mobile_count, 0, "mobile-excluded execute must stay silent: {mobile_diags:?}");
+
+        let mobile_only_excluded = "#Если МобильноеПриложениеСервер Тогда\n\
+                                    Процедура Тест()\n\
+                                    Перем З;\n\
+                                    З = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");\n\
+                                    #Если Не МобильноеПриложениеСервер Тогда\n\
+                                    З.Выполнить();\n\
+                                    #КонецЕсли\n\
+                                    КонецПроцедуры\n\
+                                    #КонецЕсли\n";
+        let mut mobile_only_builder = test_fixture::CfeFixtureBuilder::new("");
+        mobile_only_builder.add_base_module("Caller", mobile_only_excluded);
+        let mobile_only_diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            mobile_only_excluded,
+            mobile_only_builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |_, ctx| crate::diagnostics(ctx),
+        );
+        let mobile_only_count = mobile_only_diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::QueryParameterNotSet)
+            .count();
+        assert_eq!(
+            mobile_only_count, 0,
+            "mobile-only owner with negated execute must stay silent: {mobile_only_diags:?}"
+        );
+
+        let (_, merged) = check_paired_object_extension(
+            "#Если МобильноеПриложениеСервер Тогда\n\
+             Процедура Провести() Экспорт\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+            "&Вместо(\"Провести\")\n\
+             Процедура Расш_Провести()\n\
+             Перем З;\n\
+             З = Новый Запрос(\"ВЫБРАТЬ &Дата КАК Дата\");\n\
+             #Если Не МобильноеПриложениеСервер Тогда\n\
+             З.Выполнить();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+        );
+        assert!(merged.is_empty(), "weaving must respect base mobile modes: {merged:?}");
     }
 
     fn check_paired_object_extension(base_text: &str, ext_text: &str) -> (Findings, Findings) {

@@ -822,6 +822,14 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         ide_db::SalsaProvider::new(&self.db, None).unshadowed_platform_global_calls(file_id, owner)
     }
 
+    fn owner_compilation_modes(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        ide_db::SalsaProvider::new(&self.db, None).owner_compilation_modes(file_id, owner)
+    }
+
     fn text_comparison_facts(
         &self,
         file_id: vfs::FileId,

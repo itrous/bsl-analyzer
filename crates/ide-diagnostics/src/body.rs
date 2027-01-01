@@ -77,6 +77,7 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
     let mut acc = Vec::new();
     hir_dispatch::collect_body_hir_diagnostics(ctx, &mut acc);
+    crate::platform_body_checks::collect_body_platform_diagnostics(ctx, &mut acc);
     hir_inference_dispatch::collect_body_inference_diagnostics(ctx, &mut acc);
     hir_inference_dispatch::collect_body_arg_diagnostics(ctx, &mut acc);
     crate::single_pass::collect_body_single_pass(ctx, &mut acc);

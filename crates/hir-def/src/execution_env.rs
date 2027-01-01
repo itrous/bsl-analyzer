@@ -685,13 +685,13 @@ fn enclosing_node(
     node
 }
 
-pub(crate) const MOBILE_APP_CLIENT: u8 = 1 << 0;
-pub(crate) const MOBILE_APP_SERVER: u8 = 1 << 1;
-pub(crate) const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
-pub(crate) const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
-pub(crate) const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
+pub const MOBILE_APP_CLIENT: u8 = 1 << 0;
+pub const MOBILE_APP_SERVER: u8 = 1 << 1;
+pub const MOBILE_STANDALONE_SERVER: u8 = 1 << 2;
+pub const MOBILE_SERVER: u8 = MOBILE_APP_SERVER | MOBILE_STANDALONE_SERVER;
+pub const MOBILE_ALL: u8 = MOBILE_APP_CLIENT | MOBILE_SERVER;
 
-pub(crate) const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
+pub const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
     (MOBILE_APP_CLIENT, PreprocSymbol::MobileAppClient),
     (MOBILE_APP_SERVER, PreprocSymbol::MobileAppServer),
     (MOBILE_STANDALONE_SERVER, PreprocSymbol::MobileStandaloneServer),
@@ -700,7 +700,7 @@ pub(crate) const MOBILE_RUNTIMES: [(u8, PreprocSymbol); 3] = [
 /// Full compilation-mode mask: `[server=false, server=true]` desktop/server
 /// environments plus mobile runtimes (`MobileAppClient`, `MobileAppServer`,
 /// `MobileStandaloneServer`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CompilationModes {
     pub desktop: [EnvFlags; 2],
     pub mobile: u8,
@@ -747,6 +747,19 @@ impl CompilationModes {
             mobile: self.mobile & !other.mobile,
         }
     }
+
+    /// Expand client compilation modes with the server modes reachable through a
+    /// client-to-server remote call.
+    pub fn with_remote_server_call(mut self) -> Self {
+        let caller_envs = self.desktop[0] | self.desktop[1];
+        if caller_envs.intersects(EnvFlags::SERVER_CALL_CALLERS) {
+            self.desktop[1] = self.desktop[1] | EnvFlags::SERVER;
+        }
+        if (self.mobile & MOBILE_APP_CLIENT) != 0 {
+            self.mobile |= MOBILE_SERVER;
+        }
+        self
+    }
 }
 
 /// Definite and possible masks for client/server, file infobase, and mobile modes.
@@ -756,6 +769,12 @@ pub struct ModeEnvs {
     pub possible: [EnvFlags; 2],
     pub definite_mobile: u8,
     pub possible_mobile: u8,
+}
+
+/// Mobile runtimes compatible with desktop environment set `env`.
+pub const fn mobile_mask_for_env(env: EnvFlags) -> u8 {
+    (if env.intersects(EnvFlags::MOBILE_CLIENT) { MOBILE_APP_CLIENT } else { 0 })
+        | (if env.intersects(EnvFlags::SERVER) { MOBILE_SERVER } else { 0 })
 }
 
 impl ModeEnvs {
@@ -799,19 +818,11 @@ impl ModeEnvs {
 
     fn narrow_by_env(self, env: EnvFlags) -> (CompilationModes, CompilationModes) {
         let env = if env.is_empty() { EnvFlags::ALL } else { env };
-        let (server_true, server_false) = initial_server_mode_envs(env);
-        let mobile_base =
-            if env.intersects(EnvFlags::MOBILE_CLIENT) { MOBILE_APP_CLIENT } else { 0 }
-                | if env.intersects(EnvFlags::SERVER) { MOBILE_SERVER } else { 0 };
-        let definite = CompilationModes {
-            desktop: [self.definite[0] & server_false, self.definite[1] & server_true],
-            mobile: self.definite_mobile & mobile_base,
-        };
-        let possible = CompilationModes {
-            desktop: [self.possible[0] & server_false, self.possible[1] & server_true],
-            mobile: self.possible_mobile & mobile_base,
-        };
-        (definite, possible)
+        let (st, sf) = initial_server_mode_envs(env);
+        let mask = CompilationModes { desktop: [sf, st], mobile: mobile_mask_for_env(env) };
+        let definite = CompilationModes { desktop: self.definite, mobile: self.definite_mobile }
+            .intersection(mask);
+        (definite, self.possible_modes().intersection(mask))
     }
 }
 
@@ -921,8 +932,7 @@ fn conditional_env_for_node_full(
                         .as_deref()
                         .map_or(PreprocCondition::Unknown, PreprocCondition::parse);
                     let (def_mob, poss_mob) = if track_mobile {
-                        eval_mobile_branch(
-                            &condition,
+                        condition.narrow_mobile_branch(
                             &mut remaining_mobile,
                             &mut possible_remaining_mobile,
                         )
@@ -959,31 +969,6 @@ fn conditional_env_for_node_full(
         cur = tree.parent(chain_if);
     }
     Some((env, possible.without(env), contradiction, definite_mobile, possible_mobile))
-}
-
-fn eval_mobile_branch(
-    condition: &PreprocCondition,
-    remaining: &mut u8,
-    possible_remaining: &mut u8,
-) -> (u8, u8) {
-    let mut def = 0u8;
-    let mut poss = 0u8;
-    for (bit, runtime) in MOBILE_RUNTIMES {
-        match condition.eval_mobile_app(runtime) {
-            Some(true) => {
-                def |= *remaining & bit;
-                *remaining &= !bit;
-                poss |= *possible_remaining & bit;
-                *possible_remaining &= !bit;
-            }
-            Some(false) => {}
-            None => {
-                *remaining &= !bit;
-                poss |= *possible_remaining & bit;
-            }
-        }
-    }
-    (def, poss)
 }
 
 pub fn is_compilation_directive(kind: &AnnotationKind) -> bool {

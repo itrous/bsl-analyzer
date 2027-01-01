@@ -934,6 +934,21 @@ mod tests {
         assert_eq!(compiled.len(), 2, "the server compiles the method: {compiled:?}");
         let undecided = module("Линукс");
         assert_eq!(undecided.len(), 2, "the region is undecided: {undecided:?}");
+
+        let nested_mobile_dead = in_server_module(
+            "Функция Три(А, Б, В) Экспорт\n    Возврат А;\nКонецФункции\n\n\
+             Процедура Тест() Экспорт\n\
+             #Если МобильноеПриложениеСервер Тогда\n\
+             #Если ТонкийКлиент Тогда\n\
+                 Х = Три(1, 2);\n\
+             #КонецЕсли\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            nested_mobile_dead.is_empty(),
+            "nested #Если ТонкийКлиент inside #Если МобильноеПриложениеСервер is dead: {nested_mobile_dead:?}"
+        );
     }
 
     #[test]
@@ -953,5 +968,57 @@ mod tests {
             DiagnosticCode::MissedRequiredParameter,
             expect![[r#""#]],
         );
+    }
+
+    #[test]
+    fn mobile_client_branch_resolves_local_server_method_over_builtin() {
+        const CONFIG_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Configuration uuid="00000000-0000-0000-0000-000000000001">
+        <Properties><Name>Тест</Name></Properties>
+        <ChildObjects><CommonModule>Мой</CommonModule></ChildObjects>
+    </Configuration>
+</MetaDataObject>"#;
+        const MODULE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <CommonModule uuid="00000000-0000-0000-0000-000000000002">
+        <Properties>
+            <Name>Мой</Name>
+            <Server>true</Server>
+            <ClientManagedApplication>true</ClientManagedApplication>
+        </Properties>
+    </CommonModule>
+</MetaDataObject>"#;
+        const PATH: &str = "CommonModules/Мой/Ext/Module.bsl";
+        for callee_prefix in ["", "#Если МобильноеПриложениеСервер Тогда\n"]
+        {
+            let callee_suffix = if callee_prefix.is_empty() { "" } else { "\n#КонецЕсли" };
+            let src = format!(
+                "&НаКлиенте\nПроцедура Тест(Значение)\n\
+                 #Если МобильноеПриложениеКлиент Тогда\n\
+                     Р = Формат(Значение);\n\
+                 #КонецЕсли\n\
+                 КонецПроцедуры\n\n\
+                 {callee_prefix}&НаСервере\nФункция Формат(Значение) Экспорт\n\
+                     Возврат Значение;\n\
+                 КонецФункции{callee_suffix}\n"
+            );
+            let diags: Vec<_> = crate::test_utils::check_config_files_with_unreadable(
+                &[
+                    ("Configuration.xml", CONFIG_XML),
+                    ("CommonModules/Мой.xml", MODULE_XML),
+                    (PATH, &src),
+                ],
+                PATH,
+                &[],
+            )
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::MissedRequiredParameter)
+            .collect();
+            assert!(
+                diags.is_empty(),
+                "local &НаСервере Формат must shadow builtin inside #Если МобильноеПриложениеКлиент: {diags:?}"
+            );
+        }
     }
 }

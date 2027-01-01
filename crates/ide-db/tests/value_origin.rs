@@ -1218,3 +1218,67 @@ fn public_walk_does_not_take_an_index_element_for_the_container() {
     // definition still reaches the read (`Other`) instead of taking the element's `TypeName`.
     assert_eq!(origin(src), ValueOrigin::Other);
 }
+
+#[test]
+fn mobile_remote_server_reference_call_and_uncertain_mobile_var_decl() {
+    let remote_src = "#Если МобильноеПриложениеКлиент Или МобильноеПриложениеСервер Или МобильныйАвтономныйСервер Тогда\n\
+                      &НаСервере\n\
+                      Процедура Сменить(Арг)\n\
+                      Арг = 1;\n\
+                      КонецПроцедуры\n\
+                      #Иначе\n\
+                      &НаСервере\n\
+                      Процедура Сменить(Знач Арг)\n\
+                      КонецПроцедуры\n\
+                      #КонецЕсли\n\
+                      #Если МобильноеПриложениеКлиент Тогда\n\
+                      &НаКлиенте\n\
+                      Процедура П(О)\n\
+                      Перем Имя;\n\
+                      Имя = Строка(ТипЗнч(О));\n\
+                      Сменить(Имя);\n\
+                      Итог = Имя;\n\
+                      КонецПроцедуры\n\
+                      #КонецЕсли";
+    let (db, file_id) = setup_at("CommonForms/Форма/Ext/Form/Module.bsl", remote_src);
+    let mid = method(&db, file_id, "П");
+    let body = db.method_body_ref(MethodIdInput::new(&db, mid));
+    let read = assigned_value(body, "Итог");
+    assert_eq!(
+        hir_ty::value_origin::value_origin_of(
+            &db,
+            file_id,
+            DefWithBodyId::Method(mid.local_id),
+            read
+        ),
+        ValueOrigin::Unproven(Unproven::Rewritten)
+    );
+
+    let uncertain_src = "Перем Имя;\n\
+                         #Если МобильноеПриложениеСервер Тогда\n\
+                         Процедура П(О)\n\
+                         #Если НеизвестныйСимвол Тогда\n\
+                         Перем Имя;\n\
+                         #КонецЕсли\n\
+                         Имя = Строка(ТипЗнч(О));\n\
+                         Сбросить();\n\
+                         Итог = Имя;\n\
+                         КонецПроцедуры\n\
+                         Процедура Сбросить()\n\
+                         Имя = 1;\n\
+                         КонецПроцедуры\n\
+                         #КонецЕсли";
+    let (db2, file_id2) = setup_at("Ext/SessionModule.bsl", uncertain_src);
+    let mid2 = method(&db2, file_id2, "П");
+    let body2 = db2.method_body_ref(MethodIdInput::new(&db2, mid2));
+    let read2 = assigned_value(body2, "Итог");
+    assert_ne!(
+        hir_ty::value_origin::value_origin_of(
+            &db2,
+            file_id2,
+            DefWithBodyId::Method(mid2.local_id),
+            read2
+        ),
+        ValueOrigin::TypeNameText
+    );
+}
