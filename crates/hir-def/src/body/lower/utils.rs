@@ -25,6 +25,26 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     }
 }
 
+pub(super) fn is_query_opener(word: &str) -> bool {
+    stdx::case::eq_ignore_case(word, "select")
+        || stdx::case::eq_ignore_case(word, "выбрать")
+        || stdx::case::eq_ignore_case(word, "drop")
+        || stdx::case::eq_ignore_case(word, "уничтожить")
+}
+
+/// Replaces `text[..swallowed_len]` byte-for-byte with ASCII spaces (preserving `\n`) so
+/// a prefix absorbed by an unclosed `//` comment or string from a preceding constant operand
+/// is never re-parsed as SDBL while every later byte offset stays identical.
+pub(super) fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
+    let limit = swallowed_len.min(text.len());
+    if limit == 0 || !text.is_char_boundary(limit) {
+        return;
+    }
+    let prefix: String =
+        text.as_bytes()[..limit].iter().map(|&b| if b == b'\n' { '\n' } else { ' ' }).collect();
+    text.replace_range(..limit, &prefix);
+}
+
 fn has_sdbl_keyword(s: &str) -> bool {
     let lower = stdx::case::fold_lower_per_char(s);
 
@@ -66,7 +86,7 @@ fn is_word_boundary(b: u8) -> bool {
 }
 
 /// Skips leading whitespace and SDBL `//` line comments.
-fn skip_sdbl_trivia(mut remaining: &str) -> &str {
+pub(super) fn skip_sdbl_trivia(mut remaining: &str) -> &str {
     loop {
         remaining = remaining.trim_start();
         if remaining.starts_with("//") {
@@ -93,7 +113,7 @@ fn has_content_after_drop(mut remaining: &str) -> bool {
 }
 
 /// The first word outside comments and the text after it.
-fn split_first_significant_word(s: &str) -> (&str, &str) {
+pub(super) fn split_first_significant_word(s: &str) -> (&str, &str) {
     let remaining = skip_sdbl_trivia(s);
     if remaining.is_empty() {
         return ("", "");

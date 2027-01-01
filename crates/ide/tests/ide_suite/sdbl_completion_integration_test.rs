@@ -135,3 +135,34 @@ fn test_completion_after_dot_followed_by_kak_alias() {
         "trailing-dot before КАК alias must surface subquery field `Поле2`; got: {labels:?}"
     );
 }
+
+#[test]
+fn test_completion_in_tail_literal_after_dynamic_package_prefix() {
+    let code = r#"Функция ТестЗапрос()
+    Запрос = Новый Запрос;
+    Запрос.Текст = Начало() + " КАК Т; " +
+    "ВЫБРАТЬ
+    |   Внутренний. КАК Ссылка
+    |ИЗ
+    |   (ВЫБРАТЬ
+    |       Т.Наименование КАК Поле1,
+    |       Т.Код КАК Поле2
+    |   ИЗ
+    |       Справочник.Номенклатура КАК Т) КАК Внутренний";
+    Возврат Запрос.Выполнить();
+КонецФункции"#;
+
+    let (analysis, file_id) = create_analysis(code);
+    let dot_pos =
+        code.find("Внутренний. КАК").expect("must find dot-then-КАК site") + "Внутренний.".len();
+    let completions = analysis.completions(file_id, dot_pos as u32, None, ide::Locale::Ru);
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+    assert!(
+        labels.contains(&"Поле1"),
+        "tail literal after dynamic prefix must keep subquery field `Поле1`; got: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"Поле2"),
+        "tail literal after dynamic prefix must keep subquery field `Поле2`; got: {labels:?}"
+    );
+}

@@ -344,6 +344,177 @@ fn a_drop_query_keeps_its_table_name() {
 }
 
 #[test]
+fn a_piece_opening_with_a_separator_holds_the_query_after_it() {
+    for text in [
+        "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ";ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ";; ; select T.Ref from Catalog.Goods as T",
+        " ; УНИЧТОЖИТЬ ВТ",
+    ] {
+        // The text stays whole: positions inside the literal are counted from its start.
+        assert_eq!(collected_query_texts(&format!("Начало() + \"{text}\"")), [text]);
+        assert_eq!(collected_query_texts(&format!("Начало() + \"{text}\" + Конец()")), [text]);
+        assert_eq!(collected_query_texts(&format!("Начало() + ?(Флаг, \"{text}\", \"\")")), [text]);
+        // An opening operand without a word says nothing about the text.
+        assert_eq!(collected_query_texts(&format!("\"{text}\" + Конец()")), [text]);
+        assert_eq!(collected_query_texts(&format!("\"\" + Начало() + \"{text}\"")), [text]);
+    }
+    assert_eq!(
+        collected_query_texts("Начало() + \"// первый\n|; УНИЧТОЖИТЬ ВТ\""),
+        ["// первый\n; УНИЧТОЖИТЬ ВТ"]
+    );
+    assert_eq!(
+        collected_query_texts(
+            "Начало() + \"\n|;\n|// первый; второй\n|;\n|ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т\""
+        ),
+        ["\n;\n// первый; второй\n;\nВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
+    );
+}
+
+#[test]
+fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
+    for (text, expected_after_semi) in [
+        (
+            " ИЗ Справочник.Склады КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+            "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ),
+        (") КАК С; УНИЧТОЖИТЬ ВТ", "; УНИЧТОЖИТЬ ВТ"),
+        (
+            " КАК С ГДЕ С.Код / 2 = 1; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+            "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ),
+        (
+            " ГДЕ С.Код = \"а;\"\";\"; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+            "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т",
+        ),
+    ] {
+        let literal = text.replace('"', "\"\"");
+        for expr in [
+            format!("\"ВЫБРАТЬ \" + Поля() + \"{literal}\""),
+            format!("\"\" + Символы.ПС + \"ВЫБРАТЬ \" + Поля() + \"{literal}\""),
+            format!(
+                "\"// Склады\n|выбрать \" + ?(Флаг, Поля(), \"1\") + (\"{literal}\" + Конец())"
+            ),
+        ] {
+            let texts = collected_query_texts(&expr);
+            assert_eq!(texts.len(), 1, "{expr}");
+            assert_eq!(texts[0].len(), text.len(), "byte positions must stay intact: {expr}");
+            assert_eq!(texts[0].trim_start(), expected_after_semi, "{expr}");
+        }
+    }
+    // No part of this text is a query by itself, the whole is.
+    assert_eq!(
+        collected_query_texts(r#""УНИЧТОЖИТЬ; ВЫБРАТЬ 1" + Конец()"#),
+        ["УНИЧТОЖИТЬ; ВЫБРАТЬ 1"]
+    );
+    // A trailing `//` comment in the opening does not swallow the following piece, and a DROP
+    // after a bare `ВЫБРАТЬ ` opener is still recognised.
+    let after_comment = collected_query_texts(
+        r#""ВЫБРАТЬ // поля" + Поля() + " КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+    );
+    assert_eq!(after_comment.len(), 1);
+    assert_eq!(after_comment[0].trim_start(), "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т");
+    assert_eq!(
+        collected_query_texts(r#""ВЫБРАТЬ " + Поля() + "; УНИЧТОЖИТЬ ВТ""#),
+        ["; УНИЧТОЖИТЬ ВТ"]
+    );
+    // Adjacent spaces across `+` do not suppress a standalone query in the second literal.
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один; " + " ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т" + Условие"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один; ", " ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т"]
+    );
+    // A literal that closes a string opened in the immediately preceding constant operand has
+    // its closing quote and pre-`;` tail masked so the query after `;` stays visible.
+    let after_quote = collected_query_texts(
+        r#""ВЫБРАТЬ 1 КАК Один; " + Начало() + "ВЫБРАТЬ ""текст" + """ КАК Поле; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+    );
+    assert_eq!(after_quote.len(), 2);
+    assert_eq!(after_quote[0], "ВЫБРАТЬ 1 КАК Один; ");
+    assert_eq!(after_quote[1].trim_start(), "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т");
+}
+
+#[test]
+fn a_separator_does_not_make_a_piece_of_text_a_query() {
+    for value in [
+        r#"Начало() + ";""#,
+        r#"Начало() + "; " + Конец()"#,
+        r#"Начало() + "; выбрать склад вручную""#,
+        r#"Начало() + "; выбрать склад; список взят из базы""#,
+        r#"Начало() + "; Организация = ВЫБРАТЬ Т.Ссылка ИЗ Т""#,
+        r#"Начало() + "; УНИЧТОЖИТЬ""#,
+        // A literal standing alone is checked as the text to execute, not as a piece of one.
+        r#""; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+        // The separator belongs to a comment or to a string of the query.
+        r#""ВЫБРАТЬ " + Поля() + " // ; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+        r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""""#,
+        r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""#,
+        r#"Начало() + "/" + "/; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
+    ] {
+        assert!(collected_query_texts(value).is_empty(), "{value}");
+    }
+    // A `//` comment started in a preceding constant operand swallows `; ВЫБРАТЬ ...` in the
+    // following literal, including across a `?()` branch boundary.
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один // "]
+    );
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один // " + ?(Флаг, "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т", "")"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один // "]
+    );
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = " + Условие + "/" + "/; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = "]
+    );
+    // Long chains of optional `?()` clauses (both plain and `;`-bearing) stay linear without
+    // re-walking the outer `+` chain per branch.
+    let mut chained = String::from(r#""ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА""#);
+    for i in 0..48 {
+        chained.push_str(&format!(r#" + ?(Флаг{i}, " И &А{i}", "")"#));
+    }
+    assert_eq!(collected_query_texts(&chained), ["ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА"]);
+
+    let mut semi_prose = String::from("Префикс");
+    for i in 0..48 {
+        semi_prose.push_str(&format!(r#" + ?(Флаг{i}, "Поле{i};", "")"#));
+    }
+    assert!(collected_query_texts(&semi_prose).is_empty());
+
+    let mut semi_queries = String::from(r#""ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА""#);
+    for i in 0..100 {
+        semi_queries.push_str(&format!(r#" + ?(Флаг{i}, "; ВЫБРАТЬ 1 КАК Один", "")"#));
+    }
+    assert_eq!(collected_query_texts(&semi_queries).len(), 101);
+}
+
+#[test]
+fn a_text_that_does_not_open_with_a_query_is_not_a_package() {
+    for value in [
+        r#""Файл " + Имя + " не найден; выбрать файл из каталога?""#,
+        r#"Имя + " не найден; выбрать файл из каталога?""#,
+        r#""" + Символы.ПС + "Файл " + Имя + "; выбрать файл из каталога?""#,
+        r#""Выбрать файл: " + Имя + "; выбрать другой из списка""#,
+        r#""Выбрать 1 файл: " + Имя + "; выбрать другой из списка""#,
+        r#""Выбрать файл вручную" + "; выбрать другой из списка " + Имя"#,
+        r#""Шаг " + Имя + ": в меню """ + ?(Флаг, "Файл"" выбрать файл из списка; нажать ОК", "Сервис"" открыть настройки")"#,
+        r#""Найдено: " + Количество + "; уничтожить их?""#,
+        r#""Склад: " + ?(Флаг, "; выбрать склад из списка", Имя)"#,
+        r#""SET NOCOUNT ON; SELECT TOP 10 * FROM dbo.Users WHERE Id = " + Код"#,
+        r#""SET NOCOUNT ON" + Режим + "; SELECT TOP 10 * FROM dbo.Users""#,
+    ] {
+        assert!(collected_query_texts(value).is_empty(), "{value}");
+    }
+}
+
+#[test]
 fn test_multiple_queries_in_method() {
     let method = parse_method(
         r#"

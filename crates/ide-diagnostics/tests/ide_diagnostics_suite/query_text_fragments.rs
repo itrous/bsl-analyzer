@@ -13,6 +13,10 @@ use text_size::TextSize;
 use vfs::{FileId, FileSet, VfsPath};
 
 fn query_errors(source: &str) -> Vec<Diagnostic> {
+    diagnostics_of(source, DiagnosticCode::QueryParseError)
+}
+
+fn diagnostics_of(source: &str, code: DiagnosticCode) -> Vec<Diagnostic> {
     let mut db = RootDatabaseImpl::new();
     let file_id = FileId(0);
     let mut files = FileSet::default();
@@ -22,7 +26,7 @@ fn query_errors(source: &str) -> Vec<Diagnostic> {
     db.set_file_text(file_id, source);
     ide_diagnostics::file_diagnostics(&db, file_id, &DiagnosticsConfig::all_enabled())
         .into_iter()
-        .filter(|diagnostic| diagnostic.code == DiagnosticCode::QueryParseError)
+        .filter(|diagnostic| diagnostic.code == code)
         .collect()
 }
 
@@ -183,6 +187,67 @@ fn a_piece_of_an_optional_join_is_not_reported() {
         let text = format!("\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т {piece}\"");
         assert_silent(&format!("\tВозврат Новый Запрос({text} + Имя + \"}}\");"));
         assert_silent(&format!("\tВозврат Новый Запрос({text});"));
+    }
+}
+
+#[test]
+fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
+    for piece in [
+        "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т",
+        "\n\t|;\n\t|////////\n\t|// второй; запрос\n\t|;\n\t|ВЫБРАТЬ\n\t|\tТ.Ссылка\n\t|ИЗ Справочник.Валюты КАК Т",
+        " КАК Х ГДЕ Х.Имя = \"\"а;\"\"; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т",
+    ] {
+        let source =
+            method(&format!("\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один;\" + Имя + \"{piece}\");"));
+        let field = source.find("Т.Ссылка").unwrap();
+        let without_alias = diagnostics_of(&source, DiagnosticCode::AssignAliasFieldsInQuery);
+        assert_eq!(
+            without_alias.iter().map(|d| (d.range.start().into(), d.range.len().into())).collect::<Vec<_>>(),
+            [(field, "Т.Ссылка".len())],
+            "{source}"
+        );
+        assert_eq!(query_errors(&source).len(), 0, "a piece has no errors of its own\n{source}");
+    }
+    // An implicit alias split across adjacent string literals in a constant concatenation
+    // receives `КАК ` right before the first piece of the alias (never between `+` and the
+    // second literal).
+    let split_alias =
+        method("\tВозврат Новый Запрос(\"ВЫБРАТЬ Т.Код Co\" + \"de ИЗ Справочник.Товары КАК Т\");");
+    let split_diags = diagnostics_of(&split_alias, DiagnosticCode::AssignAliasFieldsInQuery);
+    assert_eq!(split_diags.len(), 1, "{split_alias}");
+    let edit = &split_diags[0].fixes[0].edits[0];
+    let mut fixed = split_alias.clone();
+    fixed.replace_range(
+        usize::from(edit.range.start())..usize::from(edit.range.end()),
+        &edit.new_text,
+    );
+    assert!(
+        fixed.contains("\"ВЫБРАТЬ Т.Код КАК Co\" + \"de ИЗ Справочник.Товары КАК Т\""),
+        "{fixed}"
+    );
+    // Spaces on both sides of `+` do not swallow a standalone `SELECT` in the next literal.
+    let adjacent_spaces = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один; \" + \" ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т\" + Условие);",
+    );
+    assert_eq!(
+        diagnostics_of(&adjacent_spaces, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{adjacent_spaces}"
+    );
+    // A `UNION` tail belonging to an earlier query before `;` is masked so its branch is not
+    // misdiagnosed as a standalone main `SELECT`, and prose after a closing quote or a prose
+    // opening (`"Выбрать файл: "`) is not treated as a query package.
+    for silent_alias in [
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ \" + ?(Флаг, \"Т.Код КАК Код\", \"Т.Артикул КАК Код\") + \" ИЗ Справочник.Товары КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Скл.Код ИЗ Справочник.Склады КАК Скл; ВЫБРАТЬ 1 КАК Один\");",
+        "\tСообщить(\"Шаг \" + Имя + \": в меню \"\"\" + ?(Флаг, \"Файл\"\" выбрать файл из списка; нажать ОК\", \"Сервис\"\" открыть настройки\"));",
+        "\tТекст = \"Выбрать файл: \" + Имя + \"; выбрать другой из списка\";",
+        "\tСообщить(\"Выбрать 1 файл: \" + Имя + \"; выбрать другой из списка\");",
+    ] {
+        let source = method(silent_alias);
+        assert!(
+            diagnostics_of(&source, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+            "{source}"
+        );
     }
 }
 

@@ -23,7 +23,10 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 pub(crate) fn build_alias_fix(
     field_name: &Option<String>,
     raw_name: &Option<String>,
+    query_range: TextRange,
     bsl_range: TextRange,
+    mapper: &crate::sdbl_utils::SdblPositionMapper,
+    query_text: &str,
 ) -> Vec<Fix> {
     match (field_name, raw_name) {
         (None, Some(name)) => {
@@ -37,8 +40,14 @@ pub(crate) fn build_alias_fix(
             )]
         }
         (Some(name), _) => {
-            let alias_byte_len = name.len() as u32;
-            let insert = bsl_range.end() - line_index::TextSize::from(alias_byte_len);
+            let alias_byte_len = line_index::TextSize::from(name.len() as u32);
+            let insert = query_range
+                .end()
+                .checked_sub(alias_byte_len)
+                .map(|alias_start| {
+                    mapper.map_range(TextRange::empty(alias_start), query_text).start()
+                })
+                .unwrap_or_else(|| bsl_range.end() - alias_byte_len);
             vec![Fix::safe(
                 format!("Добавить ключевое слово КАК перед '{}'", name),
                 vec![TextEdit {
@@ -80,7 +89,7 @@ pub(crate) fn dispatch(
         } else {
             "Поле в подзапросе должно иметь псевдоним с ключевым словом AS/КАК".to_string()
         };
-        let fixes = build_alias_fix(field_name, raw_name, bsl_range);
+        let fixes = build_alias_fix(field_name, raw_name, *range, bsl_range, mapper, query_text);
         diagnostics.push(Diagnostic {
             code,
             message,
