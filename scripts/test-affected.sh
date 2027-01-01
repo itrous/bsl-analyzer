@@ -51,6 +51,10 @@ done
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+# Disable incremental compilation by default to avoid multi-GB target/debug/incremental/
+# write amplification in ephemeral worktrees (respect explicit caller override).
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+
 # Cap local concurrency so parallel worktree runs do not saturate CPU or spill into swap.
 if [ -z "${CI:-}" ]; then
     export RUST_TEST_THREADS="${RUST_TEST_THREADS:-6}"
@@ -258,7 +262,10 @@ def run_test_binaries(tests, bin_exes, extra, jobs):
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [pool.submit(run_one, item) for item in ordered]
         for fut in concurrent.futures.as_completed(futures):
-            res = fut.result()
+            try:
+                res = fut.result()
+            except concurrent.futures.CancelledError:
+                continue
             if res is None:
                 continue
             pkg_name, target_name, exe, rc, output = res
@@ -383,12 +390,10 @@ if [ "$MODE" = "none" ]; then
     exit 0
 fi
 
-# When running inside a pio workspace-seed worktree, keep `--workspace` compilation so Cargo
-# preserves the exact feature unification of the warm seed instead of rebuilding 30+ crates.
+# Opt-in escape hatch to force `--workspace` compilation; disabled by default (including in
+# pio workspace-seed worktrees) so subset runs only compile and link the affected packages
+# instead of relinking all workspace integration test binaries.
 WORKSPACE_BUILD="${TEST_AFFECTED_WORKSPACE_BUILD:-0}"
-if [ -f "$REPO_ROOT/target/.pio-work-mount" ]; then
-    WORKSPACE_BUILD=1
-fi
 
 PKG_ARGS=()
 if [ "$MODE" = "workspace" ]; then
