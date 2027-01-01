@@ -492,6 +492,7 @@ fn render_card_with_graph(
     let mut degraded = card.semantics_unavailable;
     let mut indexing = false;
     let mut busy = false;
+    let mut failed = None;
 
     // The node's durable id, published whether or not the graph is up. It is derived from the
     // declaration, so it is knowable while the graph still indexes — and `references` prints
@@ -535,6 +536,10 @@ fn render_card_with_graph(
                 body["usages_unavailable"] = json!("graph indexing");
                 indexing = true;
             }
+            (Some(_), GraphUsagesSource::Failed(failure)) => {
+                body["usages_unavailable"] = json!("graph unavailable");
+                failed = Some(failure);
+            }
             (None, _) => {}
         }
     }
@@ -568,6 +573,11 @@ fn render_card_with_graph(
                 busy,
                 ReasonCode::GraphBusy,
                 "the call graph is busy serving other requests; retry shortly",
+            )
+            .when(
+                failed.is_some(),
+                ReasonCode::ModalityDegraded,
+                failed.as_deref().unwrap_or_default(),
             )
         // Deliberately NOT stamped here: the workspace-wide unread counter. This answer is
         // one resolved symbol, and a hole in an unrelated module does not make it less
@@ -1415,6 +1425,21 @@ mod tests {
         assert_eq!(reasons[0]["code"], "graph_busy");
     }
 
+    #[test]
+    fn a_card_over_a_graph_that_will_not_come_says_why() {
+        let card = method_card();
+        let roots = stand_roots();
+        let graph = GraphUsagesSource::Failed("held by pid 7".to_owned());
+        let result = render_card(&card, graph, DEFAULT_TOP_MODULES, 6000, &stamp(&roots));
+        let body = result.structured_content.unwrap();
+        serde_json::from_value::<SymbolInfoOutput>(body.clone()).expect("ok output schema shape");
+        assert_eq!(body["usages_unavailable"], "graph unavailable");
+        assert_eq!(
+            body["freshness"]["completeness"]["reasons"],
+            json!([{"code": "modality_degraded", "detail": "held by pid 7"}])
+        );
+    }
+
     /// The card keeps its legacy 1-based `definition.line` AND gains the contract location:
     /// both are asserted together, because dropping either is the failure this step exists
     /// to prevent.
@@ -1633,6 +1658,7 @@ mod tests {
             analysis.database(),
             Some(&roots),
             &found,
+            None,
         );
 
         let body =
@@ -1687,7 +1713,7 @@ mod tests {
         let source = crate::graph_query::GraphNameSource::absent(ide::ProviderState::NotReady);
         let query = ide::NameQuery::new("СтрНайт", DEFAULT_CANDIDATE_LIMIT);
         let found = ide::lookup_names(db, &query, &[&source]);
-        let answer = crate::tools::name_answer::NameAnswer::render(db, Some(&roots), &found);
+        let answer = crate::tools::name_answer::NameAnswer::render(db, Some(&roots), &found, None);
         let body = render_not_found("СтрНайт", answer, &stamp(&roots)).structured_content.unwrap();
 
         assert_eq!(body["resolved"], false, "{body}");

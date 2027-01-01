@@ -16,7 +16,10 @@ use syntax::TextRange;
 use super::SessionFiles;
 use crate::{
     graph_query::GraphDb,
-    tools::{graph, location as loc, redact::redact_secrets, response::structured},
+    tools::{
+        graph, location as loc, name_answer::graph_failure, redact::redact_secrets,
+        response::structured,
+    },
     GraphParams,
 };
 
@@ -849,9 +852,13 @@ fn graph_name_source<'a>(
         crate::graph::OptionalGraphSnapshot::Ready(_) => {
             crate::graph_query::GraphNameSource::absent(graph_provider_state(&graph.status(), true))
         }
-        crate::graph::OptionalGraphSnapshot::Absent => crate::graph_query::GraphNameSource::absent(
-            graph_provider_state(&graph.status(), false),
-        ),
+        crate::graph::OptionalGraphSnapshot::Absent => match graph_failure(graph) {
+            Some(failure) => crate::graph_query::GraphNameSource::failed(failure),
+            None => crate::graph_query::GraphNameSource::absent(graph_provider_state(
+                &graph.status(),
+                false,
+            )),
+        },
     }
 }
 
@@ -866,6 +873,9 @@ impl ide::ExternalNameSource for SessionNames<'_> {
     }
     fn state(&self) -> ide::ProviderState {
         ide::ProviderState::Answered
+    }
+    fn failure(&self) -> Option<&str> {
+        None
     }
     fn categories(&self) -> &'static [ide::NameCategory] {
         &[ide::NameCategory::ModuleMethod]

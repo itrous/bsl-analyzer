@@ -2997,7 +2997,7 @@ impl McpServer {
                             }
                             Ok(tools::symbol_info::render_card(
                                 &card,
-                                snapshot.into(),
+                                tools::name_answer::GraphUsagesSource::new(snapshot, &graph),
                                 tools::symbol_info::DEFAULT_TOP_MODULES,
                                 max_output_tokens,
                                 &stamp,
@@ -3031,6 +3031,7 @@ impl McpServer {
                                     db,
                                     Some(resident.workspace_roots()),
                                     &found,
+                                    source.failure(),
                                 )
                             });
                             match answer {
@@ -5258,7 +5259,46 @@ mod graph_supersession_contract {
         let body = waiting.structured_content.expect("not_ready is structured");
         assert_eq!(body["status"], "not_ready");
         assert!(body["retry_after_ms"].is_u64(), "{body}");
-        assert_eq!(body["detail"], refused.message.replacen("graph", "search index", 1));
+        let index_held = refused.message.replacen("graph", "search index", 1);
+        assert_eq!(body["detail"], index_held);
+
+        // Every other answer that depends on the directory names the holder too. None of them
+        // calls it a build: nothing is being built, so nothing is worth waiting for.
+        state.diagnostics().ensure_loading();
+        crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
+        let resolved = server.graph(resolve_params("Считать"), token()).await.unwrap();
+        let body = resolved.structured_content.expect("resolve is structured");
+        let names_the_holder = |body: &serde_json::Value, detail: &str| {
+            let reasons = &body["freshness"]["completeness"]["reasons"];
+            let degraded = serde_json::json!({"code": "modality_degraded", "detail": detail});
+            assert!(reasons.as_array().unwrap().contains(&degraded), "{reasons}");
+            assert!(!reasons.to_string().contains("index_building"), "{reasons}");
+        };
+        let unconsulted = format!(
+            "some name sources could not be consulted (graph: failed): {}",
+            refused.message
+        );
+        names_the_holder(&body, &unconsulted);
+
+        let rmcp::model::CallToolResponse::Complete(card) = server
+            .symbol_info(symbol_params("Сервер.Считать"), token(), tasks::TaskCapable(false))
+            .await
+            .unwrap()
+        else {
+            panic!("expected inline symbol_info response");
+        };
+        let body = card.structured_content.expect("the card is structured");
+        assert_eq!(body["usages_unavailable"], "graph unavailable", "{body}");
+        names_the_holder(&body, &refused.message);
+
+        let asked =
+            Parameters(serde_json::from_value(serde_json::json!({"action": "status"})).unwrap());
+        let status = server.workspace_search(asked, token()).await.unwrap();
+        let text = &status.content[0].as_text().expect("status is prose").text;
+        assert!(text.contains(&format!("Lexical search: not ready - {index_held}")), "{text}");
+        assert!(!text.contains("still building"), "{text}");
+        let body = status.structured_content.as_ref().expect("status is structured");
+        assert_eq!(body["state"], "loading", "the boot still waits for the directory");
         server.shutdown();
     }
 
@@ -6229,7 +6269,7 @@ mod graph_supersession_contract {
         let server = McpServer::new(McpProfile::Workspace, state);
         let token = tokio_util::sync::CancellationToken::new;
 
-        assert_eq!(crate::contract::document()["contract_version"], "3.18");
+        assert_eq!(crate::contract::document()["contract_version"], "3.19");
         let held = crate::graph::test_support::hold_every_handle(&graph);
 
         // Requests that do not consult the graph must not wait for a handle.

@@ -200,6 +200,7 @@ pub(crate) fn answer(
             limit,
             max_output_tokens,
             resident.unread_count(),
+            external.iter().find_map(|source| source.failure()),
         )
     }))
 }
@@ -566,6 +567,7 @@ fn render(
     // walk over "the workspace" that quietly means "the part of it that could be read" is
     // the silent incompleteness this tool exists to end.
     unread_files: usize,
+    graph_failure: Option<&str>,
 ) -> Answer {
     let mut body = Map::new();
     body.insert("schema_version".into(), json!(SCHEMA_VERSION));
@@ -835,8 +837,13 @@ fn render(
                 );
             }
             if let Some(lookup) = &result.candidates {
-                let (lookup_body, lookup_completeness, cut) =
-                    lookup_value(db, roots, lookup, remaining_budget(&body, max_output_tokens));
+                let (lookup_body, lookup_completeness, cut) = lookup_value(
+                    db,
+                    roots,
+                    lookup,
+                    graph_failure,
+                    remaining_budget(&body, max_output_tokens),
+                );
                 completeness = lookup_completeness;
                 budget_cut |= cut;
                 body.insert("lookup".into(), lookup_body);
@@ -895,8 +902,13 @@ fn render(
             // names a source and shows nothing of what it could and could not
             // consult.
             if let Some(lookup) = &result.candidates {
-                let (lookup_body, lookup_completeness, cut) =
-                    lookup_value(db, roots, lookup, remaining_budget(&body, max_output_tokens));
+                let (lookup_body, lookup_completeness, cut) = lookup_value(
+                    db,
+                    roots,
+                    lookup,
+                    graph_failure,
+                    remaining_budget(&body, max_output_tokens),
+                );
                 completeness = lookup_completeness.when(
                     cut,
                     loc::ReasonCode::OutputBudget,
@@ -1274,9 +1286,10 @@ fn lookup_value(
     db: &ide::RootDatabaseImpl,
     roots: &WorkspaceRoots,
     lookup: &ide::NameLookupResult,
+    graph_failure: Option<&str>,
     budget: usize,
 ) -> (Value, loc::Completeness, bool) {
-    let mut answer = NameAnswer::render(db, Some(roots), lookup);
+    let mut answer = NameAnswer::render(db, Some(roots), lookup, graph_failure);
     let before = answer.candidates.len();
     let cut = trim_items_to_budget(&mut answer.candidates, budget);
     // `truncated` is the dictionary's own promise that the list is complete
@@ -1630,8 +1643,18 @@ mod tests {
             include_preview: None,
         };
         let anchor = ReferenceAnchor::Name("Catalog.Partners.Caption".into());
-        let answer =
-            render(&db, &roots, &result, &params, &anchor, None, DEFAULT_LIMIT, DEFAULT_BUDGET, 0);
+        let answer = render(
+            &db,
+            &roots,
+            &result,
+            &params,
+            &anchor,
+            None,
+            DEFAULT_LIMIT,
+            DEFAULT_BUDGET,
+            0,
+            None,
+        );
         assert_eq!(answer.body["outcome"], "partial");
         assert_eq!(answer.body["total"], 1);
         assert_eq!(answer.body["total_is_lower_bound"], true);
@@ -1786,7 +1809,7 @@ mod tests {
 
         salsa::Database::cancellation_token(&db).cancel();
         let caught = salsa::Cancelled::catch(AssertUnwindSafe(|| {
-            render(&db, &roots, &result, &params, &anchor, None, 0, DEFAULT_BUDGET, 0)
+            render(&db, &roots, &result, &params, &anchor, None, 0, DEFAULT_BUDGET, 0, None)
         }));
         assert!(
             matches!(caught, Err(salsa::Cancelled::Local)),
@@ -1898,6 +1921,7 @@ mod tests {
                 DEFAULT_LIMIT,
                 DEFAULT_BUDGET,
                 0,
+                None,
             )
         });
         let ResidentOutcome::Ready(answer, _) = out else {
@@ -2384,16 +2408,36 @@ mod tests {
         };
 
         let anchor = ide::ReferenceAnchor::Name("Продажи.Расчёт".to_owned());
-        let read_whole =
-            render(&db, &roots, &result, &params, &anchor, None, DEFAULT_LIMIT, DEFAULT_BUDGET, 0);
+        let read_whole = render(
+            &db,
+            &roots,
+            &result,
+            &params,
+            &anchor,
+            None,
+            DEFAULT_LIMIT,
+            DEFAULT_BUDGET,
+            0,
+            None,
+        );
         assert!(
             read_whole.completeness.is_complete(),
             "control: nothing was held out of service: {:?}",
             read_whole.completeness.to_value(),
         );
 
-        let with_a_hole =
-            render(&db, &roots, &result, &params, &anchor, None, DEFAULT_LIMIT, DEFAULT_BUDGET, 1);
+        let with_a_hole = render(
+            &db,
+            &roots,
+            &result,
+            &params,
+            &anchor,
+            None,
+            DEFAULT_LIMIT,
+            DEFAULT_BUDGET,
+            1,
+            None,
+        );
         let reasons = with_a_hole.completeness.to_value();
         assert!(
             reasons["reasons"]
