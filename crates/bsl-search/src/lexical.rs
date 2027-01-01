@@ -155,6 +155,85 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     Some((best + breadth_bonus).min(1.0))
 }
 
+/// The `bm25` of FTS5 for documents held in memory, over the statistics of the index they are
+/// listed with. Only ranks of one formula over one corpus can be sorted together: on any other
+/// scale a document changes its place because it was edited, whatever the edit was.
+pub(crate) struct Bm25 {
+    /// Lowercased query terms with their inverse document frequency.
+    terms: Vec<(String, f64)>,
+    average_length: f64,
+}
+
+impl Bm25 {
+    /// `terms` holds every query term with the number of indexed rows that contain it; `tokens`
+    /// is the length of all `rows` of the index together.
+    pub(crate) fn new(rows: u64, tokens: u64, terms: Vec<(&str, u64)>) -> Self {
+        let rarity = |holders: u64| {
+            let (rows, holders) = (rows as f64, holders as f64);
+            let idf = ((rows - holders + 0.5) / (holders + 0.5)).ln();
+            // FTS5 floors the weight of a term found in half of the rows or more.
+            if idf > 0.0 {
+                idf
+            } else {
+                1e-6
+            }
+        };
+        Self {
+            terms: terms
+                .into_iter()
+                .map(|(term, holders)| (term.to_lowercase(), rarity(holders)))
+                .collect(),
+            // An index without rows has no average; the order of the documents does not need one.
+            average_length: (tokens as f64 / rows.max(1) as f64).max(1.0),
+        }
+    }
+
+    /// The `rank` FTS5 would give the document: negative, smaller is better. `None` when the
+    /// document contains no term of the query.
+    pub(crate) fn rank(&self, document: &IndexedDocument) -> Option<f64> {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        let symbol = document.symbol_name.to_lowercase();
+        let text = document.text.to_lowercase();
+        let (symbol, text) = (words(&symbol), words(&text));
+        let length = (symbol.len() + text.len()) as f64;
+        let saturation = K1 * (1.0 - B + B * length / self.average_length);
+        let relevance: f64 = self
+            .terms
+            .iter()
+            .map(|(term, idf)| {
+                let phrase = words(term);
+                let found =
+                    phrase_occurrences(&symbol, &phrase) + phrase_occurrences(&text, &phrase);
+                idf * (found as f64 * (K1 + 1.0)) / (found as f64 + saturation)
+            })
+            .sum();
+        (relevance > 0.0).then_some(-relevance)
+    }
+
+    /// The `limit` best of `documents` with their ranks, the best first.
+    pub(crate) fn hits<'a>(
+        &self,
+        documents: impl Iterator<Item = &'a IndexedDocument>,
+        limit: usize,
+    ) -> Vec<(f64, SearchHit)> {
+        let mut ranked: Vec<_> =
+            documents.filter_map(|document| Some((self.rank(document)?, document))).collect();
+        ranked.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(rank, document)| (rank, SearchHit::from_document(document, rank_score(rank))))
+            .collect()
+    }
+}
+
+/// FTS5 `rank` is negative and *smaller is better*. Map it to a [0,1) score that *increases*
+/// with relevance, so that a consumer sorting by the score keeps the strongest match first.
+pub(crate) fn rank_score(rank: f64) -> f32 {
+    1.0 - 1.0 / (1.0 - rank as f32)
+}
+
 /// Whether a chunk's symbol metadata represents the declaration (part 1) of `symbol_name`.
 pub fn is_exact_symbol_definition(
     symbol_name: &str,
@@ -438,6 +517,46 @@ mod tests {
         let mut fresh = crate::SearchEngine::fts_only(&workspace.join("fresh.db")).unwrap();
         fresh.index_directory_fts(workspace).unwrap();
         assert_eq!(answers(&fresh), QUERIES, "indexed from scratch");
+    }
+
+    /// An edited file keeps its place among the matches: the list is the one an engine started
+    /// from scratch on the same files gives.
+    #[test]
+    fn an_edited_file_keeps_its_place_among_the_matches() {
+        let order = |engine: &crate::SearchEngine, query: &str, limit: usize| {
+            let hits = engine.text_search(query, limit, Some("code")).unwrap();
+            hits.into_iter().map(|hit| hit.symbol_name).collect::<Vec<_>>()
+        };
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let workspace = dir.path();
+        let module = |name: &str, body: &str| {
+            let text = format!("Процедура {name}()\n{body}КонецПроцедуры\n");
+            std::fs::write(workspace.join(format!("{name}.bsl")), text).unwrap();
+        };
+        let long = format!("\tА = Остаток;\n{}\tБ = Остаток;\n", "\tИтог = 0;\n".repeat(60));
+        module("Короткий", "\tА = Остаток;\n");
+        module("Средний", "\tА = Остаток;\n\tБ = Остаток;\n");
+        module("Длинный", &long);
+        let mut engine = crate::SearchEngine::fts_only(&workspace.join("running.db")).unwrap();
+        engine.index_directory_fts(workspace).unwrap();
+        engine.set_workspace_root(workspace);
+        engine.enable_workspace_watcher_mode();
+        engine.prime_workspace_overlay().unwrap();
+        let before = order(&engine, "Остаток", 10);
+        assert_eq!(before, ["Средний", "Короткий", "Длинный"]);
+
+        module("Длинный", &format!("{long}\t// проверка\n"));
+        assert!(engine.mark_workspace_path_dirty(workspace.join("Длинный.bsl")).unwrap());
+        assert_eq!(order(&engine, "Остаток", 10), before, "after the edit");
+        assert_eq!(order(&engine, "Остаток", 2), before[..2], "the limit drops the same match");
+        assert_eq!(engine.workspace_overlay_stats().unwrap().unwrap().overlay_files, 1);
+
+        let mut fresh = crate::SearchEngine::fts_only(&workspace.join("fresh.db")).unwrap();
+        fresh.index_directory_fts(workspace).unwrap();
+        for query in ["Остаток", "Остаток Средний", "Длинный", "Итог Остаток", "проверка"]
+        {
+            assert_eq!(order(&engine, query, 10), order(&fresh, query, 10), "{query}");
+        }
     }
 
     /// Every query answers the same from memory and from the FTS5 table the documents are

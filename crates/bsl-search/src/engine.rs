@@ -6528,6 +6528,16 @@ impl SearchEngine {
         limit: usize,
         collection: Option<&str>,
     ) -> Result<Vec<SearchHit>, SearchError> {
+        let ranked = self.ranked_persisted(query, limit, collection)?;
+        Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    fn ranked_persisted(
+        &self,
+        query: &str,
+        limit: usize,
+        collection: Option<&str>,
+    ) -> Result<Vec<(f64, SearchHit)>, SearchError> {
         let results = self.store.text_search(query, limit, collection)?;
 
         let ids: Vec<i64> = results.iter().map(|result| result.chunk_id).collect();
@@ -6536,12 +6546,7 @@ impl SearchEngine {
         let mut hits = Vec::with_capacity(results.len());
         for result in results {
             if let Some(info) = infos.get(&result.chunk_id).cloned() {
-                // FTS5 bm25 `rank` is negative and *smaller is better*. Map it to a [0,1) score
-                // that *increases* with relevance so any later descending re-sort (the overlay
-                // merge in `text_search_with_workspace_overlay`) keeps the strongest match first
-                // rather than inverting it.
-                let score = 1.0 - 1.0 / (1.0 - result.rank as f32);
-                hits.push(SearchHit {
+                let hit = SearchHit {
                     collection: info.collection,
                     root_id: info.root_id,
                     file_path: info.file_path,
@@ -6550,9 +6555,10 @@ impl SearchEngine {
                     text: info.text,
                     line_start: info.line_start,
                     line_end: info.line_end,
-                    score,
+                    score: crate::lexical::rank_score(result.rank),
                     source_span: info.source_span,
-                });
+                };
+                hits.push((result.rank, hit));
             }
         }
 
@@ -6578,14 +6584,17 @@ impl SearchEngine {
             return Ok(None);
         }
 
-        let mut combined = self.text_search_persisted(query, limit * 3, Some("code"))?;
-        combined.retain(|hit| {
+        let mut combined = self.ranked_persisted(query, limit * 3, Some("code"))?;
+        combined.retain(|(_, hit)| {
             !overlay.hidden_paths.contains(&FileKey::new(&hit.root_id, &hit.file_path))
         });
-        combined.extend(lexical_hits(&overlay, query, limit));
-        combined.sort_by(|lhs, rhs| rhs.score.total_cmp(&lhs.score));
+        let bm25 = self.store.bm25(query)?;
+        combined.extend(bm25.hits(overlay.lexical_documents.iter(), limit));
+        // By the rank and not by the score: an `f32` cannot tell apart the ranks of a term that
+        // most of the rows contain.
+        combined.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
         combined.truncate(limit);
-        Ok(Some(combined))
+        Ok(Some(combined.into_iter().map(|(_, hit)| hit).collect()))
     }
 
     /// Clone the currently published workspace overlay without refreshing fingerprints,
