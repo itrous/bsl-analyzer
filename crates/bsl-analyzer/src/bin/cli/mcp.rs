@@ -13,6 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use process_record::ProcessRecordGuard;
 use serde::{Deserialize, Serialize};
 
+mod paused_start;
 mod process_record;
 pub(crate) mod shared;
 
@@ -524,6 +525,9 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     // a typo in either knob must stop the launch, not surface on the first search.
     super::baseline_config::pool_max()?;
     let external = super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+    if let Some(dir) = args.source_dir.as_deref() {
+        paused_start::admit(dir, resolve_serve_mode(args.mode, profile_of(args.runtime_profile))?)?;
+    }
     if let Some(over) = &external {
         if !mcp_server::project::set_baseline_override(over.clone()) {
             return Err(io::Error::new(

@@ -32,6 +32,7 @@ mod lsp_live_vfs_g1;
 mod lsp_semantic_tokens_refresh;
 mod mcp_client_stderr;
 mod mcp_install_cli;
+mod mcp_paused_start_cli;
 mod method_declaration_diagnostics_cli;
 mod missing_form_event_handler_cli;
 mod nfd_paths_cli;

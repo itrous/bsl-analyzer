@@ -21,7 +21,7 @@ mod graph_query;
 mod http;
 mod indexing;
 mod initialization;
-pub use initialization::{refuse_initialization, InitializationFailure};
+pub use initialization::{refuse_initialization, refuse_stdio, InitializationFailure};
 #[cfg(test)]
 mod indexing_runtime_tests;
 #[cfg(test)]

@@ -152,6 +152,14 @@ backend не удалось. После подключения неожидан�
 Это сохраняет работу других клиентов. Приём private handshake и контекста
 broker ограничен отдельно; фоновые graph/diagnostics не продлевают эти сроки.
 
+Пока действует пауза чтения исходников (`source_pause` или файл
+`.bsl-analyzer/watch-paused`), новый сервер не может прочитать даже настройки
+проекта. В режимах `stdio` и брокера он ждёт конца паузы до 5 секунд, затем
+отвечает на `initialize` ошибкой с `state=paused`,
+`reason_code=owner_initialization_paused`, сроком `until_epoch_secs` и остатком
+`remaining_seconds` и завершается: после паузы клиента надо подключить заново.
+Уже открытые сеансы пауза не закрывает.
+
 В Windows launcher удерживает обычный дочерний app и его потомков в собственном
 Job Object с `KILL_ON_JOB_CLOSE`. Этот job разрешает явный `BREAKAWAY_OK`;
 только запуск постоянного broker использует `CREATE_BREAKAWAY_FROM_JOB` вместе
