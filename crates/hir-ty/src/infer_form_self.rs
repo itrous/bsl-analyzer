@@ -208,7 +208,11 @@ impl InferenceContext<'_> {
             decl_directives.iter().copied().find(hir_def::execution_env::is_compilation_directive);
         let base = possible.unwrap_or_else(|| {
             if let Some(dir) = decl_directive {
-                hir_def::execution_env::directive_env(Some(dir), metadata.module_type, &opts)
+                hir_def::execution_env::directive_env(
+                    Some(dir),
+                    metadata.module_type,
+                    &hir_def::execution_env::EnvOptions::all_runtimes(),
+                )
             } else {
                 EnvFlags::ALL
             }
