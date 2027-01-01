@@ -107,51 +107,61 @@ impl DeclaredNames {
         self.0.iter().map(|((kind, _), name)| (kind.english_name(), name.as_str()))
     }
 
-    /// Whether the metadata declarations currently confirm an exact `(english_type, name)`
-    /// owner ID (including roles, subsystems and common modules discovered outside the
-    /// object/register catalog). Any fold-matching declaration with a different spelling
-    /// rejects the incremental path.
-    pub fn confirms_metadata_owner(
+    /// Check whether every `(english_type, name)` owner ID is still confirmed by the
+    /// metadata declarations (including roles, subsystems and common modules discovered
+    /// outside the object/register catalog). Enumerates each auxiliary family at most once
+    /// per batch and returns the first unconfirmed owner.
+    pub fn first_unconfirmed_metadata_owner<'a>(
         &self,
         db: &dyn ConfigsDatabase,
         representative: FileId,
-        english_type: &str,
-        name: &str,
-    ) -> bool {
-        let Ok(kind) = english_type.parse::<MdoType>() else {
-            return false;
-        };
-        match kind {
-            MdoType::Role => {
-                let roles = db.enumerate_roles(representative);
-                exact_unique_match(roles.iter().map(|r| r.name()), name)
-            }
-            MdoType::Subsystem => {
-                let subsystems = db.enumerate_subsystems(representative);
-                let mut matched = false;
-                for s in &subsystems {
-                    let addr = s.address();
-                    if stdx::case::eq_ignore_case(addr, name) {
-                        let tail = addr.rsplit(".Subsystem.").next().unwrap_or(addr);
-                        if addr != name || tail != s.name() {
-                            return false;
-                        }
-                        matched = true;
-                    }
+        owners: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<(&'a str, &'a str)> {
+        let mut roles = None;
+        let mut subsystems = None;
+        let mut inventory = None;
+        for (english_type, name) in owners {
+            let Ok(kind) = english_type.parse::<MdoType>() else {
+                return Some((english_type, name));
+            };
+            let confirmed = match kind {
+                MdoType::Role => {
+                    let list = roles.get_or_insert_with(|| db.enumerate_roles(representative));
+                    exact_unique_match(list.iter().map(|r| r.name()), name)
                 }
-                matched
+                MdoType::Subsystem => {
+                    let list =
+                        subsystems.get_or_insert_with(|| db.enumerate_subsystems(representative));
+                    let mut matched = false;
+                    for s in list.iter() {
+                        let addr = s.address();
+                        if stdx::case::eq_ignore_case(addr, name) {
+                            let tail = addr.rsplit(".Subsystem.").next().unwrap_or(addr);
+                            if addr != name || tail != s.name() {
+                                matched = false;
+                                break;
+                            }
+                            matched = true;
+                        }
+                    }
+                    matched
+                }
+                MdoType::CommonModule => {
+                    let inv = inventory.get_or_insert_with(|| db.configurations_inventory());
+                    exact_unique_match(
+                        inv.iter().flat_map(|c| {
+                            c.configuration.common_modules().iter().map(|m| m.name())
+                        }),
+                        name,
+                    )
+                }
+                _ => self.canonical_name(kind, name) == Some(name),
+            };
+            if !confirmed {
+                return Some((english_type, name));
             }
-            MdoType::CommonModule => {
-                let inventory = db.configurations_inventory();
-                exact_unique_match(
-                    inventory
-                        .iter()
-                        .flat_map(|c| c.configuration.common_modules().iter().map(|m| m.name())),
-                    name,
-                )
-            }
-            _ => self.canonical_name(kind, name) == Some(name),
         }
+        None
     }
 }
 

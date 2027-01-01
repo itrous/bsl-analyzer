@@ -33,10 +33,10 @@ pub(super) fn form_owner_object(id: &str) -> Option<(&str, &str)> {
 
 /// When any form module (or form owner prefix) is touched, deleting its durable prefix
 /// removes rows contributed by sibling roots too. Expand `form_modules` and
-/// `metadata_owner_ids` to include every scanned form module sharing the same folded
-/// `(owner, form_name)` key.
+/// `metadata_owner_ids` using the same walked `paths` map that `reproject_metadata_owners`
+/// reads, so in-root symlinks resolve to the same form key as the projector.
 pub(super) fn include_sibling_form_modules(
-    files: &[(FileId, PathBuf)],
+    paths: &FxHashMap<FileId, String>,
     metadata_owner_ids: &mut Vec<String>,
     form_modules: &mut Vec<ide::ModuleId>,
 ) {
@@ -53,9 +53,8 @@ pub(super) fn include_sibling_form_modules(
     if touched.is_empty() {
         return;
     }
-    for (file_id, scanned) in files {
-        let text = scanned.to_string_lossy().replace('\\', "/");
-        let Some((owner, form_name)) = ide::form_key_for_path(&text) else {
+    for (&file_id, text) in paths {
+        let Some((owner, form_name)) = ide::form_key_for_path(text) else {
             continue;
         };
         if !touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
@@ -66,7 +65,7 @@ pub(super) fn include_sibling_form_modules(
             |(kind, name)| format!("{}/{}", kind.english_name(), name),
         );
         metadata_owner_ids.push(format!("form/{scope}/{form_name}"));
-        form_modules.push(ide::ModuleId::new(*file_id));
+        form_modules.push(ide::ModuleId::new(file_id));
     }
     metadata_owner_ids.sort();
     metadata_owner_ids.dedup();
@@ -99,24 +98,42 @@ pub(super) fn canonicalize_form_owner_ids(
 }
 
 /// Reject form-owner prefixes whose object segment is a recorded casing variant or
-/// disagrees in casing with the stored MDO node.
+/// disagrees in casing with either the stored MDO node or the freshly reprojected rows.
 pub(super) fn check_form_owner_casing(
     metadata_owner_ids: &[String],
+    rows: &ide::ReprojectedRows,
     variant_keys: &std::collections::HashSet<String>,
     stored_obj: &std::collections::HashMap<(String, String), String>,
 ) -> anyhow::Result<()> {
+    let mut projected_obj: std::collections::HashMap<(String, String), &str> =
+        std::collections::HashMap::new();
+    for node in &rows.nodes {
+        let owner = super::aux_object(&node.id).or_else(|| form_owner_object(&node.id));
+        if let Some((etype, obj)) = owner {
+            projected_obj.entry((etype.to_lowercase(), obj.to_lowercase())).or_insert(obj);
+        }
+    }
     for id in metadata_owner_ids {
         if let Some((etype, obj)) = form_owner_object(id) {
-            if variant_keys.contains(&format!("{}/{}", etype.to_lowercase(), obj.to_lowercase())) {
+            let key = (etype.to_lowercase(), obj.to_lowercase());
+            if variant_keys.contains(&format!("{}/{}", key.0, key.1)) {
                 return Err(super::UnsafeAuxCasing(format!(
                     "incremental update: touches casing-variant form owner {id}; full rebuild"
                 ))
                 .into());
             }
-            if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
+            if let Some(stored) = stored_obj.get(&key) {
                 if stored != obj {
                     return Err(super::UnsafeAuxCasing(format!(
                         "incremental update: form owner casing drift ({obj} vs stored {stored}); full rebuild"
+                    ))
+                    .into());
+                }
+            }
+            if let Some(&projected) = projected_obj.get(&key) {
+                if projected != obj {
+                    return Err(super::UnsafeAuxCasing(format!(
+                        "incremental update: form owner casing drift ({obj} vs projected {projected}); full rebuild"
                     ))
                     .into());
                 }
@@ -154,23 +171,75 @@ pub(super) fn build_metadata_node_prefixes(metadata_owner_ids: &[String]) -> Vec
     prefixes
 }
 
-/// Verify that every touched `mdo/` owner ID still matches an exact metadata declaration.
+/// Verify that every touched `mdo/` owner ID still matches an exact metadata declaration,
+/// including direct `<Name>` checks on edited Role/Subsystem/CommonModule descriptors so a
+/// rename in one root cannot be masked by a namesake in another root.
 pub(super) fn confirm_metadata_owners(
     db: &ide::RootDatabaseImpl,
     representative: FileId,
     declarations: &ide::graph_index::DeclaredNames,
+    metadata_paths: &[PathBuf],
     owner_ids: &[String],
 ) -> anyhow::Result<()> {
-    for id in owner_ids {
-        if let Some((etype, obj)) = super::aux_object(id) {
-            if !declarations.confirms_metadata_owner(db, representative, etype, obj) {
-                return Err(
-                    super::UnsafeAuxCasing(format!("unconfirmed metadata owner {id}")).into()
-                );
-            }
+    if let Some((etype, obj)) = declarations.first_unconfirmed_metadata_owner(
+        db,
+        representative,
+        owner_ids.iter().filter_map(|id| super::aux_object(id)),
+    ) {
+        return Err(super::UnsafeAuxCasing(format!(
+            "unconfirmed metadata owner mdo/{etype}/{obj}"
+        ))
+        .into());
+    }
+    for path in metadata_paths {
+        if !descriptor_name_matches_path(path) {
+            return Err(super::UnsafeAuxCasing(format!(
+                "changed descriptor name at {}",
+                path.display()
+            ))
+            .into());
         }
     }
     Ok(())
+}
+
+/// For edited Role/Subsystem/CommonModule descriptor files, confirm the `<Name>` inside the
+/// edited file still matches its filename stem.
+fn descriptor_name_matches_path(path: &std::path::Path) -> bool {
+    use bsl_metadata::MdObject;
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let container = if ext.eq_ignore_ascii_case("xml") {
+        path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+    } else if ext.eq_ignore_ascii_case("mdo") {
+        path.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).and_then(|n| n.to_str())
+    } else {
+        None
+    };
+    let Some(dir) = container else {
+        return true;
+    };
+    let parsed_name = if dir.eq_ignore_ascii_case("Roles") {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|xml| bsl_metadata::parse_role_from_texts(&xml, None))
+            .map(|role| role.name().to_owned())
+    } else if dir.eq_ignore_ascii_case("Subsystems") {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|xml| bsl_metadata::parse_subsystem_from_text(&xml))
+            .map(|sub| sub.name().to_owned())
+    } else if dir.eq_ignore_ascii_case("CommonModules") {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|xml| bsl_metadata::parse_common_module_from_text(&xml))
+            .map(|cm| cm.name().to_owned())
+    } else {
+        return true;
+    };
+    parsed_name.as_deref() == Some(stem)
 }
 
 /// Owners whose XML defines non-BSL handler edges or standalone external-object scopes

@@ -1620,7 +1620,7 @@ fn incremental_safety_check(
             }
         }
     }
-    completeness::check_form_owner_casing(metadata_owner_ids, &variant_keys, &stored_obj)?;
+    completeness::check_form_owner_casing(metadata_owner_ids, rows, &variant_keys, &stored_obj)?;
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
@@ -2127,7 +2127,8 @@ pub(crate) fn compute_body_patch_with_metadata(
     let mut metadata_owner_ids = owner_ids.to_vec();
     let mut metadata_form_paths = form_paths.to_vec();
     for path in &effective_changed_paths {
-        let text = path.to_string_lossy().replace('\\', "/");
+        let walked = universe.walked_path_for(path).unwrap_or(path);
+        let text = walked.to_string_lossy().replace('\\', "/");
         let Some((owner, form)) = ide::form_key_for_path(&text) else { continue };
         let scope = owner.map_or_else(
             || "common".to_owned(),
@@ -2146,8 +2147,9 @@ pub(crate) fn compute_body_patch_with_metadata(
         // become bindings in this same metadata publication. Their structural owner
         // prefixes join the same transaction, replacing rather than duplicating the
         // existing form→item/attribute and mdo→form rows.
-        for (_, path) in files {
-            let Some((owner, form)) = ide::form_key_for_path(&path.to_string_lossy()) else {
+        for (file_id, path) in files {
+            let text = paths.get(file_id).map(String::as_str).unwrap_or("");
+            let Some((owner, form)) = ide::form_key_for_path(text) else {
                 continue;
             };
             let scope = owner.map_or_else(
@@ -2181,7 +2183,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     }));
     form_modules.sort_by_key(|module| module.file_id);
     form_modules.dedup();
-    completeness::include_sibling_form_modules(files, &mut metadata_owner_ids, &mut form_modules);
+    completeness::include_sibling_form_modules(&paths, &mut metadata_owner_ids, &mut form_modules);
     if !source_projection_empty && (!metadata_owner_ids.is_empty() || !form_modules.is_empty()) {
         if let Some(representative) = all_modules.first().copied() {
             let mut projection_ids = vec![representative];
@@ -2206,6 +2208,7 @@ pub(crate) fn compute_body_patch_with_metadata(
                     &loaded.db,
                     representative.file_id,
                     &declarations,
+                    metadata_paths,
                     owner_ids,
                 )?;
             }

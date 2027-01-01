@@ -12822,6 +12822,139 @@ extensions = [
         assert!(!graph.freshness(&graph.snapshot().unwrap()).stale);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn incremental_body_edit_does_not_duplicate_symlinked_extension_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_catalog(root, "Номенклатура", 1);
+        let handler = |tag: &str| {
+            format!(
+                "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nСообщить(\"{tag}\");\nКонецПроцедуры"
+            )
+        };
+        write_catalog_form(root, "Номенклатура", "ФормаЭлемента", &handler("a"));
+        write_catalog_form(&root.join("ext/a"), "Номенклатура", "ФормаЭлемента", &handler("ext"));
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+
+        let meta = || crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let db_pre = root.join(".build/pre.db");
+        fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root, &db_pre, 1, &meta()).unwrap();
+
+        let module_rel = "Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(root, module_rel, &handler("b"));
+        let changed = vec![root.join(module_rel).canonicalize().unwrap()];
+        let db_inc = root.join(".build/inc.db");
+        update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta()).unwrap();
+
+        let db_full = root.join(".build/full.db");
+        build_whole_graph(root, &db_full, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&db_full));
+        let alias_edges: i64 = Connection::open(&db_inc)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM edges WHERE from_id='mdo/Catalog/Номенклатура' AND to_id='form/Catalog/Номенклатура/Alias'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias_edges, 1);
+    }
+
+    #[test]
+    fn incremental_update_rebuilds_when_base_role_renames_despite_extension_namesake() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_catalog(root, "Товары", 1);
+        write(
+            root,
+            "Roles/Роль1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Role uuid="00000000-0000-0000-0000-000000000010">
+        <Properties><Name>Роль1</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+        );
+        write(
+            root,
+            "Roles/Роль1/Ext/Rights.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles">
+    <object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object>
+</Rights>"#,
+        );
+        write(
+            root,
+            "ext/a/Roles/Роль1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Role uuid="00000000-0000-0000-0000-000000000011">
+        <Properties><Name>Роль1</Name></Properties>
+    </Role>
+</MetaDataObject>"#,
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        let path = root.join("Roles/Роль1.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(&path, xml.replacen("<Name>Роль1", "<Name>Роль2", 1)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+    }
+
+    #[test]
+    fn adding_form_module_for_unpinned_recased_owner_falls_back_to_match_cold_build() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write(
+            root,
+            "Catalogs/Товары.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Товары</Name><CodeLength>9</CodeLength></Properties><ChildObjects/></Catalog></MetaDataObject>"#,
+        );
+        write(
+            root,
+            "ext/a/Catalogs/Товары.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Товары</Name><CodeLength>9</CodeLength><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>00000000-0000-0000-0000-000000000099</ExtendedConfigurationObject></Properties><ChildObjects/></Catalog></MetaDataObject>"#,
+        );
+        write(
+            root,
+            "Catalogs/ТОВАРЫ/Forms/Карточка/Ext/Form.xml",
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"><ChildItems><InputField name="Поле1" id="1"/></ChildItems></Form>"#,
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        write(
+            root,
+            "Catalogs/ТОВАРЫ/Forms/Карточка/Ext/Form/Module.bsl",
+            "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+    }
+
     #[test]
     fn incremental_update_introduces_mixed_declared_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
