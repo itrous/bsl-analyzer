@@ -15495,12 +15495,16 @@ mod form_twin_tests {
         assert_eq!(rows, vec![(String::new(), "CommonForms/Форма/EXT/Form.xml".to_owned())]);
     }
 
-    /// Replacing a removed module file with a symlink to another live module makes the removed
-    /// path the live module's walked alias. Incremental cleanup must still delete only the
-    /// removed module's own key and never touch the symlink target's rows.
+    /// Replacing a removed module file with a symlink to another live module either
+    /// steals the live target's walked spelling (when the symlink sorts earlier, changing
+    /// its logical module ID and requiring a full rebuild) or leaves its walked spelling
+    /// intact (allowing an incremental publish that deletes only the removed key and matches
+    /// a cold build).
     #[cfg(unix)]
     #[test]
-    fn removed_file_replaced_by_symlink_to_live_module_deletes_only_removed_key() {
+    fn removed_file_replaced_by_symlink_to_live_module_matches_cold_build() {
+        // Case 1: removed path sorts before the live target and wins its walked alias ->
+        // logical module ID changes from Jobs to A, so incremental reload must fall back.
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         sample_workspace(root);
@@ -15525,9 +15529,8 @@ mod form_twin_tests {
 
         let scan = crate::graph::universe::ScannedUniverse::scan(&[root.to_path_buf()]);
         let target_canonical = std::fs::canonicalize(&target_bsl).unwrap();
-        let walked_for_target = scan.walked_path_for(&target_canonical);
         assert_eq!(
-            walked_for_target,
+            scan.walked_path_for(&target_canonical),
             Some(
                 std::fs::canonicalize(root)
                     .unwrap()
@@ -15539,49 +15542,36 @@ mod form_twin_tests {
 
         let outcome = graph.try_incremental_reload(root, 2, 0);
         assert!(
-            matches!(outcome, PublishAttemptOutcome::Published),
-            "incremental reload should publish when only A was removed; decisions={:?}",
+            matches!(outcome, PublishAttemptOutcome::FallBack),
+            "winning the live target's walked alias must fall back to a full rebuild; decisions={:?}",
             lock_recover(&graph.incremental_decisions)
         );
 
-        let db = crate::cache::graph_db_path(root);
-        let conn = Connection::open(&db).unwrap();
-        let bsl_files: Vec<String> = conn
-            .prepare(
-                "SELECT path FROM files WHERE path LIKE 'CommonModules/%/Module.bsl' ORDER BY path",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            bsl_files,
-            vec![
-                "CommonModules/Jobs/Ext/Module.bsl".to_owned(),
-                "CommonModules/Клиент/Ext/Module.bsl".to_owned(),
-                "CommonModules/Сервер/Ext/Module.bsl".to_owned(),
-            ]
+        // Case 2: removed path sorts after the live target so the target keeps its walked
+        // spelling -> incremental reload publishes cleanly and matches a cold build.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path();
+        sample_workspace(root2);
+        crate::graph::test_support::write_common_module(
+            root2,
+            "Jobs",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляДжобс() Экспорт\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root2,
+            "Z",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляЗ() Экспорт\nКонецПроцедуры",
         );
 
-        let methods: Vec<(String, String)> = conn
-            .prepare("SELECT id, file_path FROM nodes WHERE kind = 'method' ORDER BY id")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(
-            methods.iter().any(|(id, path)| {
-                id == "method/common/Jobs/ИзМодуляДжобс"
-                    && path == "CommonModules/Jobs/Ext/Module.bsl"
-            }),
-            "live symlink target method must survive: {methods:?}"
-        );
-        assert!(
-            !methods.iter().any(|(id, _)| id.contains("ИзМодуляА")),
-            "removed module method must be deleted: {methods:?}"
-        );
+        let graph2 = started_graph(root2);
+        let removed_z = root2.join("CommonModules/Z/Ext/Module.bsl");
+        let target_jobs = root2.join("CommonModules/Jobs/Ext/Module.bsl");
+        std::fs::remove_file(&removed_z).unwrap();
+        std::os::unix::fs::symlink(&target_jobs, &removed_z).unwrap();
+
+        assert_incremental_publish_matches_cold_build(&graph2, root2);
     }
 
     /// A base form and the extension form of the same name share one node, so a patch that

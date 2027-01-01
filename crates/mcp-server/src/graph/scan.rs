@@ -503,11 +503,24 @@ pub(crate) fn classify_changes_with_roots(
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut seen = HashSet::with_capacity(current.len());
+    let mut walked_alias_keys = HashSet::new();
     for stat in current {
         let Some(key) = roots.and_then(|roots| stat.key(roots)) else {
             added.push(stat.path.clone());
             continue;
         };
+        if let Some(roots) = roots {
+            if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(
+                &stat.walked,
+                &stat.canonical,
+            ) {
+                if let Some(walked_key) = roots.root_of(&stat.walked, &stat.walked) {
+                    if walked_key != key {
+                        walked_alias_keys.insert(walked_key);
+                    }
+                }
+            }
+        }
         let hash = stat.persisted_content_hash();
         seen.insert(key.clone());
         match stored.get(&key) {
@@ -519,6 +532,12 @@ pub(crate) fn classify_changes_with_roots(
     let mut removed = Vec::new();
     for key in stored.keys().filter(|key| !seen.contains(*key)) {
         if let Some(roots) = roots {
+            // A removed file replaced by a symlink/junction that wins a live target's
+            // walked spelling changes that target's logical module/form ID while keeping
+            // its physical FileKey and content hash unchanged; fall back to a full rebuild.
+            if walked_alias_keys.contains(key) {
+                return None;
+            }
             // Patch identities must keep the scan's canonical spelling even after a
             // case-only rename on Windows/macOS, and never resolve into a different root.
             let walked = roots.resolve_walked(key)?;
@@ -1090,6 +1109,32 @@ mod diff_tests {
                 "removed {rel} must refuse attribution when intercepted by a nested root"
             );
         }
+    }
+
+    #[test]
+    fn removed_file_winning_live_walked_alias_forces_full_rebuild() {
+        use bsl_search::WorkspaceRoots;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (roots, rejected) = WorkspaceRoots::build(&root, &root, &[]);
+        assert!(rejected.is_empty());
+
+        let removed_path = root.join("CommonModules/A/Ext/Module.bsl");
+        let live_path = root.join("CommonModules/Jobs/Ext/Module.bsl");
+        let removed_key = roots.root_of(&removed_path, &removed_path).unwrap();
+        let live_key = roots.root_of(&live_path, &live_path).unwrap();
+        let live_hash = [7u8; 32];
+        let stored =
+            std::collections::HashMap::from([(removed_key, [1u8; 32]), (live_key, live_hash)]);
+        let current = vec![FileStat {
+            walked: removed_path,
+            content_hash: Some(live_hash),
+            ..FileStat::for_test(&live_path.to_string_lossy(), 0, 0)
+        }];
+        assert!(
+            classify_changes_with_roots(&stored, &current, Some(&roots)).is_none(),
+            "removed key reclaimed as live target's walked alias must force a full rebuild"
+        );
     }
 
     #[test]
