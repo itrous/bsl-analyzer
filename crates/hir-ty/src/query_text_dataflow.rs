@@ -18,8 +18,8 @@ use crate::infer::{
 };
 use crate::possible_writes::{argument_rebinding, Rebinding};
 use crate::query_text_dataflow_scan::{
-    bounded_str_replace, slice_has_str_template_placeholder, str_template_embeds_slot,
-    StrReplaceScanCache,
+    bounded_str_replace, scan_str_template_layout, slice_has_str_template_placeholder,
+    str_replace_embeds_replacement, StrReplaceScanCache,
 };
 pub(crate) use crate::query_text_dataflow_state::{collect_exc_edges, ExcEdges};
 use crate::query_text_dataflow_state::{
@@ -1002,7 +1002,6 @@ impl QueryFlowCtx<'_> {
         state.escaped_lits.union_in_place(&val.text.whole_lits);
         state.escaped_lits.union_in_place(&val.query_text.whole_lits);
         if let Some(obs) = obs {
-            obs.mark_modified_used(&val.text.modified_lits);
             obs.escape_val(&val);
             obs.escape_whole_val(&val);
         }
@@ -2360,11 +2359,13 @@ impl QueryFlowCtx<'_> {
             }
         }
 
-        let embeds_rep = matches!(
-            (src.text.const_str.as_deref(), needle),
-            (Some(h), Some(n)) if !n.is_empty() && h.trim() != n && h.contains(n)
-        );
         if let Some(rep) = replace_arg {
+            let embeds_rep = !rep.text.whole_lits.is_empty()
+                && matches!(
+                    (src.text.const_str.as_deref(), needle),
+                    (Some(h), Some(n))
+                        if self.charge_scan(h.len()) && str_replace_embeds_replacement(h, n)
+                );
             passthrough_spans.union_in_place(&rep.text.spans);
             templated.union_in_place(&rep.text.templated);
             if embeds_rep {
@@ -2483,17 +2484,29 @@ impl QueryFlowCtx<'_> {
                 }
             }
         }
+        let embeds = val_args
+            .iter()
+            .any(|(v, _)| !v.whole_lits.is_empty())
+            .then(|| {
+                src.text.const_str.as_deref().filter(|tpl| self.charge_scan(tpl.len())).map(|tpl| {
+                    let mut flags = [(false, false); 10];
+                    for (j, (v, _)) in val_args.iter().enumerate() {
+                        let pos = v.const_str.as_deref() != Some("");
+                        flags[j] = (pos && !v.may_be_empty, pos);
+                    }
+                    scan_str_template_layout(tpl).classify_slots(&flags[..val_args.len()])
+                })
+            })
+            .flatten()
+            .unwrap_or([(false, false); 10]);
         for (idx, (v, v_non_target)) in val_args.into_iter().enumerate() {
-            let embeds_val = src
-                .text
-                .const_str
-                .as_deref()
-                .is_some_and(|tpl| str_template_embeds_slot(tpl, idx + 1));
+            let (definite_embed, possible_embed) = embeds[idx];
             passthrough_spans.union_in_place(&v.spans);
             templated.union_in_place(&v.templated);
-            if embeds_val {
+            if possible_embed {
                 out_modified_lits.union_in_place(&v.whole_lits);
-            } else {
+            }
+            if !definite_embed {
                 out_whole_lits.union_in_place(&v.whole_lits);
                 non_target_whole_lits.union_in_place(&v_non_target);
             }
