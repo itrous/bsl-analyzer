@@ -19,19 +19,34 @@ pub(super) fn extract_scoped_unresolved_refs(
     if let Some(module_name_owner) = db.has_config_root(module.file_id).then_some(module.file_id) {
         let resolver = Resolver::with_workspace_scope(module);
         for edge in &summary.call_edges {
-            let CallTarget::QualifiedModule { module_name, method_name } = &edge.target else {
-                continue;
+            let (scope, method_name) = match &edge.target {
+                CallTarget::QualifiedModule { module_name, method_name } => {
+                    if resolver.locate_common_module_candidates(db, module_name).is_ok()
+                        || db
+                            .resolve_common_module(module_name_owner, module_name.as_str())
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    (format!("common/{}", module_name.as_str().fold_lower()), method_name)
+                }
+                // Until the object gets a manager module, the call is an access to the object
+                // itself, and nothing else tells which callers the new module takes over.
+                CallTarget::ManagerAccess {
+                    manager_type,
+                    object_name,
+                    method_name: Some(method_name),
+                    ..
+                } => {
+                    if resolver.locate_manager_module(db, *manager_type, object_name).is_ok() {
+                        continue;
+                    }
+                    let kind = manager_type.to_mdo_type().english_name();
+                    (format!("manager/{kind}/{}", object_name.as_str().fold_lower()), method_name)
+                }
+                _ => continue,
             };
-            if resolver.locate_common_module_candidates(db, module_name).is_ok()
-                || db.resolve_common_module(module_name_owner, module_name.as_str()).is_none()
-            {
-                continue;
-            }
-            refs.push((
-                module,
-                format!("common/{}", module_name.as_str().fold_lower()),
-                stdx::case::fold_lower_per_char(method_name.as_str()),
-            ));
+            refs.push((module, scope, stdx::case::fold_lower_per_char(method_name.as_str())));
         }
     }
     refs.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));

@@ -47,7 +47,7 @@ pub use folding::{FoldingRange, FoldingRangeKind};
 pub use formatting::{FormattingConfig, FormattingResult};
 pub use graph::{
     build_workspace_graph_rows, call_site_absence_reason, classify_graph_id, confidence_label,
-    folded_common_scope_for_path, form_key_for_path, method_graph_id, method_graph_id_in_extension,
+    folded_scope_for_path, form_key_for_path, method_graph_id, method_graph_id_in_extension,
     method_id_for_path, method_id_for_path_in_extension, module_id_of_method,
     rank_resolve_candidates, reproject_changed_modules, reproject_metadata_owners,
     resolve_name_segment, scope_for_path, split_resolve_prefix, warm_batch_config_roots,

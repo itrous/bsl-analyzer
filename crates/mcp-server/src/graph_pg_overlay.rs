@@ -974,7 +974,7 @@ pub(crate) fn build_pg_graph_overlay(
                     )));
                 };
                 healed_scopes.push(scope.clone());
-                if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                if let Some(folded) = ide::folded_scope_for_path(&norm) {
                     if folded != scope {
                         healed_scopes.push(folded);
                     }
@@ -1049,7 +1049,7 @@ pub(crate) fn build_pg_graph_overlay(
                 }
                 if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
                     target_scopes.push(scope.clone());
-                    if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                    if let Some(folded) = ide::folded_scope_for_path(&norm) {
                         if folded != scope {
                             target_scopes.push(folded);
                         }
@@ -1060,7 +1060,7 @@ pub(crate) fn build_pg_graph_overlay(
         }
         for pair in &deleted_bsl {
             let Some(old_list) = old_methods_by_file.get(pair) else { continue };
-            target_scopes.extend(ide::folded_common_scope_for_path(&pair.1));
+            target_scopes.extend(ide::folded_scope_for_path(&pair.1));
             target_scopes.extend(ide::scope_for_path(&pair.1));
             moved_method_lowers.extend(old_list.iter().map(|(name, _)| name.clone()));
         }
