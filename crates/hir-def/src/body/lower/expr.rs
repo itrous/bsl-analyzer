@@ -25,16 +25,20 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
         return lower_expr(ctx, node);
     }
     let Some(actual_node) = active_children(node).next() else { return ctx.missing_expr() };
-    let mut expr = lower_expr(ctx, &actual_node);
-    // Numeric literals already fold the signs of their enclosing wrappers.
-    if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
-        return expr;
-    }
     let signs: Vec<_> = node
         .children_with_tokens()
         .filter_map(|element| element.into_token())
         .filter(|token| matches!(token.kind(), SyntaxKind::MINUS | SyntaxKind::PLUS))
         .collect();
+    let mut expr = if signs.is_empty() {
+        lower_expr(ctx, &actual_node)
+    } else {
+        ctx.without_concat_chain(|ctx| lower_expr(ctx, &actual_node))
+    };
+    // Numeric literals already fold the signs of their enclosing wrappers.
+    if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
+        return expr;
+    }
     for sign in signs.into_iter().rev() {
         let op = if sign.kind() == SyntaxKind::MINUS { UnaryOp::Neg } else { UnaryOp::Plus };
         let range = TextRange::new(sign.text_range().start(), node.text_range().end());
@@ -50,12 +54,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
     let expr = match node.kind() {
         SyntaxKind::LITERAL => lower_literal(ctx, node),
         SyntaxKind::BINARY_EXPR => lower_binary_expr(ctx, node),
-        SyntaxKind::UNARY_EXPR => lower_unary_expr(ctx, node),
+        SyntaxKind::UNARY_EXPR => ctx.without_concat_chain(|ctx| lower_unary_expr(ctx, node)),
         SyntaxKind::TERNARY_EXPR => lower_ternary_expr(ctx, node),
-        SyntaxKind::CALL_EXPR => lower_call_expr(ctx, node),
-        SyntaxKind::INDEX_EXPR => lower_index_expr(ctx, node),
-        SyntaxKind::FIELD_EXPR => lower_field_expr(ctx, node),
-        SyntaxKind::NEW_EXPR => lower_new_expr(ctx, node),
+        SyntaxKind::CALL_EXPR => ctx.without_concat_chain(|ctx| lower_call_expr(ctx, node)),
+        SyntaxKind::INDEX_EXPR => ctx.without_concat_chain(|ctx| lower_index_expr(ctx, node)),
+        SyntaxKind::FIELD_EXPR => ctx.without_concat_chain(|ctx| lower_field_expr(ctx, node)),
+        SyntaxKind::NEW_EXPR => ctx.without_concat_chain(|ctx| lower_new_expr(ctx, node)),
         SyntaxKind::PAREN_EXPR => {
             return active_children(node)
                 .next()
@@ -63,10 +67,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .unwrap_or_else(|| ctx.missing_expr());
         }
         SyntaxKind::AWAIT_EXPR => {
-            let inner = active_children(node)
-                .next()
-                .map(|n| lower_expr_node(ctx, &n))
-                .unwrap_or_else(|| ctx.missing_expr());
+            let inner = ctx.without_concat_chain(|ctx| {
+                active_children(node)
+                    .next()
+                    .map(|n| lower_expr_node(ctx, &n))
+                    .unwrap_or_else(|| ctx.missing_expr())
+            });
             ctx.await_exprs.push(inner);
             *ctx.await_counts.entry(inner).or_default() += 1;
             return inner;
@@ -192,7 +198,9 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
-            if let Some(source) = query_fragment::extract_query_source(node, &value, torn) {
+            if let Some(source) =
+                query_fragment::extract_query_source(ctx.concat_chain.as_ref(), node, &value, torn)
+            {
                 let query_fragment::ExtractedQuerySource {
                     text: sdbl_text,
                     quote_corrections,
@@ -268,7 +276,6 @@ fn lower_binary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         Some(n) => n,
         None => return Expr::Missing,
     };
-    let lhs = lower_expr_node(ctx, &lhs_node);
 
     let op_token = node.children_with_tokens().filter_map(|el| el.into_token()).find(|tok| {
         matches!(
@@ -308,11 +315,16 @@ fn lower_binary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         })
         .unwrap_or(BinaryOp::Add);
 
-    let rhs_node = match children.next() {
-        Some(n) => n,
-        None => return Expr::Missing,
+    let (lhs, rhs_node, rhs) =
+        ctx.with_binary_concat_chain(node, matches!(op, BinaryOp::Add), |ctx| {
+            let lhs = lower_expr_node(ctx, &lhs_node);
+            let rhs_node = children.next();
+            let rhs = rhs_node.as_ref().map(|n| lower_expr_node(ctx, n));
+            (lhs, rhs_node, rhs)
+        });
+    let (Some(rhs_node), Some(rhs)) = (rhs_node, rhs) else {
+        return Expr::Missing;
     };
-    let rhs = lower_expr_node(ctx, &rhs_node);
 
     if matches!(op, BinaryOp::Add) {
         let mut current = rhs_node.clone();
@@ -388,8 +400,9 @@ fn lower_ternary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
     let mut children = active_children(node);
 
-    let condition =
-        children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr());
+    let condition = ctx.without_concat_chain(|ctx| {
+        children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr())
+    });
 
     let then_expr =
         children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr());

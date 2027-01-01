@@ -225,6 +225,20 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         fixed.contains("\"ВЫБРАТЬ Т.Код КАК Co\" + \"de ИЗ Справочник.Товары КАК Т\""),
         "{fixed}"
     );
+    // A `UNION` tail belonging to an earlier query before `;` is masked so its branch is not
+    // misdiagnosed as a standalone main `SELECT`, and prose after a closing quote or a prose
+    // opening (`"Выбрать файл: "`) is not treated as a query package.
+    for silent_alias in [
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ \" + ?(Флаг, \"Т.Код КАК Код\", \"Т.Артикул КАК Код\") + \" ИЗ Справочник.Товары КАК Т ОБЪЕДИНИТЬ ВСЕ ВЫБРАТЬ Скл.Код ИЗ Справочник.Склады КАК Скл; ВЫБРАТЬ 1 КАК Один\");",
+        "\tСообщить(\"Шаг \" + Имя + \": в меню \"\"\" + ?(Флаг, \"Файл\"\" выбрать файл из списка; нажать ОК\", \"Сервис\"\" открыть настройки\"));",
+        "\tТекст = \"Выбрать файл: \" + Имя + \"; выбрать другой из списка\";",
+    ] {
+        let source = method(silent_alias);
+        assert!(
+            diagnostics_of(&source, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+            "{source}"
+        );
+    }
 }
 
 #[test]

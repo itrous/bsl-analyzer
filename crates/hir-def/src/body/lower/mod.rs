@@ -94,6 +94,9 @@ pub(crate) struct LoweringCtx {
     /// The labels of the body: the name and the statement.
     pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
 
+    /// Cached summary of the enclosing `+` concatenation chain (set at its outermost `+`).
+    pub(crate) concat_chain: Option<query_fragment::ConcatChain>,
+
     /// Canonical decimal text for numeric literals that `f64` may round or overflow.
     pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
     pub(crate) pending_exact_number: Option<String>,
@@ -135,6 +138,7 @@ impl LoweringCtx {
             await_counts: FxHashMap::default(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
+            concat_chain: None,
             exact_number_literals: FxHashMap::default(),
             pending_exact_number: None,
         }
@@ -229,6 +233,36 @@ impl LoweringCtx {
     // Lowering runs on a tree rooted at the lowered node itself, so every
     // range read off it is already relative to that root; these three and
     // `emit` are where that fact is stamped into the type.
+    pub(crate) fn without_concat_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.concat_chain.take();
+        let result = f(self);
+        self.concat_chain = saved;
+        result
+    }
+
+    pub(crate) fn with_binary_concat_chain<T>(
+        &mut self,
+        node: &SyntaxNode,
+        is_add: bool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = if is_add {
+            if self.concat_chain.is_none() {
+                self.concat_chain = Some(query_fragment::analyze_concat_chain(node));
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            Some(self.concat_chain.take())
+        };
+        let result = f(self);
+        if let Some(prev) = saved {
+            self.concat_chain = prev;
+        }
+        result
+    }
+
     pub(crate) fn alloc_expr(&mut self, expr: Expr, range: TextRange) -> ExprIdx {
         let id = self.body.exprs.alloc(expr);
         self.source_map.record_expr(id, LocalRange::of_detached_node(range));

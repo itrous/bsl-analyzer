@@ -1,4 +1,3 @@
-use lexer::sdbl::{tokenize_sdbl, SdblTokenKind};
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::hir::{Expr, ExprIdx, Literal};
@@ -44,22 +43,6 @@ pub(super) fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
     let prefix: String =
         text.as_bytes()[..limit].iter().map(|&b| if b == b'\n' { '\n' } else { ' ' }).collect();
     text.replace_range(..limit, &prefix);
-}
-
-/// The parts of a query text between `;` separators. The lexer tells a separator from a `;`
-/// inside a string or a `//` comment.
-pub(super) fn package_members(text: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    tokenize_sdbl(text)
-        .into_iter()
-        .filter(|token| token.kind == SdblTokenKind::Semicolon)
-        .map(|token| token.offset)
-        .chain([text.len()])
-        .map(move |end| {
-            let member = &text[start..end];
-            start = end + 1;
-            member
-        })
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {
