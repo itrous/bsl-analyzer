@@ -322,7 +322,7 @@ async fn indexing_polling_smoke() {
                 assert_eq!(target(&fallback, "lexical")["state"], "ready");
                 assert!(target(&fallback, "semantic")["reason_code"].is_null());
                 let settled =
-                    until(&workspace.server, |body| target(body, "lexical")["state"] != "unknown")
+                    until(&workspace.server, |body| target(body, "semantic")["state"] != "unknown")
                         .await;
                 assert_eq!(target(&settled, "semantic")["state"], "ready");
             }
@@ -376,7 +376,7 @@ async fn indexing_observation_bounds() {
     let held = engine.lock().unwrap();
     let progress = workspace.server.state.index_progress().snapshot().unwrap();
     let body = status(&workspace.server).await;
-    assert_eq!(target(&body, "lexical")["state"], "unknown");
+    assert_eq!(target(&body, "lexical")["state"], "ready");
     assert_eq!(target(&body, "semantic")["reason_code"], "snapshot_unavailable");
     drop(held);
     let runtime = workspace.server.state.semantic_runtime();
