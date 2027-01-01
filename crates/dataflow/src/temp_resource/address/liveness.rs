@@ -23,47 +23,56 @@ fn copy_source(places: &Places, body: &Body, value: ExprIdx) -> Option<Place> {
         .flatten()
 }
 
-/// Collects places that participate in container/index aliasing (parts of `.field`/`[]`
-/// places, compound places with matching field/index heads, and their backward copy sources)
-/// so scalar copies never inflate reaching-alias tracking.
-fn container_places(places: &Places, body: &Body) -> FxHashSet<Place> {
-    let mut tracked = FxHashSet::default();
-    for shape in &places.shapes {
-        for &part in &shape.parts {
-            if !places.shape(part).head.starts_with('=') {
-                tracked.insert(part);
-            }
-        }
-    }
-    if tracked.is_empty() {
-        return tracked;
-    }
-    let compound_heads: FxHashSet<&str> = tracked
-        .iter()
-        .filter_map(|&p| {
-            let shape = places.shape(p);
-            (!shape.parts.is_empty()).then_some(shape.head.as_str())
-        })
-        .collect();
-    if !compound_heads.is_empty() {
-        for (idx, shape) in places.shapes.iter().enumerate() {
-            if !shape.parts.is_empty() && compound_heads.contains(shape.head.as_str()) {
-                tracked.insert(idx as Place);
-            }
-        }
-    }
+/// Collects places that participate in aliasing of written container/index slots (parts of
+/// `.field`/`[]` slots whose head is assigned in `body`, matching nested slots, and their
+/// backward copy sources) so scalar copies and call arguments never inflate reaching-alias
+/// tracking.
+pub(super) fn container_places(places: &Places, body: &Body) -> FxHashSet<Place> {
+    let mut written_slot_heads: FxHashSet<&str> = FxHashSet::default();
     let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
     for (_, stmt) in body.stmts_iter() {
         let Stmt::Assign { target, value } = stmt else { continue };
         let Some(target_place) = places.by_expr.get(target).copied().flatten() else { continue };
+        let shape = places.shape(target_place);
+        if shape.is_slot() {
+            written_slot_heads.insert(shape.head.as_str());
+        }
         if let Some(src) = copy_source(places, body, *value) {
             sources_of[target_place as usize].push(src);
         }
     }
-    let mut worklist: Vec<Place> = tracked.iter().copied().collect();
-    while let Some(target) = worklist.pop() {
-        for &src in &sources_of[target as usize] {
-            if tracked.insert(src) {
+    if written_slot_heads.is_empty() {
+        return FxHashSet::default();
+    }
+
+    let mut tracked = FxHashSet::default();
+    let mut worklist = Vec::new();
+    for shape in &places.shapes {
+        if shape.is_slot() && written_slot_heads.contains(shape.head.as_str()) {
+            for &part in &shape.parts {
+                if !places.shape(part).head.starts_with('=') && tracked.insert(part) {
+                    worklist.push(part);
+                }
+            }
+        }
+    }
+    let mut expanded_slot_heads: FxHashSet<&str> = FxHashSet::default();
+    while let Some(place) = worklist.pop() {
+        let shape = places.shape(place);
+        for &part in &shape.parts {
+            if !places.shape(part).head.starts_with('=') && tracked.insert(part) {
+                worklist.push(part);
+            }
+        }
+        if shape.is_slot() && expanded_slot_heads.insert(shape.head.as_str()) {
+            for (idx, other) in places.shapes.iter().enumerate() {
+                if other.is_slot() && other.head == shape.head && tracked.insert(idx as Place) {
+                    worklist.push(idx as Place);
+                }
+            }
+        }
+        for &src in &sources_of[place as usize] {
+            if !places.shape(src).head.starts_with('=') && tracked.insert(src) {
                 worklist.push(src);
             }
         }
@@ -249,7 +258,7 @@ pub(super) fn live_call_places(
                             {
                                 let copy_src = copy_source(places, body, *value);
                                 let slot_entry = if !tracked.is_empty()
-                                    && !places.shape(target_place).parts.is_empty()
+                                    && places.shape(target_place).is_slot()
                                 {
                                     let table = block_slot_aliases.get_or_insert_with(|| {
                                         let mut cur =
@@ -261,7 +270,7 @@ pub(super) fn live_call_places(
                                                 if let Some(tp) =
                                                     places.by_expr.get(t).copied().flatten()
                                                 {
-                                                    if !places.shape(tp).parts.is_empty()
+                                                    if places.shape(tp).is_slot()
                                                         && (!cur.same.is_empty()
                                                             || !cur.may_alias.is_empty())
                                                     {

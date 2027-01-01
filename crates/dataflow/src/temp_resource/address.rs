@@ -18,8 +18,8 @@ use petgraph::graph::NodeIndex;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
-    compute_must_copies, group_in, kept_same_key, must_container_may_index_targets,
-    relevant_same_key, slot_aliases_with, stable_targets, AliasState,
+    group_in, kept_same_key, must_container_may_index_targets, relevant_same_key,
+    slot_aliases_with, AliasState,
 };
 use self::compact::{collapse_vec, greedy_fold_to_limit, group_and_fold, normalize_vec};
 use self::liveness::live_call_places;
@@ -196,61 +196,38 @@ impl EnvState {
         named_through: &[Vec<Place>],
         places: &Places,
     ) {
-        let must_targets: Vec<Place> =
-            self.aliases.must_slot_aliases(target, places).into_iter().collect();
-        if let Some(src) = source {
-            if self.aliases.must_aliases(target, places).contains(&src) {
-                if value_owned_field {
-                    self.owned_places.extend(must_targets);
-                }
-                return;
+        let Some(plan) = self.aliases.prepare_assign(target, source, named_through, places) else {
+            if value_owned_field {
+                self.owned_places.extend(self.aliases.must_slot_aliases(target, places));
             }
-        }
-        let may_targets = self.aliases.may_slot_targets(target, places);
-        let gen_targets = stable_targets(&must_targets, &may_targets, places);
-        let must_copies = source
-            .map(|src| {
-                compute_must_copies(
-                    src,
-                    &gen_targets,
-                    &may_targets,
-                    &self.aliases.same,
-                    named_through,
-                    places,
-                )
-            })
-            .unwrap_or_default();
+            return;
+        };
         let source_is_owned = value_owned_field
             || source.is_some_and(|src| {
                 self.aliases.must_aliases(src, places).iter().any(|p| self.owned_places.contains(p))
             });
-        let owned_copies: BTreeSet<Place> = must_copies
+        let owned_copies: BTreeSet<Place> = plan
+            .must_copies
             .iter()
             .filter(|(from, _)| from.iter().any(|p| self.owned_places.contains(p)))
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
-        let known_copies: BTreeSet<Place> = must_copies
+        let known_copies: BTreeSet<Place> = plan
+            .must_copies
             .iter()
             .filter(|(from, _)| from.iter().any(|p| self.known_addresses.contains(p)))
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
 
-        let stays = |place: &Place| !places.mentions_any(*place, &may_targets);
+        let stays = |place: &Place| !places.mentions_any(*place, &plan.may_targets);
         self.owned_places.retain(stays);
         self.known_addresses.retain(stays);
         if source_is_owned {
-            self.owned_places.extend(gen_targets.iter().copied());
+            self.owned_places.extend(plan.gen_targets.iter().copied());
         }
         self.owned_places.extend(owned_copies);
         self.known_addresses.extend(known_copies);
-        self.aliases.apply_updates(
-            source,
-            &must_targets,
-            &may_targets,
-            &must_copies,
-            named_through,
-            places,
-        );
+        self.aliases.apply_plan(source, &plan, named_through, places);
     }
 }
 
@@ -307,39 +284,24 @@ impl ReadState {
         named_through: &[Vec<Place>],
         places: &Places,
     ) -> Vec<Self> {
-        if let Some(src) = source {
-            if self.aliases.must_aliases(target, places).contains(&src) {
-                return vec![self];
-            }
-        }
-        let must_targets: Vec<Place> =
-            self.aliases.must_slot_aliases(target, places).into_iter().collect();
-        let may_targets = self.aliases.may_slot_targets(target, places);
-        let gen_targets = stable_targets(&must_targets, &may_targets, places);
-        let must_copies = source
-            .map(|src| {
-                compute_must_copies(
-                    src,
-                    &gen_targets,
-                    &may_targets,
-                    &self.aliases.same,
-                    named_through,
-                    places,
-                )
-            })
-            .unwrap_or_default();
-        let new_holders: BTreeSet<Place> = must_copies
+        let Some(plan) = self.aliases.prepare_assign(target, source, named_through, places) else {
+            return vec![self];
+        };
+        let new_holders: BTreeSet<Place> = plan
+            .must_copies
             .iter()
             .filter(|(from, _)| !from.is_disjoint(&self.holders))
             .flat_map(|(_, to)| to.iter().copied())
             .collect();
-        let mut extra_kept: BTreeSet<Place> = must_copies
+        let mut extra_kept: BTreeSet<Place> = plan
+            .must_copies
             .iter()
             .filter(|(from, _)| !from.is_disjoint(&self.kept) || !from.is_disjoint(&self.holders))
             .flat_map(|(_, to)| to.iter().copied())
             .filter(|p| places.kept.contains(p))
             .collect();
-        let known_copies: BTreeSet<Place> = must_copies
+        let known_copies: BTreeSet<Place> = plan
+            .must_copies
             .iter()
             .filter(|(from, _)| from.iter().any(|p| self.known_addresses.contains(p)))
             .flat_map(|(_, to)| to.iter().copied())
@@ -351,17 +313,18 @@ impl ReadState {
                 let src_aliases = self.aliases.must_aliases(src, places);
                 let writes_address =
                     !src_aliases.is_disjoint(&self.kept) || !src_aliases.is_disjoint(&self.holders);
-                let self_indexed_kept: Vec<Place> = must_targets
+                let self_indexed_kept: Vec<Place> = plan
+                    .must_targets
                     .iter()
                     .copied()
                     .filter(|&t| {
-                        places.kept.contains(&t) && places.parts_mention_any(t, &may_targets)
+                        places.kept.contains(&t) && places.parts_mention_any(t, &plan.may_targets)
                     })
                     .collect();
                 if writes_address && !self_indexed_kept.is_empty() {
                     let slot_groups = self_indexed_slot_groups(
                         &self_indexed_kept,
-                        &may_targets,
+                        &plan.may_targets,
                         &self.aliases,
                         places,
                     );
@@ -369,7 +332,9 @@ impl ReadState {
                         split_kept = slot_groups;
                     } else {
                         for t in self_indexed_kept {
-                            if let Some(wildcard) = places.degrade_written_target(t, &may_targets) {
+                            if let Some(wildcard) =
+                                places.degrade_written_target(t, &plan.may_targets)
+                            {
                                 extra_kept.insert(wildcard);
                             }
                         }
@@ -378,21 +343,15 @@ impl ReadState {
             }
         }
 
-        let mut updated = overwrite_kept_set(&self.kept, &may_targets, &self.aliases.same, places);
+        let mut updated =
+            overwrite_kept_set(&self.kept, &plan.may_targets, &self.aliases.same, places);
         updated.extend(extra_kept);
-        let stays = |place: &Place| !places.mentions_any(*place, &may_targets);
+        let stays = |place: &Place| !places.mentions_any(*place, &plan.may_targets);
         self.holders.retain(stays);
         self.holders.extend(new_holders);
         self.known_addresses.retain(stays);
         self.known_addresses.extend(known_copies);
-        self.aliases.apply_updates(
-            source,
-            &must_targets,
-            &may_targets,
-            &must_copies,
-            named_through,
-            places,
-        );
+        self.aliases.apply_plan(source, &plan, named_through, places);
 
         if split_kept.is_empty() {
             self.kept = updated;
@@ -974,5 +933,37 @@ mod tests {
             CfgBuilder::new().build_graph_from_hir(lowered.body.body_stmts_typed(), &lowered.body);
         let provider = ReadOnlyProvider(&lowered.body);
         assert!(unreleased_reads(&lowered.body, &cfg, &provider).is_none());
+    }
+
+    #[test]
+    fn scalar_call_arguments_do_not_enter_container_reaching_aliases() {
+        let copies: String = (1..=300)
+            .map(|i| {
+                format!(
+                    "Вариант{i} = Адрес;\nСообщить(Вариант{i});\nЖурнал.Записать(Вариант{i});\n"
+                )
+            })
+            .collect();
+        let source = format!(
+            "Процедура Т(Адрес, Журнал)\n{copies}Д = ПолучитьИзВременногоХранилища(Адрес);\nКонецПроцедуры"
+        );
+        let parse = parser::parse(&source);
+        let proc_node = parse
+            .syntax_node()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::PROCEDURE_DEF)
+            .expect("procedure node");
+        let lowered = lower_method(&proc_node, false);
+        let provider = ReadOnlyProvider(&lowered.body);
+        let calls: FxHashMap<ExprIdx, AddressCall> = lowered
+            .body
+            .exprs_iter()
+            .filter_map(|(expr, _)| Some((expr.to_idx(), provider.call(expr.to_idx())?)))
+            .collect();
+        let mut places = Places::new();
+        for (expr, _) in lowered.body.exprs_iter() {
+            places.of_expr(&lowered.body, &provider, &calls, expr.to_idx());
+        }
+        assert!(liveness::container_places(&places, &lowered.body).is_empty());
     }
 }

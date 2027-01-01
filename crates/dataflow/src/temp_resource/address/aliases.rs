@@ -6,6 +6,15 @@ use super::places::{Place, Places, Shape};
 
 type AliasSet = BTreeSet<(Place, Place)>;
 
+/// Prepared target and copy sets for applying an assignment to an `AliasState` and any
+/// accompanying ownership or holder sets.
+pub(super) struct AssignPlan {
+    pub(super) must_targets: Vec<Place>,
+    pub(super) may_targets: Vec<Place>,
+    pub(super) gen_targets: Vec<Place>,
+    pub(super) must_copies: Vec<(BTreeSet<Place>, BTreeSet<Place>)>,
+}
+
 /// Must- and may-alias relations on a path family.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct AliasState {
@@ -40,9 +49,9 @@ impl AliasState {
     /// Cost `(lost_call_backup, lost_call_partners, lost_kept_edges, lost_same_edges)` of folding
     /// `self` with `other`, computed in linear time over the places present in `same`.
     /// A live call place that is itself kept requires a distinct backup kept partner
-    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_partners` counts live call places
-    /// that have a partner on both sides yet become isolated in the intersection, preserving
-    /// mutually exclusive local aliases (such as `АдресСхемы = Основной / Резервный`) without
+    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_partners` counts two-sided partner
+    /// losses for live call places (`min(left_lost, right_lost)` per overlapping group),
+    /// preserving mutually exclusive local aliases even alongside a shared local copy while never
     /// penalizing one-sided optional copies.
     pub(super) fn merge_cost(
         &self,
@@ -79,10 +88,14 @@ impl AliasState {
                     }
                 }
             }
-            for &(count, kept_count, non_kept_calls, kept_calls) in overlaps.values() {
-                if count == 1 {
-                    lost_call_partners += non_kept_calls + kept_calls;
-                } else if count > 1 {
+            for (&right_idx, &(count, kept_count, non_kept_calls, kept_calls)) in &overlaps {
+                let live_in_overlap = non_kept_calls + kept_calls;
+                if live_in_overlap > 0 {
+                    let left_lost = left.len() - count;
+                    let right_lost = other.same[right_idx].len() - count;
+                    lost_call_partners += live_in_overlap * left_lost.min(right_lost);
+                }
+                if count > 1 {
                     merged_edges += count - 1;
                     if kept_count >= 1 {
                         merged_kept_edges += count - 1;
@@ -104,19 +117,21 @@ impl AliasState {
         (lost_call_backup, lost_call_partners, lost_kept_edges, lost_edges)
     }
 
-    pub(super) fn apply_assign(
-        &mut self,
+    /// Prepares target and copy sets for assigning `source` into `target`. Returns `None` when
+    /// `target` is already must-aliased to `source`.
+    pub(super) fn prepare_assign(
+        &self,
         target: Place,
         source: Option<Place>,
         named_through: &[Vec<Place>],
         places: &Places,
-    ) {
-        let must_targets: Vec<Place> = self.must_slot_aliases(target, places).into_iter().collect();
+    ) -> Option<AssignPlan> {
         if let Some(src) = source {
             if self.must_aliases(target, places).contains(&src) {
-                return;
+                return None;
             }
         }
+        let must_targets: Vec<Place> = self.must_slot_aliases(target, places).into_iter().collect();
         let may_targets = self.may_slot_targets(target, places);
         let gen_targets = stable_targets(&must_targets, &may_targets, places);
         let must_copies = source
@@ -131,14 +146,36 @@ impl AliasState {
                 )
             })
             .unwrap_or_default();
+        Some(AssignPlan { must_targets, may_targets, gen_targets, must_copies })
+    }
+
+    pub(super) fn apply_plan(
+        &mut self,
+        source: Option<Place>,
+        plan: &AssignPlan,
+        named_through: &[Vec<Place>],
+        places: &Places,
+    ) {
         self.apply_updates(
             source,
-            &must_targets,
-            &may_targets,
-            &must_copies,
+            &plan.must_targets,
+            &plan.may_targets,
+            &plan.must_copies,
             named_through,
             places,
         );
+    }
+
+    pub(super) fn apply_assign(
+        &mut self,
+        target: Place,
+        source: Option<Place>,
+        named_through: &[Vec<Place>],
+        places: &Places,
+    ) {
+        if let Some(plan) = self.prepare_assign(target, source, named_through, places) {
+            self.apply_plan(source, &plan, named_through, places);
+        }
     }
 
     pub(super) fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
@@ -147,7 +184,7 @@ impl AliasState {
         self.may_alias.retain(|&(a, b)| stays(&a) && stays(&b));
     }
 
-    pub(super) fn apply_updates(
+    fn apply_updates(
         &mut self,
         source: Option<Place>,
         must_targets: &[Place],
@@ -371,6 +408,9 @@ fn expand_slot_parts(
     expand: &mut impl FnMut(Place, bool) -> BTreeSet<Place>,
 ) {
     let shape = places.shape(place);
+    if !shape.is_slot() {
+        return;
+    }
     if shape.head.starts_with('.') {
         if let [object] = shape.parts[..] {
             for alias in expand(object, false) {
@@ -500,15 +540,11 @@ fn unaffected_sources(
         .collect()
 }
 
-pub(super) fn stable_targets(
-    must_targets: &[Place],
-    may_targets: &[Place],
-    places: &Places,
-) -> Vec<Place> {
+fn stable_targets(must_targets: &[Place], may_targets: &[Place], places: &Places) -> Vec<Place> {
     must_targets.iter().copied().filter(|&t| !places.parts_mention_any(t, may_targets)).collect()
 }
 
-pub(super) fn compute_must_copies(
+fn compute_must_copies(
     source: Place,
     gen_targets: &[Place],
     may_targets: &[Place],

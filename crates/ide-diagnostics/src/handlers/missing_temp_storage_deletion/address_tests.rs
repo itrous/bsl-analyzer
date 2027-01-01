@@ -1606,8 +1606,27 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
-    // Long straight-line blocks of scalar local copies complete without building alias snapshots.
-    let many_scalar_copies: String = (1..=300).map(|i| format!("Вариант{i} = Адрес;\n")).collect();
+    // Shared local alias (`Текущий`) alongside mutually exclusive local owners (`Основной` /
+    // `Резервный`) does not collapse the branch-dependent owners during compaction.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Основной, Резервный",
+            &format!(
+                "{return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Основной;\nТекущий = Основной;\n\
+                 Иначе\nАдресСхемы = Резервный;\nТекущий = Резервный;\nКонецЕсли;\n\
+                 Сообщить(Текущий);\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 Кэш = Основной;\nНастройки.Запас = Резервный;\n\
+                 АдресСхемы = Неопределено;"
+            )
+        ),
+        0
+    );
+
+    // Long straight-line blocks of logged scalar copies complete without building alias snapshots.
+    let many_scalar_copies: String =
+        (1..=300).map(|i| format!("Вариант{i} = Адрес;\nСообщить(Вариант{i});\n")).collect();
     assert_eq!(
         reported(
             "Адрес",

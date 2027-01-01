@@ -40,6 +40,14 @@ pub(super) struct Shape {
     pub(super) parts: Vec<Place>,
 }
 
+impl Shape {
+    /// True when this shape names a mutable field (`.field`) or indexed slot (`[]`), rather than
+    /// a call (`()`, `.method()`) or leaf name/literal.
+    pub(super) fn is_slot(&self) -> bool {
+        self.head == "[]" || (self.head.starts_with('.') && !self.head.ends_with("()"))
+    }
+}
+
 impl Places {
     pub(super) fn new() -> Self {
         let mut places = Self {
