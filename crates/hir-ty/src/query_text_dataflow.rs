@@ -2484,9 +2484,11 @@ impl QueryFlowCtx<'_> {
                 }
             }
         }
-        let embeds = val_args
-            .iter()
-            .any(|(v, _)| !v.whole_lits.is_empty())
+        let need_layout = src.text.const_str.as_deref() == Some("")
+            || val_args.iter().any(|(v, _)| {
+                !v.whole_lits.is_empty() || v.may_be_empty || v.const_str.as_deref() == Some("")
+            });
+        let (embeds, may_be_empty) = need_layout
             .then(|| {
                 src.text.const_str.as_deref().filter(|tpl| self.charge_scan(tpl.len())).map(|tpl| {
                     let mut flags = [(false, false); 10];
@@ -2494,11 +2496,13 @@ impl QueryFlowCtx<'_> {
                         let pos = v.const_str.as_deref() != Some("");
                         flags[j] = (pos && !v.may_be_empty, pos);
                     }
-                    scan_str_template_layout(tpl).classify_slots(&flags[..val_args.len()])
+                    let layout = scan_str_template_layout(tpl);
+                    let slice = &flags[..val_args.len()];
+                    (layout.classify_slots(slice), layout.result_may_be_empty(slice))
                 })
             })
             .flatten()
-            .unwrap_or([(false, false); 10]);
+            .unwrap_or(([(false, false); 10], false));
         for (idx, (v, v_non_target)) in val_args.into_iter().enumerate() {
             let (definite_embed, possible_embed) = embeds[idx];
             passthrough_spans.union_in_place(&v.spans);
@@ -2526,7 +2530,7 @@ impl QueryFlowCtx<'_> {
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: None,
                 must_string: true,
-                may_be_empty: false,
+                may_be_empty,
             },
             non_target_whole_lits,
             ..AbsVal::default()
@@ -2824,5 +2828,21 @@ mod tests {
         assert_eq!(templated.iter().count(), 4096);
         assert!(!passthrough.contains(0) && !passthrough.contains(4095));
         assert!(passthrough.contains(4096) && passthrough.contains(8191));
+    }
+
+    #[test]
+    fn str_replace_and_template_embedding_helpers() {
+        assert!(!str_replace_embeds_replacement("#Запрос ", "#Запрос "));
+        assert!(!str_replace_embeds_replacement(" #Запрос ", "#Запрос"));
+        assert!(!str_replace_embeds_replacement("abc", ""));
+        assert!(str_replace_embeds_replacement("#Запрос ЛЕВОЕ СОЕДИНЕНИЕ", "#Запрос"));
+        assert!(str_replace_embeds_replacement("  ", " "));
+
+        let l = scan_str_template_layout("%1%2");
+        assert!(!l.has_literal_text);
+        assert!(l.result_may_be_empty(&[(false, true), (false, true)]));
+        assert!(!l.result_may_be_empty(&[(true, true), (false, true)]));
+        assert_eq!(l.classify_slots(&[(true, true), (false, true)])[0], (false, true));
+        assert_eq!(l.classify_slots(&[(true, true), (true, true)])[0], (true, true));
     }
 }

@@ -475,13 +475,21 @@ impl StrTemplateLayout {
         }
         out
     }
+
+    pub(crate) fn result_may_be_empty(&self, args: &[(bool, bool)]) -> bool {
+        !self.has_literal_text
+            && args
+                .iter()
+                .enumerate()
+                .all(|(j, &(def, _))| self.slot_counts.get(j).copied().unwrap_or(0) == 0 || !def)
+    }
 }
 
 pub(crate) fn str_replace_embeds_replacement(hay: &str, needle: &str) -> bool {
     !needle.is_empty()
-        && hay
-            .split_once(needle)
-            .is_some_and(|(before, after)| !before.trim().is_empty() || !after.trim().is_empty())
+        && hay.split_once(needle).is_some_and(|(before, after)| {
+            after.contains(needle) || !before.trim().is_empty() || !after.trim().is_empty()
+        })
 }
 
 pub(crate) fn scan_str_template_layout(tpl: &str) -> StrTemplateLayout {
