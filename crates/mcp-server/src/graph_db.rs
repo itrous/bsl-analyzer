@@ -1525,6 +1525,17 @@ fn split_attribute_id(id: &str) -> Option<(&'static str, &str)> {
     ["attribute/", "ts_attr/"].into_iter().find_map(|p| Some((p, id.strip_prefix(p)?)))
 }
 
+const MDO_NODE_KIND: &str = "mdo";
+
+/// All `(sql_kind, id_prefix)` pairs whose nodes [`aux_object`] parses for `etype`.
+pub(crate) fn aux_kind_prefixes(etype: &str) -> [(&'static str, String); 3] {
+    [
+        (MDO_NODE_KIND, format!("mdo/{etype}/")),
+        ("attribute", format!("attribute/{etype}/")),
+        ("attribute", format!("ts_attr/{etype}/")),
+    ]
+}
+
 /// Split an aux durable id into its `(EnglishType, object)` segments. `None` for a
 /// `method`/`module` id. Object/type segments never contain `/` (BSL identifiers and
 /// english type names exclude it), so the split is unambiguous.
@@ -1601,7 +1612,7 @@ fn incremental_safety_check(
     let reprojected_aux = rows
         .nodes
         .iter()
-        .filter(|n| n.kind == "mdo" || n.kind == "attribute")
+        .filter(|n| n.kind == MDO_NODE_KIND || n.kind == "attribute")
         .map(|n| n.id.as_str())
         .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
     for id in reprojected_aux {

@@ -24,15 +24,23 @@ pub fn encode_folded_scope(key: &ModuleKey) -> Option<String> {
     }
 }
 
-/// Extract both body-located unresolved refs (`(target_module, method_lower)`) and
-/// scope-keyed unresolved refs for modules without a body (or global idle handlers)
-/// in a single pass over `summary.call_edges`, so each module lookup runs once.
+/// Result of single-pass unresolved reference extraction for a module:
+/// - `located`: calls whose target module body exists (`(target_module, method_lower)`);
+/// - `scoped`: calls targeting a missing body or global idle handler (`(caller, folded_scope, method_lower)`).
+pub(super) struct ExtractedUnresolvedRefs {
+    pub(super) located: Vec<(ModuleId, String)>,
+    pub(super) scoped: Vec<(ModuleId, String, String)>,
+}
+
+/// Extract both body-located unresolved refs and scope-keyed unresolved refs for
+/// modules without a body (or global idle handlers) in a single pass over
+/// `summary.call_edges`, so each module lookup runs once.
 pub(super) fn extract_all_unresolved_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &crate::call_graph::ModuleCallSummary,
     index: &GraphIndex,
-) -> (Vec<(ModuleId, String)>, Vec<(ModuleId, String, String)>) {
+) -> ExtractedUnresolvedRefs {
     use crate::call_graph::{CallTarget, NotifyTarget};
 
     let resolver = Resolver::with_workspace_scope(module);
@@ -113,7 +121,7 @@ pub(super) fn extract_all_unresolved_refs(
 
     scoped.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
     scoped.dedup();
-    (located, scoped)
+    ExtractedUnresolvedRefs { located, scoped }
 }
 
 pub(super) fn extract_dynamic_calls(

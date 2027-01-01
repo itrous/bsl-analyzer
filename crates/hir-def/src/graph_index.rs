@@ -969,25 +969,6 @@ pub fn workspace_call_graph_via_index(
     graph
 }
 
-/// A qualified/manager call whose target MODULE resolved but whose METHOD did not
-/// resolve to an exported method — the call sites a reverse index must remember so an
-/// incremental rebuild can find the callers that would newly resolve if the target
-/// gains (or exports) that method. Reads only the summary its caller already resolved
-/// (the index phase's reuse entry or the module's own memo) and re-runs only the cheap
-/// locate+find resolution prefix, deliberately NOT touching the edge projection so
-/// edge output stays byte-identical. The `Err` (module-not-found) cases are recorded
-/// alongside by [`dynamic_calls::extract_all_unresolved_refs`], which names the target by scope.
-///
-/// Returns `(target module, lowercased method name)`; the caller is `module`.
-pub fn extract_unresolved_refs(
-    db: &dyn ConfigsDatabase,
-    module: ModuleId,
-    summary: &crate::call_graph::ModuleCallSummary,
-    index: &GraphIndex,
-) -> Vec<(ModuleId, String)> {
-    extract_all_unresolved_refs(db, module, summary, index).0
-}
-
 /// The bodies of `candidates` that must hold a reverse reference to a call for `probe`.
 ///
 /// A call nobody answers tracks EVERY body, so that declaring the method in any of them
@@ -1150,8 +1131,9 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         let raw = summary_for_edge_projection(db, module, reuse);
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
-        let (unresolved, unresolved_without_body) =
-            extract_all_unresolved_refs(db, module, &raw, index);
+        let unresolved_refs = extract_all_unresolved_refs(db, module, &raw, index);
+        let unresolved = unresolved_refs.located;
+        let unresolved_without_body = unresolved_refs.scoped;
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
         (
@@ -1245,8 +1227,9 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         let raw = summary_for_edge_projection(db, module, reuse);
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
-        let (unresolved, unresolved_without_body) =
-            extract_all_unresolved_refs(db, module, &raw, index);
+        let unresolved_refs = extract_all_unresolved_refs(db, module, &raw, index);
+        let unresolved = unresolved_refs.located;
+        let unresolved_without_body = unresolved_refs.scoped;
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         (resolved, notify_projection_incomplete, unresolved, unresolved_without_body, dynamic_calls)
     });

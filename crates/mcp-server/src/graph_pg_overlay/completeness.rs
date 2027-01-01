@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use bsl_search::{
-    GraphDynamicCallRecord, GraphDynamicQueryRecord, GraphEdgeRecord, GraphSnapshotRecord,
-    PostgresGraphBaselineAdapter, WorkspaceRoots,
+    GraphDynamicCallRecord, GraphDynamicQueryRecord, GraphEdgeRecord, GraphNodeRecord,
+    GraphSnapshotRecord, PostgresGraphBaselineAdapter, WorkspaceRoots,
 };
 use rusqlite::Connection;
 use stdx::case::CaseExt;
@@ -155,10 +155,45 @@ pub(super) fn existing_aux_and_check_casing(
         .existing_node_ids(&snapshot.snapshot_id, &aux_ids)
         .map_err(|e| anyhow::anyhow!("checking existing PG aux nodes: {e}"))?;
 
+    // Check whether reprojection drops the last incoming edge to an undeclared aux node
+    // (`file_path.is_none()`): PG overlay only masks `method`/`module` nodes, so keeping an
+    // orphaned undeclared aux node would diverge from a cold rebuild.
+    let mut dropped_aux_counts: HashMap<&str, usize> = HashMap::new();
+    for edge in masked_pg_edges {
+        if crate::graph_db::aux_object(&edge.to_id).is_some() {
+            *dropped_aux_counts.entry(edge.to_id.as_str()).or_insert(0) += 1;
+        }
+    }
+    for edge in &rows.edges {
+        dropped_aux_counts.remove(edge.to_id.as_str());
+    }
+    if !dropped_aux_counts.is_empty() {
+        let mut dropped_ids: Vec<String> =
+            dropped_aux_counts.keys().map(|id| (*id).to_owned()).collect();
+        dropped_ids.sort();
+        let in_degrees = adapter
+            .in_degree_batch(&snapshot.snapshot_id, &dropped_ids)
+            .map_err(|e| anyhow::anyhow!("checking PG in-degree for dropped aux nodes: {e}"))?;
+        let zeroed: Vec<String> = dropped_ids
+            .into_iter()
+            .filter(|id| {
+                let dropped = dropped_aux_counts.get(id.as_str()).copied().unwrap_or(0);
+                in_degrees.get(id).copied().unwrap_or(0) <= dropped
+            })
+            .collect();
+        if !zeroed.is_empty() {
+            let nodes = adapter.fetch_nodes_batch(&snapshot.snapshot_id, &zeroed).map_err(|e| {
+                anyhow::anyhow!("checking PG metadata ownership for aux nodes: {e}")
+            })?;
+            if let Some(orphan) = orphaned_undeclared_aux(&zeroed, &nodes) {
+                return Ok(Err(format!("overlay drops last edge to undeclared aux node {orphan}")));
+            }
+        }
+    }
+
     // For brand-new aux IDs not exact-matched in PG baseline, verify no differently-cased
-    // object of the same kind and MDO type already lives in PG baseline (e.g. referenced by
-    // an unmasked module).
-    let mut new_aux_by_kind_type: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    // object of the same MDO type already lives in PG baseline across `mdo`/`attribute`/`ts_attr`.
+    let mut new_aux_by_type: HashMap<&str, Vec<&str>> = HashMap::new();
     let reprojected_aux = rows
         .nodes
         .iter()
@@ -166,36 +201,57 @@ pub(super) fn existing_aux_and_check_casing(
         .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
     for id in reprojected_aux {
         if !existing_aux.contains(id) {
-            if let (Some((kind, _)), Some((etype, obj))) =
-                (id.split_once('/'), crate::graph_db::aux_object(id))
-            {
-                new_aux_by_kind_type.entry((kind, etype)).or_default().push(obj);
+            if let Some((etype, obj)) = crate::graph_db::aux_object(id) {
+                new_aux_by_type.entry(etype).or_default().push(obj);
             }
         }
     }
-    for ((kind, etype), objs) in new_aux_by_kind_type {
-        let prefix = format!("{kind}/{etype}/");
-        let existing = adapter
-            .fetch_nodes_by_kind_prefix(&snapshot.snapshot_id, kind, &prefix)
-            .map_err(|e| anyhow::anyhow!("checking PG aux casing for {prefix}: {e}"))?;
-        let mut stored_by_folded: HashMap<String, String> = HashMap::new();
-        for node in existing {
-            if let Some((_, obj)) = crate::graph_db::aux_object(&node.id) {
-                stored_by_folded.entry(obj.fold_lower()).or_insert_with(|| obj.to_owned());
-            }
+    for (etype, objs) in new_aux_by_type {
+        let mut baseline_nodes: Vec<GraphNodeRecord> = Vec::new();
+        for (sql_kind, prefix) in crate::graph_db::aux_kind_prefixes(etype) {
+            let existing = adapter
+                .fetch_nodes_by_kind_prefix(&snapshot.snapshot_id, sql_kind, &prefix)
+                .map_err(|e| anyhow::anyhow!("checking PG aux casing for {prefix}: {e}"))?;
+            baseline_nodes.extend(existing);
         }
-        for obj in objs {
-            if let Some(stored) = stored_by_folded.get(&obj.fold_lower()) {
-                if stored != obj {
-                    return Ok(Err(format!(
-                        "overlay aux object casing drift ({obj} vs PG baseline {stored})"
-                    )));
-                }
-            }
+        if let Err(reason) = check_prefix_aux_casing(&objs, &baseline_nodes) {
+            return Ok(Err(reason));
         }
     }
 
     Ok(Ok(existing_aux))
+}
+
+fn check_prefix_aux_casing(
+    objs: &[&str],
+    baseline_nodes: &[GraphNodeRecord],
+) -> Result<(), String> {
+    let mut stored_by_folded: HashMap<String, &str> = HashMap::new();
+    for node in baseline_nodes {
+        if let Some((_, obj)) = crate::graph_db::aux_object(&node.id) {
+            stored_by_folded.entry(obj.fold_lower()).or_insert(obj);
+        }
+    }
+    for &obj in objs {
+        if let Some(&stored) = stored_by_folded.get(&obj.fold_lower()) {
+            if stored != obj {
+                return Err(format!(
+                    "overlay aux object casing drift ({obj} vs PG baseline {stored})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn orphaned_undeclared_aux<'a>(
+    zeroed: &'a [String],
+    nodes: &HashMap<String, GraphNodeRecord>,
+) -> Option<&'a str> {
+    zeroed
+        .iter()
+        .find(|id| nodes.get(id.as_str()).is_some_and(|node| node.file_path.is_none()))
+        .map(String::as_str)
 }
 
 /// Build a portable SQLite call-graph database for `workspace_root` at `out_path` for CLI
@@ -307,5 +363,52 @@ mod tests {
             &[pg_edge_to("mdo/Catalog/Товары")],
         )
         .is_ok());
+    }
+
+    fn pg_node(id: &str, kind: &str, file_path: Option<&str>) -> GraphNodeRecord {
+        GraphNodeRecord {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            name: String::new(),
+            qualified: String::new(),
+            module: None,
+            file_root_id: file_path.map(|_| "base".to_owned()),
+            file_path: file_path.map(str::to_owned),
+            name_offset: None,
+            sig_end: None,
+            src_start: None,
+            src_end: None,
+            dispatch: None,
+            is_export: None,
+            addressable: true,
+        }
+    }
+
+    #[test]
+    fn prefix_casing_catches_ts_attr_and_cross_kind_drift() {
+        let prefixes = crate::graph_db::aux_kind_prefixes("Catalog");
+        assert!(prefixes.iter().any(|(k, p)| *k == "attribute" && p == "ts_attr/Catalog/"));
+
+        let ts_node = pg_node("ts_attr/Catalog/Товары/ТС/Колонка", "attribute", None);
+        let err = check_prefix_aux_casing(&["ТОВАРЫ"], &[ts_node]).unwrap_err();
+        assert!(err.contains("PG baseline Товары"), "{err}");
+
+        let mdo_node = pg_node("mdo/Catalog/Необъявленный", "mdo", None);
+        let err = check_prefix_aux_casing(&["НЕОБЪЯВЛЕННЫЙ"], &[mdo_node]).unwrap_err();
+        assert!(err.contains("PG baseline Необъявленный"), "{err}");
+    }
+
+    #[test]
+    fn orphaned_undeclared_aux_triggers_only_for_unowned_nodes() {
+        let id = "mdo/Catalog/Товары".to_owned();
+        let undeclared: HashMap<_, _> = [(id.clone(), pg_node(&id, "mdo", None))].into();
+        assert_eq!(
+            orphaned_undeclared_aux(std::slice::from_ref(&id), &undeclared),
+            Some(id.as_str())
+        );
+
+        let declared: HashMap<_, _> =
+            [(id.clone(), pg_node(&id, "mdo", Some("Catalogs/Товары.xml")))].into();
+        assert_eq!(orphaned_undeclared_aux(&[id], &declared), None);
     }
 }

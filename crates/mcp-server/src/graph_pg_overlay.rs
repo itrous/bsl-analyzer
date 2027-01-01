@@ -1224,7 +1224,7 @@ pub(crate) fn build_pg_graph_overlay(
         // verify aux-object casing invariants against PG baseline before building the overlay.
         let existing_aux = match completeness::existing_aux_and_check_casing(
             adapter,
-            &snapshot,
+            snapshot,
             &rows,
             &masked_pg_edges,
             is_body_node_kind,
