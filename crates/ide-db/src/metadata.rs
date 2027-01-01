@@ -3013,7 +3013,7 @@ impl SnapshotDirIndex {
         index
     }
 
-    fn map_to_snapshot<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+    pub(crate) fn map_to_snapshot<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
         if self.dirs.contains(path) || self.binaries.contains(path) {
             return std::borrow::Cow::Borrowed(path);
         }

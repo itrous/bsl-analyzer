@@ -133,7 +133,7 @@ fn external_owner_kind(object_type: &str) -> Option<(MdoType, bsl_metadata::Exte
 /// was specified and the owner is an `ExternalDataProcessor` or `ExternalReport`, look across
 /// external roots so workspaces that have both a base configuration and `externals` still find
 /// the external object's forms and templates without requiring an explicit `root_id`.
-pub(crate) fn resolve_inspection_roots_for_owner(
+fn resolve_inspection_roots_for_owner(
     db: &ide::RootDatabaseImpl,
     workspace_roots: Option<&bsl_search::WorkspaceRoots>,
     root_id: Option<&str>,
@@ -171,6 +171,7 @@ pub(crate) fn resolve_inspection_roots_for_owner(
                 return Ok(same_kind_externals);
             }
             if snapshot.kinds.iter().any(|kind| matches!(kind, ide::WorkspaceRootKind::External(_)))
+                || !snapshot.paths.iter().any(|(label, _)| label.is_none())
             {
                 return Err(rmcp::ErrorData::invalid_params(
                     format!(
@@ -200,6 +201,166 @@ pub(crate) fn resolve_inspection_roots_for_owner(
         }
     }
     resolve_inspection_roots(db, workspace_roots, root_id, exact_path)
+}
+
+/// Extension roots with their emitted `root_id`s, in declaration order.
+fn extension_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+) -> Vec<(String, PathBuf)> {
+    let snapshot = db.workspace_configs_snapshot();
+    effective_root_ids(&snapshot, workspace_roots)
+        .into_iter()
+        .zip(&snapshot.paths)
+        .zip(&snapshot.kinds)
+        .filter(|(_, kind)| **kind == ide::WorkspaceRootKind::Extension)
+        .map(|((id, (_, path)), _)| (id, path.clone()))
+        .collect()
+}
+
+/// Resolve inspection roots for a `form`/`template` listing (no item name).
+///
+/// For non-external owners when no `root_id` was given, includes the base configuration (if
+/// present) plus every extension root in declaration order — including extension-only workspaces
+/// with two or more extensions. External data processors/reports stay isolated to external roots.
+pub(crate) fn resolve_inspection_roots_for_listing(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, rmcp::ErrorData> {
+    if root_id.is_some() || exact_path.is_some() || external_owner_kind(object_type).is_some() {
+        return resolve_inspection_roots_for_owner(
+            db,
+            workspace_roots,
+            root_id,
+            exact_path,
+            object_type,
+            object_name,
+        );
+    }
+    let snapshot = db.workspace_configs_snapshot();
+    let mut roots = Vec::new();
+    if let Some((_, base_path)) = snapshot.paths.iter().find(|(label, _)| label.is_none()) {
+        roots.push((String::new(), base_path.clone()));
+    }
+    for (id, path) in extension_roots(db, workspace_roots) {
+        if !roots.iter().any(|(_, known)| *known == path) {
+            roots.push((id, path));
+        }
+    }
+    if !roots.is_empty() {
+        return Ok(roots);
+    }
+    resolve_inspection_roots(db, workspace_roots, None, None)
+}
+
+/// Initial scope for a named `form`/`template` request.
+pub(crate) enum NamedInspectionScope {
+    /// Inspect in these roots; if `try_extensions_on_miss` is true and the item is absent without
+    /// base-side unread errors, fall back to probing extension roots.
+    Roots { roots: Vec<(String, PathBuf)>, try_extensions_on_miss: bool },
+    /// No base configuration exists (extension-only workspace); probe extensions directly.
+    ExtensionsOnly,
+}
+
+/// Resolve the initial scope for a named `form`/`template` request.
+pub(crate) fn resolve_inspection_roots_for_named_item(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    root_id: Option<&str>,
+    exact_path: Option<&std::path::Path>,
+    object_type: &str,
+    object_name: Option<&str>,
+) -> Result<NamedInspectionScope, rmcp::ErrorData> {
+    if root_id.is_some() || exact_path.is_some() || external_owner_kind(object_type).is_some() {
+        let roots = resolve_inspection_roots_for_owner(
+            db,
+            workspace_roots,
+            root_id,
+            exact_path,
+            object_type,
+            object_name,
+        )?;
+        return Ok(NamedInspectionScope::Roots { roots, try_extensions_on_miss: false });
+    }
+    let snapshot = db.workspace_configs_snapshot();
+    if snapshot.paths.iter().any(|(label, _)| label.is_none()) {
+        let roots = resolve_inspection_roots(db, workspace_roots, None, None)?;
+        return Ok(NamedInspectionScope::Roots { roots, try_extensions_on_miss: true });
+    }
+    let extensions = extension_roots(db, workspace_roots);
+    if extensions.len() == 1 {
+        let (id, path) = &extensions[0];
+        let roots = resolve_inspection_roots(db, workspace_roots, Some(id), Some(path))?;
+        return Ok(NamedInspectionScope::Roots { roots, try_extensions_on_miss: false });
+    }
+    if !extensions.is_empty() {
+        return Ok(NamedInspectionScope::ExtensionsOnly);
+    }
+    let roots = resolve_inspection_roots(db, workspace_roots, None, None)?;
+    Ok(NamedInspectionScope::Roots { roots, try_extensions_on_miss: false })
+}
+
+/// Result of checking every extension root for a named form/template declaration when no `root_id`
+/// was supplied.
+pub(crate) struct ExtensionLookup {
+    pub(crate) sole: Option<(String, PathBuf)>,
+    pub(crate) unreadable: Vec<(String, PathBuf, &'static str)>,
+}
+
+/// Point-check every extension root for `name` in `container` using `db.inspection_item_presence`.
+/// Several declaring extensions are refused by their effective `root_id`s; unreadable EDT owner
+/// descriptors are preserved so callers emit `partial` completeness rather than a false miss or
+/// false completeness.
+pub(crate) fn find_extension_declaring(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    container: &str,
+    name: &str,
+    is_form: bool,
+) -> Result<ExtensionLookup, rmcp::ErrorData> {
+    let mut declaring = Vec::new();
+    let mut unreadable = Vec::new();
+    for (id, root) in extension_roots(db, workspace_roots) {
+        match db.inspection_item_presence(&root, container, name, is_form) {
+            ide::InspectionItemPresence::Declared => declaring.push((id, root)),
+            ide::InspectionItemPresence::Unreadable(code) => unreadable.push((id, root, code)),
+            ide::InspectionItemPresence::Absent => {}
+        }
+    }
+    if declaring.len() > 1 {
+        let ids: Vec<String> = declaring.iter().map(|(id, _)| format!("\"{id}\"")).collect();
+        return Err(rmcp::ErrorData::invalid_params(
+            format!(
+                "{container}/{name} is declared in several extensions; specify root_id (found in: {})",
+                ids.join(", ")
+            ),
+            None,
+        ));
+    }
+    Ok(ExtensionLookup { sole: declaring.pop(), unreadable })
+}
+
+/// Resolve the visible root closure for a declaring extension while excluding ancestor extensions
+/// already known to have unreadable/malformed EDT owner descriptors (their `owner_descriptor_unread`
+/// reasons are preserved on the resulting card as `partial` completeness).
+pub(crate) fn resolve_declaring_extension_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    id: &str,
+    path: &std::path::Path,
+    unreadable: &[(String, PathBuf, &'static str)],
+) -> Result<Vec<(String, PathBuf)>, rmcp::ErrorData> {
+    let mut roots = resolve_inspection_roots(db, workspace_roots, Some(id), Some(path))?;
+    if !unreadable.is_empty() {
+        roots.retain(|(_, root_path)| {
+            root_path == path || !unreadable.iter().any(|(_, u_path, _)| u_path == root_path)
+        });
+    }
+    Ok(roots)
 }
 
 /// Check whether an owner descriptor (or any form/template container) exists in `root`'s

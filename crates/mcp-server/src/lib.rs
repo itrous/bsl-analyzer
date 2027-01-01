@@ -502,7 +502,7 @@ struct MetadataParams {
     object_name: Option<String>,
     /// `form`: form name (optional; omit to list the owner's forms).
     form_name: Option<String>,
-    /// Source `form`/`template`/Role or ChartOfAccounts object: empty for base, extension label for its visible scope.
+    /// Source `form`/`template`/Role or ChartOfAccounts object: empty for base, extension label for its visible scope; omit for `form`/`template` to include extensions.
     root_id: Option<String>,
     /// `template`: template name (optional; omit to list the owner's templates).
     template_name: Option<String>,
@@ -7070,7 +7070,7 @@ mod tool_descriptions {
             `connection`, e.g. `Документы`/`Справочники`. Forms are source-only. Required for
             `object`, `form` and `template`; values are passed through without singular/plural conversion.
               - predefined_code: `object`: exact predefined account code in the selected chart of accounts (optional).
-              - root_id: Source `form`/`template`/Role or ChartOfAccounts object: empty for base, extension label for its visible scope.
+              - root_id: Source `form`/`template`/Role or ChartOfAccounts object: empty for base, extension label for its visible scope; omit for `form`/`template` to include extensions.
               - template_name: `template`: template name (optional; omit to list the owner's templates).
 
             ## outline
