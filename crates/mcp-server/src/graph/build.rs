@@ -15164,6 +15164,68 @@ mod form_twin_tests {
         assert_eq!(count, 1, "case-variant extension form edge must not duplicate on reload");
     }
 
+    /// `Справочники.X.М()` touches the catalog while its manager module does not declare `М`,
+    /// and belongs to the method once it does. The caller is not edited in either direction.
+    #[test]
+    fn a_manager_method_takes_over_the_calls_that_named_it() {
+        use super::super::test_support::write_common_module as write_common;
+
+        let manager = "Catalogs/Товары/Ext/ManagerModule.bsl";
+        let method = |export: &str| format!("Процедура Подобрать(){export}\nКонецПроцедуры\n");
+        let other = "Процедура Иное() Экспорт\nКонецПроцедуры\n";
+        for (declared, before) in [
+            (method(" Экспорт"), None),
+            (method(""), None),
+            (method(" Экспорт"), Some(other)),
+            (method(""), Some(other)),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            sample_workspace(root);
+            write_catalog_attribute(root, "Товары", "Артикул");
+            write_common(
+                root,
+                "Обмен",
+                true,
+                "Процедура Тест() Экспорт\n\tСправочники.Товары.подобрать();\n\tА = Справочники.Товары.СоздатьЭлемент();\nКонецПроцедуры\n",
+            );
+            if let Some(before) = before {
+                write(root, manager, before);
+            }
+            let graph = started_graph(root);
+            let assert_patched = || {
+                assert!(
+                    matches!(
+                        graph.try_incremental_reload(root, 2, 0),
+                        PublishAttemptOutcome::Published
+                    ),
+                    "the edit is served by a patch, not by a full build",
+                );
+                let cold = root.join("cold.db");
+                build(root, &cold);
+                let served = crate::cache::graph_db_path(root);
+                assert_eq!(full_projection(&served), full_projection(&cold));
+                assert_eq!(dynamic_calls(&served), 0, "a manager call is not a dynamic one");
+            };
+
+            write(root, manager, &format!("{}{declared}", before.unwrap_or_default()));
+            assert_patched();
+
+            match before {
+                Some(before) => write(root, manager, before),
+                None => std::fs::remove_file(root.join(manager)).unwrap(),
+            }
+            assert_patched();
+        }
+    }
+
+    fn dynamic_calls(graph: &Path) -> i64 {
+        Connection::open(graph)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM dynamic_calls", [], |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn incremental_edt_form_reload_updates_file_hash_and_handles_revert() {
         let dir = stdx::test_temp::tempdir().unwrap();

@@ -974,8 +974,8 @@ pub fn workspace_call_graph_via_index(
 /// gains (or exports) that method. Reads only the summary its caller already resolved
 /// (the index phase's reuse entry or the module's own memo) and re-runs only the cheap
 /// locate+find resolution prefix, deliberately NOT touching the edge projection so
-/// edge output stays byte-identical. The `Err` (module-not-found) cases are omitted:
-/// a target module appearing requires a file/`.xml` add, which forces a full rebuild.
+/// edge output stays byte-identical. The `Err` (module-not-found) cases are recorded
+/// by [`dynamic_calls::extract_scoped_unresolved_refs`], which names the target by scope.
 ///
 /// Returns `(target module, lowercased method name)`; the caller is `module`.
 pub fn extract_unresolved_refs(
@@ -1070,10 +1070,10 @@ pub struct BatchCallProjection {
     /// semantic alias walk exhausted its budget. Such a batch is not safe to persist.
     pub notify_projection_incomplete: Vec<ModuleId>,
     pub unresolved: Vec<(ModuleId, ModuleId, String)>,
-    /// Calls to a metadata-declared common module whose body file is not present in
-    /// the current graph. The module name is retained so adding its BSL body can
-    /// find and reproject callers without rescanning source text.
-    pub unresolved_declared_common: Vec<(ModuleId, String, String)>,
+    /// Calls to a metadata-declared common module, or through the manager of an object,
+    /// whose body file is not present in the current graph. The scope is retained so adding
+    /// that BSL body can find and reproject callers without rescanning source text.
+    pub unresolved_without_body: Vec<(ModuleId, String, String)>,
     /// Unresolved calls through variable or dynamic receivers `(caller_node, caller_module, method_lower, count)`.
     pub dynamic_calls: Vec<(GraphNode, ModuleId, String, u32)>,
 }
@@ -1198,14 +1198,14 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
+        let unresolved_without_body = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
         (
             resolved,
             notify_projection_incomplete,
             unresolved,
-            unresolved_declared_common,
+            unresolved_without_body,
             dynamic_calls,
             query_refs,
         )
@@ -1214,7 +1214,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
     let mut edges = Vec::new();
     let mut notify_projection_incomplete = Vec::new();
     let mut unresolved = Vec::new();
-    let mut unresolved_declared_common = Vec::new();
+    let mut unresolved_without_body = Vec::new();
     let mut dynamic_calls = Vec::new();
     let mut query_refs = Vec::with_capacity(results.len());
     let dispatch = |node: &GraphNode| index.dispatch(node);
@@ -1230,7 +1230,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         for (target, method_lower) in unres {
             unresolved.push((summary.module, target, method_lower));
         }
-        unresolved_declared_common.extend(declared);
+        unresolved_without_body.extend(declared);
         dynamic_calls.extend(dyn_calls);
         query_refs.push(qrefs);
     }
@@ -1239,7 +1239,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
             edges,
             notify_projection_incomplete,
             unresolved,
-            unresolved_declared_common,
+            unresolved_without_body,
             dynamic_calls,
         },
         BatchQueryRefs(query_refs),
@@ -1293,21 +1293,15 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_scoped_unresolved_refs(db, module, &raw, index);
+        let unresolved_without_body = extract_scoped_unresolved_refs(db, module, &raw, index);
         let dynamic_calls = extract_dynamic_calls(db, module, &raw, index);
-        (
-            resolved,
-            notify_projection_incomplete,
-            unresolved,
-            unresolved_declared_common,
-            dynamic_calls,
-        )
+        (resolved, notify_projection_incomplete, unresolved, unresolved_without_body, dynamic_calls)
     });
 
     let mut edges = Vec::new();
     let mut notify_projection_incomplete = Vec::new();
     let mut unresolved = Vec::new();
-    let mut unresolved_declared_common = Vec::new();
+    let mut unresolved_without_body = Vec::new();
     let mut dynamic_calls = Vec::new();
     let dispatch = |node: &GraphNode| index.dispatch(node);
     for (summary, incomplete, unres, declared, dyn_calls) in &results {
@@ -1322,14 +1316,14 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         for (target, method_lower) in unres {
             unresolved.push((summary.module, *target, method_lower.clone()));
         }
-        unresolved_declared_common.extend(declared.iter().cloned());
+        unresolved_without_body.extend(declared.iter().cloned());
         dynamic_calls.extend(dyn_calls.iter().cloned());
     }
     BatchCallProjection {
         edges,
         notify_projection_incomplete,
         unresolved,
-        unresolved_declared_common,
+        unresolved_without_body,
         dynamic_calls,
     }
 }
