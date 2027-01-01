@@ -4425,12 +4425,11 @@ mod surface_guards {
                 .split_once('`')
                 .and_then(|(_, rest)| rest.split_once('`'))
                 .unwrap_or_else(|| panic!("no tool is named in {hint:?}"));
-            let schema = tool_input_schema(McpProfile::Workspace, tool);
-            let published = schema["properties"]["action"]["description"].as_str().unwrap();
+            let _ = tool_input_schema(McpProfile::Workspace, tool);
             assert!(rest.contains(&format!("action=\"{action}\"")), "{hint:?}");
             assert!(
-                published.split(['|', '.', '\n']).any(|name| name.trim() == action),
-                "{action} is not among {published:?}"
+                contract::declares_action(McpProfile::Workspace, tool, action),
+                "{tool} does not declare action {action:?}"
             );
         }
 
