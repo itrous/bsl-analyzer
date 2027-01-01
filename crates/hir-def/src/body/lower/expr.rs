@@ -12,8 +12,8 @@ use crate::hir::{BinaryOp, Expr, ExprIdx, Literal, UnaryOp};
 use crate::Name;
 
 use super::diagnostics::is_followed_by_loop_exit;
-use super::query_fragment::{self, ConcatRole};
-use super::utils::{canonical_exact_decimal, exprs_are_equal, looks_like_sdbl};
+use super::query_fragment;
+use super::utils::{canonical_exact_decimal, exprs_are_equal};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -192,30 +192,13 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
-            let role = query_fragment::concat_role(node);
-            let dynamic = matches!(role, ConcatRole::Dynamic(_));
-            let query_source = match role {
-                // The head's query holds the text of this literal.
-                ConcatRole::Tail => None,
-                ConcatRole::Head(pieces) => syntax::sdbl_query::extract_concatenated_text(&pieces)
-                    .filter(|(text, _)| looks_like_sdbl(text))
-                    .map(|(text, map)| (text, Vec::new(), Some(map))),
-                ConcatRole::Alone if !looks_like_sdbl(&value) => None,
-                ConcatRole::Dynamic(opening) if !query_fragment::holds_query(&opening, &value) => {
-                    None
-                }
-                ConcatRole::Alone | ConcatRole::Dynamic(_) => Some(match torn {
-                    Some((text, map)) => (text, Vec::new(), Some(map)),
-                    None => match syntax::sdbl_query::extract_sdbl_literal(node) {
-                        Some(extracted) => {
-                            (extracted.text, extracted.quote_corrections, extracted.literal_map)
-                        }
-                        None => (value.clone(), vec![], None),
-                    },
-                }),
-            };
-
-            if let Some((sdbl_text, quote_corrections, literal_map)) = query_source {
+            if let Some(query_fragment::ExtractedQuerySource {
+                text: sdbl_text,
+                quote_corrections,
+                literal_map,
+                dynamic,
+            }) = query_fragment::extract_query_source(node, &value, torn)
+            {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
                 let literal_text = node.text().to_string();
                 let mut query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);

@@ -26,20 +26,85 @@ pub(crate) fn looks_like_sdbl(s: &str) -> bool {
     }
 }
 
-/// The parts of a query text between `;` separators. The lexer tells a separator from a `;`
-/// inside a string or a `//` comment.
-pub(super) fn package_members(text: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    tokenize_sdbl(text)
-        .into_iter()
-        .filter(|token| token.kind == SdblTokenKind::Semicolon)
-        .map(|token| token.offset)
-        .chain([text.len()])
-        .map(move |end| {
-            let member = &text[start..end];
-            start = end + 1;
-            member
-        })
+pub(super) fn is_query_opener(word: &str) -> bool {
+    stdx::case::eq_ignore_case(word, "select")
+        || stdx::case::eq_ignore_case(word, "выбрать")
+        || stdx::case::eq_ignore_case(word, "drop")
+        || stdx::case::eq_ignore_case(word, "уничтожить")
+}
+
+/// Whether any `;`-separated member of `text` is an SDBL query.
+///
+/// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
+/// When `known_query_opening` is false (the concatenation begins with a run-time value),
+/// a bare `SELECT <word> FROM <word>` could still be Russian or English prose
+/// (`Имя + "; выбрать файл из каталога"`), so a `SELECT` member must carry additional
+/// SDBL structure (a qualified name, `*`, `&param`, a second clause keyword, or `FROM`
+/// paired with `AS`/`WHERE`), and `DROP` must name a single table identifier.
+pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> bool {
+    let tokens = tokenize_sdbl(text);
+    tokens
+        .split(|tok| tok.kind == SdblTokenKind::Semicolon)
+        .any(|member| is_sdbl_package_member(member, known_query_opening))
+}
+
+fn is_sdbl_package_member(tokens: &[lexer::sdbl::SdblToken], known_query_opening: bool) -> bool {
+    let mut sig = tokens.iter().map(|t| t.kind).filter(|k| {
+        !matches!(k, SdblTokenKind::Whitespace | SdblTokenKind::Newline | SdblTokenKind::Comment)
+    });
+    match sig.next() {
+        Some(SdblTokenKind::KwDrop) => {
+            matches!(sig.next(), Some(SdblTokenKind::Ident | SdblTokenKind::Parameter))
+                && sig.next().is_none()
+        }
+        Some(SdblTokenKind::KwSelect) => {
+            if known_query_opening {
+                sig.any(|k| {
+                    matches!(
+                        k,
+                        SdblTokenKind::KwAs
+                            | SdblTokenKind::KwFrom
+                            | SdblTokenKind::KwWhere
+                            | SdblTokenKind::KwJoin
+                            | SdblTokenKind::KwUnion
+                            | SdblTokenKind::KwGroup
+                            | SdblTokenKind::KwOrder
+                            | SdblTokenKind::KwHaving
+                            | SdblTokenKind::KwInto
+                    )
+                })
+            } else {
+                let (mut has_from, mut has_as_or_where, mut has_strong_marker) =
+                    (false, false, false);
+                for k in sig {
+                    match k {
+                        SdblTokenKind::KwFrom => has_from = true,
+                        SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
+                        SdblTokenKind::Dot
+                        | SdblTokenKind::Star
+                        | SdblTokenKind::Parameter
+                        | SdblTokenKind::KwInto
+                        | SdblTokenKind::KwJoin
+                        | SdblTokenKind::KwGroup
+                        | SdblTokenKind::KwOrder
+                        | SdblTokenKind::KwHaving
+                        | SdblTokenKind::KwUnion
+                        | SdblTokenKind::KwTotals
+                        | SdblTokenKind::KwDistinct
+                        | SdblTokenKind::KwTop
+                        | SdblTokenKind::KwAllowed
+                        | SdblTokenKind::KwIndex => has_strong_marker = true,
+                        _ => {}
+                    }
+                    if has_strong_marker || (has_from && has_as_or_where) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 fn has_sdbl_keyword(s: &str) -> bool {

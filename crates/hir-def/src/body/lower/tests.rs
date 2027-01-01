@@ -402,6 +402,18 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         collected_query_texts(r#""УНИЧТОЖИТЬ; ВЫБРАТЬ 1" + Конец()"#),
         ["УНИЧТОЖИТЬ; ВЫБРАТЬ 1"]
     );
+    // A DROP after a dynamic SELECT body is recognized even when the opening has only `ВЫБРАТЬ`.
+    assert_eq!(
+        collected_query_texts(r#""ВЫБРАТЬ " + ПоляИТаблица() + "; УНИЧТОЖИТЬ ВТ""#),
+        ["; УНИЧТОЖИТЬ ВТ"]
+    );
+    // A trailing `//` comment in the opening does not swallow the following piece.
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ // поля" + Поля() + " КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
+        ),
+        [" КАК С; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
+    );
 }
 
 #[test]
@@ -411,17 +423,30 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#"Начало() + "; " + Конец()"#,
         r#"Начало() + "; выбрать склад вручную""#,
         r#"Начало() + "; выбрать склад; список взят из базы""#,
+        r#"Имя + "; выбрать файл из каталога""#,
+        r#"Имя + "; выбрать другой из списка""#,
+        r#"Имя + "; select another item from list""#,
+        r#"Имя + "; уничтожить их?""#,
         r#"Начало() + "; Организация = ВЫБРАТЬ Т.Ссылка ИЗ Т""#,
         r#"Начало() + "; УНИЧТОЖИТЬ""#,
         // A literal standing alone is checked as the text to execute, not as a piece of one.
         r#""; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
-        // The separator belongs to a comment or to a string of the query.
+        // The separator belongs to a comment or to a string of the query (including across
+        // adjacent constant operands before a dynamic tail).
         r#""ВЫБРАТЬ " + Поля() + " // ; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#,
         r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""""#,
         r#""ВЫБРАТЬ " + Поля() + " ГДЕ Т.Код = ""; ВЫБРАТЬ Т.Ссылка ИЗ Т КАК Т""#,
     ] {
         assert!(collected_query_texts(value).is_empty(), "{value}");
     }
+    // Adjacent constant operands form one constant run, so a `//` comment or string started in
+    // the first operand keeps swallowing a `; ВЫБРАТЬ ...` in the next operand.
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один // ; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т\n"]
+    );
 }
 
 #[test]

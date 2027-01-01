@@ -208,6 +208,29 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         );
         assert_eq!(query_errors(&source).len(), 0, "a piece has no errors of its own\n{source}");
     }
+
+    // Plain user-facing messages starting with `;` after a dynamic value are not SDBL queries.
+    for prose in [
+        r#"	Сообщить(Имя + "; выбрать файл из каталога");"#,
+        r#"	Сообщить(Имя + "; выбрать другой из списка");"#,
+        r#"	Сообщить(Имя + "; уничтожить их?");"#,
+    ] {
+        let source = method(prose);
+        assert!(
+            diagnostics_of(&source, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+            "{source}"
+        );
+    }
+
+    // A field standing at the very end of an incomplete piece may get its `КАК` alias from the
+    // following dynamic operand.
+    let trailing_field = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка\" + ?(Флаг, \" КАК Валюта\", \" КАК Ссылка\") + \" ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&trailing_field, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{trailing_field}"
+    );
 }
 
 #[test]

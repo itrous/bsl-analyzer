@@ -3849,6 +3849,10 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
         ["ВидыЦен", "Склады"]
     );
     assert!(objects_read(&format!("Дополнение() + \" // ; {price_kinds}\"")).is_empty());
+    assert!(objects_read(
+        r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#,
+    )
+    .is_empty());
 }
 
 /// A query that dereferences past the first hop reads every object and declared
