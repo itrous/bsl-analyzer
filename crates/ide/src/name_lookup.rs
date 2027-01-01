@@ -1131,13 +1131,9 @@ pub(crate) use metadata_listing::qualified_id_aliases;
 /// one `syntax_help` already performs.
 fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandidate> {
     let mut out = Vec::new();
-    let tier_for = |name: &str| {
-        if name.contains('&') {
-            let decoded = name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
-            merge.best_tier(&[name, &decoded])
-        } else {
-            merge.tier(name)
-        }
+    let tier_for = |name: &str| match bsl_platform::display_type_name(name) {
+        std::borrow::Cow::Borrowed(_) => merge.tier(name),
+        std::borrow::Cow::Owned(decoded) => merge.best_tier(&[name, &decoded]),
     };
 
     use hir::HirDatabase as _;

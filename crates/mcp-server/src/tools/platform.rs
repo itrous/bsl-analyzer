@@ -93,16 +93,24 @@ pub(crate) fn list_platform(
     name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let needle = name.map(|q| display_type_name(q).to_lowercase());
+    let needle_raw = name.map(str::to_lowercase);
+    let needle_decoded = needle_raw.as_deref().map(bsl_platform::display_type_name);
+    let matches_name = |text: &str| {
+        let Some(decoded) = needle_decoded.as_deref() else { return true };
+        if text.contains(decoded) {
+            return true;
+        }
+        let Some(raw) = needle_raw.as_deref() else { return false };
+        raw.contains('&')
+            && text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").contains(raw)
+    };
     let entries: Vec<&CatalogEntry> = platform_catalog(platform)
         .entries
         .iter()
         .filter(|entry| kind.is_none_or(|kind| entry.reference.kind == kind))
         .filter(|entry| {
-            needle.as_deref().is_none_or(|needle| {
-                entry.name_lower.contains(needle)
-                    || entry.english_lower.as_deref().is_some_and(|name| name.contains(needle))
-            })
+            matches_name(&entry.name_lower)
+                || entry.english_lower.as_deref().is_some_and(matches_name)
         })
         .collect();
     let shown = shown_within_budget(&entries, max_output_tokens.saturating_mul(4))?;
@@ -1531,8 +1539,19 @@ fn search_member_of_type(
     }
     if let Some(owner) = platform.get_type(type_name) {
         if is_name_pattern(&owner.name) {
-            if let Some(card) = lookup_direct_member(platform, &owner.english_name, member_name)
-                .or_else(|| lookup_template_member(platform, owner, member_name))
+            let exact = (!platform.is_ambiguous_type_name(type_name))
+                .then(|| {
+                    [&owner.name, &owner.english_name].into_iter().find_map(|candidate| {
+                        (!candidate.is_empty()
+                            && !stdx::case::eq_ignore_case(candidate, type_name)
+                            && !platform.is_ambiguous_type_name(candidate))
+                        .then(|| lookup_direct_member(platform, candidate, member_name))
+                        .flatten()
+                    })
+                })
+                .flatten();
+            if let Some(card) =
+                exact.or_else(|| lookup_template_member(platform, owner, member_name))
             {
                 return Ok(card);
             }
@@ -1697,7 +1716,7 @@ fn method_card(
 /// A pattern owner as a reader writes it: the catalog keeps the placeholder
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 pub(crate) fn display_type_name(type_name: &str) -> String {
-    type_name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    bsl_platform::display_type_name(type_name).into_owned()
 }
 
 fn callable_from_method(
@@ -3431,6 +3450,70 @@ mod tests {
         )
         .unwrap();
         assert_eq!(structured(&decoded)["total"], 1);
+        let uppercase_escaped = super::list_platform(
+            platform,
+            Some(PlatformReferenceKind::Type),
+            Some("DOCUMENTOBJECT.&LT;OTHER DOCUMENT&GT;"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&uppercase_escaped)["total"], 1);
+        let partial_escaped = super::list_platform(
+            platform,
+            Some(PlatformReferenceKind::Type),
+            Some("DOCUMENTOBJECT.&LT"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&partial_escaped)["total"], 2);
+    }
+
+    #[test]
+    fn syntax_help_does_not_cross_ambiguous_template_english_name() {
+        let corpus = serde_json::json!({
+            "types": [
+                {
+                    "name": "ДокументОбъект.&lt;Имя документа&gt;",
+                    "english_name": "DocumentObject.&lt;Document name&gt;"
+                },
+                {
+                    "name": "DocumentObject.&lt;Document name&gt;",
+                    "english_name": "DocumentObject.&lt;Other document&gt;"
+                }
+            ],
+            "properties": [
+                {
+                    "id": 1,
+                    "type_name": "DocumentObject.&lt;Document name&gt;",
+                    "name": "Код",
+                    "english_name": "Code"
+                },
+                {
+                    "id": 2,
+                    "type_name": "DocumentObject.&lt;Other document&gt;",
+                    "name": "Код",
+                    "english_name": "Code"
+                }
+            ]
+        });
+        let snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            corpus.to_string().as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[]}"#,
+        )
+        .unwrap();
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = snapshot;
+        let platform: &'static PlatformDataInner =
+            Box::leak(Box::new(PlatformDataInner::from_help(help)));
+
+        let opened =
+            super::bsl_syntax_help(platform, "Код", Some("ДокументОбъект.<Имя документа>"), 6_000)
+                .unwrap();
+        assert_eq!(structured(&opened)["owner_type"], "DocumentObject.<Document name>");
+        assert_eq!(platform.get_type_properties("ДокументОбъект.<Имя документа>").len(), 1);
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not

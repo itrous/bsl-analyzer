@@ -86,6 +86,16 @@ pub fn split_type_alternatives(raw: &str) -> Vec<&str> {
     raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).collect()
 }
 
+/// Decodes HTML entities stored inside platform corpus placeholder names
+/// (for example `AccountingRegisterRecordSet.&lt;Accounting register name&gt;`)
+/// into their display form (`AccountingRegisterRecordSet.<Accounting register name>`).
+pub fn display_type_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('&') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    std::borrow::Cow::Owned(raw.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +118,16 @@ mod tests {
         assert_eq!(split_type_alternatives("Метаданные, Массив ;"), vec!["Метаданные", "Массив"],);
         assert!(split_type_alternatives(", ,").is_empty());
         assert!(split_type_alternatives("").is_empty());
+    }
+
+    #[test]
+    fn display_type_name_decodes_html_entities_and_borrows_plain_names() {
+        assert!(matches!(display_type_name("Массив"), std::borrow::Cow::Borrowed("Массив")));
+        assert_eq!(
+            display_type_name("AccountingRegisterRecordSet.&lt;Accounting register name&gt;"),
+            "AccountingRegisterRecordSet.<Accounting register name>"
+        );
+        assert_eq!(display_type_name("A &amp; B"), "A & B");
     }
 
     #[test]

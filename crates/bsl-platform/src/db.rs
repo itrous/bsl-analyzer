@@ -375,9 +375,8 @@ impl PlatformDataInner {
             // placeholder type (recovered corpus entries and docs-gap overlays alike).
             let mut type_keys: Vec<SmolStr> = Vec::with_capacity(4);
             let push_type_key = |keys: &mut Vec<SmolStr>, key: SmolStr| {
-                if key.contains("&lt;") || key.contains("&gt;") {
-                    let bare: SmolStr = key.replace("&lt;", "<").replace("&gt;", ">").into();
-                    keys.push(bare);
+                if let std::borrow::Cow::Owned(bare) = crate::display_type_name(&key) {
+                    keys.push(bare.into());
                 }
                 keys.push(key);
             };
@@ -771,7 +770,14 @@ impl PlatformDataInner {
     pub fn get_property(&self, type_name: &str, prop_name: &str) -> Option<&PlatformProperty> {
         let type_key: SmolStr = type_name.fold_lower().into();
         let prop_key: SmolStr = prop_name.fold_lower().into();
-        let idx = *self.properties_by_name.get(&(type_key, prop_key))?;
+        let idx = self
+            .properties_by_name
+            .get(&(type_key.clone(), prop_key.clone()))
+            .or_else(|| {
+                let escaped = escape_placeholder_key(&type_key)?;
+                self.properties_by_name.get(&(escaped, prop_key))
+            })
+            .copied()?;
         self.properties.get(idx)
     }
 
@@ -791,14 +797,13 @@ impl PlatformDataInner {
 
     pub fn get_type_properties(&self, type_name: &str) -> Vec<&PlatformProperty> {
         let type_key: SmolStr = type_name.fold_lower().into();
-        let en_type_key: SmolStr = match self.types_by_name.get(&type_key) {
-            Some(&idx) => self.type_en_folded[idx].clone(),
-            None => type_key,
+        let lookup = |key: &SmolStr| {
+            let en_key = self.types_by_name.get(key).map_or(key, |&idx| &self.type_en_folded[idx]);
+            self.properties_by_type.get(en_key)
         };
-        match self.properties_by_type.get(&en_type_key) {
-            Some(idxs) => idxs.iter().map(|&i| &self.properties[i]).collect(),
-            None => Vec::new(),
-        }
+        let idxs = lookup(&type_key)
+            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)));
+        idxs.map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.properties[i]).collect())
     }
 
     /// Folded names (RU and EN) of every standard property contributed by a
