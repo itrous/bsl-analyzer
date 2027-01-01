@@ -1,6 +1,6 @@
 use super::acquire::{acquire_engine_within, engine_lock_poisoned_error};
 use super::render::format_baseline_ref;
-use super::types::AcquireFailure;
+use super::types::{AcquireFailure, MissingIndex};
 use crate::baseline::{
     BaselineStatusProbe, ConfiguredBaselineStatus, ExternalBaselineService, ExternalBaselineState,
 };
@@ -163,14 +163,19 @@ pub fn search_status(
 /// slot itself cannot say: an empty slot is a build in flight, an initialization that failed, or
 /// — for a unit test's bare slot, or a profile that does not own this index — neither. Every
 /// surface below branches on this one value, so prose and `state` can never disagree about it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum EmptyIndex {
     /// The initialization is still running: a build is coming, whatever a runtime status already
     /// says (a refused token profile is recorded before the engine is published).
     Initializing,
+    /// The initialization waits for a directory another process holds ([`MissingIndex::Awaited`]),
+    /// so no build is running; the text names the holder.
+    Awaiting(String),
     /// The initialization ran, published nothing, and its OWNER declares the outcome terminal:
     /// waiting will not produce an index in this process.
     Failed,
+    /// [`EmptyIndex::Failed`] with the reason `search_code` refuses with.
+    Refused(String),
     /// Not running and no declared failure: an empty slot nobody is filling for now.
     Idle,
 }
@@ -178,8 +183,10 @@ pub(crate) enum EmptyIndex {
 /// The profile's own answer about an empty engine slot — one derivation per profile, read from
 /// the source that DECLARES the verdict, never inferred from the runtime by the wrong profile:
 ///
-/// - the workspace owns a boot thread (`workspace_search_initializing`) and a runtime whose
-///   terminal states are `Failed`/`EmbeddingFailed` and `Stopped` (terminal by its own contract);
+/// - the workspace owns a boot thread (`workspace_search_initializing`), whose outcome
+///   [`SharedState::missing_index`](crate::state::SharedState::missing_index) words for
+///   `search_code` and for this status alike, and a runtime whose `Stopped` is terminal by its
+///   own contract;
 /// - the reference owns its load lifecycle, which records refusals the runtime never sees (an
 ///   unreadable project config, an unavailable baseline, a worker that never spawned) and is the
 ///   only place a verdict exists before the load finishes.
@@ -190,17 +197,17 @@ pub(crate) fn index_initialization(
     use crate::state::ReferenceSearchLifecycle;
     match profile {
         crate::McpProfile::Workspace => {
-            if state.search_initializing() {
-                return EmptyIndex::Initializing;
+            match state.missing_index() {
+                Some(MissingIndex::Awaited(holder)) => return EmptyIndex::Awaiting(holder),
+                Some(MissingIndex::Refused { message, .. }) => return EmptyIndex::Refused(message),
+                None if state.search_initializing() => return EmptyIndex::Initializing,
+                None => {}
             }
-            let terminal = state
+            let stopped = state
                 .semantic_runtime()
                 .lock()
-                .map(|runtime| {
-                    runtime.is_failed() || matches!(*runtime, SemanticRuntimeStatus::Stopped)
-                })
-                .unwrap_or(false);
-            if terminal {
+                .is_ok_and(|runtime| matches!(*runtime, SemanticRuntimeStatus::Stopped));
+            if stopped {
                 EmptyIndex::Failed
             } else {
                 EmptyIndex::Idle
@@ -287,7 +294,14 @@ pub(super) fn search_status_with_cap(
     // (a token-profile refusal is recorded before the engine is published), while a terminal
     // one can be declared where the runtime says nothing at all (a refused reference config).
     let index_empty = guard.as_ref().is_some_and(|g| g.is_none());
-    let index_terminal = index_empty && initialization == EmptyIndex::Failed;
+    let index_terminal =
+        index_empty && matches!(initialization, EmptyIndex::Failed | EmptyIndex::Refused(_));
+    let index_missing = match &initialization {
+        EmptyIndex::Awaiting(reason) | EmptyIndex::Refused(reason) if index_empty => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    };
 
     // Prepend a plain-language summary an agent can act on directly: the detailed field list
     // below is precise but hard to interpret, and a bare `Ready` + empty overlay is ambiguous
@@ -305,6 +319,7 @@ pub(super) fn search_status_with_cap(
         baseline_probe.as_ref(),
         engine_state,
         index_terminal,
+        index_missing,
         initialization == EmptyIndex::Initializing,
     );
 
@@ -347,6 +362,9 @@ pub(super) fn search_status_with_cap(
                     "  unavailable (search index initialization failed; see the runtime status \
                      above — waiting will not publish them)"
                 );
+            }
+            None if index_missing.is_some() => {
+                let _ = writeln!(out, "  not published yet (see the summary above)");
             }
             None => {
                 let _ = writeln!(out, "  not published yet (the index is still building)");
@@ -717,6 +735,8 @@ pub(super) fn search_status_with_cap(
             out,
             "Search index: unavailable (initialization failed; waiting will not publish it)"
         );
+    } else if index_missing.is_some() {
+        let _ = writeln!(out, "Search index: waiting for the cache directory");
     } else {
         let _ = writeln!(out, "Search index: building (background initialization in progress)");
     }
@@ -927,6 +947,7 @@ fn write_summary_block(
     baseline_probe: Option<&BaselineStatusProbe>,
     engine_state: SummaryEngineState,
     index_terminal: bool,
+    index_missing: Option<&str>,
     index_initializing: bool,
 ) {
     // Documentation profiles have no working tree/code overlay; lite always answers docs.
@@ -939,7 +960,14 @@ fn write_summary_block(
 
     let _ = writeln!(out, "Summary:");
 
+    let missing_line = index_missing.map(|reason| {
+        let verdict = if index_terminal { "unavailable" } else { "not ready" };
+        format!("{verdict} - {reason}")
+    });
     let lexical_line = match engine_state {
+        SummaryEngineState::Building if missing_line.is_some() => {
+            missing_line.as_deref().unwrap_or_default()
+        }
         SummaryEngineState::Busy => {
             "temporarily unavailable - a background operation holds the index; retry shortly."
         }
@@ -1018,6 +1046,9 @@ fn write_summary_block(
                     "baseline available; local overlay still syncing.".to_owned()
                 }
             }
+            (SemanticRuntimeStatus::Indexing, _) if index_missing.is_some() => {
+                "waits for the local index named above.".to_owned()
+            }
             (SemanticRuntimeStatus::Indexing, _) => {
                 "local semantic index building in background.".to_owned()
             }
@@ -1058,6 +1089,9 @@ fn write_summary_block(
                     "not built (search index initialization failed; no overlay pass is running, \
                      and waiting will not rebuild it)."
                         .to_owned()
+                }
+                OverlayWarmupState::Pending if index_missing.is_some() => {
+                    "waits for the local index named above.".to_owned()
                 }
                 OverlayWarmupState::Pending => {
                     "building (indexing local diffs against the baseline)...".to_owned()
@@ -1569,6 +1603,44 @@ mod tests {
         }
     }
 
+    /// An index that waits for somebody else's directory is not being built, and a refused one
+    /// never will be: the summary gives the reason, and only the refusal is terminal — in both
+    /// local SQLite and PostgreSQL remote-overlay modes.
+    #[test]
+    fn a_missing_index_is_reported_with_its_reason() {
+        let engine: crate::state::SharedSearchEngine = crate::state::shared_engine(None);
+        let reason = "search index busy: held by pid 7".to_owned();
+        for mode in [WorkspaceSearchMode::SqliteLocal, WorkspaceSearchMode::PostgresRemoteOverlay] {
+            for runtime in [SemanticRuntimeStatus::Indexing, SemanticRuntimeStatus::Disabled] {
+                for (initialization, state, summary) in [
+                    (EmptyIndex::Awaiting(reason.clone()), "loading", "not ready - "),
+                    (EmptyIndex::Refused(reason.clone()), "failed", "unavailable - "),
+                ] {
+                    let result = search_status(
+                        crate::McpProfile::Workspace,
+                        &engine,
+                        &Arc::new(IndexProgress::default()),
+                        &Arc::new(Mutex::new(runtime.clone())),
+                        mode.clone(),
+                        OverlayWarmupState::Pending,
+                        None,
+                        None,
+                        false,
+                        initialization,
+                    )
+                    .unwrap();
+                    assert_eq!(result.structured_content.clone().unwrap()["state"], state);
+                    let text = result.content[0].as_text().expect("text").text.clone();
+                    assert!(
+                        text.contains(&format!("Lexical search: {summary}{reason}")),
+                        "{mode:?}/{runtime:?}: {text}"
+                    );
+                    assert!(!text.contains("building"), "{mode:?}/{runtime:?}: {text}");
+                }
+            }
+        }
+    }
+
     /// The other side of the same line: the boot's initialization is STILL RUNNING, and the
     /// runtime hands out a failure it recorded before the engine is published (a refused token
     /// profile does exactly that). The slot is empty and looks terminal — but a build is coming,
@@ -1660,7 +1732,7 @@ mod tests {
                 None,
                 None,
                 false,
-                initialization,
+                initialization.clone(),
             )
             .unwrap();
             let body = result.structured_content.clone().unwrap();
@@ -1695,10 +1767,12 @@ mod tests {
         );
         assert_eq!(verdict(SemanticRuntimeStatus::Indexing), EmptyIndex::Idle);
         assert_eq!(verdict(SemanticRuntimeStatus::Disabled), EmptyIndex::Idle);
-        assert_eq!(
-            verdict(SemanticRuntimeStatus::Failed("engine refused".to_owned())),
-            EmptyIndex::Failed,
-        );
+        let EmptyIndex::Refused(reason) =
+            verdict(SemanticRuntimeStatus::Failed("engine refused".to_owned()))
+        else {
+            panic!("a failed runtime with no boot thread is a refusal");
+        };
+        assert!(reason.contains("engine refused"), "{reason}");
 
         // And the rendering follows that verdict: the stopped runtime's terminal wording, with no
         // "building" anywhere, for both profiles' shared surfaces.
@@ -1740,9 +1814,11 @@ mod tests {
         assert!(!state.search_initializing(), "no boot thread runs in this fixture");
 
         // Control: with no boot thread, the same empty slot and the same runtime ARE terminal.
-        assert_eq!(
-            index_initialization(&state, crate::McpProfile::Workspace),
-            EmptyIndex::Failed,
+        assert!(
+            matches!(
+                index_initialization(&state, crate::McpProfile::Workspace),
+                EmptyIndex::Refused(_)
+            ),
             "a gone boot thread plus a failed runtime is what terminal means here",
         );
 
@@ -2189,6 +2265,7 @@ mod overlay_line_tests {
             None,
             SummaryEngineState::Ready,
             false,
+            None,
             false,
         );
         out

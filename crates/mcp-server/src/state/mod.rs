@@ -962,16 +962,32 @@ impl SharedState {
             Some(slot) => Some(slot.is_some()),
             None => self.search_engine.published_while_busy(),
         };
+        let unconditional_cache_refusal = self.graph.cache_refusal("search index").is_some()
+            && (self.workspace_lease.coordination_failed()
+                || self.workspace_lease.foreign_workspace().is_some());
         let lexical = if published.is_none() {
             Target::unknown(Kind::Lexical)
         } else if published == Some(true) {
             Target::new(Kind::Lexical, State::Ready, None)
+        } else if unconditional_cache_refusal {
+            Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
         } else if self.workspace_search_initializing.load(Ordering::Relaxed) {
             Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
-        } else if runtime_failed {
+        } else if self.workspace_lease.is_superseded() {
+            Target::new(Kind::Lexical, State::Superseded, Some(Reason::Superseded))
+        } else if runtime_failed
+            || self.search_boot_refusal.get().is_some()
+            || self.graph.cache_refusal("search index").is_some()
+        {
             Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
         } else {
-            Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
+            match self.search_consumer.try_lock() {
+                Ok(phase) if matches!(*phase, ConsumerPhase::Abandoned) => {
+                    Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
+                }
+                Ok(_) => Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing)),
+                Err(_) => Target::unknown(Kind::Lexical),
+            }
         };
         let remote =
             matches!(self.workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay);

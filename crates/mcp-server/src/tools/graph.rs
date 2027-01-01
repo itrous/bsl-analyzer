@@ -144,19 +144,18 @@ pub const DEFAULT_RESOLVE_LIMIT: usize = 20;
 pub fn resolve(
     db: &ide::RootDatabaseImpl,
     workspace: ide::ProviderState,
-    graph: &dyn ide::ExternalNameSource,
+    graph: &dyn crate::tools::name_answer::FailingNameSource,
     roots: Option<&bsl_search::WorkspaceRoots>,
     query: &str,
     limit: usize,
 ) -> (Value, loc::Completeness) {
     let name_query =
         ide::NameQuery { text: query, limit, categories: None, require_location: false, workspace };
-    let found = ide::lookup_names(db, &name_query, &[graph]);
-
     let mut body = serde_json::Map::new();
     body.insert("query".into(), json!(query));
     let completeness =
-        crate::tools::name_answer::NameAnswer::render(db, roots, &found).insert_into(&mut body);
+        crate::tools::name_answer::NameAnswer::lookup_and_render(db, roots, &name_query, graph)
+            .insert_into(&mut body);
     (Value::Object(body), completeness)
 }
 
@@ -477,7 +476,7 @@ fn schema_json() -> Value {
         "node_kinds": ["method", "module", "mdo", "attribute", "tabular_section", "form", "form_item", "form_attribute"],
         "node_shape": "`qualified` (russified display path) is emitted only for metadata nodes — for code nodes it would restate `module` + `name`; `addressable` is emitted only when false (absent = the id round-trips); `truncated: true` is emitted on a node whose `detail=bodies` source was cut short — or, when `source` is absent, dropped — to fit the output budget (so a short body is not mistaken for a complete one, nor a budget-dropped body for a method with no body)",
         "notes": "`node(module/<scope>)` resolves for any code module and returns a `methods` array ({id, name, is_export}) of the module's members; module membership is served on demand and is not a graph edge, so `neighbors(module/…)` stays empty",
-        "resolve": "`resolve(query)` is the name dictionary, not a graph traversal: it answers from five sources (module_index, metadata_listing, platform, module_members, graph) and therefore WORKS BEFORE THE GRAPH IS BUILT — a platform member needs no index at all, a metadata object and a common module only the resident. Use it for an imprecise query (wrong casing, a bare method/object name, a partial id) and to recover from a `not_found` in `node`/`neighbors`. Each candidate is {display, category, match, provider, address} plus `id` (kept for compatibility, present only when it equals `address.graph_id`). Every key in `address` is accepted by the tool it names — `symbol` by `symbol_info`, `graph_id` by `node`, `syntax_help` by the `syntax_help` tool, `location` as a (root_id, path) pair by `outline`/`diagnostics file`; a key that would be refused is not published at all, and there is always at least one. `category` is common_module|module|module_method|module_variable|metadata_object|metadata_member|form|platform_member; `match` is exact|case_insensitive|name|prefix|substring (strongest first; `name` is equality with a durable id's trailing segment, so it outranks a mere prefix). One entity arrives as ONE candidate even when several sources know it: a graph node and the resident's record of the same thing carry `graph_id` and `location` in the same `address`. `providers[]` names every source and its state (answered|not_ready|busy|not_asked|unavailable|failed), so an empty list is a proven zero ONLY when every source answered — otherwise the envelope carries `index_building` (or `graph_busy` when the graph is ready but every read handle was busy). `total` counts matches before the cap; `total_exact: false` means a source hit its own cap and the count is an estimate. `truncated: true` means the cap dropped candidates — refine the query, raise `top`, or use `search_code`. It is symbol/name-oriented, NOT a natural-language search: a free-text phrase returns no candidates — use `search_code` for semantic lookup, then pass the emitted `graph_id` here.",
+        "resolve": "`resolve(query)` is the name dictionary, not a graph traversal: it answers from five sources (module_index, metadata_listing, platform, module_members, graph) and therefore WORKS BEFORE THE GRAPH IS BUILT — a platform member needs no index at all, a metadata object and a common module only the resident. Use it for an imprecise query (wrong casing, a bare method/object name, a partial id) and to recover from a `not_found` in `node`/`neighbors`. Each candidate is {display, category, match, provider, address} plus `id` (kept for compatibility, present only when it equals `address.graph_id`). Every key in `address` is accepted by the tool it names — `symbol` by `symbol_info`, `graph_id` by `node`, `syntax_help` by the `syntax_help` tool, `location` as a (root_id, path) pair by `outline`/`diagnostics file`; a key that would be refused is not published at all, and there is always at least one. `category` is common_module|module|module_method|module_variable|metadata_object|metadata_member|form|platform_member; `match` is exact|case_insensitive|name|prefix|substring (strongest first; `name` is equality with a durable id's trailing segment, so it outranks a mere prefix). One entity arrives as ONE candidate even when several sources know it: a graph node and the resident's record of the same thing carry `graph_id` and `location` in the same `address`. `providers[]` names every source and its state (answered|not_ready|busy|not_asked|unavailable|failed), so an empty list is a proven zero ONLY when every source answered — otherwise the envelope carries `index_building` (for `not_ready`), `modality_degraded` with the failure detail (for `failed`), or `graph_busy` (when the graph is ready but every read handle was busy). `total` counts matches before the cap; `total_exact: false` means a source hit its own cap and the count is an estimate. `truncated: true` means the cap dropped candidates — refine the query, raise `top`, or use `search_code`. It is symbol/name-oriented, NOT a natural-language search: a free-text phrase returns no candidates — use `search_code` for semantic lookup, then pass the emitted `graph_id` here.",
         "edge_kinds": ["call", "manager_creates", "manager_access", "query_ref", "register_movement", "register_records", "register_record_set", "contains", "data_binding", "notify_ref", "idle_handler", "event_subscription", "scheduled_job", "subsystem_membership", "role_reference"],
         "edge_kinds_note": "All edge kinds below are kept separate from `call`, so `edge_kinds=[call]` is a pure 'who really calls whom'. String-dispatched callbacks (provenance `string_resolved`, resolved conservatively — only ЭтотОбъект/ЭтаФорма and explicit common-module handlers resolve, an unresolved receiver/handler produces no edge): `notify_ref` (Новый ОписаниеОповещения) links the registering method/module body to BOTH the success handler (ИмяПроцедуры, Модуль) and the error handler (ИмяПроцедурыОбработкиОшибки, МодульОбработкиОшибки) named by string literals; `idle_handler` (ПодключитьОбработчикОжидания) links to the named handler, resolved in the current module or, failing that, in a UNIQUE global common module exporting it (an ambiguous name exported by several global modules is left unresolved, not guessed); `event_subscription` links a `ПодпискаНаСобытие` `mdo` node to its exported handler method, and `scheduled_job` links a `РегламентноеЗадание` `mdo` node to its exported common-module handler method. The reference is modelled regardless of the target's client/server dispatch (validity is a diagnostics concern; the reference matters for rename impact either way); a handler hosted in the application module (`МодульПриложения`) is a known unmodelled case. Metadata-reference edges: `register_movement` links a document method/module that writes or reads register records via its `Движения` collection — `Движения.<Регистр>.<метод>()` (bare or through a receiver) or a locally-literal dynamic index `Движения[<строка>]` / `Движения[Метаданные.<РегистрыКоллекция>.<X>.Имя]` — to the register's `mdo` node, type resolved from configuration (provenance `inferred`); a variable index (`Движения[ИмяРегистра]`) needs value flow and is not yet modelled; `subsystem_membership` links a subsystem `mdo` node (type `Subsystem`) to each metadata object it contains and each child subsystem, from its `Content`/`ChildObjects` (provenance `resolved`); `role_reference` links a role `mdo` node (type `Role`) to each object it grants rights on (`resolved`) plus each object named only inside an RLS `restrictionByCondition` query (`inferred`, parsed from the restriction text), while top-level reusable `restrictionTemplate` conditions are not parsed (no host object to resolve against) — a known recall gap. `register_records` links a document `mdo` node (type `Document`) to each register it declares it posts, from the document's `RegisterRecords` metadata (provenance `resolved`) — the declared post contract, sound even when the posting code addresses the register dynamically (a string name into `РегистрыНакопления[…]` or a `Движения[…]` index) which the code-level `register_movement` cannot see; it is the declared capability, not a guarantee every post writes every register. `register_record_set` links a method/module that reaches a register's record-set engine through a literal manager creator (`РегистрыНакопления.<X>.СоздатьНаборЗаписей()` / `СоздатьМенеджерЗаписи()`) to the register's `mdo` node (provenance `inferred`) — register write-capable access (a record set can also be read), the code-level complement that catches non-document writers (typically common modules) which `register_records` (documents only) and `register_movement` (a registrator's `Движения`) miss. `neighbors(mdo/<Type>/<Object>, dir=in, edge_kinds=[subsystem_membership])` / `[role_reference]` / `[register_records]` / `[register_record_set]` answer 'which subsystems contain' / 'which roles grant rights on or restrict' / 'which documents post' / 'which code touches (read or write) via its record-set engine' this object; combine `[register_records, register_movement, register_record_set]` for the full register touch/impact set (a write-capable superset, not a proven-write set) before a register rename/delete.",
         "provenance": ["resolved", "inferred", "visibility_blocked", "unresolved", "string_resolved"],
@@ -806,6 +805,44 @@ mod tests {
         assert!(
             codes.contains(&"index_building"),
             "an empty list while a source is unconsulted must not read as complete: {reasons}",
+        );
+    }
+
+    /// A read failure on an already-open graph database must surface its SQL error in
+    /// `detail` under `modality_degraded`, and `graph(action="schema")` must advertise that code.
+    #[test]
+    fn an_open_graph_read_error_travels_into_resolve_detail_and_schema_names_modality_degraded() {
+        let schema_doc = schema().structured_content.expect("schema is structured");
+        assert!(
+            schema_doc["resolve"].as_str().unwrap().contains("modality_degraded"),
+            "resolve schema must document modality_degraded for failed sources: {}",
+            schema_doc["resolve"]
+        );
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        crate::graph::test_support::sample_workspace(dir.path());
+        let analysis = dictionary_db(dir.path());
+        let broken = crate::graph_query::GraphDb::from_connection(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        );
+        let source = crate::graph_query::GraphNameSource::answering(&broken, None);
+
+        let (body, completeness) = resolve(
+            analysis.database(),
+            ide::ProviderState::Answered,
+            &source,
+            None,
+            "ЗаведомоНесуществующееИмяСимвола",
+            DEFAULT_RESOLVE_LIMIT,
+        );
+
+        assert_eq!(provider_state(&body, "graph"), "failed", "{body}");
+        let reasons = completeness.to_value();
+        let reason = &reasons["reasons"][0];
+        assert_eq!(reason["code"], "modality_degraded", "{reasons}");
+        assert!(
+            reason["detail"].as_str().unwrap().contains("no such table: nodes"),
+            "open-graph read failure must keep its error text in detail: {reasons}"
         );
     }
 

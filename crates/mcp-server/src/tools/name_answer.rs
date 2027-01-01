@@ -11,20 +11,40 @@ use serde_json::{json, Map, Value};
 use crate::tools::location as loc;
 use crate::tools::platform::display_type_name;
 
+/// Host-side extension of [`ide::ExternalNameSource`] carrying any failure reason
+/// known before lookup or captured while querying the source.
+pub trait FailingNameSource: ide::ExternalNameSource {
+    fn failure(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl FailingNameSource for crate::graph_query::GraphNameSource<'_> {
+    fn failure(&self) -> Option<&str> {
+        Self::failure(self)
+    }
+}
+
 /// Availability of the call graph when enriching a resolved `symbol_info` card.
-#[derive(Clone, Copy)]
 pub(crate) enum GraphUsagesSource<'a> {
     Ready(&'a crate::graph_query::GraphDb),
     Busy,
     Indexing,
+    /// Nothing is being built; the text says why.
+    Failed(String),
 }
 
-impl<'a> From<crate::graph::OptionalGraphSnapshot<'a>> for GraphUsagesSource<'a> {
-    fn from(snapshot: crate::graph::OptionalGraphSnapshot<'a>) -> Self {
+impl<'a> GraphUsagesSource<'a> {
+    pub(crate) fn new(
+        snapshot: crate::graph::OptionalGraphSnapshot<'a>,
+        graph: &crate::graph::GraphState,
+    ) -> Self {
         match snapshot {
             crate::graph::OptionalGraphSnapshot::Ready(s) => Self::Ready(&s.graph),
             crate::graph::OptionalGraphSnapshot::Busy { .. } => Self::Busy,
-            crate::graph::OptionalGraphSnapshot::Absent => Self::Indexing,
+            crate::graph::OptionalGraphSnapshot::Absent => {
+                graph.non_building_failure().map_or(Self::Indexing, Self::Failed)
+            }
         }
     }
 }
@@ -40,13 +60,27 @@ pub(crate) struct NameAnswer {
 }
 
 impl NameAnswer {
+    /// Query the name dictionary against one external source and render the result together
+    /// with any failure captured by that source.
+    pub(crate) fn lookup_and_render(
+        db: &ide::RootDatabaseImpl,
+        roots: Option<&bsl_search::WorkspaceRoots>,
+        query: &ide::NameQuery<'_>,
+        source: &dyn FailingNameSource,
+    ) -> Self {
+        let found = ide::lookup_names(db, query, &[source as &dyn ide::ExternalNameSource]);
+        Self::render(db, roots, &found, source.failure())
+    }
+
     /// Render one lookup result. `db` and `roots` are needed to place a
     /// candidate: a place is held as a file id and byte ranges, and the contract
-    /// publishes a `(root_id, path)` pair with UTF-16 columns.
+    /// publishes a `(root_id, path)` pair with UTF-16 columns. `graph_failure` is
+    /// [`FailingNameSource::failure`] of the graph that was asked.
     pub(crate) fn render(
         db: &ide::RootDatabaseImpl,
         roots: Option<&bsl_search::WorkspaceRoots>,
         found: &ide::NameLookupResult,
+        graph_failure: Option<&str>,
     ) -> Self {
         let candidates =
             found.candidates.iter().map(|c| candidate_value(db, roots, c)).collect::<Vec<_>>();
@@ -57,8 +91,12 @@ impl NameAnswer {
             .collect::<Vec<_>>();
 
         let incomplete = found.incomplete_providers();
-        let (busy, building): (Vec<_>, Vec<_>) =
-            incomplete.into_iter().partition(|r| r.state == ide::ProviderState::Busy);
+        let in_state = |state: ide::ProviderState| -> Vec<_> {
+            incomplete.iter().copied().filter(|r| r.state == state).collect()
+        };
+        let building = in_state(ide::ProviderState::NotReady);
+        let busy = in_state(ide::ProviderState::Busy);
+        let failed = in_state(ide::ProviderState::Failed);
 
         let completeness = loc::Completeness::complete()
             .when(
@@ -71,7 +109,14 @@ impl NameAnswer {
                 loc::ReasonCode::IndexBuilding,
                 incomplete_detail(&building),
             )
-            .when(!busy.is_empty(), loc::ReasonCode::GraphBusy, busy_detail(&busy));
+            .when(!busy.is_empty(), loc::ReasonCode::GraphBusy, busy_detail(&busy))
+            // Never under `index_building`: a consumer retries on that code, and here a retry
+            // meets the same answer.
+            .when(
+                !failed.is_empty(),
+                loc::ReasonCode::ModalityDegraded,
+                failed_detail(&failed, graph_failure),
+            );
 
         Self {
             candidates,
@@ -114,6 +159,16 @@ fn incomplete_detail(providers: &[ide::ProviderReport]) -> String {
         .map(|r| format!("{}: {}", r.provider.as_str(), r.state.as_str()))
         .collect();
     format!("some name sources could not be consulted ({})", named.join(", "))
+}
+
+/// The sources that will not answer by being asked again, with what the graph's host knows of it.
+fn failed_detail(providers: &[ide::ProviderReport], graph_failure: Option<&str>) -> String {
+    let named = incomplete_detail(providers);
+    let graph_failed = providers.iter().any(|r| r.provider == ide::ProviderId::Graph);
+    match graph_failure.filter(|_| graph_failed) {
+        Some(failure) => format!("{named}: {failure}"),
+        None => named,
+    }
 }
 
 fn busy_detail(providers: &[ide::ProviderReport]) -> String {
@@ -228,6 +283,46 @@ pub(crate) fn insert_resolved_location(
 mod tests {
     use super::*;
 
+    /// A source that will not answer is told apart from one still building by the code a
+    /// consumer retries on, and the graph's failure is quoted only where the graph failed.
+    #[test]
+    fn a_failed_source_is_not_called_a_build() {
+        use ide::{ProviderId, ProviderReport, ProviderState};
+
+        let db = ide::RootDatabaseImpl::new();
+        let reasons = |provider, state| {
+            let found = ide::NameLookupResult {
+                candidates: Vec::new(),
+                total: 0,
+                total_exact: true,
+                truncated: false,
+                providers: vec![ProviderReport { provider, state }],
+            };
+            NameAnswer::render(&db, None, &found, Some("held by pid 7")).completeness.to_value()
+                ["reasons"]
+                .clone()
+        };
+
+        assert_eq!(
+            reasons(ProviderId::Graph, ProviderState::Failed),
+            json!([{
+                "code": "modality_degraded",
+                "detail": "some name sources could not be consulted (graph: failed): held by pid 7",
+            }])
+        );
+        assert_eq!(
+            reasons(ProviderId::ModuleIndex, ProviderState::Failed),
+            json!([{
+                "code": "modality_degraded",
+                "detail": "some name sources could not be consulted (module_index: failed)",
+            }])
+        );
+        assert_eq!(
+            reasons(ProviderId::Graph, ProviderState::NotReady)[0]["code"],
+            "index_building"
+        );
+    }
+
     /// The section of the tools document that describes the name dictionary.
     ///
     /// The bound is not decoration. `graph` and `platform` appear dozens of
@@ -310,7 +405,7 @@ mod tests {
         let query = ide::NameQuery::new("РегистрБухгалтерииМенеджер", 50)
             .with_categories(&[ide::NameCategory::PlatformMember]);
         let found = ide::lookup_names(&db, &query, &[]);
-        let answer = NameAnswer::render(&db, None, &found);
+        let answer = NameAnswer::render(&db, None, &found, None);
         let rendered = serde_json::to_string(&answer.candidates).unwrap();
         assert!(rendered.contains(".<"), "a pattern type is among the candidates: {rendered}");
         assert!(!rendered.contains("&lt;") && !rendered.contains("&gt;"), "{rendered}");

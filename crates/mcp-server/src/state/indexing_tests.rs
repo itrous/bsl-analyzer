@@ -982,6 +982,14 @@ async fn search_code_names_the_failure_of_an_index_that_did_not_open() {
     assert_eq!(data["reasonCode"], targets(&state)[0]["reason_code"], "one reason, two places");
     assert!(data.get("retry_after_ms").is_none(), "{data}");
     assert!(refused.message.contains("not a database"), "the cause is named: {}", refused.message);
+    // The cache directory is named after a hash, so the file is not one to be found by guessing.
+    let file = layout.search_db_path().display().to_string();
+    assert!(refused.message.contains(&file), "the file is named: {}", refused.message);
+    assert_eq!(
+        crate::tools::search::index_initialization(&state, McpProfile::Workspace),
+        crate::tools::search::EmptyIndex::Refused(refused.message.to_string()),
+        "`status` gives the same reason"
+    );
 
     // A newer generation took the workspace meanwhile: reconnecting helps, whatever failed here.
     std::fs::write(layout.lease_path(), foreign_lease(99)).unwrap();
@@ -1128,6 +1136,19 @@ async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
     assert_eq!(data["reasonCode"], "cache_unavailable", "{}", refused.message);
     assert!(data.get("retry_after_ms").is_none(), "{data}");
     assert!(refused.message.contains("serves workspace"), "{}", refused.message);
+    let status = server
+        .workspace_search(
+            Parameters(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_body = status.structured_content.expect("status is structured");
+    assert_eq!(status_body["state"], "failed", "{status_body}");
+    assert_eq!(
+        status_body["indexing"]["targets"][0]["state"], "failed",
+        "unconditional cache refusal during boot must mark lexical failed too: {status_body}"
+    );
 
     // Once the boot finishes, the refusal stays `cache_unavailable` even if the lease file goes
     // away and heartbeat later claims the directory.
@@ -1160,8 +1181,27 @@ async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_i
 
     let abandoned = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *abandoned.search_consumer.lock().unwrap() = ConsumerPhase::Abandoned;
-    let server = McpServer::new(McpProfile::Workspace, abandoned);
+    let server = McpServer::new(McpProfile::Workspace, abandoned.clone());
     let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");
     assert_eq!(refused.data.unwrap()["reasonCode"], "native_failure", "{}", refused.message);
+    let status = server
+        .workspace_search(
+            Parameters(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_body = status.structured_content.expect("status is structured");
+    assert_eq!(status_body["state"], "failed", "{status_body}");
+    assert_eq!(
+        status_body["indexing"]["targets"][0]["state"], "failed",
+        "lexical target must agree with failed status: {status_body}"
+    );
+    // When `search_consumer` is momentarily contended, lexical reports `unknown` instead of
+    // falsely claiming `waiting`/`initializing`.
+    let _held = abandoned.search_consumer.lock().unwrap();
+    let contended = serde_json::to_value(abandoned.workspace_indexing()).unwrap();
+    assert_eq!(contended["targets"][0]["state"], "unknown", "{contended}");
+    drop(_held);
     server.shutdown();
 }

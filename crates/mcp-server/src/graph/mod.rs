@@ -59,3 +59,63 @@ pub(crate) use types::{
     Freshness, FusedStartup, GraphPublishOutcome, GraphPublishSignal, GraphStatus,
     GraphStatusReport, SUPERSEDED_GRAPH_ERROR,
 };
+
+impl GraphState {
+    /// In-memory lifecycle facts without consulting the disk lease.
+    fn local_facts(&self) -> debt::Facts {
+        let terminal = self.lease_is_terminal();
+        let (status, reload) = {
+            let inner = state::lock_recover(&self.inner);
+            (inner.status.clone(), inner.published.as_ref().map(|p| p.reload.clone()))
+        };
+        debt::Facts {
+            ready: matches!(status, GraphStatus::Ready { .. }),
+            failed: matches!(status, GraphStatus::Failed(_)),
+            idle: matches!(status, GraphStatus::Idle),
+            in_flight: matches!(status, GraphStatus::Loading)
+                || matches!(reload, Some(state::ReloadState::Running)),
+            owns: !terminal,
+            terminal,
+            stopping: self.stop.is_stopped(),
+        }
+    }
+
+    /// Why a graph with no usable snapshot is not building right now: ownership was lost,
+    /// the cache directory is refused or held by another live server, or the last build/reload
+    /// failed with no automatic build scheduled. Purely in-memory — never asks the disk lease.
+    pub(crate) fn non_building_failure(&self) -> Option<String> {
+        if self.superseded_latched() {
+            return Some(SUPERSEDED_GRAPH_ERROR.to_owned());
+        }
+        if let Some(reason) = self.ownership_refusal() {
+            return Some(reason);
+        }
+        if self.has_scheduled_build() {
+            return None;
+        }
+        match self.status() {
+            GraphStatus::Failed(error) => Some(error),
+            _ => self.store.unusable_reason(),
+        }
+    }
+
+    /// Whether the scheduler already has a build running or owed (retry, forced reload,
+    /// marks, fresh change, or recovery probe) without consulting the disk lease.
+    fn has_scheduled_build(&self) -> bool {
+        let facts = self.local_facts();
+        if facts.terminal || facts.stopping {
+            return false;
+        }
+        if facts.in_flight {
+            return true;
+        }
+        let now = self.now();
+        let debt = state::lock_recover(&self.debt);
+        let standing = debt.standing(now, facts);
+        debt::is_live(standing.failed)
+            || debt::is_live(standing.forced)
+            || debt::is_live(standing.marks)
+            || debt::is_live(standing.change)
+            || debt::is_live(standing.recovery)
+    }
+}

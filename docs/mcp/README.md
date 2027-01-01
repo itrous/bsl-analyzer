@@ -700,7 +700,11 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.18`: `analyze --format` принимает `json` как синоним `jsonl`;
+Текущий machine contract — `3.19`: граф, для которого не идёт и не запланирована сборка (каталог
+кэша занят другим живым сервером, процесс утратил владение или сборка провалилась без повтора),
+`symbol_info`, `graph(action="resolve")` и `references`
+обозначают `modality_degraded` с причиной в `detail`, а не `index_building`;
+в `3.18` `analyze --format` принимает `json` как синоним `jsonl`;
 в `3.17` добавлен флаг `analyze --sarif-suppressed`;
 в `3.16` ответ `not_found` инструмента `syntax_help`
 несёт поле `unresolved` (`name`, `type_name` или `reference_id`), версия схемы
