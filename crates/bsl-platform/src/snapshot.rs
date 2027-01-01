@@ -184,7 +184,14 @@ impl PlatformSnapshot {
         let overlay_error = |error: crate::overlays::OverlayError| {
             SnapshotDecodeError(format!("platform overlay: {error}"))
         };
+        let corpus_release = crate::global_function_additions::corpus_release(&data);
         crate::overlays::apply_removed_members(&mut data, overlays).map_err(overlay_error)?;
+        crate::global_function_additions::apply_global_function_additions(
+            &mut data,
+            overlays,
+            corpus_release,
+        )
+        .map_err(overlay_error)?;
         crate::overlays::apply_method_parameter_overlays(&mut data, overlays)
             .map_err(overlay_error)?;
         crate::overlays::apply_global_function_parameter_overlays(&mut data, overlays)

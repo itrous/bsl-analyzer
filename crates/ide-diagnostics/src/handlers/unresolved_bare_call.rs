@@ -77,6 +77,24 @@ mod tests {
     }
 
     #[test]
+    fn a_function_of_a_later_build_of_8_3_27_is_not_reported() {
+        let source = r#"
+Процедура Тест()
+    Отключена = ПолучитьОтключениеЗащитыОтОпасныхДействий();
+    УстановитьОтключениеЗащитыОтОпасныхДействий(Истина);
+    SetUnsafeActionProtectionDisabled(GetUnsafeActionProtectionDisabled());
+    УстановитьОтключениеЗащитыОтОпасногоДействия(Истина);
+КонецПроцедуры
+"#;
+        let reported = bare_calls(source, test_fixture::CfeFixtureBuilder::new("").build());
+        assert_eq!(reported.len(), 1, "only the misspelt name is unknown: {reported:?}");
+        assert!(
+            reported[0].contains("УстановитьОтключениеЗащитыОтОпасногоДействия"),
+            "{reported:?}"
+        );
+    }
+
+    #[test]
     fn absent_same_module_call_is_reported() {
         let source = r#"
 Процедура Тест()

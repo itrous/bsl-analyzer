@@ -297,7 +297,16 @@ pub(crate) fn owner_exists_in_roots(
     }
     let lowered = object_type.to_lowercase();
     let is_journal = matches!(lowered.as_str(), "documentjournal" | "журналдокументов");
-    let mdo_type = if is_journal { None } else { Some(parse_card_mdo_type(object_type).ok()?) };
+    // Neither kind has a dedicated listing slice: check the configuration header's
+    // declared child objects alongside the descriptor on disk.
+    let descriptor_only_kind = bsl_metadata::mdo_collections::by_singular_name(object_type)
+        .filter(|info| matches!(info.xml_dir, "FilterCriteria" | "SettingsStorages"))
+        .map(|info| info.ru_singular);
+    let mdo_type = if is_journal || descriptor_only_kind.is_some() {
+        None
+    } else {
+        Some(parse_card_mdo_type(object_type).ok()?)
+    };
 
     let mut snapshot = None;
     let mut all_bootstrapped = true;
@@ -309,6 +318,15 @@ pub(crate) fn owner_exists_in_roots(
                         .document_journals(db)
                         .iter()
                         .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
+            } else if let Some(canonical_kind) = descriptor_only_kind {
+                db.root_supplemental_listing(root)
+                    .header_file
+                    .and_then(|id| db.parse_configuration_header_by_file(id))
+                    .is_some_and(|header| {
+                        header.declared_child_objects().get(canonical_kind).is_some_and(|names| {
+                            names.iter().any(|name| stdx::case::eq_ignore_case(name, owner_name))
+                        })
+                    })
             } else {
                 let mdo = mdo_type?;
                 if mdo == MdoType::EventSubscription {

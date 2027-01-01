@@ -1855,7 +1855,10 @@ fn fixture_config() -> Configuration {
 
 fn mdo_type_to_dir(object_type: &str) -> Option<&'static str> {
     let info = bsl_metadata::mdo_collections::by_singular_name(object_type)?;
-    let supported = info.xml_dir == "DocumentJournals"
+    // Collections that own forms or templates without an `MdoType` of their own.
+    let typeless =
+        matches!(info.xml_dir, "DocumentJournals" | "FilterCriteria" | "SettingsStorages");
+    let supported = typeless
         || info.mdo_type.is_some_and(|mdo| {
             !matches!(
                 mdo,
