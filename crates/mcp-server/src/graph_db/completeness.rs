@@ -157,44 +157,64 @@ pub(super) fn check_form_owner_casing(
     Ok(())
 }
 
-/// Ensure every stored form module touched by `changed_file_keys` still maps to a form
-/// prefix present in `metadata_owner_ids`. Removing or retargeting a form symlink can
-/// change a module's walked form key while leaving its canonical `file_path` unchanged.
+/// Ensure every previously-stored form module touched by `changed_file_keys` proves its
+/// stored form key is covered by `metadata_owner_ids`. Removing or retargeting a form
+/// symlink can change a module's walked form key while leaving its canonical `file_path`
+/// unchanged; an empty/comment-only stored form module has no `method`/`module` node to
+/// prove its previous walked key, so it conservatively falls back to a full rebuild.
 pub(super) fn check_stored_changed_form_keys(
     conn: &Connection,
     metadata_owner_ids: &[String],
 ) -> anyhow::Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT n.id FROM nodes n \
+    let mut files_stmt = conn.prepare(
+        "SELECT f.root_id, f.path FROM files f \
          JOIN changed_file_keys changed \
-           ON changed.root_id = n.file_root_id AND changed.path = n.file_path \
-         WHERE n.kind IN ('method', 'module') \
-           AND (n.id LIKE 'method/file/%' OR n.id LIKE 'module/file/%')",
+           ON changed.root_id = f.root_id AND changed.path = f.path",
     )?;
-    let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    for id in ids {
-        let id = id?;
-        let rel = if let Some(rest) = id.strip_prefix("method/file/") {
-            rest.rsplit_once("::").map(|(path, _)| path)
-        } else {
-            id.strip_prefix("module/file/")
-        };
-        let Some((stored_owner, stored_form)) = rel.and_then(ide::form_key_for_path) else {
-            continue;
-        };
-        let covered = metadata_owner_ids.iter().any(|owner_id| match &stored_owner {
-            None => owner_id.strip_prefix("form/common/") == Some(stored_form.as_str()),
-            Some((kind, obj)) => {
-                parse_form_owner_id(owner_id).is_some_and(|(etype, cur_obj, cur_form)| {
-                    etype == kind.english_name()
-                        && stdx::case::eq_ignore_case(cur_obj, obj)
-                        && cur_form == stored_form
-                })
+    let mut node_stmt = conn.prepare(
+        "SELECT DISTINCT id FROM nodes \
+         WHERE file_root_id = ?1 AND file_path = ?2 AND kind IN ('method', 'module')",
+    )?;
+    let existing_files = files_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (root_id, path) in existing_files {
+        let is_form = ide::form_key_for_path(&path).is_some();
+        let node_ids = node_stmt
+            .query_map(params![root_id, path], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut proved_form = false;
+        for id in node_ids {
+            let rel = match ide::classify_graph_id(&id) {
+                Ok(
+                    ide::GraphIdKind::MethodFile { rel, .. } | ide::GraphIdKind::ModuleFile { rel },
+                ) => rel,
+                _ => continue,
+            };
+            let Some((stored_owner, stored_form)) = ide::form_key_for_path(&rel) else {
+                continue;
+            };
+            let covered = metadata_owner_ids.iter().any(|owner_id| match &stored_owner {
+                None => owner_id.strip_prefix("form/common/") == Some(stored_form.as_str()),
+                Some((kind, obj)) => {
+                    parse_form_owner_id(owner_id).is_some_and(|(etype, cur_obj, cur_form)| {
+                        etype == kind.english_name()
+                            && stdx::case::eq_ignore_case(cur_obj, obj)
+                            && cur_form == stored_form
+                    })
+                }
+            });
+            if !covered {
+                return Err(super::UnsafeAuxCasing(format!(
+                    "incremental update: stored form key changed for {id}; full rebuild"
+                ))
+                .into());
             }
-        });
-        if !covered {
+            proved_form = true;
+        }
+        if is_form && !proved_form {
             return Err(super::UnsafeAuxCasing(format!(
-                "incremental update: stored form key changed for {id}; full rebuild"
+                "incremental update: cannot prove previous form key for {path}; full rebuild"
             ))
             .into());
         }

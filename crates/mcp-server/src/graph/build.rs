@@ -12908,6 +12908,30 @@ extensions = [
             update_bodies_for_test(root, &db_pre, &db_after_rm, &ext_changed, 1, &meta()).is_err(),
             "removing a winning form symlink must fall back instead of leaking old form edges"
         );
+
+        // The same fallback must hold when the form module has no methods or module edges.
+        let dir3 = stdx::test_temp::tempdir().unwrap();
+        let root3 = dir3.path();
+        write_extension_workspace(root3, false);
+        write_catalog(root3, "Номенклатура", 1);
+        write_catalog_form(&root3.join("ext/a"), "Номенклатура", "ФормаЭлемента", "// ext");
+        std::os::unix::fs::symlink(
+            "ФормаЭлемента",
+            root3.join("ext/a/Catalogs/Номенклатура/Forms/Alias"),
+        )
+        .unwrap();
+        let db3_pre = root3.join(".build/pre.db");
+        fs::create_dir_all(db3_pre.parent().unwrap()).unwrap();
+        build_whole_graph(root3, &db3_pre, 1, &meta()).unwrap();
+        std::fs::remove_file(root3.join("ext/a/Catalogs/Номенклатура/Forms/Alias")).unwrap();
+        write(root3, ext_rel, "// changed");
+        let ext3_changed = vec![root3.join(ext_rel).canonicalize().unwrap()];
+        let db3_after_rm = root3.join(".build/after_rm.db");
+        assert!(
+            update_bodies_for_test(root3, &db3_pre, &db3_after_rm, &ext3_changed, 1, &meta())
+                .is_err(),
+            "removing a winning form symlink for a comment-only module must fall back"
+        );
     }
 
     #[test]
