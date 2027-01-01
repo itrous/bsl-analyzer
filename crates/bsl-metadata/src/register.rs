@@ -292,6 +292,10 @@ impl Register {
         &self.uuid
     }
 
+    pub fn extends_uuid(&self) -> Option<&Uuid> {
+        self.extended_configuration_object.as_ref()
+    }
+
     /// Whether this declaration adopts the identified register.
     pub fn adopts(&self, base: &Register) -> bool {
         self.adopts_by_kind_and_name(base) && self.extended_configuration_object == Some(base.uuid)

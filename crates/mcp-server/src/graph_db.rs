@@ -1467,7 +1467,6 @@ pub(crate) fn build_graph_database_inner(
 /// produce matching IDs. First-seen owners without such a definition still
 /// need the stored spelling after the incremental safety check.
 ///
-///
 /// `existing_mdo` maps each stored `mdo/<Type>/<obj>` id, lowercased (Unicode-aware,
 /// since SQLite's `lower()` folds ASCII only and object names are Cyrillic), to its
 /// actual spelling. A `method`/`module` id, or an object the store does not yet know
@@ -1531,6 +1530,18 @@ impl std::fmt::Display for UnsafeAuxCasing {
 
 impl std::error::Error for UnsafeAuxCasing {}
 
+/// Reason code when an incremental patch error requires falling back to a full rebuild
+/// rather than reporting a failed reload.
+pub(crate) fn incremental_fallback_reason(err: &anyhow::Error) -> Option<&'static str> {
+    if err.is::<ReadabilityChangedDuringPatch>() {
+        Some("readability_changed_during_patch")
+    } else if err.is::<UnsafeAuxCasing>() {
+        Some("unsafe_aux_casing")
+    } else {
+        None
+    }
+}
+
 /// Refuse the body-only fast path for the two aux-spelling cases its DB-pinned
 /// canonicalisation cannot reproduce byte-identically — both require cross-module
 /// casing inconsistency, so a normal (consistent-casing) edit is unaffected:
@@ -1548,6 +1559,7 @@ fn incremental_safety_check(
     conn: &Connection,
     changed_files: &[String],
     rows: &ide::ReprojectedRows,
+    metadata_owner_ids: &[String],
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
@@ -1608,6 +1620,7 @@ fn incremental_safety_check(
             }
         }
     }
+    completeness::check_form_owner_casing(metadata_owner_ids, &variant_keys, &stored_obj)?;
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
@@ -2168,6 +2181,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     }));
     form_modules.sort_by_key(|module| module.file_id);
     form_modules.dedup();
+    completeness::include_sibling_form_modules(files, &mut metadata_owner_ids, &mut form_modules);
     if !source_projection_empty && (!metadata_owner_ids.is_empty() || !form_modules.is_empty()) {
         if let Some(representative) = all_modules.first().copied() {
             let mut projection_ids = vec![representative];
@@ -2183,30 +2197,17 @@ pub(crate) fn compute_body_patch_with_metadata(
                 Some(&config_cache),
             );
             unread.extend(loaded.unread);
+            let declarations = ide::graph_index::DeclaredNames::collect(&loaded.db);
+            completeness::canonicalize_form_owner_ids(&declarations, &mut metadata_owner_ids);
             // Owner filters and deletion prefixes are exact IDs. A changed XML
             // declaration may differ even when the path itself did not change.
             if !metadata_paths.is_empty() && owner_ids.iter().any(|id| id.starts_with("mdo/")) {
-                let declarations = ide::graph_index::DeclaredNames::collect(&loaded.db);
-                let exact: std::collections::HashSet<_> = declarations.owners().collect();
-                for id in owner_ids {
-                    if let Some(key) = aux_object(id) {
-                        // These owners come from separate discovery passes, outside
-                        // the object/register catalog. Keep their existing path checks.
-                        use bsl_metadata::MdoType::{CommonModule, Role, Subsystem};
-                        if [CommonModule, Role, Subsystem]
-                            .iter()
-                            .any(|kind| kind.english_name() == key.0)
-                        {
-                            continue;
-                        }
-                        if !exact.contains(&key) {
-                            return Err(UnsafeAuxCasing(format!(
-                                "unconfirmed metadata owner {id}"
-                            ))
-                            .into());
-                        }
-                    }
-                }
+                completeness::confirm_metadata_owners(
+                    &loaded.db,
+                    representative.file_id,
+                    &declarations,
+                    owner_ids,
+                )?;
             }
             let (nodes, edges) = ide::reproject_metadata_owners(
                 &loaded.db,
@@ -2232,28 +2233,7 @@ pub(crate) fn compute_body_patch_with_metadata(
         anyhow::bail!("graph source changed after the frozen batch snapshot was captured");
     }
 
-    let mut metadata_node_prefixes = Vec::new();
-    for owner in metadata_owner_ids {
-        if let Some(rest) = owner.strip_prefix("mdo/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("attribute/{rest}"),
-                format!("tabular_section/{rest}"),
-                format!("ts_attr/{rest}"),
-                format!("form/{rest}"),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        } else if let Some(rest) = owner.strip_prefix("form/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        }
-    }
-    metadata_node_prefixes.sort();
-    metadata_node_prefixes.dedup();
+    let metadata_node_prefixes = completeness::build_metadata_node_prefixes(&metadata_owner_ids);
 
     // Normalised `(file_root_id, file_path)` keys for the changed modules — used both to gate the
     // fast path and to scope the per-module deletes below.
@@ -2265,7 +2245,13 @@ pub(crate) fn compute_body_patch_with_metadata(
     {
         let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening graph db {} read-only", src_path.display()))?;
-        incremental_safety_check(&src, &changed_files, &rows, project.search_roots.as_ref())?;
+        incremental_safety_check(
+            &src,
+            &changed_files,
+            &rows,
+            &metadata_owner_ids,
+            project.search_roots.as_ref(),
+        )?;
     }
 
     let mut all_changed_paths = changed_paths.to_vec();

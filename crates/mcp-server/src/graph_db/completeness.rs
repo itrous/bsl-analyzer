@@ -1,10 +1,177 @@
 use anyhow::Context;
 use rusqlite::{params, Connection};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::PathBuf;
+use stdx::case::CaseExt;
 use vfs::FileId;
 
 use super::{durable_file_key, durable_file_key_with_aliases};
+
+type FoldedFormKey = (Option<(bsl_metadata::MdoType, String)>, String);
+
+fn fold_form_key(
+    owner: Option<(bsl_metadata::MdoType, String)>,
+    form_name: String,
+) -> FoldedFormKey {
+    (owner.map(|(kind, name)| (kind, name.fold_lower())), form_name.fold_lower())
+}
+
+fn parse_form_owner_id(id: &str) -> Option<(&str, &str, &str)> {
+    let rest = id.strip_prefix("form/")?;
+    if rest.starts_with("common/") {
+        return None;
+    }
+    let mut seg = rest.splitn(3, '/');
+    Some((seg.next()?, seg.next()?, seg.next()?))
+}
+
+/// Extract `(english_type, object)` from an object-scoped `form/<Type>/<obj>/<form>` ID.
+pub(super) fn form_owner_object(id: &str) -> Option<(&str, &str)> {
+    let (etype, obj, _) = parse_form_owner_id(id)?;
+    Some((etype, obj))
+}
+
+/// When any form module (or form owner prefix) is touched, deleting its durable prefix
+/// removes rows contributed by sibling roots too. Expand `form_modules` and
+/// `metadata_owner_ids` to include every scanned form module sharing the same folded
+/// `(owner, form_name)` key.
+pub(super) fn include_sibling_form_modules(
+    files: &[(FileId, PathBuf)],
+    metadata_owner_ids: &mut Vec<String>,
+    form_modules: &mut Vec<ide::ModuleId>,
+) {
+    let mut touched: FxHashSet<FoldedFormKey> = FxHashSet::default();
+    for id in metadata_owner_ids.iter() {
+        if let Some(form_name) = id.strip_prefix("form/common/") {
+            touched.insert((None, form_name.fold_lower()));
+        } else if let Some((etype, obj, form_name)) = parse_form_owner_id(id) {
+            if let Ok(kind) = etype.parse::<bsl_metadata::MdoType>() {
+                touched.insert((Some((kind, obj.fold_lower())), form_name.fold_lower()));
+            }
+        }
+    }
+    if touched.is_empty() {
+        return;
+    }
+    for (file_id, scanned) in files {
+        let text = scanned.to_string_lossy().replace('\\', "/");
+        let Some((owner, form_name)) = ide::form_key_for_path(&text) else {
+            continue;
+        };
+        if !touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
+            continue;
+        }
+        let scope = owner.map_or_else(
+            || "common".to_owned(),
+            |(kind, name)| format!("{}/{}", kind.english_name(), name),
+        );
+        metadata_owner_ids.push(format!("form/{scope}/{form_name}"));
+        form_modules.push(ide::ModuleId::new(*file_id));
+    }
+    metadata_owner_ids.sort();
+    metadata_owner_ids.dedup();
+    form_modules.sort_by_key(|module| module.file_id);
+    form_modules.dedup();
+}
+
+/// Align `form/<Type>/<obj>/<form>` prefixes derived from filesystem paths with the
+/// unambiguous declared spelling so deletions match the canonical IDs emitted by
+/// `project_batch_form_edges`.
+pub(super) fn canonicalize_form_owner_ids(
+    declarations: &ide::graph_index::DeclaredNames,
+    metadata_owner_ids: &mut Vec<String>,
+) {
+    for id in metadata_owner_ids.iter_mut() {
+        let Some((etype, obj, form_name)) = parse_form_owner_id(id) else {
+            continue;
+        };
+        let Ok(kind) = etype.parse::<bsl_metadata::MdoType>() else {
+            continue;
+        };
+        if let Some(declared) = declarations.canonical_name(kind, obj) {
+            if declared != obj {
+                *id = format!("form/{etype}/{declared}/{form_name}");
+            }
+        }
+    }
+    metadata_owner_ids.sort();
+    metadata_owner_ids.dedup();
+}
+
+/// Reject form-owner prefixes whose object segment is a recorded casing variant or
+/// disagrees in casing with the stored MDO node.
+pub(super) fn check_form_owner_casing(
+    metadata_owner_ids: &[String],
+    variant_keys: &std::collections::HashSet<String>,
+    stored_obj: &std::collections::HashMap<(String, String), String>,
+) -> anyhow::Result<()> {
+    for id in metadata_owner_ids {
+        if let Some((etype, obj)) = form_owner_object(id) {
+            if variant_keys.contains(&format!("{}/{}", etype.to_lowercase(), obj.to_lowercase())) {
+                return Err(super::UnsafeAuxCasing(format!(
+                    "incremental update: touches casing-variant form owner {id}; full rebuild"
+                ))
+                .into());
+            }
+            if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
+                if stored != obj {
+                    return Err(super::UnsafeAuxCasing(format!(
+                        "incremental update: form owner casing drift ({obj} vs stored {stored}); full rebuild"
+                    ))
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand metadata owner IDs (`mdo/...`, `form/...`) into the SQLite node-ID prefixes
+/// replaced by the metadata delta.
+pub(super) fn build_metadata_node_prefixes(metadata_owner_ids: &[String]) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for owner in metadata_owner_ids {
+        if let Some(rest) = owner.strip_prefix("mdo/") {
+            prefixes.extend([
+                owner.clone(),
+                format!("attribute/{rest}"),
+                format!("tabular_section/{rest}"),
+                format!("ts_attr/{rest}"),
+                format!("form/{rest}"),
+                format!("form_item/{rest}"),
+                format!("form_attr/{rest}"),
+            ]);
+        } else if let Some(rest) = owner.strip_prefix("form/") {
+            prefixes.extend([
+                owner.clone(),
+                format!("form_item/{rest}"),
+                format!("form_attr/{rest}"),
+            ]);
+        }
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+/// Verify that every touched `mdo/` owner ID still matches an exact metadata declaration.
+pub(super) fn confirm_metadata_owners(
+    db: &ide::RootDatabaseImpl,
+    representative: FileId,
+    declarations: &ide::graph_index::DeclaredNames,
+    owner_ids: &[String],
+) -> anyhow::Result<()> {
+    for id in owner_ids {
+        if let Some((etype, obj)) = super::aux_object(id) {
+            if !declarations.confirms_metadata_owner(db, representative, etype, obj) {
+                return Err(
+                    super::UnsafeAuxCasing(format!("unconfirmed metadata owner {id}")).into()
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Owners whose XML defines non-BSL handler edges or standalone external-object scopes
 /// that incremental `local_metadata_delta` cannot reproject without a full rebuild.

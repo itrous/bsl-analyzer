@@ -1,6 +1,7 @@
-use bsl_metadata::{MdoType, ObjectBelonging};
+use bsl_metadata::{MdObject, MdoType, ObjectBelonging, Uuid};
 use rustc_hash::FxHashMap;
 use stdx::case::{fold_lower_per_char, CaseExt};
+use vfs::FileId;
 
 use crate::{configs::ConfigsDatabase, name::Name};
 
@@ -12,26 +13,42 @@ pub struct DeclaredNames(FxHashMap<(MdoType, String), Name>);
 #[derive(Default)]
 struct Candidate {
     owner: Option<Name>,
-    base: bool,
-    adopted: bool,
+    base_uuid: Option<Uuid>,
+    adopted_target: Option<Uuid>,
     ambiguous: bool,
 }
 
 impl Candidate {
-    fn observe(&mut self, name: &str, belonging: ObjectBelonging, base: bool) {
+    fn observe(
+        &mut self,
+        name: &str,
+        belonging: ObjectBelonging,
+        base: bool,
+        uuid: Option<Uuid>,
+        extends_uuid: Option<Uuid>,
+    ) {
         match belonging {
             ObjectBelonging::Own if self.owner.is_none() => {
                 self.owner = Some(Name::new(name));
-                self.base = base;
+                self.base_uuid = base.then_some(uuid).flatten();
             }
-            ObjectBelonging::Adopted => self.adopted = true,
+            ObjectBelonging::Adopted => match extends_uuid {
+                Some(target)
+                    if self.adopted_target.is_none() || self.adopted_target == Some(target) =>
+                {
+                    self.adopted_target = Some(target);
+                }
+                _ => self.ambiguous = true,
+            },
             _ => self.ambiguous = true,
         }
     }
 
     fn finish(self) -> Option<Name> {
-        // Only the base is visible to every overlay without inspecting its dependency chain.
-        if self.ambiguous || (self.adopted && !self.base) {
+        // Every adopted overlay must prove it targets the single base owner's UUID.
+        if self.ambiguous
+            || self.adopted_target.is_some_and(|target| self.base_uuid != Some(target))
+        {
             None
         } else {
             self.owner
@@ -43,18 +60,30 @@ impl DeclaredNames {
     pub fn collect(db: &dyn ConfigsDatabase) -> Self {
         let mut candidates = FxHashMap::default();
         for visible in db.configurations_inventory() {
-            let mut observe = |kind, name: &str, belonging| {
+            let mut observe = |kind, name: &str, belonging, uuid, extends_uuid| {
                 let folded = name.fold_lower();
                 let ambiguous = folded != fold_lower_per_char(name);
                 let entry: &mut Candidate = candidates.entry((kind, folded)).or_default();
                 entry.ambiguous |= ambiguous;
-                entry.observe(name, belonging, visible.name.is_none());
+                entry.observe(name, belonging, visible.name.is_none(), uuid, extends_uuid);
             };
             for obj in visible.configuration.metadata_objects() {
-                observe(obj.mdo_type, &obj.name, obj.object_belonging());
+                observe(
+                    obj.mdo_type,
+                    &obj.name,
+                    obj.object_belonging(),
+                    obj.uuid().copied(),
+                    obj.extends_uuid().copied(),
+                );
             }
             for reg in visible.configuration.registers() {
-                observe(reg.mdo_type(), reg.name(), reg.object_belonging());
+                observe(
+                    reg.mdo_type(),
+                    reg.name(),
+                    reg.object_belonging(),
+                    Some(*reg.uuid()),
+                    reg.extends_uuid().copied(),
+                );
             }
         }
         Self(
@@ -69,10 +98,74 @@ impl DeclaredNames {
         self.0.get(key)
     }
 
+    pub fn canonical_name(&self, kind: MdoType, name: &str) -> Option<&str> {
+        self.0.get(&(kind, name.fold_lower())).map(Name::as_str)
+    }
+
     /// Exact owner segments for checking references absent from a new projection.
     pub fn owners(&self) -> impl Iterator<Item = (&'static str, &str)> {
         self.0.iter().map(|((kind, _), name)| (kind.english_name(), name.as_str()))
     }
+
+    /// Whether the metadata declarations currently confirm an exact `(english_type, name)`
+    /// owner ID (including roles, subsystems and common modules discovered outside the
+    /// object/register catalog). Any fold-matching declaration with a different spelling
+    /// rejects the incremental path.
+    pub fn confirms_metadata_owner(
+        &self,
+        db: &dyn ConfigsDatabase,
+        representative: FileId,
+        english_type: &str,
+        name: &str,
+    ) -> bool {
+        let Ok(kind) = english_type.parse::<MdoType>() else {
+            return false;
+        };
+        match kind {
+            MdoType::Role => {
+                let roles = db.enumerate_roles(representative);
+                exact_unique_match(roles.iter().map(|r| r.name()), name)
+            }
+            MdoType::Subsystem => {
+                let subsystems = db.enumerate_subsystems(representative);
+                let mut matched = false;
+                for s in &subsystems {
+                    let addr = s.address();
+                    if stdx::case::eq_ignore_case(addr, name) {
+                        let tail = addr.rsplit(".Subsystem.").next().unwrap_or(addr);
+                        if addr != name || tail != s.name() {
+                            return false;
+                        }
+                        matched = true;
+                    }
+                }
+                matched
+            }
+            MdoType::CommonModule => {
+                let inventory = db.configurations_inventory();
+                exact_unique_match(
+                    inventory
+                        .iter()
+                        .flat_map(|c| c.configuration.common_modules().iter().map(|m| m.name())),
+                    name,
+                )
+            }
+            _ => self.canonical_name(kind, name) == Some(name),
+        }
+    }
+}
+
+fn exact_unique_match<'a>(names: impl IntoIterator<Item = &'a str>, target: &str) -> bool {
+    let mut matched = false;
+    for name in names {
+        if stdx::case::eq_ignore_case(name, target) {
+            if name != target {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
 }
 
 impl super::GraphBuildState {
@@ -92,25 +185,49 @@ mod tests {
 
     #[test]
     fn base_spelling_survives_overlays_in_either_order() {
+        let base_id = Uuid::from_u128(1);
         for reverse in [false, true] {
-            let mut entries = [("Номенклатура", Own, true), ("НОМЕНКЛАТУРА", Adopted, false)];
+            let mut entries = [
+                ("Номенклатура", Own, true, Some(base_id), None),
+                ("НОМЕНКЛАТУРА", Adopted, false, None, Some(base_id)),
+            ];
             if reverse {
                 entries.reverse();
             }
             let mut candidate = Candidate::default();
-            for (name, belonging, base) in entries {
-                candidate.observe(name, belonging, base);
+            for (name, belonging, base, uuid, extends_uuid) in entries {
+                candidate.observe(name, belonging, base, uuid, extends_uuid);
             }
             assert_eq!(candidate.finish().unwrap().as_str(), "Номенклатура");
         }
     }
 
     #[test]
-    fn unrelated_owners_or_unproven_overlays_cannot_pin_a_graph_id() {
-        for entries in [vec![Own, Own], vec![Adopted], vec![Own, Adopted], vec![Unknown]] {
+    fn adopted_overlay_must_match_base_uuid() {
+        let base_id = Uuid::from_u128(1);
+        let other_id = Uuid::from_u128(99);
+        for (base_uuid, ext_target) in
+            [(Some(base_id), Some(other_id)), (None, Some(base_id)), (Some(base_id), None)]
+        {
             let mut candidate = Candidate::default();
-            for belonging in entries {
-                candidate.observe("Goods", belonging, false);
+            candidate.observe("Заказ", Own, true, base_uuid, None);
+            candidate.observe("ЗАКАЗ", Adopted, false, None, ext_target);
+            assert!(candidate.finish().is_none());
+        }
+    }
+
+    #[test]
+    fn unrelated_owners_or_unproven_overlays_cannot_pin_a_graph_id() {
+        let id = Uuid::from_u128(1);
+        for entries in [
+            vec![(Own, Some(id), None), (Own, Some(id), None)],
+            vec![(Adopted, None, Some(id))],
+            vec![(Own, Some(id), None), (Adopted, None, Some(id))],
+            vec![(Unknown, Some(id), None)],
+        ] {
+            let mut candidate = Candidate::default();
+            for (belonging, uuid, extends_uuid) in entries {
+                candidate.observe("Goods", belonging, false, uuid, extends_uuid);
             }
             assert!(candidate.finish().is_none());
         }
