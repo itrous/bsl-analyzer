@@ -10,11 +10,13 @@ use std::fmt::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod constructor;
+mod type_text;
 
 use constructor::{
     callable_from_constructor, constructor_card, constructor_name, constructor_signature,
-    constructor_title, format_constructor,
+    constructor_title,
 };
+use type_text::{format_type_info, type_properties};
 
 pub const REFERENCE_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 
@@ -1459,12 +1461,7 @@ fn type_card(
                 .map(|constructor| callable_from_constructor(platform, constructor))
                 .collect(),
             methods: platform.get_type_methods(lookup).into_iter().map(method_summary).collect(),
-            properties: platform
-                .all_properties()
-                .iter()
-                .filter(|property| {
-                    property.type_name == item.name || property.type_name == item.english_name
-                })
+            properties: type_properties(platform, item)
                 .map(|property| property_summary(platform, property))
                 .collect(),
         },
@@ -1806,35 +1803,6 @@ fn format_global_function(
     out
 }
 
-fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformType) -> String {
-    let display_ru = display_type_name(&pt.name);
-    let display_en = display_type_name(&pt.english_name);
-    let lookup = type_lookup_name(platform, &pt.name, &pt.english_name);
-    let mut out = format!("# {display_ru} / {display_en}\n\n");
-
-    format_constructors(&mut out, platform, &pt.name, lookup);
-
-    let methods = platform.get_type_methods(lookup);
-    if methods.is_empty() {
-        // Only call a type method-less if it also has no constructor surface — otherwise
-        // the constructor section above already carries its real API.
-        if platform.get_constructors(lookup).is_empty() {
-            let _ = writeln!(out, "Методов нет.");
-        }
-    } else {
-        let _ = writeln!(out, "## Методы ({})\n", methods.len());
-        let _ = writeln!(out, "| Имя | English | Возвращает |");
-        let _ = writeln!(out, "|-----|---------|------------|");
-        for m in &methods {
-            let ret = m.return_type.as_deref().unwrap_or("—");
-            let _ = writeln!(out, "| {} | {} | {ret} |", m.name, m.english_name);
-        }
-        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{}\")` для подробной справки.", display_type_name(lookup));
-    }
-
-    out
-}
-
 fn format_keyword_docs(kw: &bsl_platform::KeywordDocs) -> String {
     let mut out = format!("# {} / {}\n\n", kw.keyword_ru, kw.keyword_en);
     let _ = writeln!(out, "## Синтаксис\n\n```bsl\n{}\n```\n", kw.syntax);
@@ -1915,24 +1883,6 @@ fn format_doc_body(
     }
     if let Some(notes) = notes {
         let _ = writeln!(out, "## Примечания\n\n{notes}\n");
-    }
-}
-
-/// Render a type's constructors (`Новый Тип(…)`). A type whose entire API is its
-/// constructor (`ОписаниеОповещения`, `Граница`, `ОписаниеТипов`) would otherwise show
-/// only "Методов нет." and hide its real surface.
-fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &str, lookup: &str) {
-    let constructors = platform.get_constructors(lookup);
-    if constructors.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "## Конструкторы ({})\n", constructors.len());
-    let many = constructors.len() > 1;
-    for ctor in &constructors {
-        if many {
-            let _ = writeln!(out, "### {}\n", constructor_name(ctor));
-        }
-        format_constructor(out, platform, name, ctor);
     }
 }
 
@@ -2405,6 +2355,41 @@ mod tests {
             !text.contains("Методов нет."),
             "must not claim no surface when a constructor exists"
         );
+    }
+
+    /// A client that hands the model only the text must still see the members of a type.
+    #[test]
+    #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
+    fn a_type_text_lists_the_properties_of_its_card() {
+        for name in ["Запрос", "ТаблицаЗначений", "ВидСравнения"] {
+            let result = bsl_syntax_help(name, None, 50_000).unwrap();
+            let text = extract_text(&result);
+            let properties = structured(&result)["properties"].as_array().unwrap();
+
+            assert!(!properties.is_empty(), "{name} has properties in the corpus");
+            assert!(text.contains(&format!("## Свойства ({})", properties.len())), "{text}");
+            for property in properties {
+                let row = format!(
+                    "| {} | {} |",
+                    property["name"].as_str().unwrap(),
+                    property["english_name"].as_str().unwrap()
+                );
+                assert!(text.contains(&row), "{name}: no row {row} in {text}");
+            }
+            assert!(!text.contains("Методов нет."), "{name} has a surface: {text}");
+        }
+    }
+
+    /// The hint is a call the reader repeats as written, so it names the published tool.
+    #[test]
+    fn a_type_text_points_at_the_published_tool() {
+        if PlatformDataInner::instance().all_types().is_empty() {
+            return;
+        }
+        let result = bsl_syntax_help("ТаблицаЗначений", None, 50_000).unwrap();
+        let text = extract_text(&result);
+        assert!(text.contains("`syntax_help` с name="), "{text}");
+        assert!(!text.contains("bsl_syntax_help"), "{text}");
     }
 
     #[test]
