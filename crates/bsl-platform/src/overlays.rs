@@ -5,8 +5,9 @@ use crate::snapshot::ParameterPassingAttestationRecord;
 use crate::types::ParamPassing;
 pub(crate) use overlay_schema::OverlayError;
 pub(crate) use overlay_schema::{
-    call_value_effect_entries, element_name_correction_entries, property_name_alias_entries,
-    require_only_fields, required_string, system_enum_environment_entries,
+    call_value_effect_entries, element_name_correction_entries, global_function_addition_entries,
+    optional_bool, property_name_alias_entries, require_only_fields, required_string,
+    system_enum_environment_entries,
 };
 use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,
@@ -299,21 +300,6 @@ pub(crate) fn apply_removed_members(
         return Ok(());
     }
 
-    let next_id = |data: &Value, section: &str| -> u64 {
-        data.get(section)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("id").and_then(Value::as_u64))
-            .max()
-            .unwrap_or(0)
-            + 1
-    };
-
-    let mut next_method_id = next_id(data, "methods");
-    let mut next_gf_id = next_id(data, "global_functions");
-    let mut next_prop_id = next_id(data, "properties");
-
     for entry in removed {
         match entry.kind.as_str() {
             "type" => {
@@ -360,8 +346,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_gf_id.into()));
-                    next_gf_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(gfs)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
                     if let Some(rt) = entry.return_type {
@@ -408,8 +394,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_method_id.into()));
-                    next_method_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(methods)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("type_name".to_owned(), Value::String(owner));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
@@ -457,8 +443,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_prop_id.into()));
-                    next_prop_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(props)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("type_name".to_owned(), Value::String(owner));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
@@ -540,12 +526,12 @@ pub(crate) fn apply_type_property_additions(
             }
         }
         match existing_property(data, &addition) {
-            ExistingProperty::Absent => {}
+            ExistingRecord::Absent => {}
             // A newer archive files the property itself (8.5 has
             // ClientApplicationForm.РежимОткрытияОкна on the form); its record
             // carries documentation the synthetic one lacks, so it stays.
-            ExistingProperty::AlreadyPresent => continue,
-            ExistingProperty::Collides => {
+            ExistingRecord::AlreadyPresent => continue,
+            ExistingRecord::Collides => {
                 return Err(OverlayError(format!(
                     "type property addition {}.{} already exists in the extracted data",
                     addition.canonical_type, addition.english_name
@@ -1163,23 +1149,17 @@ fn global_function_russian_name(data: &Value, folded: &str) -> Option<String> {
         })
 }
 
-enum ExistingProperty {
+pub(crate) enum ExistingRecord {
     Absent,
-    /// Exactly one property of the type carries both of the addition's names
-    /// and no other property shares either.
+    /// Exactly one record carries both of the addition's names and no other
+    /// record shares either.
     AlreadyPresent,
-    /// An ambiguous or conflicting match: a property shares only one of the
-    /// addition's names, or several properties carry both.
+    /// An ambiguous or conflicting match: a record shares only one of the
+    /// addition's names, or several records carry both.
     Collides,
 }
 
-fn existing_property(data: &Value, addition: &TypePropertyAddition) -> ExistingProperty {
-    let same_name = |object: &Map<String, Value>, field: &str, name: &str| {
-        object
-            .get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|existing| stdx::case::eq_ignore_case(existing, name))
-    };
+fn existing_property(data: &Value, addition: &TypePropertyAddition) -> ExistingRecord {
     let properties = data
         .get("properties")
         .and_then(Value::as_array)
@@ -1189,31 +1169,45 @@ fn existing_property(data: &Value, addition: &TypePropertyAddition) -> ExistingP
         .filter(|object| {
             object.get("type_name").and_then(Value::as_str) == Some(&addition.canonical_type)
         });
+    existing_record(properties, &addition.russian_name, &addition.english_name)
+}
+
+pub(crate) fn existing_record<'a>(
+    records: impl Iterator<Item = &'a Map<String, Value>>,
+    russian_name: &str,
+    english_name: &str,
+) -> ExistingRecord {
+    let same_name = |object: &Map<String, Value>, field: &str, name: &str| {
+        object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|existing| stdx::case::eq_ignore_case(existing, name))
+    };
 
     let mut full_matches = 0;
-    for object in properties {
-        if same_name(object, "name", &addition.russian_name)
-            && same_name(object, "english_name", &addition.english_name)
+    for object in records {
+        if same_name(object, "name", russian_name)
+            && same_name(object, "english_name", english_name)
         {
             full_matches += 1;
             continue;
         }
         // The runtime name index keys both the RU and EN alias of every
-        // property into one namespace, so a collision on *either* alias
+        // record into one namespace, so a collision on *either* alias
         // silently shadows the existing entry. Compare both of the
-        // addition's names against both of the existing property's names.
-        let addition_names = [&addition.russian_name, &addition.english_name];
+        // addition's names against both of the existing record's names.
+        let addition_names = [russian_name, english_name];
         if ["name", "english_name"]
             .iter()
             .any(|field| addition_names.iter().any(|name| same_name(object, field, name)))
         {
-            return ExistingProperty::Collides;
+            return ExistingRecord::Collides;
         }
     }
     match full_matches {
-        0 => ExistingProperty::Absent,
-        1 => ExistingProperty::AlreadyPresent,
-        _ => ExistingProperty::Collides,
+        0 => ExistingRecord::Absent,
+        1 => ExistingRecord::AlreadyPresent,
+        _ => ExistingRecord::Collides,
     }
 }
 

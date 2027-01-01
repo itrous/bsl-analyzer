@@ -44,7 +44,7 @@ crates/hir-def/src/graph_index.rs	2823
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
-crates/hir-ty/src/infer.rs	12155
+crates/hir-ty/src/infer.rs	8753
 crates/hir-ty/src/narrow.rs	4149
 crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300

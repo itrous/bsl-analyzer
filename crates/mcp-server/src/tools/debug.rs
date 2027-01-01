@@ -16,6 +16,15 @@ const EVAL_NOTE: &str = "\n-- value truncated to fit max_output_tokens; raise th
 const TARGETS_NOTE: &str = "\n-- target list truncated to fit max_output_tokens; raise the \
                             budget to see the rest --\n";
 
+/// Hints name the call as the client makes it: there is one `debug` tool, and `attach` is its
+/// action, not a tool of its own.
+pub(crate) const SESSION_ALREADY_ACTIVE: &str =
+    "Debug session already active. Call `debug` with action=\"disconnect\" first.";
+pub(crate) const NO_SESSION_TO_BREAK_IN: &str =
+    "No active debug session. Call `debug` with action=\"attach\" first.";
+pub(crate) const EMPTY_MODULE_INDEX: &str =
+    "Module index is empty — check config_root in the call of `debug` with action=\"attach\".";
+
 pub struct AttachParams<'a> {
     pub host: &'a str,
     pub port: u16,
@@ -33,10 +42,7 @@ pub fn debug_attach(
 ) -> Result<CallToolResult, McpError> {
     let mut guard = session_mutex.lock().unwrap();
     if guard.is_some() {
-        return Err(McpError::invalid_params(
-            "Debug session already active. Call debug_disconnect first.",
-            None,
-        ));
+        return Err(McpError::invalid_params(SESSION_ALREADY_ACTIVE, None));
     }
 
     let AttachParams { host, port, infobase, config_root, workspace_root, extensions, auto_attach } =
@@ -204,14 +210,13 @@ pub fn debug_set_breakpoint(
     condition: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
     let mut guard = session_mutex.lock().unwrap();
-    let session = guard.as_mut().ok_or_else(|| {
-        McpError::invalid_params("No active debug session. Call debug_attach first.", None)
-    })?;
+    let session =
+        guard.as_mut().ok_or_else(|| McpError::invalid_params(NO_SESSION_TO_BREAK_IN, None))?;
     if let Err(e) = session.set_breakpoint(module, line, condition) {
         let mut msg = format!("Failed to set breakpoint: {e}");
         let names = session.module_names();
         if names.is_empty() {
-            msg.push_str("\n\nModule index is empty — check config_root in debug_attach.");
+            msg.push_str(&format!("\n\n{EMPTY_MODULE_INDEX}"));
         } else {
             msg.push_str(&format!("\n\nAvailable modules ({}):", names.len()));
             for name in names.iter().take(20) {

@@ -24,20 +24,25 @@ pub(crate) fn dispatch(
     query_text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let sdbl_hir::SdblDiagnostic::UnknownField { table_name, field_name, range } = diag {
-        let code = DiagnosticCode::UnknownFieldInQuery;
-        diagnostics.push(Diagnostic {
-            code,
-            message: format!(
-                "Поле \"{}\" не найдено в таблице \"{}\" запроса",
-                field_name, table_name
-            ),
-            severity: config.severity(code),
-            range: mapper.map_range(*range, query_text),
-            tags: config.tags(code),
-            fixes: vec![],
-        });
-    }
+    let (message, range) = match diag {
+        sdbl_hir::SdblDiagnostic::UnknownField { table_name, field_name, range } => (
+            format!("Поле \"{}\" не найдено в таблице \"{}\" запроса", field_name, table_name),
+            range,
+        ),
+        sdbl_hir::SdblDiagnostic::UnknownSource { name, range } => {
+            (sdbl_hir::unknown_source_message(name), range)
+        }
+        _ => return,
+    };
+    let code = DiagnosticCode::UnknownFieldInQuery;
+    diagnostics.push(Diagnostic {
+        code,
+        message,
+        severity: config.severity(code),
+        range: mapper.map_range(*range, query_text),
+        tags: config.tags(code),
+        fixes: vec![],
+    });
 }
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
@@ -403,6 +408,80 @@ mod tests {
                   message: Поле "НетТакогоПоля" не найдено в таблице "Справочник.Справочник1" запроса
                   severity: Blocker"#]],
         );
+    }
+
+    #[test]
+    fn positive_misspelt_source_alias() {
+        check_with_designer(
+            "ВЫБРАТЬ Товар.Код ИЗ Справочник.Справочник1 КАК Товары",
+            expect![[r#"
+                UnknownFieldInQuery @ 3:29..3:34
+                  message: Имя "Товар" не найдено ни среди источников запроса, ни среди их полей
+                  severity: Blocker"#]],
+        );
+        check_with_designer(
+            "SELECT Item.Code FROM Catalog.Справочник1 AS Items",
+            expect![[r#"
+                UnknownFieldInQuery @ 3:28..3:32
+                  message: Имя "Item" не найдено ни среди источников запроса, ни среди их полей
+                  severity: Blocker"#]],
+        );
+    }
+
+    #[test]
+    fn negative_field_of_the_source_without_its_alias() {
+        check_with_designer(
+            "ВЫБРАТЬ Ссылка.Код, ТабличнаяЧасть1.НомерСтроки ИЗ Справочник.Справочник1 КАК Товары",
+            expect![[r#""#]],
+        );
+    }
+
+    #[test]
+    fn negative_source_joined_by_a_later_part_of_the_text() {
+        let query = "\"ВЫБРАТЬ Склады.Код ИЗ Справочник.Справочник1 КАК Товары\"";
+        for module in [
+            format!("Процедура Тест(Соединение)\n    Запрос = Новый Запрос({query} + Соединение);\nКонецПроцедуры"),
+            format!("Процедура Тест(Соединение)\n    Запрос = Новый Запрос;\n    Запрос.Текст = {query};\n    Запрос.Текст = Запрос.Текст + Соединение;\nКонецПроцедуры"),
+            format!("Процедура Тест()\n    Начало = {query};\n    Запрос = Новый Запрос(Начало + \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\");\n    Запрос.Выполнить();\nКонецПроцедуры"),
+            format!("Процедура Тест()\n    Начало = {query};\n    Запрос = Новый Запрос;\n    Запрос.Текст = Начало + \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\n    Запрос.Выполнить();\nКонецПроцедуры"),
+            format!("Функция Тест()\n    Начало = {query};\n    Возврат Начало + \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\nКонецФункции"),
+            format!("Процедура Тест()\n    Начало = {query};\n    Запрос = Новый Запрос(СтрШаблон(\"%1 ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\", Начало));\n    Запрос.Выполнить();\nКонецПроцедуры"),
+            format!("Процедура Тест()\n    Начало = {query};\n    Соединение = \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\n    Запрос = Новый Запрос(СтрШаблон(\"%1%2\", Начало, Соединение));\n    Запрос.Выполнить();\nКонецПроцедуры"),
+            format!("Процедура Тест()\n    Начало = {query};\n    Запрос = Новый Запрос(СтрЗаменить(\"#Запрос ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\", \"#Запрос\", Начало));\n    Запрос.Выполнить();\nКонецПроцедуры"),
+        ] {
+            check_module_with_designer(&module, expect![[r#""#]]);
+        }
+
+        // Executing the unmodified prefix still reports the missing source even if a later
+        // statement or a conditional branch concatenates it with a possibly-empty tail.
+        for module in [
+            format!(
+                "Процедура Тест()\n    Начало = {query};\n    Запрос1 = Новый Запрос(Начало);\n    Запрос1.Выполнить();\n    Запрос2 = Новый Запрос(Начало + \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\");\nКонецПроцедуры"
+            ),
+            format!(
+                "Процедура Тест(Флаг)\n    Начало = {query};\n    Запрос = Новый Запрос(Начало + ?(Флаг, \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\", \"\"));\n    Запрос.Выполнить();\nКонецПроцедуры"
+            ),
+            format!(
+                "Процедура Тест(Флаг)\n    Начало = {query};\n    Если Флаг Тогда\n        Хвост = \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\n    Иначе\n        Хвост = \"\";\n    КонецЕсли;\n    Запрос = Новый Запрос(Начало + Хвост);\n    Запрос.Выполнить();\nКонецПроцедуры"
+            ),
+            format!(
+                "Процедура Тест(Флаг)\n    Начало = {query};\n    Соединение = \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\n    Запрос = Новый Запрос(СтрШаблон(\"%1%2\", Начало, ?(Флаг, Соединение, \"\")));\n    Запрос.Выполнить();\nКонецПроцедуры"
+            ),
+            format!(
+                "Процедура Тест(Флаг)\n    Начало = {query};\n    Соединение = \" ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Справочник1 КАК Склады ПО Товары.Ссылка = Склады.Ссылка\";\n    Хвост = СтрШаблон(\"%1\", ?(Флаг, Соединение, \"\"));\n    Запрос = Новый Запрос(СтрШаблон(\"%1%2\", Начало, Хвост));\n    Запрос.Выполнить();\nКонецПроцедуры"
+            ),
+            format!(
+                "Процедура Тест()\n    Начало = {query};\n    Запрос = Новый Запрос(СтрЗаменить(\"#Запрос \", \"#Запрос \", Начало));\n    Запрос.Выполнить();\nКонецПроцедуры"
+            ),
+        ] {
+            check_module_with_designer(
+                &module,
+                expect![[r#"
+                    UnknownFieldInQuery @ 2:23..2:29
+                      message: Имя "Склады" не найдено ни среди источников запроса, ни среди их полей
+                      severity: Blocker"#]],
+            );
+        }
     }
 
     #[test]
