@@ -49,56 +49,77 @@ impl AliasState {
     /// Cost `(lost_call_backup, lost_call_partners, lost_kept_edges, lost_same_edges)` of folding
     /// `self` with `other`, computed in linear time over the places present in `same`.
     /// A live call place that is itself kept requires a distinct backup kept partner
-    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_partners` counts two-sided partner
-    /// losses for live call places (`min(left_lost, right_lost)` per overlapping group),
-    /// preserving mutually exclusive local aliases even alongside a shared local copy while never
-    /// penalizing one-sided optional copies.
+    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_partners` and `lost_kept_edges`
+    /// count only places in `kept ∪ live_semantic ∪ live_calls`, so dead or log-only local copies
+    /// never outvote live future owners or containers.
     pub(super) fn merge_cost(
         &self,
         other: &Self,
         kept: &BTreeSet<Place>,
         live_calls: &BTreeSet<Place>,
+        live_semantic: &BTreeSet<Place>,
     ) -> (usize, usize, usize, usize) {
+        let is_live =
+            |p: Place| kept.contains(&p) || live_semantic.contains(&p) || live_calls.contains(&p);
         let mut right_group_of: FxHashMap<Place, usize> = FxHashMap::default();
+        let mut right_live_counts: Vec<usize> = Vec::with_capacity(other.same.len());
         for (idx, group) in other.same.iter().enumerate() {
+            let mut live_count = 0usize;
             for &place in group {
                 right_group_of.insert(place, idx);
+                if is_live(place) {
+                    live_count += 1;
+                }
             }
+            right_live_counts.push(live_count);
         }
         let mut merged_call_backup = 0usize;
         let mut lost_call_partners = 0usize;
         let mut merged_kept_edges = 0usize;
         let mut merged_edges = 0usize;
-        let mut overlaps: FxHashMap<usize, (usize, usize, usize, usize)> = FxHashMap::default();
+        let mut overlaps: FxHashMap<usize, (usize, usize, usize, usize, usize)> =
+            FxHashMap::default();
         for left in &self.same {
             overlaps.clear();
+            let mut left_live_count = 0usize;
             for &place in left {
+                let place_is_live = is_live(place);
+                if place_is_live {
+                    left_live_count += 1;
+                }
                 let Some(&right_idx) = right_group_of.get(&place) else { continue };
-                let entry = overlaps.entry(right_idx).or_insert((0, 0, 0, 0));
+                let entry = overlaps.entry(right_idx).or_insert((0, 0, 0, 0, 0));
                 entry.0 += 1;
+                if place_is_live {
+                    entry.1 += 1;
+                }
                 let is_kept = kept.contains(&place);
                 if is_kept {
-                    entry.1 += 1;
+                    entry.2 += 1;
                 }
                 if live_calls.contains(&place) {
                     if is_kept {
-                        entry.3 += 1;
+                        entry.4 += 1;
                     } else {
-                        entry.2 += 1;
+                        entry.3 += 1;
                     }
                 }
             }
-            for (&right_idx, &(count, kept_count, non_kept_calls, kept_calls)) in &overlaps {
+            for (&right_idx, &(count, live_count, kept_count, non_kept_calls, kept_calls)) in
+                &overlaps
+            {
                 let live_in_overlap = non_kept_calls + kept_calls;
                 if live_in_overlap > 0 {
-                    let left_lost = left.len() - count;
-                    let right_lost = other.same[right_idx].len() - count;
+                    let left_lost = left_live_count.saturating_sub(live_count);
+                    let right_lost = right_live_counts[right_idx].saturating_sub(live_count);
                     lost_call_partners += live_in_overlap * left_lost.min(right_lost);
+                }
+                if live_count > 1 && kept_count >= 1 {
+                    merged_kept_edges += live_count - 1;
                 }
                 if count > 1 {
                     merged_edges += count - 1;
                     if kept_count >= 1 {
-                        merged_kept_edges += count - 1;
                         merged_call_backup += non_kept_calls;
                     }
                     if kept_count >= 2 {
@@ -110,8 +131,9 @@ impl AliasState {
         let lost_call_backup = (call_backup_count(&self.same, kept, live_calls)
             + call_backup_count(&other.same, kept, live_calls))
         .saturating_sub(2 * merged_call_backup);
-        let lost_kept_edges = (kept_edges(&self.same, kept) + kept_edges(&other.same, kept))
-            .saturating_sub(2 * merged_kept_edges);
+        let lost_kept_edges = (live_kept_edges(&self.same, kept, live_calls, live_semantic)
+            + live_kept_edges(&other.same, kept, live_calls, live_semantic))
+        .saturating_sub(2 * merged_kept_edges);
         let lost_edges =
             (same_edges(&self.same) + same_edges(&other.same)).saturating_sub(2 * merged_edges);
         (lost_call_backup, lost_call_partners, lost_kept_edges, lost_edges)
@@ -253,10 +275,26 @@ fn same_edges(same: &[BTreeSet<Place>]) -> usize {
     same.iter().map(|group| group.len().saturating_sub(1)).sum()
 }
 
-fn kept_edges(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
+fn live_kept_edges(
+    same: &[BTreeSet<Place>],
+    kept: &BTreeSet<Place>,
+    live_calls: &BTreeSet<Place>,
+    live_semantic: &BTreeSet<Place>,
+) -> usize {
     same.iter()
-        .filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p)))
-        .map(|group| group.len() - 1)
+        .filter_map(|group| {
+            let mut live_count = 0usize;
+            let mut has_kept = false;
+            for &p in group {
+                if kept.contains(&p) {
+                    has_kept = true;
+                    live_count += 1;
+                } else if live_semantic.contains(&p) || live_calls.contains(&p) {
+                    live_count += 1;
+                }
+            }
+            (has_kept && live_count > 1).then(|| live_count - 1)
+        })
         .sum()
 }
 

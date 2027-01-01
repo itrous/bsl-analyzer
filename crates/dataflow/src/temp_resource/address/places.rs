@@ -169,7 +169,7 @@ impl Places {
         edges
     }
 
-    fn is_literal(&self, place: Place) -> bool {
+    pub(super) fn is_literal(&self, place: Place) -> bool {
         self.shape(place).head.starts_with('=')
     }
 

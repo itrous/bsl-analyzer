@@ -1624,6 +1624,54 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
+    // Mutually exclusive logged-only copies of a kept address do not outvote branch-dependent
+    // state container choices (`Цель = Кэш / Настройки`) before the address is stored through `Цель`.
+    let logged_pair_branches: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nЛев{i} = АдресСхемы; Сообщить(Лев{i});\n\
+                 Иначе\nПрав{i} = АдресСхемы; Сообщить(Прав{i});\nКонецЕсли;\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Другой",
+            &format!(
+                "Текущий = АдресСхемы; Сообщить(Текущий);\n\
+                 {logged_pair_branches}\
+                 Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+                 Цель.Код = 1; Цель.Номер = 2; Цель.Метка = 3;\n\
+                 Цель.Запас = АдресСхемы;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 АдресСхемы = Другой;\n\
+                 Д2 = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 УдалитьИзВременногоХранилища(АдресСхемы);"
+            )
+        ),
+        0
+    );
+
+    // Saving mutually exclusive local owners through a local alias of a state container
+    // (`Цель = Кэш; Цель.Запас1 = Основной; Цель.Запас2 = Резервный;`) also preserves them
+    // alongside a shared logged local copy.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Основной, Резервный",
+            &format!(
+                "{return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Основной;\nТекущий = Основной;\n\
+                 Иначе\nАдресСхемы = Резервный;\nТекущий = Резервный;\nКонецЕсли;\n\
+                 Цель = Кэш;\n\
+                 Сообщить(Текущий);\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 Цель.Запас1 = Основной;\nЦель.Запас2 = Резервный;\n\
+                 АдресСхемы = Неопределено;"
+            )
+        ),
+        0
+    );
+
     // Long straight-line blocks of logged scalar copies complete without building alias snapshots.
     let many_scalar_copies: String =
         (1..=300).map(|i| format!("Вариант{i} = Адрес;\nСообщить(Вариант{i});\n")).collect();

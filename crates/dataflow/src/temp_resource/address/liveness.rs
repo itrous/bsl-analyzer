@@ -12,6 +12,18 @@ use super::aliases::AliasState;
 use super::places::{Place, Places};
 use super::AddressCall;
 
+/// Per-CFG-vertex backward liveness sets guiding path compaction at merge points.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct BlockLiveness {
+    /// Places whose value flows into an upcoming temp-storage call (`Read`, `Release`, `Put`, or
+    /// `Check { proves_address: true }`).
+    pub(super) calls: BTreeSet<Place>,
+    /// Places that can affect a future semantic operation of the address analysis (temp-storage
+    /// calls, checks, returns, state writes, slot writes/overwrites, or assignments feeding them),
+    /// excluding dead or log-only local copies.
+    pub(super) semantic: BTreeSet<Place>,
+}
+
 struct SlotAliases {
     must: BTreeSet<Place>,
     extra_may: Vec<Place>,
@@ -23,10 +35,28 @@ fn copy_source(places: &Places, body: &Body, value: ExprIdx) -> Option<Place> {
         .flatten()
 }
 
+fn insert_with_parts(places: &Places, root: Place, set: &mut BTreeSet<Place>) {
+    if places.is_literal(root) || !set.insert(root) {
+        return;
+    }
+    let mut stack: Vec<Place> = places.shape(root).parts.clone();
+    while let Some(part) = stack.pop() {
+        if !places.is_literal(part) && set.insert(part) {
+            stack.extend(&places.shape(part).parts);
+        }
+    }
+}
+
+fn insert_proper_parts(places: &Places, place: Place, set: &mut BTreeSet<Place>) {
+    for &part in &places.shape(place).parts {
+        insert_with_parts(places, part, set);
+    }
+}
+
 /// Collects places that participate in aliasing of written container/index slots (parts of
 /// `.field`/`[]` slots whose head is assigned in `body`, matching nested slots, and their
-/// backward copy sources) so scalar copies and call arguments never inflate reaching-alias
-/// tracking.
+/// backward copy sources) in linear time over `places.shapes` and `body` statements, so scalar
+/// copies and call arguments never inflate reaching-alias tracking.
 pub(super) fn container_places(places: &Places, body: &Body) -> FxHashSet<Place> {
     let mut written_slot_heads: FxHashSet<&str> = FxHashSet::default();
     let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); places.shapes.len()];
@@ -45,13 +75,22 @@ pub(super) fn container_places(places: &Places, body: &Body) -> FxHashSet<Place>
         return FxHashSet::default();
     }
 
+    let mut slots_by_head: FxHashMap<&str, Vec<Place>> = FxHashMap::default();
+    for (idx, shape) in places.shapes.iter().enumerate() {
+        if shape.is_slot() {
+            slots_by_head.entry(shape.head.as_str()).or_default().push(idx as Place);
+        }
+    }
+
     let mut tracked = FxHashSet::default();
     let mut worklist = Vec::new();
-    for shape in &places.shapes {
-        if shape.is_slot() && written_slot_heads.contains(shape.head.as_str()) {
-            for &part in &shape.parts {
-                if !places.shape(part).head.starts_with('=') && tracked.insert(part) {
-                    worklist.push(part);
+    for head in &written_slot_heads {
+        if let Some(slot_places) = slots_by_head.get(head) {
+            for &slot in slot_places {
+                for &part in &places.shape(slot).parts {
+                    if !places.is_literal(part) && tracked.insert(part) {
+                        worklist.push(part);
+                    }
                 }
             }
         }
@@ -60,19 +99,21 @@ pub(super) fn container_places(places: &Places, body: &Body) -> FxHashSet<Place>
     while let Some(place) = worklist.pop() {
         let shape = places.shape(place);
         for &part in &shape.parts {
-            if !places.shape(part).head.starts_with('=') && tracked.insert(part) {
+            if !places.is_literal(part) && tracked.insert(part) {
                 worklist.push(part);
             }
         }
         if shape.is_slot() && expanded_slot_heads.insert(shape.head.as_str()) {
-            for (idx, other) in places.shapes.iter().enumerate() {
-                if other.is_slot() && other.head == shape.head && tracked.insert(idx as Place) {
-                    worklist.push(idx as Place);
+            if let Some(same_head_slots) = slots_by_head.get(shape.head.as_str()) {
+                for &slot in same_head_slots {
+                    if tracked.insert(slot) {
+                        worklist.push(slot);
+                    }
                 }
             }
         }
         for &src in &sources_of[place as usize] {
-            if !places.shape(src).head.starts_with('=') && tracked.insert(src) {
+            if !places.is_literal(src) && tracked.insert(src) {
                 worklist.push(src);
             }
         }
@@ -184,18 +225,90 @@ fn reaching_aliases(
     block_in
 }
 
-/// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, the places
-/// that can hold an address flowing into an upcoming temp-storage operation (`Read`,
-/// `Release`, `Put`, or `Check { proves_address: true }`). Uses forward `reaching_aliases` so
+fn apply_backward_assign(
+    places: &Places,
+    target_place: Place,
+    copy_src: Option<Place>,
+    slot_entry: Option<&SlotAliases>,
+    include_parts: bool,
+    live: &mut BTreeSet<Place>,
+) {
+    if live.is_empty() {
+        return;
+    }
+    let insert_renamed = |place: Place, set: &mut BTreeSet<Place>| {
+        if include_parts {
+            insert_with_parts(places, place, set);
+        } else {
+            set.insert(place);
+        }
+    };
+    match slot_entry {
+        Some(SlotAliases { must: must_aliases, extra_may }) => {
+            let strong_affected: Vec<Place> = live
+                .iter()
+                .copied()
+                .filter(|&p| must_aliases.iter().any(|&a| places.mentions(p, a)))
+                .collect();
+            for p in &strong_affected {
+                live.remove(p);
+            }
+            if let Some(src) = copy_src {
+                for p in strong_affected {
+                    for &alias in must_aliases {
+                        if places.mentions(p, alias) {
+                            if let Some(renamed) = places.renamed(p, alias, src) {
+                                insert_renamed(renamed, live);
+                            }
+                        }
+                    }
+                }
+                if !extra_may.is_empty() {
+                    let weak_add: Vec<Place> = extra_may
+                        .iter()
+                        .copied()
+                        .flat_map(|alias| {
+                            live.iter()
+                                .copied()
+                                .filter(move |&p| places.mentions(p, alias))
+                                .filter_map(move |p| places.renamed(p, alias, src))
+                        })
+                        .collect();
+                    for renamed in weak_add {
+                        insert_renamed(renamed, live);
+                    }
+                }
+            }
+        }
+        None => {
+            let direct_affected: Vec<Place> =
+                live.iter().copied().filter(|&p| places.mentions(p, target_place)).collect();
+            for p in &direct_affected {
+                live.remove(p);
+            }
+            if let Some(src) = copy_src {
+                for p in direct_affected {
+                    if let Some(renamed) = places.renamed(p, target_place, src) {
+                        insert_renamed(renamed, live);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, both the places
+/// flowing into upcoming temp-storage calls (`calls`) and the broader set of places that can
+/// affect future address-analysis operations (`semantic`). Uses forward `reaching_aliases` so
 /// writes through a definite container alias strong-kill earlier overwritten values while
 /// conditional aliases weak-update without pulling in post-call reuses.
-pub(super) fn live_call_places(
+pub(super) fn block_liveness(
     places: &Places,
     cfg: &ControlFlowGraph,
     body: &Body,
     calls: &FxHashMap<ExprIdx, AddressCall>,
     named_through: &[Vec<Place>],
-) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+) -> FxHashMap<NodeIndex, BlockLiveness> {
     let tracked = container_places(places, body);
     let tracked_named_through: Vec<Vec<Place>> = if tracked.is_empty() {
         Vec::new()
@@ -206,25 +319,29 @@ pub(super) fn live_call_places(
             .collect()
     };
     let aliases_in = reaching_aliases(places, cfg, body, &tracked, &tracked_named_through);
-    let add_call_arg = |expr: ExprIdx, live: &mut BTreeSet<Place>| {
-        let arg = match calls.get(&expr).copied() {
+    let add_call_arg = |expr: ExprIdx, live: &mut BlockLiveness| {
+        let (arg, is_call_seed) = match calls.get(&expr).copied() {
             Some(
                 AddressCall::Read(e)
                 | AddressCall::Release(e)
                 | AddressCall::Put(e)
                 | AddressCall::Check { address: e, proves_address: true },
-            ) => e,
+            ) => (e, true),
+            Some(AddressCall::Check { address: e, proves_address: false }) => (e, false),
             _ => return,
         };
         if let Some(Some(place)) = places.by_expr.get(&arg) {
-            live.insert(*place);
+            if is_call_seed {
+                live.calls.insert(*place);
+            }
+            insert_with_parts(places, *place, &mut live.semantic);
         }
     };
-    let add_call_args_in_expr = |root: ExprIdx, live: &mut BTreeSet<Place>| {
+    let add_call_args_in_expr = |root: ExprIdx, live: &mut BlockLiveness| {
         walk_expr(body, root, &mut |expr| add_call_arg(expr, live));
     };
 
-    let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+    let mut block_in: FxHashMap<NodeIndex, BlockLiveness> = FxHashMap::default();
     let mut worklist: VecDeque<NodeIndex> = cfg.postorder_from_exit().into_iter().collect();
     let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
     let max_visits = cfg.vertices().count().max(1).saturating_mul(64);
@@ -236,13 +353,14 @@ pub(super) fn live_call_places(
         if visits > max_visits {
             break;
         }
-        let mut live = BTreeSet::new();
+        let mut live = BlockLiveness::default();
         for (succ_idx, edge) in cfg.outgoing_edges(block_idx) {
             if !edge.is_executable() {
                 continue;
             }
             if let Some(succ_in) = block_in.get(&succ_idx) {
-                live.extend(succ_in.iter().copied());
+                live.calls.extend(succ_in.calls.iter().copied());
+                live.semantic.extend(succ_in.semantic.iter().copied());
             }
         }
         match cfg.vertex(block_idx) {
@@ -251,14 +369,16 @@ pub(super) fn live_call_places(
                 let mut block_slot_aliases: Option<FxHashMap<usize, SlotAliases>> = None;
                 for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
                     let stmt = body.stmt_idx(stmt_id.to_idx());
-                    if !live.is_empty() {
-                        if let Stmt::Assign { target, value } = stmt {
+                    match stmt {
+                        Stmt::Assign { target, value } => {
                             if let Some(target_place) =
                                 places.by_expr.get(target).copied().flatten()
                             {
                                 let copy_src = copy_source(places, body, *value);
+                                let target_is_slot = places.shape(target_place).is_slot();
                                 let slot_entry = if !tracked.is_empty()
-                                    && places.shape(target_place).is_slot()
+                                    && target_is_slot
+                                    && (!live.calls.is_empty() || !live.semantic.is_empty())
                                 {
                                     let table = block_slot_aliases.get_or_insert_with(|| {
                                         let mut cur =
@@ -305,71 +425,47 @@ pub(super) fn live_call_places(
                                 } else {
                                     None
                                 };
-                                match slot_entry {
-                                    Some(SlotAliases { must: must_aliases, extra_may }) => {
-                                        let strong_affected: Vec<Place> = live
-                                            .iter()
-                                            .copied()
-                                            .filter(|&p| {
-                                                must_aliases.iter().any(|&a| places.mentions(p, a))
-                                            })
-                                            .collect();
-                                        for p in &strong_affected {
-                                            live.remove(p);
-                                        }
-                                        if let Some(src) = copy_src {
-                                            for p in strong_affected {
-                                                for &alias in must_aliases {
-                                                    if places.mentions(p, alias) {
-                                                        if let Some(renamed) =
-                                                            places.renamed(p, alias, src)
-                                                        {
-                                                            live.insert(renamed);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if !extra_may.is_empty() {
-                                                let weak_add: Vec<Place> = extra_may
-                                                    .iter()
-                                                    .copied()
-                                                    .flat_map(|alias| {
-                                                        live.iter()
-                                                            .copied()
-                                                            .filter(move |&p| {
-                                                                places.mentions(p, alias)
-                                                            })
-                                                            .filter_map(move |p| {
-                                                                places.renamed(p, alias, src)
-                                                            })
-                                                    })
-                                                    .collect();
-                                                live.extend(weak_add);
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        let direct_affected: Vec<Place> = live
-                                            .iter()
-                                            .copied()
-                                            .filter(|&p| places.mentions(p, target_place))
-                                            .collect();
-                                        for p in &direct_affected {
-                                            live.remove(p);
-                                        }
-                                        if let Some(src) = copy_src {
-                                            for p in direct_affected {
-                                                if let Some(renamed) =
-                                                    places.renamed(p, target_place, src)
-                                                {
-                                                    live.insert(renamed);
-                                                }
+                                apply_backward_assign(
+                                    places,
+                                    target_place,
+                                    copy_src,
+                                    slot_entry,
+                                    false,
+                                    &mut live.calls,
+                                );
+                                apply_backward_assign(
+                                    places,
+                                    target_place,
+                                    copy_src,
+                                    slot_entry,
+                                    true,
+                                    &mut live.semantic,
+                                );
+                                if places.kept.contains(&target_place) || target_is_slot {
+                                    if let Some(src) = copy_src {
+                                        insert_with_parts(places, src, &mut live.semantic);
+                                        for &nested in &named_through[src as usize] {
+                                            if places.shape(nested).is_slot() {
+                                                insert_with_parts(
+                                                    places,
+                                                    nested,
+                                                    &mut live.semantic,
+                                                );
                                             }
                                         }
                                     }
                                 }
+                                if target_is_slot {
+                                    insert_proper_parts(places, target_place, &mut live.semantic);
+                                }
                             }
                         }
+                        Stmt::Return { value: Some(value) } => {
+                            if let Some(Some(place)) = places.by_expr.get(value) {
+                                insert_with_parts(places, *place, &mut live.semantic);
+                            }
+                        }
+                        _ => {}
                     }
                     walk_stmt_subexprs(body, stmt_id, &mut |expr| {
                         add_call_arg(expr, &mut live);
@@ -378,11 +474,13 @@ pub(super) fn live_call_places(
             }
             Some(CfgVertex::ForHeader(v)) => {
                 let targets = places.binding_places(body, v.loop_var);
-                live.retain(|&p| !places.mentions_any(p, &targets));
+                live.calls.retain(|&p| !places.mentions_any(p, &targets));
+                live.semantic.retain(|&p| !places.mentions_any(p, &targets));
             }
             Some(CfgVertex::ForEachHeader(v)) => {
                 let targets = places.binding_places(body, v.loop_var);
-                live.retain(|&p| !places.mentions_any(p, &targets));
+                live.calls.retain(|&p| !places.mentions_any(p, &targets));
+                live.semantic.retain(|&p| !places.mentions_any(p, &targets));
             }
             Some(CfgVertex::Conditional(v)) => {
                 add_call_args_in_expr(v.condition.to_idx(), &mut live);
