@@ -185,6 +185,8 @@ impl PlatformSnapshot {
             SnapshotDecodeError(format!("platform overlay: {error}"))
         };
         crate::overlays::apply_removed_members(&mut data, overlays).map_err(overlay_error)?;
+        crate::global_function_additions::apply_global_function_additions(&mut data, overlays)
+            .map_err(overlay_error)?;
         crate::overlays::apply_method_parameter_overlays(&mut data, overlays)
             .map_err(overlay_error)?;
         crate::overlays::apply_global_function_parameter_overlays(&mut data, overlays)

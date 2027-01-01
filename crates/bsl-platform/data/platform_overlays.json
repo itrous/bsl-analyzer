@@ -3970,6 +3970,47 @@
       "evidence_source": "Present in 8.3.27.2214 shcntx_ru.hbk; absent in 8.5.4.2072 shcntx_ru.hbk (removed_in 8.5.4)."
     }
   ],
+  "global_function_additions": [
+    {
+      "russian_name": "ПолучитьОтключениеЗащитыОтОпасныхДействий",
+      "english_name": "GetUnsafeActionProtectionDisabled",
+      "return_type": "Булево",
+      "parameters": [],
+      "min_version": "8.3.27",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "The help of 8.3.27.2214 (objects/Global context/methods/catalog8/GetUnsafeActionProtectionDisabled6706.html): «Available since version 8.3.27»; the 8.5.1.1529 help has it too. A runtime probe: 8.3.27.2214 executes `ПолучитьОтключениеЗащитыОтОпасныхДействий()`, 8.3.24.1528 has no such function.",
+      "rationale": "The two functions came with a later build of 8.3.27 than the one the EDT model describes, so neither the built-in facts nor the global catalog has them and UnresolvedBareCall reports every call."
+    },
+    {
+      "russian_name": "УстановитьОтключениеЗащитыОтОпасныхДействий",
+      "english_name": "SetUnsafeActionProtectionDisabled",
+      "parameters": [
+        {
+          "name": "Отключить",
+          "param_type": "Булево",
+          "is_optional": true
+        }
+      ],
+      "min_version": "8.3.27",
+      "context": {
+        "thick_client": true,
+        "thin_client": false,
+        "web_client": false,
+        "server": true,
+        "mobile_client": false,
+        "external_connection": true
+      },
+      "evidence_source": "The help of 8.3.27.2214 (objects/Global context/methods/catalog8/SetUnsafeActionProtectionDisabled6705.html): «Available since version 8.3.27»; the 8.5.1.1529 help has it too. The parameter is optional there, its default is `Истина`.",
+      "rationale": "The two functions came with a later build of 8.3.27 than the one the EDT model describes, so neither the built-in facts nor the global catalog has them and UnresolvedBareCall reports every call."
+    }
+  ],
   "system_enum_environment_corrections": [
     {
       "environment": "thin_client",

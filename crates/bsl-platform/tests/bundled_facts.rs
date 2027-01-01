@@ -1665,6 +1665,39 @@ fn a_misspelt_replacement_type_is_reported_with_its_target() {
     );
 }
 
+/// The EDT model describes a build of 8.3.27 that does not have the two functions yet.
+#[test]
+fn the_unsafe_action_protection_functions_are_known() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+
+    for (russian, english, returns, parameters) in [
+        (
+            "ПолучитьОтключениеЗащитыОтОпасныхДействий",
+            "GetUnsafeActionProtectionDisabled",
+            Some("Булево"),
+            0,
+        ),
+        (
+            "УстановитьОтключениеЗащитыОтОпасныхДействий",
+            "SetUnsafeActionProtectionDisabled",
+            None,
+            1,
+        ),
+    ] {
+        let function = data.get_global_function(russian).unwrap();
+        assert_eq!(function.english_name, english);
+        assert_eq!(data.get_global_function(english).map(|found| found.id), Some(function.id));
+        assert_eq!(function.return_type.as_deref(), returns);
+        assert_eq!(function.parameters.len(), parameters);
+        assert!(function.parameters.iter().all(|parameter| parameter.is_optional));
+        assert_eq!(function.min_version.as_deref(), Some("8.3.27"));
+        let context = function.context.as_ref().unwrap();
+        assert!(context.server && context.thick_client && context.external_connection);
+        assert!(!context.thin_client && !context.web_client && !context.mobile_client);
+    }
+}
+
 /// Every version correction must resolve to a record of the built-in facts that
 /// is served with the date the entry names: a correction of an absent target is
 /// skipped at load time, so a misspelt or stale entry would otherwise go unnoticed.

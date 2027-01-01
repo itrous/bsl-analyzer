@@ -185,6 +185,7 @@ const OVERLAY_ROOT_FIELDS: &[&str] = &[
     "parameter_passing_attestations",
     "call_value_effects",
     "removed_members",
+    "global_function_additions",
     "system_enum_environment_corrections",
     "element_name_corrections",
     "property_name_aliases",
@@ -293,6 +294,12 @@ pub(crate) fn element_name_correction_entries(
     overlay_source: &str,
 ) -> Result<Vec<Value>, OverlayError> {
     section_entries(overlay_source, "element_name_corrections")
+}
+
+pub(crate) fn global_function_addition_entries(
+    overlay_source: &str,
+) -> Result<Vec<Value>, OverlayError> {
+    section_entries(overlay_source, "global_function_additions")
 }
 
 pub(crate) fn property_name_alias_entries(
@@ -1211,7 +1218,7 @@ pub(crate) fn required_string(
         })
 }
 
-fn optional_bool(
+pub(crate) fn optional_bool(
     object: &Map<String, Value>,
     field: &str,
     entry_index: usize,

@@ -176,6 +176,19 @@ mod tests {
     }
 
     #[test]
+    fn a_function_added_to_the_built_in_facts_is_dated() {
+        let source = r#"
+Процедура Тест()
+    УстановитьОтключениеЗащитыОтОпасныхДействий(Истина);
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.24"));
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("8.3.27"), "{reported:?}");
+        assert!(newer(source, Some("8.3.27")).is_empty(), "8.3.27 has the function");
+    }
+
+    #[test]
     fn global_functions_old_enough_stay_silent() {
         let source = r#"
 Процедура Тест()
