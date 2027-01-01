@@ -297,7 +297,14 @@ pub(crate) fn owner_exists_in_roots(
     }
     let lowered = object_type.to_lowercase();
     let is_journal = matches!(lowered.as_str(), "documentjournal" | "журналдокументов");
-    let mdo_type = if is_journal { None } else { Some(parse_card_mdo_type(object_type).ok()?) };
+    // Neither kind has a listing of its own: the descriptor alone tells whether the owner exists.
+    let descriptor_only =
+        matches!(super::mdo_type_to_dir(object_type), Some("FilterCriteria" | "SettingsStorages"));
+    let mdo_type = if is_journal || descriptor_only {
+        None
+    } else {
+        Some(parse_card_mdo_type(object_type).ok()?)
+    };
 
     let mut snapshot = None;
     let mut all_bootstrapped = true;
@@ -309,6 +316,8 @@ pub(crate) fn owner_exists_in_roots(
                         .document_journals(db)
                         .iter()
                         .any(|entry| stdx::case::eq_ignore_case(&entry.name, owner_name))
+            } else if descriptor_only {
+                false
             } else {
                 let mdo = mdo_type?;
                 if mdo == MdoType::EventSubscription {
