@@ -12932,6 +12932,15 @@ extensions = [
                 .is_err(),
             "removing a winning form symlink for a comment-only module must fall back"
         );
+
+        // Removing both the symlink and the comment-only form module itself must also fall back.
+        std::fs::remove_file(&ext3_changed[0]).unwrap();
+        let db3_after_del = root3.join(".build/after_del.db");
+        assert!(
+            update_bodies_for_test(root3, &db3_pre, &db3_after_del, &ext3_changed, 1, &meta())
+                .is_err(),
+            "deleting a symlinked comment-only form module must fall back"
+        );
     }
 
     #[test]

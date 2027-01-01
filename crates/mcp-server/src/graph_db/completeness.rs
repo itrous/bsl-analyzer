@@ -7,6 +7,30 @@ use vfs::FileId;
 
 use super::{durable_file_key, durable_file_key_with_aliases};
 
+/// The canonical spelling depends on cross-module order, which only a full scan preserves.
+#[derive(Debug)]
+pub(crate) struct UnsafeAuxCasing(pub(crate) String);
+
+impl std::fmt::Display for UnsafeAuxCasing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeAuxCasing {}
+
+/// Reason code when an incremental patch error requires falling back to a full rebuild
+/// rather than reporting a failed reload.
+pub(crate) fn incremental_fallback_reason(err: &anyhow::Error) -> Option<&'static str> {
+    if err.is::<super::ReadabilityChangedDuringPatch>() {
+        Some("readability_changed_during_patch")
+    } else if err.is::<UnsafeAuxCasing>() {
+        Some("unsafe_aux_casing")
+    } else {
+        None
+    }
+}
+
 type FoldedFormKey = (Option<(bsl_metadata::MdoType, String)>, String);
 
 fn fold_form_key(
@@ -171,48 +195,57 @@ pub(super) fn check_stored_changed_form_keys(
          JOIN changed_file_keys changed \
            ON changed.root_id = f.root_id AND changed.path = f.path",
     )?;
-    let mut node_stmt = conn.prepare(
-        "SELECT DISTINCT id FROM nodes \
-         WHERE file_root_id = ?1 AND file_path = ?2 AND kind IN ('method', 'module')",
-    )?;
     let existing_files = files_stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (root_id, path) in existing_files {
-        let is_form = ide::form_key_for_path(&path).is_some();
-        let node_ids = node_stmt
-            .query_map(params![root_id, path], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut proved_form = false;
-        for id in node_ids {
-            let rel = match ide::classify_graph_id(&id) {
-                Ok(
-                    ide::GraphIdKind::MethodFile { rel, .. } | ide::GraphIdKind::ModuleFile { rel },
-                ) => rel,
-                _ => continue,
-            };
-            let Some((stored_owner, stored_form)) = ide::form_key_for_path(&rel) else {
-                continue;
-            };
-            let covered = metadata_owner_ids.iter().any(|owner_id| match &stored_owner {
-                None => owner_id.strip_prefix("form/common/") == Some(stored_form.as_str()),
-                Some((kind, obj)) => {
-                    parse_form_owner_id(owner_id).is_some_and(|(etype, cur_obj, cur_form)| {
-                        etype == kind.english_name()
-                            && stdx::case::eq_ignore_case(cur_obj, obj)
-                            && cur_form == stored_form
-                    })
-                }
-            });
-            if !covered {
-                return Err(super::UnsafeAuxCasing(format!(
-                    "incremental update: stored form key changed for {id}; full rebuild"
-                ))
-                .into());
+    if existing_files.is_empty() {
+        return Ok(());
+    }
+    let mut node_stmt = conn.prepare(
+        "SELECT DISTINCT n.file_root_id, n.file_path, n.id FROM nodes n \
+         JOIN changed_file_keys changed \
+           ON changed.root_id = n.file_root_id AND changed.path = n.file_path \
+         WHERE n.kind IN ('method', 'module') \
+           AND (n.id LIKE 'method/file/%' OR n.id LIKE 'module/file/%')",
+    )?;
+    let mut proved_form_files: FxHashSet<(String, String)> = FxHashSet::default();
+    let rows = node_stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    for row in rows {
+        let (root_id, file_path, id) = row?;
+        let rel = match ide::classify_graph_id(&id) {
+            Ok(ide::GraphIdKind::MethodFile { rel, .. } | ide::GraphIdKind::ModuleFile { rel }) => {
+                rel
             }
-            proved_form = true;
+            _ => continue,
+        };
+        let Some((stored_owner, stored_form)) = ide::form_key_for_path(&rel) else {
+            continue;
+        };
+        let covered = metadata_owner_ids.iter().any(|owner_id| match &stored_owner {
+            None => owner_id.strip_prefix("form/common/") == Some(stored_form.as_str()),
+            Some((kind, obj)) => {
+                parse_form_owner_id(owner_id).is_some_and(|(etype, cur_obj, cur_form)| {
+                    etype == kind.english_name()
+                        && stdx::case::eq_ignore_case(cur_obj, obj)
+                        && cur_form == stored_form
+                })
+            }
+        });
+        if !covered {
+            return Err(super::UnsafeAuxCasing(format!(
+                "incremental update: stored form key changed for {id}; full rebuild"
+            ))
+            .into());
         }
-        if is_form && !proved_form {
+        proved_form_files.insert((root_id, file_path));
+    }
+    for (root_id, path) in existing_files {
+        let norm = path.replace('\\', "/");
+        if bsl_metadata::module_path::parse_form_module_path(&norm).is_some()
+            && !proved_form_files.contains(&(root_id, path.clone()))
+        {
             return Err(super::UnsafeAuxCasing(format!(
                 "incremental update: cannot prove previous form key for {path}; full rebuild"
             ))

@@ -36,6 +36,7 @@ use stdx::case::CaseExt;
 use vfs::FileId;
 
 mod completeness;
+pub(crate) use completeness::{incremental_fallback_reason, UnsafeAuxCasing};
 pub(crate) mod resolve_index;
 
 #[cfg(test)]
@@ -1518,30 +1519,6 @@ fn aux_object(id: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// The canonical spelling depends on cross-module order, which only a full scan preserves.
-#[derive(Debug)]
-pub(crate) struct UnsafeAuxCasing(String);
-
-impl std::fmt::Display for UnsafeAuxCasing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UnsafeAuxCasing {}
-
-/// Reason code when an incremental patch error requires falling back to a full rebuild
-/// rather than reporting a failed reload.
-pub(crate) fn incremental_fallback_reason(err: &anyhow::Error) -> Option<&'static str> {
-    if err.is::<ReadabilityChangedDuringPatch>() {
-        Some("readability_changed_during_patch")
-    } else if err.is::<UnsafeAuxCasing>() {
-        Some("unsafe_aux_casing")
-    } else {
-        None
-    }
-}
-
 /// Refuse the body-only fast path for the two aux-spelling cases its DB-pinned
 /// canonicalisation cannot reproduce byte-identically — both require cross-module
 /// casing inconsistency, so a normal (consistent-casing) edit is unaffected:
@@ -2250,10 +2227,12 @@ pub(crate) fn compute_body_patch_with_metadata(
 
     let metadata_node_prefixes = completeness::build_metadata_node_prefixes(&metadata_owner_ids);
 
-    // Normalised `(file_root_id, file_path)` keys for the changed modules — used both to gate the
-    // fast path and to scope the per-module deletes below.
-    let changed_files: Vec<String> =
-        changed_modules.iter().map(|m| paths[&m.file_id].clone()).collect();
+    // Normalised `(file_root_id, file_path)` keys for all changed modules (including
+    // deleted ones) — used both to gate the fast path and to scope the per-module deletes.
+    let changed_files: Vec<String> = effective_changed_paths
+        .iter()
+        .map(|p| universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
 
     // Bail to a full rebuild for the aux-casing cases the DB-pinned canonicalisation
     // cannot reproduce (a no-op for normal, consistent-casing edits).
