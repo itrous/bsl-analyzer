@@ -1292,7 +1292,6 @@ fn push_package_query_refs(
     module: ModuleId,
     from: GraphNode,
     package: &sdbl_hir::SdblPackage,
-    truncated_right_edge: Option<syntax::TextSize>,
     sites: &mut Vec<QueryRefSite>,
 ) {
     let mut resolved = Vec::new();
@@ -1305,12 +1304,6 @@ fn push_package_query_refs(
         query.hir.collect_dereference_chains(&mut chains);
         query.hir.collect_referenced_objects(&mut referenced);
     }
-    crate::sdbl_cache::drop_truncated_right_edge_refs(
-        &mut resolved,
-        &mut attrs,
-        &mut chains,
-        truncated_right_edge,
-    );
     let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
     let has_config = db.file_has_visible_config(module.file_id);
     // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ`/`ССЫЛКА` is a read when the configuration
@@ -1325,7 +1318,7 @@ fn push_package_query_refs(
     });
     let tables = resolved
         .into_iter()
-        .filter_map(|table| match table.metadata.as_ref()? {
+        .filter_map(|table| match table {
             sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
             | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. } => {
                 Some((*mdo_type, name.clone()))
@@ -1383,8 +1376,8 @@ pub(crate) fn collect_module_query_refs(
         if packages.is_empty() {
             continue;
         }
-        for (package, right_edge) in &packages {
-            push_package_query_refs(db, module, from.clone(), package, *right_edge, &mut sites);
+        for package in &packages {
+            push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
     }
 
@@ -1415,15 +1408,8 @@ pub(crate) fn collect_module_query_refs(
             dynamic_query_nodes.push(GraphNode::ModuleCode(module));
         }
         let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body);
-        for (package, right_edge) in &packages {
-            push_package_query_refs(
-                db,
-                module,
-                GraphNode::ModuleCode(module),
-                package,
-                *right_edge,
-                &mut sites,
-            );
+        for package in &packages {
+            push_package_query_refs(db, module, GraphNode::ModuleCode(module), package, &mut sites);
         }
     }
 
@@ -1456,8 +1442,8 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         if packages.is_empty() {
             continue;
         }
-        for (package, right_edge) in &packages {
-            push_package_query_refs(db, module, from.clone(), package, *right_edge, &mut sites);
+        for package in &packages {
+            push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
     }
     if let Some(module_code) = module_bodies.module_code() {
@@ -1470,13 +1456,12 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         if module_code.sdbl_exprs().next().is_some() {
             let packages =
                 crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code);
-            for (package, right_edge) in &packages {
+            for package in &packages {
                 push_package_query_refs(
                     db,
                     module,
                     GraphNode::ModuleCode(module),
                     package,
-                    *right_edge,
                     &mut sites,
                 );
             }

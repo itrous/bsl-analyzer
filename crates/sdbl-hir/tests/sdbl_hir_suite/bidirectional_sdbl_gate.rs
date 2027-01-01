@@ -297,8 +297,8 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
         );
         assert!(
             tables.iter().any(|t| matches!(
-                t.metadata.as_ref(),
-                Some(sdbl_hir::ResolvedTable::Metadata { mdo_type: MdoType::Catalog, name, .. })
+                t,
+                sdbl_hir::ResolvedTable::Metadata { mdo_type: MdoType::Catalog, name, .. }
                     if name == "Причины"
             )),
             "subquery table `Справочник.Причины` must be collected"

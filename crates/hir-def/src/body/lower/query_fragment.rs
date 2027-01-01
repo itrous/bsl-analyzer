@@ -36,7 +36,12 @@ pub(super) enum ConcatRole {
     /// immediately before this literal with no run-time operand between them;
     /// `right_boundary_open` is true when a subsequent operand may continue an identifier
     /// standing at the very end of this literal.
-    Dynamic { opening: Vec<ConcatPiece>, preceding: Vec<ConcatPiece>, right_boundary_open: bool },
+    Dynamic {
+        opening: Vec<ConcatPiece>,
+        preceding: Vec<ConcatPiece>,
+        at_start: bool,
+        right_boundary_open: bool,
+    },
 }
 
 pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
@@ -96,8 +101,50 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
     ConcatRole::Dynamic {
         opening,
         preceding,
+        at_start: literal_at_concat_start(literal),
         right_boundary_open: next_operand_may_continue_ident(literal),
     }
+}
+
+/// Whether `literal` can stand at byte 0 of the enclosing concatenation (no non-empty
+/// operand precedes it on the path up through `+` and `?()` branches).
+fn literal_at_concat_start(literal: &SyntaxNode) -> bool {
+    let mut current = literal.clone();
+    loop {
+        let top = unwrap_up(&current);
+        let Some(parent) = top.parent() else { return true };
+        if is_concatenation(&parent) {
+            let mut root = parent.clone();
+            loop {
+                let root_top = unwrap_up(&root);
+                match root_top.parent() {
+                    Some(p) if is_concatenation(&p) => root = p,
+                    _ => break,
+                }
+            }
+            let mut operands = Vec::new();
+            collect_operands(&root, &mut operands);
+            if let Some(pos) = operands.iter().position(|op| op == &current) {
+                if operands[..pos].iter().any(|op| !is_empty_literal(op)) {
+                    return false;
+                }
+            }
+            current = root;
+        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
+        {
+            current = parent;
+        } else {
+            return true;
+        }
+    }
+}
+
+fn is_empty_literal(expr: &SyntaxNode) -> bool {
+    matches!(
+        constant_piece(expr),
+        Some(ConcatPiece::Literal(ref lit))
+            if extract_string_literal(lit).is_some_and(|s| s.is_empty())
+    )
 }
 
 /// Whether the operand immediately following `literal` in an enclosing concatenation may
@@ -120,7 +167,7 @@ fn next_operand_may_continue_ident(literal: &SyntaxNode) -> bool {
             let mut operands = Vec::new();
             collect_operands(&root, &mut operands);
             if let Some(pos) = operands.iter().position(|op| op == &current) {
-                match tail_may_continue_ident(&operands[pos + 1..]) {
+                match tail_continuation(&operands[pos + 1..]) {
                     Continuation::Continues => return true,
                     Continuation::Delimited => return false,
                     Continuation::Empty => {}
@@ -145,9 +192,9 @@ enum Continuation {
     Empty,
 }
 
-fn tail_may_continue_ident(operands: &[SyntaxNode]) -> Continuation {
-    for (idx, operand) in operands.iter().enumerate() {
-        match expr_continuation(operand, &operands[idx + 1..]) {
+fn tail_continuation(operands: &[SyntaxNode]) -> Continuation {
+    for operand in operands {
+        match expr_continuation(operand) {
             Continuation::Continues => return Continuation::Continues,
             Continuation::Delimited => return Continuation::Delimited,
             Continuation::Empty => {}
@@ -156,15 +203,12 @@ fn tail_may_continue_ident(operands: &[SyntaxNode]) -> Continuation {
     Continuation::Empty
 }
 
-fn expr_continuation(expr: &SyntaxNode, rest: &[SyntaxNode]) -> Continuation {
+fn expr_continuation(expr: &SyntaxNode) -> Continuation {
     let expr = unwrap_down(expr);
     if is_concatenation(&expr) {
         let mut inner = Vec::new();
         collect_operands(&expr, &mut inner);
-        return match tail_may_continue_ident(&inner) {
-            Continuation::Empty => tail_may_continue_ident(rest),
-            other => other,
-        };
+        return tail_continuation(&inner);
     }
     if expr.kind() == SyntaxKind::TERNARY_EXPR {
         let mut branches = active_children(&expr).skip(1);
@@ -173,7 +217,7 @@ fn expr_continuation(expr: &SyntaxNode, rest: &[SyntaxNode]) -> Continuation {
         };
         let mut any_empty = false;
         for branch in [then_br, else_br] {
-            match expr_continuation(&branch, rest) {
+            match expr_continuation(&branch) {
                 Continuation::Continues => return Continuation::Continues,
                 Continuation::Empty => any_empty = true,
                 Continuation::Delimited => {}
@@ -233,8 +277,8 @@ pub(super) fn extract_query_source(
         ConcatRole::Alone => {
             looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false, false))
         }
-        ConcatRole::Dynamic { opening, preceding, right_boundary_open } => {
-            let known_query_opening = classify_dynamic_query(&opening, value)?;
+        ConcatRole::Dynamic { opening, preceding, at_start, right_boundary_open } => {
+            let known_query_opening = classify_dynamic_query(&opening, value, at_start)?;
             let swallowed_len =
                 active_prefix_after_preceding(&preceding, value, known_query_opening)?;
             let mut source = single_literal_source(node, value, torn, true, right_boundary_open);
@@ -405,7 +449,10 @@ fn classify_opening(pieces: &[ConcatPiece]) -> OpeningKind {
 /// so when the opening is not known to be a query, candidate members must carry unambiguous SDBL
 /// structure; a concatenation known to open with non-query text (`"SET NOCOUNT ON"`, `"Файл "`)
 /// is never treated as a `;`-package unless the literal itself opens with a query keyword.
-fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str) -> Option<bool> {
+fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str, at_start: bool) -> Option<bool> {
+    if at_start && looks_like_sdbl(piece) {
+        return Some(true);
+    }
     match classify_opening(opening) {
         OpeningKind::Query(opening_text) => {
             if looks_like_sdbl(piece) {

@@ -4012,6 +4012,41 @@ fn test_workspace_call_graph_query_ref_follows_a_dereference_chain() {
     let truncated_read: Vec<_> =
         truncated_graph.edges().filter(|e| e.kind == EdgeKind::QueryRef).collect();
     assert!(truncated_read.is_empty(), "truncated table must emit no refs: {truncated_read:?}");
+
+    // A dereference chain from a complete first query pointing to an object whose name also
+    // happens to match a truncated table in a second query must keep its full target refs.
+    db.set_file_text(
+        file_id,
+        "Процедура Считать() Экспорт\n\
+         Запрос = \"ВЫБРАТЬ Товары.ЕдиницаИзмерения.ТипИзмеряемойВеличины КАК Тип \
+         ИЗ Справочник.Номенклатура КАК Товары; \
+         ВЫБРАТЬ 1 КАК Один ИЗ Справочник.УпаковкиЕдиницыИзмерения\" + Суффикс();\n\
+         КонецПроцедуры",
+    );
+    let mixed_graph = db.workspace_call_graph(SourceRootId(0));
+    let mut mixed_read: Vec<String> = mixed_graph
+        .edges()
+        .filter(|e| e.kind == EdgeKind::QueryRef)
+        .map(|e| match &e.to {
+            GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
+                object_name.as_str().to_string()
+            }
+            GraphNode::Attribute { mdo_type: MdoType::Catalog, object_name, attr_name } => {
+                format!("{}.{}", object_name.as_str(), attr_name.as_str())
+            }
+            other => panic!("unexpected query_ref target: {other:?}"),
+        })
+        .collect();
+    mixed_read.sort();
+    assert_eq!(
+        mixed_read,
+        [
+            "Номенклатура",
+            "Номенклатура.ЕдиницаИзмерения",
+            "УпаковкиЕдиницыИзмерения",
+            "УпаковкиЕдиницыИзмерения.ТипИзмеряемойВеличины",
+        ]
+    );
 }
 
 /// Past the first hop a dereference chain follows the same rules as the first hop: a

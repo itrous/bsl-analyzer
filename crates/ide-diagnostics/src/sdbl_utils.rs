@@ -500,22 +500,31 @@ pub(crate) fn suppressed_by_incomplete_fragment(
             usize::from(range.end()) >= query_info.query_text.len()
         }
         sdbl_hir::SdblDiagnostic::AliasWithoutAsKeyword { field_name, range, .. } => {
-            if field_name.is_none() {
-                // A field without an alias standing at the very end of an incomplete fragment may
-                // receive its `КАК` alias (or expression tail) from the following concatenated operand.
-                lexer::sdbl::skip_sdbl_trivia(
-                    query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
-                )
-                .is_empty()
-            } else {
-                // An apparent implicit alias touching an open right seam with no trailing trivia
-                // (e.g. `Т.Ссылка КА` + `К Ссылка`) may be a prefix of `КАК`/`AS` split across `+`.
-                query_info.right_boundary_open
-                    && usize::from(range.end()) >= query_info.query_text.len()
+            match field_name {
+                None => {
+                    // A field without an alias standing at the very end of an incomplete fragment
+                    // may receive its `КАК` alias (or expression tail) from the following
+                    // concatenated operand.
+                    lexer::sdbl::skip_sdbl_trivia(
+                        query_info.query_text.get(usize::from(range.end())..).unwrap_or(""),
+                    )
+                    .is_empty()
+                }
+                Some(alias) => {
+                    // Only suppress at an open right seam when the apparent implicit alias could
+                    // be a prefix of `КАК` or `AS` split across `+` (e.g. `Т.Ссылка КА` + `К`).
+                    query_info.right_boundary_open
+                        && usize::from(range.end()) >= query_info.query_text.len()
+                        && is_as_keyword_prefix(alias)
+                }
             }
         }
         _ => false,
     }
+}
+
+fn is_as_keyword_prefix(alias: &str) -> bool {
+    matches!(stdx::case::fold_lower_per_char(alias).as_str(), "к" | "ка" | "a")
 }
 
 /// Per-file lazy cache shared across SDBL packages of one module: memoizes

@@ -474,6 +474,7 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#""Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон""#,
         r#"Имя + "выбрать нужный файл из каталога""#,
         r#""Ошибка: " + Имя + "выбрать товар цена из списка""#,
+        r#"Имя + " не найден; выбрать файл из каталога как шаблон""#,
         r#"Имя + "; выбрать другой из списка""#,
         r#"Имя + "; select another item from list""#,
         r#"Имя + "; уничтожить их?""#,
@@ -504,6 +505,16 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         ),
         ["ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = "]
     );
+    // Chained optional ternary groups must inspect each node linearly rather than
+    // exponentially re-walking the tail.
+    let mut chained = String::from(r#""ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА""#);
+    for i in 0..24 {
+        chained.push_str(&format!(
+            r#" + ?(Группа{i}, ?(А{i}, " И &А{i}", "") + ?(Б{i}, " И &Б{i}", ""), "")"#
+        ));
+    }
+    chained.push_str(r#" + """#);
+    assert_eq!(collected_query_texts(&chained), ["ВЫБРАТЬ 1 КАК Один ГДЕ ИСТИНА"]);
 }
 
 #[test]

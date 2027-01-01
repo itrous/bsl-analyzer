@@ -39,12 +39,14 @@ pub(super) fn is_query_opener(word: &str) -> bool {
 /// Every `SELECT` member must carry at least one clause keyword (`AS`, `FROM`, `WHERE`, `JOIN`,
 /// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
 /// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
-/// false (the concatenation begins with a run-time value), a bare `SELECT <word> FROM <word>`
-/// could still be Russian or English prose (`Имя + "; выбрать файл из каталога"`), so `SELECT`
-/// must also carry an unambiguous SDBL marker (an adjacent metadata-root qualifier like
-/// `Catalog.Name` / `Справочник.Имя`, `*`, `&param`, a second query clause/modifier, or `FROM`
-/// paired with `AS`/`WHERE`), and `DROP` must name a single table target (identifier or SDBL
-/// vocabulary word, `&param`, parenthesized word/param, or string literal).
+/// false (the concatenation does not open with a known query), Russian or English prose can
+/// contain `выбрать ... из ... как ...` (`Имя + " не найден; выбрать файл из каталога как
+/// шаблон"`), so `SELECT` must also carry a non-prose SDBL marker (an adjacent metadata-root
+/// qualifier like `Catalog.Name` / `Справочник.Имя`, `*`, `&param`, a nested `SELECT`, a
+/// comparison operator `=`/`<>`/`<`/`>`/`<=`/`>=`, or a structural query clause/modifier such
+/// as `INTO`/`JOIN`/`GROUP`/`ORDER`/`HAVING`/`UNION`/`TOTALS`/`DISTINCT`/`TOP`/`ALLOWED`/
+/// `INDEX`), and `DROP` must name a single table target (identifier or SDBL vocabulary word,
+/// `&param`, parenthesized word/param, or string literal).
 pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> bool {
     has_sdbl_package_member_tokens(&tokenize_sdbl(text), known_query_opening)
 }
@@ -103,11 +105,8 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
             if known_query_opening {
                 return true;
             }
-            let (mut has_from, mut has_as_or_where, mut has_strong_marker) = (false, false, false);
             for (idx, tok) in rest.iter().enumerate() {
                 match tok.kind {
-                    SdblTokenKind::KwFrom => has_from = true,
-                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
                     SdblTokenKind::Dot
                         if idx > 0
                             && rest[idx - 1].kind.is_mdo_root()
@@ -116,10 +115,11 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
                                 tok.offset + tok.text.len() == next.offset && is_word_or_param(next)
                             }) =>
                     {
-                        has_strong_marker = true;
+                        return true;
                     }
                     SdblTokenKind::Star
                     | SdblTokenKind::Parameter
+                    | SdblTokenKind::KwSelect
                     | SdblTokenKind::KwInto
                     | SdblTokenKind::KwJoin
                     | SdblTokenKind::KwGroup
@@ -130,11 +130,14 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
                     | SdblTokenKind::KwDistinct
                     | SdblTokenKind::KwTop
                     | SdblTokenKind::KwAllowed
-                    | SdblTokenKind::KwIndex => has_strong_marker = true,
+                    | SdblTokenKind::KwIndex
+                    | SdblTokenKind::Eq
+                    | SdblTokenKind::Neq
+                    | SdblTokenKind::Lt
+                    | SdblTokenKind::Gt
+                    | SdblTokenKind::Le
+                    | SdblTokenKind::Ge => return true,
                     _ => {}
-                }
-                if has_strong_marker || (has_from && has_as_or_where) {
-                    return true;
                 }
             }
             false

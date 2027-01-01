@@ -224,6 +224,7 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога как шаблон");"#,
         r#"	Сообщить(Имя + "выбрать нужный файл из каталога");"#,
         r#"	Сообщить("Ошибка: " + Имя + "выбрать товар цена из списка");"#,
+        r#"	Сообщить(Имя + " не найден; выбрать файл из каталога как шаблон");"#,
     ] {
         let source = method(prose);
         assert!(
@@ -250,13 +251,31 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         "{implicit_alias_at_end}"
     );
     // A `КАК` keyword split across adjacent literals (`КА` + `К`) must not be misread as an
-    // implicit alias at the open right seam.
+    // implicit alias at the open right seam, whereas a real implicit alias (`Валюта` + suffix)
+    // stays reported.
     let split_kak = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Дополнение() + \"; ВЫБРАТЬ 1 КАК Номер, Т.Ссылка КА\" + \"К Ссылка ИЗ Справочник.Валюты КАК Т\");",
     );
     assert!(
         diagnostics_of(&split_kak, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{split_kak}"
+    );
+    let split_implicit_alias = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Ссылка Валюта\" + ?(Флаг, \"Учета ИЗ Справочник.Валюты КАК Т\", \"Документа ИЗ Справочник.Валюты КАК Т\"));",
+    );
+    assert_eq!(
+        diagnostics_of(&split_implicit_alias, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{split_implicit_alias}"
+    );
+    // Initial ternary branches that open a SELECT list before a shared FROM tail stay checked.
+    let initial_ternary_select = method(
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ Т.Ссылка, Т.Код КАК Код \", \"ВЫБРАТЬ 1 КАК Номер \") + \"ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert_eq!(
+        diagnostics_of(&initial_ternary_select, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{initial_ternary_select}"
     );
     // An implicit alias split across adjacent string literals in a constant concatenation
     // receives `КАК ` right before the first piece of the alias (never between `+` and the

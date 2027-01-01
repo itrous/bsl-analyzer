@@ -157,16 +157,13 @@ pub(crate) fn lower_body_queries(
 
 /// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
 /// metadata-column source maps, and SDBL diagnostics while keeping the lowered
-/// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
-///
-/// The second tuple element carries `query_text.len()` when the fragment has an open right
-/// boundary (a subsequent operand or later write may continue an identifier standing at the
-/// very end of `query_text`).
+/// `SdblHir` tables, attributes, dereference chains, and referenced objects identical
+/// (leaving a table whose object name reaches an open right concatenation seam unresolved).
 pub(crate) fn lower_body_queries_for_graph(
     db: &dyn ConfigsDatabase,
     file_id: FileId,
     body: &crate::Body,
-) -> Vec<(sdbl_hir::SdblPackage, Option<syntax::TextSize>)> {
+) -> Vec<sdbl_hir::SdblPackage> {
     let mut result = Vec::new();
     let mut resolver_ref: Option<Option<&dyn QueryMetadataResolver>> = None;
     let resolver = DbSdblResolver { db, file_id };
@@ -179,48 +176,13 @@ pub(crate) fn lower_body_queries_for_graph(
             .right_boundary_open
             .then(|| syntax::TextSize::try_from(query.query_text.len()).ok())
             .flatten();
-        result.push((sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref), right_edge));
+        result.push(sdbl_hir::lower_sdbl_to_hir_for_graph_with_right_edge(
+            sdbl_ast,
+            resolver_ref,
+            right_edge,
+        ));
     }
     result
-}
-
-/// Drops resolved tables, attribute reads, and dereference chains whose MDO object name
-/// (`parts.len() <= 2`) ends right at an open concatenation seam (`right_edge`), where a
-/// following operand may continue the identifier into a different metadata object.
-pub(crate) fn drop_truncated_right_edge_refs(
-    resolved: &mut Vec<&sdbl_hir::TableRef>,
-    attrs: &mut Vec<sdbl_hir::AttributeRead>,
-    chains: &mut Vec<(bsl_metadata::MdoType, String, Vec<String>)>,
-    right_edge: Option<syntax::TextSize>,
-) {
-    use stdx::case::CaseExt;
-
-    let Some(edge) = right_edge else { return };
-    let is_truncated = |table: &&sdbl_hir::TableRef| {
-        table.parts.len() <= 2 && !table.is_virtual_table && table.range.end() >= edge
-    };
-    let mut complete = rustc_hash::FxHashSet::default();
-    let mut truncated = rustc_hash::FxHashSet::default();
-    for table in resolved.iter() {
-        let key = match table.metadata.as_ref() {
-            Some(
-                sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
-                | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. },
-            ) => (*mdo_type, name.fold_lower()),
-            _ => continue,
-        };
-        if is_truncated(table) {
-            truncated.insert(key);
-        } else {
-            complete.insert(key);
-        }
-    }
-    resolved.retain(|table| !is_truncated(table));
-    truncated.retain(|key| !complete.contains(key));
-    if !truncated.is_empty() {
-        attrs.retain(|attr| !truncated.contains(&(attr.mdo_type, attr.object_name.fold_lower())));
-        chains.retain(|(mdo_type, name, _)| !truncated.contains(&(*mdo_type, name.fold_lower())));
-    }
 }
 
 pub type MethodSdblHir = Arc<Vec<(ExprId, Arc<sdbl_hir::SdblPackage>)>>;
