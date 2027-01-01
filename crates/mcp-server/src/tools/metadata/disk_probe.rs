@@ -202,6 +202,65 @@ pub(crate) fn resolve_inspection_roots_for_owner(
     resolve_inspection_roots(db, workspace_roots, root_id, exact_path)
 }
 
+/// Extension roots with their emitted `root_id`s, in declaration order.
+fn extension_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+) -> Vec<(String, PathBuf)> {
+    let snapshot = db.workspace_configs_snapshot();
+    effective_root_ids(&snapshot, workspace_roots)
+        .into_iter()
+        .zip(&snapshot.paths)
+        .zip(&snapshot.kinds)
+        .filter(|(_, kind)| **kind == ide::WorkspaceRootKind::Extension)
+        .map(|((id, (_, path)), _)| (id, path.clone()))
+        .collect()
+}
+
+/// Widen the roots of a listing that named no root: an extension declares forms and templates
+/// the base configuration knows nothing about, and a list without them would pass for a full one.
+pub(crate) fn with_extension_roots(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    mut roots: Vec<(String, PathBuf)>,
+) -> Vec<(String, PathBuf)> {
+    for (id, path) in extension_roots(db, workspace_roots) {
+        if !roots.iter().any(|(_, known)| *known == path) {
+            roots.push((id, path));
+        }
+    }
+    roots
+}
+
+/// The one extension that declares `name` in `container`, for a request that named no root and
+/// found nothing in the base configuration. Several are refused by their ids: each may hold a
+/// different form, and an answer from any one of them would hide the others.
+pub(crate) fn sole_extension_declaring(
+    db: &ide::RootDatabaseImpl,
+    workspace_roots: Option<&bsl_search::WorkspaceRoots>,
+    container: &str,
+    name: &str,
+) -> Result<Option<(String, PathBuf)>, rmcp::ErrorData> {
+    let mut declaring: Vec<(String, PathBuf)> = extension_roots(db, workspace_roots)
+        .into_iter()
+        .filter(|(_, root)| {
+            let (names, _) = db.inspection_names_with_status(root, container);
+            names.iter().any(|known| stdx::case::eq_ignore_case(known, name))
+        })
+        .collect();
+    if declaring.len() > 1 {
+        let ids: Vec<String> = declaring.iter().map(|(id, _)| format!("\"{id}\"")).collect();
+        return Err(rmcp::ErrorData::invalid_params(
+            format!(
+                "{container}/{name} is declared in several extensions; specify root_id (found in: {})",
+                ids.join(", ")
+            ),
+            None,
+        ));
+    }
+    Ok(declaring.pop())
+}
+
 /// Check whether an owner descriptor (or any form/template container) exists in `root`'s
 /// `METADATA_SOURCE_ROOT` snapshot across English and Russian collection aliases, respecting the
 /// root's active format and external object kind.

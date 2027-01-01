@@ -74,7 +74,13 @@ pub(crate) fn form_from_db_in(
         object_name,
     )?;
     let container = container(object_type, object_name, true)?;
+    let names_no_root = root_id.is_none() && exact_path.is_none();
     let Some(name) = form_name else {
+        let roots = if names_no_root {
+            disk_probe::with_extension_roots(db, workspace_roots, roots)
+        } else {
+            roots
+        };
         return listing_for_owner(db, &roots, &container, "forms", object_type, object_name);
     };
     let name = segment(name)?;
@@ -95,6 +101,21 @@ pub(crate) fn form_from_db_in(
         .collect::<Vec<_>>();
     let Some((identity, view)) = composition.inspection() else {
         if reasons.is_empty() {
+            if names_no_root {
+                if let Some((id, path)) =
+                    disk_probe::sole_extension_declaring(db, workspace_roots, &container, name)?
+                {
+                    return form_from_db_in(
+                        db,
+                        workspace_roots,
+                        Some(&id),
+                        Some(&path),
+                        object_type,
+                        object_name,
+                        form_name,
+                    );
+                }
+            }
             return Err(McpError::invalid_params(
                 format!("Form {name} not found in selected source scope"),
                 None,
@@ -308,7 +329,13 @@ pub(crate) fn template_from_db_in(
         object_name,
     )?;
     let container = container(object_type, object_name, false)?;
+    let names_no_root = root_id.is_none() && exact_path.is_none();
     let Some(name) = template_name else {
+        let roots = if names_no_root {
+            disk_probe::with_extension_roots(db, workspace_roots, roots)
+        } else {
+            roots
+        };
         return listing_for_owner(db, &roots, &container, "templates", object_type, object_name);
     };
     let name = segment(name)?;
@@ -516,6 +543,21 @@ pub(crate) fn template_from_db_in(
             json!({"name":name,"content":null}),
             extra_reasons,
         ));
+    }
+    if names_no_root {
+        if let Some((id, path)) =
+            disk_probe::sole_extension_declaring(db, workspace_roots, &container, name)?
+        {
+            return template_from_db_in(
+                db,
+                workspace_roots,
+                Some(&id),
+                Some(&path),
+                object_type,
+                object_name,
+                template_name,
+            );
+        }
     }
     Err(McpError::invalid_params(
         format!("Template {name} not found in selected source scope"),
@@ -1658,6 +1700,78 @@ mod tests {
 
         let refused = form_from_db(&database(&[]), Some(""), "Роль", Some("Admin"), None);
         assert!(refused.unwrap_err().message.contains("Роль"));
+    }
+
+    /// A list that leaves the extensions out looks complete, and a form known only to an
+    /// extension could not be opened without guessing which one it is.
+    #[test]
+    fn a_request_without_a_root_reaches_forms_and_templates_of_extensions() {
+        let uuid = "10000000-0000-0000-0000-000000000031";
+        let form = |name| descriptor("Form", name, uuid, "<FormType>Managed</FormType>");
+        let template =
+            |name| descriptor("Template", name, uuid, "<TemplateType>TextDocument</TemplateType>");
+        let content = |field: &str| {
+            format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'>
+                    <ChildItems><InputField name='{field}' id='1'/></ChildItems>
+                    <Parameters/><Attributes/>
+                </Form>"
+            )
+        };
+        let mut files = Vec::new();
+        for (root, name) in [
+            ("base", "Main"),
+            ("ext", "Main"),
+            ("ext", "Added"),
+            ("ext", "Shared"),
+            ("other", "Shared"),
+        ] {
+            let owner = format!("{root}/Catalogs/Goods");
+            files.push((format!("{owner}/Forms/{name}.xml"), form(name)));
+            files.push((format!("{owner}/Forms/{name}/Ext/Form.xml"), content(root)));
+            files.push((format!("{owner}/Templates/{name}.xml"), template(name)));
+        }
+        let files: Vec<_> = files.iter().map(|(path, text)| (&**path, &**text)).collect();
+        let db = database(&files);
+
+        for read in [form_from_db, template_from_db] {
+            let ask = |root, name| {
+                read(&db, root, "Catalog", Some("Goods"), name)
+                    .map(|answer| answer.structured_content.unwrap())
+            };
+            let listed = |root| {
+                let body = ask(root, None).unwrap();
+                let rows = body["object"]["items"].as_array().unwrap().iter();
+                let text = |value: &Value| value.as_str().unwrap().to_owned();
+                let mut rows: Vec<_> =
+                    rows.map(|row| (text(&row["root_id"]), text(&row["name"]))).collect();
+                rows.sort();
+                rows
+            };
+            let row = |root: &str, name: &str| (root.to_owned(), name.to_owned());
+            assert_eq!(listed(Some("")), [row("", "Main")]);
+            assert_eq!(
+                listed(None),
+                [
+                    row("", "Main"),
+                    row("Extension", "Added"),
+                    row("Extension", "Main"),
+                    row("Extension", "Shared"),
+                    row("Other", "Shared"),
+                ]
+            );
+
+            assert_eq!(ask(None, Some("Main")).unwrap(), ask(Some(""), Some("Main")).unwrap());
+            assert_eq!(
+                ask(None, Some("added")).unwrap(),
+                ask(Some("Extension"), Some("added")).unwrap()
+            );
+            assert!(ask(Some(""), Some("Added")).is_err());
+            assert!(ask(None, Some("Absent")).is_err());
+
+            let several = ask(None, Some("Shared")).unwrap_err();
+            assert!(several.message.contains("\"Extension\", \"Other\""), "{several:?}");
+        }
     }
 
     #[test]
