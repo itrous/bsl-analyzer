@@ -4410,6 +4410,34 @@ mod surface_guards {
         serde_json::Value::Object(tool.input_schema.as_ref().clone())
     }
 
+    /// A hint is a call the reader repeats as written, so the tool and the action it names are
+    /// checked against what the server publishes.
+    #[test]
+    fn debug_hints_name_a_published_tool_and_its_action() {
+        use tools::debug::{EMPTY_MODULE_INDEX, NO_SESSION_TO_BREAK_IN, SESSION_ALREADY_ACTIVE};
+
+        for (hint, action) in [
+            (SESSION_ALREADY_ACTIVE, "disconnect"),
+            (NO_SESSION_TO_BREAK_IN, "attach"),
+            (EMPTY_MODULE_INDEX, "attach"),
+        ] {
+            let (tool, rest) = hint
+                .split_once('`')
+                .and_then(|(_, rest)| rest.split_once('`'))
+                .unwrap_or_else(|| panic!("no tool is named in {hint:?}"));
+            let schema = tool_input_schema(McpProfile::Workspace, tool);
+            let published = schema["properties"]["action"]["description"].as_str().unwrap();
+            assert!(rest.contains(&format!("action=\"{action}\"")), "{hint:?}");
+            assert!(
+                published.split(['|', '.', '\n']).any(|name| name.trim() == action),
+                "{action} is not among {published:?}"
+            );
+        }
+
+        let refused = tools::debug::debug_set_breakpoint(&Default::default(), "М", 1, None);
+        assert_eq!(refused.unwrap_err().message, NO_SESSION_TO_BREAK_IN);
+    }
+
     fn tool_output_schema(profile: McpProfile, name: &str) -> serde_json::Value {
         let router = McpServer::gated_router(profile, &ToolGate::for_launch(profile, &[]));
         let tool = router
