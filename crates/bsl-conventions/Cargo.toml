@@ -12,6 +12,8 @@ test-support = []
 stdx.workspace = true
 
 [dev-dependencies]
+bsl-metadata.workspace = true
+bsl-platform.workspace = true
 expect-test.workspace = true
 serde_json.workspace = true
 syn.workspace = true

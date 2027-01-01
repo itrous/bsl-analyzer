@@ -10,7 +10,6 @@ use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::ModuleType;
 use intern::NormName;
 use rustc_hash::FxHashSet;
-use stdx::case::CaseExt;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Error,
@@ -25,30 +24,6 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
     extra_min_for_complexity: 0.0,
     lsp_severity_override: "warning",
 };
-
-/// Canonical (Russian) names of form-level event handlers, lowercase.
-static FORM_EVENT_HANDLER_NAMES: &[&str] = &[
-    "присозданиинасервере",
-    "причтениинасервере",
-    "передзаписью",
-    "передзаписьюнасервере",
-    "призаписинасервере",
-    "послезаписинасервере",
-    "послезаписи",
-    "приоткрытии",
-    "передзакрытием",
-    "призакрытии",
-    "обработкаоповещения",
-    "обработкавыбора",
-    "обработказаписинового",
-    "обработкапроверкизаполнениянасервере",
-    "приповторномоткрытии",
-    "призагрузкеданныхизнастроекнасервере",
-    "присохраненииданныхвнастройкахнасервере",
-    "передзагрузкойданныхизнастроекнасервере",
-    "обновлениеотображенияданных",
-    "выборзначения",
-];
 
 pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let code = DiagnosticCode::UnboundFormEventHandler;
@@ -93,9 +68,8 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
                 .filter(|(_, f)| !f.is_export)
                 .map(|(_, f)| (f.name.as_str(), f.name_range)),
         )
-        .map(|(name, range)| (name, name.fold_lower(), range))
-        .filter(|(name, lower, _)| {
-            FORM_EVENT_HANDLER_NAMES.contains(&lower.as_str())
+        .filter(|(name, _)| {
+            hir::platform_facts::is_managed_form_event_handler(name)
                 && !bound.contains(&NormName::intern(name))
         })
         .collect();
@@ -112,7 +86,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let candidates: Vec<_> = candidates
         .into_iter()
-        .filter(|(name, _, _)| !called.contains(&NormName::intern(name)))
+        .filter(|(name, _)| !called.contains(&NormName::intern(name)))
         .collect();
 
     if candidates.is_empty() {
@@ -126,7 +100,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let binding_hint = form.event_binding_hint_ru();
 
-    for (name, _lower, name_range) in candidates {
+    for (name, name_range) in candidates {
         if literals.iter().any(|text| super::unused_local_method::mentions_identifier(text, name)) {
             continue;
         }
@@ -317,7 +291,7 @@ mod tests {
 
     #[test]
     fn every_name_of_the_table_is_reported_when_unbound() {
-        for name in super::FORM_EVENT_HANDLER_NAMES {
+        for name in hir::platform_facts::MANAGED_FORM_EVENT_HANDLERS {
             let code = format!("&НаКлиенте\nПроцедура {name}()\nКонецПроцедуры\n");
             assert_eq!(run(form_metadata(&[]), &code).len(), 1, "name: {name}");
         }

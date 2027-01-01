@@ -454,6 +454,8 @@ dependencies = [
 name = "bsl-conventions"
 version = "0.4.11"
 dependencies = [
+ "bsl-metadata",
+ "bsl-platform",
  "expect-test",
  "serde_json",
  "stdx",
@@ -6081,6 +6083,7 @@ name = "vfs-notify"
 version = "0.1.28"
 dependencies = [
  "bsl-conventions",
+ "bsl-metadata",
  "crossbeam-channel",
  "notify",
  "paths",

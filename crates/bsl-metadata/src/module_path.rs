@@ -75,6 +75,11 @@ pub fn collection_directory(segment: &str) -> Option<MdoType> {
     MdoType::from_plural(canonical)
 }
 
+/// Sub-collection directory names for calculation-register recalculations
+/// (recognized as collection directories alongside top-level `mdo_collections::ALL`).
+pub(crate) const RECALCULATION_DIR_NAMES: &[&str] =
+    &["Recalculations", "Перерасчеты", "Перерасчёты"];
+
 /// Canonical English directory name for any known 1C metadata collection directory
 /// (including collections without an `MdoType`, such as `DocumentJournals` and `FilterCriteria`).
 pub fn canonical_collection_dir(segment: &str) -> Option<&'static str> {
@@ -82,14 +87,15 @@ pub fn canonical_collection_dir(segment: &str) -> Option<&'static str> {
     if let Some(en) = crate::source_layout::english_collection_for_alias(&nfc) {
         return Some(en);
     }
-    match nfc.fold_lower().as_str() {
+    let folded = nfc.fold_lower();
+    if RECALCULATION_DIR_NAMES.iter().any(|&name| stdx::case::eq_ignore_case(name, &folded)) {
+        return Some("Recalculations");
+    }
+    match folded.as_str() {
         "commonmodules" | "общиемодули" => Some("CommonModules"),
         "queues" | "очереди" => Some("Queues"),
         "palettecolors" | "цветапалитры" => Some("PaletteColors"),
         "sequences" | "последовательности" => Some("Sequences"),
-        "recalculations" | "перерасчеты" | "перерасчёты" => {
-            Some("Recalculations")
-        }
         _ => None,
     }
 }

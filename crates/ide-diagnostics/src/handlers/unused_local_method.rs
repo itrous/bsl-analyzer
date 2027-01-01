@@ -1,7 +1,10 @@
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::platform_event_handlers as peh;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext, Fix, TextEdit};
+use hir::platform_facts::{
+    is_application_or_session_event_handler, is_event_handler_of_owner, is_platform_event_handler,
+    EventModuleOwner,
+};
 use ide_db::TextRange;
 use intern::NormName;
 use rustc_hash::FxHashSet;
@@ -67,7 +70,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let unbound: Vec<TextRange> =
         super::unbound_form_event_handler::check(ctx).into_iter().map(|d| d.range).collect();
 
-    let owner = peh::ModuleOwner::new(ctx, &metadata);
+    let owner = EventModuleOwner::from_metadata(&metadata, || ctx.file_path());
 
     // What the fix needs - the tree and every string literal of the module - is
     // gathered only for a surface that shows fixes: it walks the whole module.
@@ -444,7 +447,7 @@ fn check_method_unused(
     annotations: &[hir::Annotation],
     attachable_prefixes: &[String],
     called_methods: &FxHashSet<NormName>,
-    owner: peh::ModuleOwner,
+    owner: EventModuleOwner,
     code: DiagnosticCode,
     ctx: &DiagnosticsContext,
 ) -> Option<Diagnostic> {
@@ -462,7 +465,10 @@ fn check_method_unused(
         return None;
     }
 
-    if is_handler_method(&name_lower, owner) {
+    if is_platform_event_handler(&name_lower)
+        || is_event_handler_of_owner(&name_lower, owner)
+        || is_application_or_session_event_handler(&name_lower, owner.module_type)
+    {
         return None;
     }
 
@@ -486,35 +492,6 @@ fn has_extension_annotation(annotations: &[hir::Annotation]) -> bool {
 
 fn is_attachable_method(name_lower: &str, prefixes: &[String]) -> bool {
     prefixes.iter().any(|prefix| name_lower.starts_with(prefix))
-}
-
-fn is_handler_method(name_lower: &str, owner: peh::ModuleOwner) -> bool {
-    use bsl_metadata::ModuleType;
-
-    if peh::is_platform_event_handler(name_lower) {
-        return true;
-    }
-
-    if peh::is_event_handler_of_owner(name_lower, owner) {
-        return true;
-    }
-
-    match owner.module_type {
-        ModuleType::ManagedApplicationModule => {
-            peh::is_managed_application_module_event_handler(name_lower)
-        }
-        // The generic `ApplicationModule` is the pre-split single application module;
-        // treat it as the ordinary application module (lifecycle + external event),
-        // never the managed-only UI handlers.
-        ModuleType::OrdinaryApplicationModule | ModuleType::ApplicationModule => {
-            peh::is_ordinary_application_module_event_handler(name_lower)
-        }
-        ModuleType::ExternalConnectionModule => {
-            peh::is_external_connection_module_event_handler(name_lower)
-        }
-        ModuleType::SessionModule => peh::is_session_module_event_handler(name_lower),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

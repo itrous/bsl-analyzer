@@ -2,11 +2,9 @@ use std::sync::Arc;
 
 use crate::define_metadata;
 use crate::metadata::*;
-use crate::utils::platform_event_handlers::{
-    is_event_handler_of_owner, is_platform_event_handler, ModuleOwner,
-};
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use bsl_metadata::traits::MdObject;
+use hir::platform_facts::{is_event_handler_of_owner, is_platform_event_handler, EventModuleOwner};
 use hir::{Expr, ModItem};
 use ide_db::TextRange;
 use intern::NormName;
@@ -184,7 +182,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 
     let exemptions = SignatureExemptions {
         fixed_handlers: &fixed_signature_handlers,
-        owner: ModuleOwner::new(ctx, &metadata),
+        owner: EventModuleOwner::from_metadata(&metadata, || ctx.file_path()),
     };
 
     let common_module = metadata.module_type == bsl_metadata::ModuleType::CommonModule;
@@ -253,7 +251,7 @@ fn is_bsp_report_callback(name: NormName) -> bool {
 /// this module can receive at all.
 struct SignatureExemptions<'a> {
     fixed_handlers: &'a FxHashSet<NormName>,
-    owner: ModuleOwner,
+    owner: EventModuleOwner,
 }
 
 fn get_method_name(item_tree: &hir::ItemTree, local_id: hir::MethodKey) -> Option<String> {

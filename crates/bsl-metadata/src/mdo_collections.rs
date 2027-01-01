@@ -5,9 +5,41 @@
 use crate::MdoType;
 use stdx::case::CaseExt;
 
+/// Typed identity of every 1C configuration metadata collection in [`ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CollectionKind {
+    Mdo(MdoType),
+    DocumentJournal,
+    FilterCriterion,
+    Language,
+    StyleItem,
+    Style,
+    CommonPicture,
+    SessionParameter,
+    CommonTemplate,
+    CommonAttribute,
+    XdtoPackage,
+    WebService,
+    HttpService,
+    IntegrationService,
+    SettingsStorage,
+    FunctionalOption,
+    FunctionalOptionsParameter,
+    DefinedType,
+    Bot,
+    CommonCommand,
+    CommandGroup,
+    CommonForm,
+    DocumentNumerator,
+    Sequence,
+    WsReference,
+    Interface,
+}
+
 /// Canonical vocabulary entry for one 1C metadata collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MdoCollectionInfo {
+    pub kind: CollectionKind,
     pub xml_dir: &'static str,
     pub en_singular: &'static str,
     pub ru_singular: &'static str,
@@ -25,6 +57,7 @@ const fn mdo_entry(
     forbidden_as_mdo_name: bool,
 ) -> MdoCollectionInfo {
     MdoCollectionInfo {
+        kind: CollectionKind::Mdo(mdo),
         xml_dir,
         en_singular: mdo.english_name(),
         ru_singular: mdo.russian_name(),
@@ -35,6 +68,7 @@ const fn mdo_entry(
 }
 
 const fn entry(
+    kind: CollectionKind,
     xml_dir: &'static str,
     en_singular: &'static str,
     ru_singular: &'static str,
@@ -42,6 +76,7 @@ const fn entry(
     forbidden_as_mdo_name: bool,
 ) -> MdoCollectionInfo {
     MdoCollectionInfo {
+        kind,
         xml_dir,
         en_singular,
         ru_singular,
@@ -91,27 +126,106 @@ pub const ALL: &[MdoCollectionInfo] = &[
     mdo_entry(MdoType::Role, "Roles", "Роли", false),
     mdo_entry(MdoType::ScheduledJob, "ScheduledJobs", "РегламентныеЗадания", false),
     // Configuration collections without a dedicated MdoType variant.
-    entry("DocumentJournals", "DocumentJournal", "ЖурналДокументов", "ЖурналыДокументов", true),
-    entry("FilterCriteria", "FilterCriterion", "КритерийОтбора", "КритерииОтбора", true),
-    entry("Languages", "Language", "Язык", "Языки", false),
-    entry("StyleItems", "StyleItem", "ЭлементСтиля", "ЭлементыСтиля", false),
-    entry("Styles", "Style", "Стиль", "Стили", false),
-    entry("CommonPictures", "CommonPicture", "ОбщаяКартинка", "ОбщиеКартинки", false),
-    entry("SessionParameters", "SessionParameter", "ПараметрСеанса", "ПараметрыСеанса", false),
-    entry("CommonTemplates", "CommonTemplate", "ОбщийМакет", "ОбщиеМакеты", false),
-    entry("CommonAttributes", "CommonAttribute", "ОбщийРеквизит", "ОбщиеРеквизиты", false),
-    entry("XDTOPackages", "XDTOPackage", "ПакетXDTO", "ПакетыXDTO", false),
-    entry("WebServices", "WebService", "WebСервис", "WebСервисы", false),
-    entry("HTTPServices", "HTTPService", "HTTPСервис", "HTTPСервисы", false),
     entry(
+        CollectionKind::DocumentJournal,
+        "DocumentJournals",
+        "DocumentJournal",
+        "ЖурналДокументов",
+        "ЖурналыДокументов",
+        true,
+    ),
+    entry(
+        CollectionKind::FilterCriterion,
+        "FilterCriteria",
+        "FilterCriterion",
+        "КритерийОтбора",
+        "КритерииОтбора",
+        true,
+    ),
+    entry(CollectionKind::Language, "Languages", "Language", "Язык", "Языки", false),
+    entry(
+        CollectionKind::StyleItem,
+        "StyleItems",
+        "StyleItem",
+        "ЭлементСтиля",
+        "ЭлементыСтиля",
+        false,
+    ),
+    entry(CollectionKind::Style, "Styles", "Style", "Стиль", "Стили", false),
+    entry(
+        CollectionKind::CommonPicture,
+        "CommonPictures",
+        "CommonPicture",
+        "ОбщаяКартинка",
+        "ОбщиеКартинки",
+        false,
+    ),
+    entry(
+        CollectionKind::SessionParameter,
+        "SessionParameters",
+        "SessionParameter",
+        "ПараметрСеанса",
+        "ПараметрыСеанса",
+        false,
+    ),
+    entry(
+        CollectionKind::CommonTemplate,
+        "CommonTemplates",
+        "CommonTemplate",
+        "ОбщийМакет",
+        "ОбщиеМакеты",
+        false,
+    ),
+    entry(
+        CollectionKind::CommonAttribute,
+        "CommonAttributes",
+        "CommonAttribute",
+        "ОбщийРеквизит",
+        "ОбщиеРеквизиты",
+        false,
+    ),
+    entry(
+        CollectionKind::XdtoPackage,
+        "XDTOPackages",
+        "XDTOPackage",
+        "ПакетXDTO",
+        "ПакетыXDTO",
+        false,
+    ),
+    entry(
+        CollectionKind::WebService,
+        "WebServices",
+        "WebService",
+        "WebСервис",
+        "WebСервисы",
+        false,
+    ),
+    entry(
+        CollectionKind::HttpService,
+        "HTTPServices",
+        "HTTPService",
+        "HTTPСервис",
+        "HTTPСервисы",
+        false,
+    ),
+    entry(
+        CollectionKind::IntegrationService,
         "IntegrationServices",
         "IntegrationService",
         "СервисИнтеграции",
         "СервисыИнтеграции",
         false,
     ),
-    entry("SettingsStorages", "SettingsStorage", "ХранилищеНастроек", "ХранилищаНастроек", false),
     entry(
+        CollectionKind::SettingsStorage,
+        "SettingsStorages",
+        "SettingsStorage",
+        "ХранилищеНастроек",
+        "ХранилищаНастроек",
+        false,
+    ),
+    entry(
+        CollectionKind::FunctionalOption,
         "FunctionalOptions",
         "FunctionalOption",
         "ФункциональнаяОпция",
@@ -119,27 +233,71 @@ pub const ALL: &[MdoCollectionInfo] = &[
         false,
     ),
     entry(
+        CollectionKind::FunctionalOptionsParameter,
         "FunctionalOptionsParameters",
         "FunctionalOptionsParameter",
         "ПараметрФункциональныхОпций",
         "ПараметрыФункциональныхОпций",
         false,
     ),
-    entry("DefinedTypes", "DefinedType", "ОпределяемыйТип", "ОпределяемыеТипы", false),
-    entry("Bots", "Bot", "Бот", "Боты", false),
-    entry("CommonCommands", "CommonCommand", "ОбщаяКоманда", "ОбщиеКоманды", false),
-    entry("CommandGroups", "CommandGroup", "ГруппаКоманд", "ГруппыКоманд", false),
-    entry("CommonForms", "CommonForm", "ОбщаяФорма", "ОбщиеФормы", false),
     entry(
+        CollectionKind::DefinedType,
+        "DefinedTypes",
+        "DefinedType",
+        "ОпределяемыйТип",
+        "ОпределяемыеТипы",
+        false,
+    ),
+    entry(CollectionKind::Bot, "Bots", "Bot", "Бот", "Боты", false),
+    entry(
+        CollectionKind::CommonCommand,
+        "CommonCommands",
+        "CommonCommand",
+        "ОбщаяКоманда",
+        "ОбщиеКоманды",
+        false,
+    ),
+    entry(
+        CollectionKind::CommandGroup,
+        "CommandGroups",
+        "CommandGroup",
+        "ГруппаКоманд",
+        "ГруппыКоманд",
+        false,
+    ),
+    entry(
+        CollectionKind::CommonForm,
+        "CommonForms",
+        "CommonForm",
+        "ОбщаяФорма",
+        "ОбщиеФормы",
+        false,
+    ),
+    entry(
+        CollectionKind::DocumentNumerator,
         "DocumentNumerators",
         "DocumentNumerator",
         "НумераторДокументов",
         "НумераторыДокументов",
         false,
     ),
-    entry("Sequences", "Sequence", "Последовательность", "Последовательности", false),
-    entry("WSReferences", "WSReference", "WSСсылка", "WSСсылки", false),
-    entry("Interfaces", "Interface", "Интерфейс", "Интерфейсы", false),
+    entry(
+        CollectionKind::Sequence,
+        "Sequences",
+        "Sequence",
+        "Последовательность",
+        "Последовательности",
+        false,
+    ),
+    entry(
+        CollectionKind::WsReference,
+        "WSReferences",
+        "WSReference",
+        "WSСсылка",
+        "WSСсылки",
+        false,
+    ),
+    entry(CollectionKind::Interface, "Interfaces", "Interface", "Интерфейс", "Интерфейсы", false),
 ];
 
 /// Collections without an [`MdoType`] whose objects still have a listing of their own.
@@ -197,6 +355,16 @@ pub fn for_mdo_type(mdo_type: MdoType) -> &'static MdoCollectionInfo {
 /// Look up a collection by its English XML directory name (ASCII case-insensitive).
 pub fn by_xml_dir(dir_name: &str) -> Option<&'static MdoCollectionInfo> {
     ALL.iter().find(|info| info.xml_dir.eq_ignore_ascii_case(dir_name))
+}
+
+/// All authoritative plural collection directory names and bilingual aliases owned by
+/// `bsl-metadata` (`ALL` English XML dirs + Russian plurals, `ё`/combining-mark aliases,
+/// and calculation-register `Recalculations` directories).
+pub fn all_collection_dir_names() -> impl Iterator<Item = &'static str> {
+    ALL.iter()
+        .flat_map(|info| [info.xml_dir, info.ru_plural])
+        .chain(crate::source_layout::all_collection_alias_names())
+        .chain(crate::module_path::RECALCULATION_DIR_NAMES.iter().copied())
 }
 
 /// Look up a collection by its exact English XML directory name.

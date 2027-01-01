@@ -1772,6 +1772,12 @@ pub(crate) fn russian_collection_aliases(english: &str) -> &'static [&'static st
         .unwrap_or(&[])
 }
 
+pub(crate) fn all_collection_alias_names() -> impl Iterator<Item = &'static str> {
+    COLLECTION_ALIASES
+        .iter()
+        .flat_map(|&(en, ru_list)| std::iter::once(en).chain(ru_list.iter().copied()))
+}
+
 /// Format-consistent form inspection layouts for `container`/`name`, filtered to
 /// `active_format` when the root carries a configuration descriptor (`Some(...)`).
 /// Descriptor, managed content, ordinary sidecar, and binary fingerprint always belong
