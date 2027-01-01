@@ -94,6 +94,12 @@ fn names_whole(haystack: &str, needle: &str) -> bool {
     })
 }
 
+/// Whether a call expression is an interceptor's `ПродолжитьВызов(…)`: it calls the original
+/// method without naming it.
+fn is_proceed_call(slice: &str) -> bool {
+    slice.split_once('(').is_some_and(|(callee, _)| hir::is_proceed_with_call(callee.trim_end()))
+}
+
 /// Whether the stored declaration span still ends where a declaration ends.
 ///
 /// A name check alone does not license the enclosing range: an edit INSIDE the body leaves
@@ -1382,14 +1388,16 @@ impl GraphDb {
 
         // Offsets come from the artefact, the text from disk NOW. The one thing a call site
         // can be checked against is the name it calls: BSL is case-insensitive, and a handler
-        // named in a string literal sits inside the same expression. An unnameable target
+        // named in a string literal sits inside the same expression. An interceptor calls its
+        // original by the platform name instead. An unnameable target
         // leaves nothing to check against, which is not the same as checking and passing.
         let confirmed = to_name.is_some_and(|name| {
             let needle = name.to_lowercase();
             !needle.is_empty()
                 && spans.iter().all(|(start, end)| {
-                    text.get(*start as usize..*end as usize)
-                        .is_some_and(|slice| names_whole(&slice.to_lowercase(), &needle))
+                    text.get(*start as usize..*end as usize).is_some_and(|slice| {
+                        names_whole(&slice.to_lowercase(), &needle) || is_proceed_call(slice)
+                    })
                 })
         });
         if !confirmed {

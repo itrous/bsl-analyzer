@@ -10575,6 +10575,95 @@ extensions = [
             .to_string()
     }
 
+    /// An interceptor waits in the reverse index for the method it names, and goes back there
+    /// when the method is gone. The method may be private, and its module may be one no other
+    /// call reaches by name, as a form is.
+    #[test]
+    fn a_private_original_that_comes_and_goes_reprojects_its_interceptor() {
+        let form = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+        let common = "CommonModules/Ядро/Ext/Module.bsl";
+        let without = "Процедура Другая()\nКонецПроцедуры\n";
+        let with = format!("{without}Процедура М()\nКонецПроцедуры\n");
+        for module in [common, form] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(
+                root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+            )
+            .unwrap();
+            for config in ["cf", "cfe"] {
+                write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+                write_common_module(&root.join(config), "Ядро", true, "");
+            }
+            write(root, &format!("cf/{module}"), without);
+            write(
+                root,
+                &format!("cfe/{module}"),
+                "&Вместо(\"М\")\nПроцедура Р_М()\nПродолжитьВызов();\nПродолжитьВызов();\nКонецПроцедуры\n",
+            );
+            let meta = || crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let database = |name: &str| root.join(".build").join(name);
+            fs::create_dir_all(root.join(".build")).unwrap();
+            build_whole_graph(root, &database("before.db"), 1, &meta()).expect("pre build");
+            let (_, edges, _, unresolved) = dump_data(&database("before.db"));
+            assert!(edges.is_empty(), "{edges:?}");
+            assert_eq!(unresolved.len(), 1, "{module}: the call is counted once: {unresolved:?}");
+
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let original = root.join("cf").join(module).canonicalize().unwrap();
+            let interceptor = root.join("cfe").join(module).canonicalize().unwrap();
+            let key = original.to_string_lossy().into_owned();
+            for (from, to, text) in
+                [("before.db", "added.db", with.as_str()), ("added.db", "gone.db", without)]
+            {
+                write(root, &format!("cf/{module}"), text);
+                let profiles =
+                    recompute_profiles_for_test(root, std::slice::from_ref(&original)).unwrap();
+                let callers = crate::graph_db::caller_delta_plan(
+                    &database(from),
+                    &[(key.as_str(), &profiles[&key])],
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .expect("a private method keeps the update incremental");
+                assert_eq!(callers, std::slice::from_ref(&interceptor), "{module}: {to}");
+                let changed = [original.clone(), interceptor.clone()];
+                update_bodies_for_test(root, &database(from), &database(to), &changed, 1, &meta())
+                    .unwrap();
+                let full = database(&format!("full-{to}"));
+                build_whole_graph(root, &full, usize::MAX, &meta()).expect("full rebuild");
+                assert_eq!(dump_data(&database(to)), dump_data(&full), "{module}: {to}");
+            }
+            assert_eq!(dump_data(&database("gone.db")), dump_data(&database("before.db")));
+
+            let (_, edges, _, unresolved) = dump_data(&database("added.db"));
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            let id = if module == common {
+                "method/ext/Р/common/Ядро/Р_М".to_owned()
+            } else {
+                format!("method/file/cfe/{module}::Р_М")
+            };
+            assert!(edges.iter().all(|edge| edge.contains(&id)), "{edges:?}");
+            let answer = GraphDb::open(&database("added.db"))
+                .unwrap()
+                .neighbors(
+                    &asking_for_call_sites(&id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.edges.len(), 1, "two calls are one edge: {:?}", answer.edges);
+            assert_eq!(answer.edges[0].call_sites_total, Some(2), "{:?}", answer.edges);
+        }
+    }
+
     /// Two calls to one method from one body are ONE edge with TWO places, and each place
     /// cuts the call it stands for.
     ///

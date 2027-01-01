@@ -19,7 +19,7 @@ use stdx::case::CaseExt;
 
 use bsl_metadata::MdoType;
 
-mod completeness;
+pub(crate) mod completeness;
 mod id;
 mod read_label;
 mod resolve;

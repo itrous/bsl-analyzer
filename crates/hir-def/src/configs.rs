@@ -541,6 +541,11 @@ pub trait ConfigsDatabase: DefDatabase {
         None
     }
 
+    /// The configuration module an extension module extends: the file at the same place
+    /// under the main configuration root. `None` for a file outside every extension and
+    /// for an extension's own module, which has no counterpart there.
+    fn extended_module_file(&self, file_id: FileId) -> Option<FileId>;
+
     /// The documents recording into the register `(parent, register_name)` visible
     /// to `file_id` — a cross-MDO reverse relation aggregated across the base and
     /// the file's extension. Returns owned names (not a borrow) so a db-backed

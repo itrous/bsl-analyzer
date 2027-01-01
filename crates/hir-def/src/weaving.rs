@@ -10,6 +10,7 @@
 //! later increments (`hir-ty`). Like the rest of the pure engine it is free of any
 //! database / Salsa dependency so the recognition can be unit-tested in isolation.
 
+use stdx::case::CaseExt;
 use syntax::{SyntaxKind, SyntaxNode};
 
 use crate::extension_merge::annotation_first_string_arg;
@@ -67,6 +68,12 @@ pub fn interceptor_target(method: &SyntaxNode) -> Option<Interception> {
     KINDS.into_iter().find_map(|(ann_kind, kind)| {
         annotation_first_string_arg(method, ann_kind).map(|target| Interception { kind, target })
     })
+}
+
+/// Whether a bare call name is the platform `ПродолжитьВызов` / `ProceedWithCall` global, the
+/// call that re-enters the original base method from an `&Вместо` interceptor.
+pub fn is_proceed_with_call(name: &str) -> bool {
+    matches!(name.fold_lower().as_str(), "продолжитьвызов" | "proceedwithcall")
 }
 
 /// A way an interceptor method's signature diverges from the base method it weaves onto.

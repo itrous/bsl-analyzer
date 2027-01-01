@@ -15,6 +15,7 @@ pub mod extension_merge;
 pub mod graph_index;
 pub(crate) mod heap_estimate;
 pub mod hir;
+mod intercepted_calls;
 pub mod item_tree;
 pub mod method_body;
 pub mod method_slab;

@@ -4485,6 +4485,10 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
                 .is_some_and(|idx| !snapshot.is_external(idx))
     }
 
+    fn extended_module_file(&self, file_id: FileId) -> Option<FileId> {
+        crate::queries::weaving_target(self, file_id).map(|pair| pair.base_file(self))
+    }
+
     fn recorders_for_register(
         &self,
         file_id: FileId,

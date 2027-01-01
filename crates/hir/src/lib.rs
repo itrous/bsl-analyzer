@@ -231,8 +231,8 @@ pub use hir_def::extension_merge::{
     Segment,
 };
 pub use hir_def::weaving::{
-    interception_applicable, interception_effective, interceptor_target, signature_mismatch,
-    Interception, InterceptionKind, SignatureMismatch, WeavingModuleId,
+    interception_applicable, interception_effective, interceptor_target, is_proceed_with_call,
+    signature_mismatch, Interception, InterceptionKind, SignatureMismatch, WeavingModuleId,
 };
 pub use hir_def::{
     module_variable_scopes_query, ApplicationModuleKind, BodySearch, CommonModuleBodies,

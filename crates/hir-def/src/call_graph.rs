@@ -168,6 +168,7 @@ impl ModuleCallSummary {
                         CallTarget::Local { .. }
                             | CallTarget::QualifiedModule { .. }
                             | CallTarget::ManagerAccess { method_name: Some(_), .. }
+                            | CallTarget::InterceptedMethod { .. }
                     )
             })
             .filter(|edge| seen_edges.insert((edge.caller, edge.target.clone(), edge.kind)))
@@ -474,6 +475,11 @@ pub enum CallTarget {
         /// `true` when the receiver was a bare identifier shadowed by a local/parameter/member
         /// binding; `false` for chained or computed receivers (`А.Б.Метод()`, `Ф().Метод()`).
         bare_receiver: bool,
+    },
+    /// `ПродолжитьВызов(…)` inside `&Вместо("M")`: a call of the method `M` the
+    /// interceptor replaces, in the configuration module its own module extends.
+    InterceptedMethod {
+        method_name: Name,
     },
     Unresolved,
 }
