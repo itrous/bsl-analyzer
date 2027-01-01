@@ -92,7 +92,6 @@ crates/mcp-server/src/workspace_lease.rs	1350
 crates/parser/src/grammar/sdbl/expressions.rs	1150
 crates/parser/src/grammar/sdbl/select.rs	1500
 crates/parser/src/parser.rs	1450
-crates/project-model/src/lib.rs	6165
 crates/sdbl-hir/src/hir.rs	1550
 crates/sdbl-hir/src/lower/diagnostics.rs	1500
 crates/sdbl-hir/src/lower/from_clause.rs	2050
