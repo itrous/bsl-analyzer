@@ -155,7 +155,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 47: `unresolved_calls` stores canonical folded scopes for common/manager modules, including
 // manager calls of objects without a manager module. Older graphs lack those rows or store
 // unfolded scopes, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 47;
+// 49: `query_ref` edges include the names a query gains from text appended to its holder by a
+// later assignment (`Запрос.Текст = Запрос.Текст + "..."`). An older graph lacks those edges, and
+// no fingerprint moves for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 49;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

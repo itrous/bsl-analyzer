@@ -534,6 +534,40 @@ fn test_multiple_queries_in_method() {
     assert!(result.body.sdbl_exprs[1].2.query_text.contains("ВЫБРАТЬ"));
 }
 
+/// Text appended by a later assignment is joined for the graph alone: the body's own
+/// queries, which diagnostics read, stay what the literals hold.
+#[test]
+fn appended_query_text_is_kept_out_of_body_queries() {
+    let method = parse_method(
+        r#"
+Процедура Тест(Флаг)
+    Текст = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т";
+    Если Флаг Тогда
+        Текст = Текст + " ГДЕ А";
+    Иначе
+        Текст = Текст + " ГДЕ ББ";
+    КонецЕсли;
+    Текст = Текст + " И В";
+    Текст = "";
+    Текст = Текст + " ГДЕ Г";
+КонецПроцедуры
+"#,
+    );
+    let result = lower_method(&method, false);
+
+    assert_eq!(result.body.sdbl_exprs.len(), 1);
+    let query = &result.body.sdbl_exprs[0].2;
+    assert_eq!(query.query_text, "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т");
+    assert!(!query.incomplete);
+    assert_eq!(
+        crate::query_append::appended_query_texts(&result.body),
+        [
+            "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ А",
+            "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ ББ И В",
+        ]
+    );
+}
+
 #[test]
 fn test_if_else_duplicated_code_block() {
     let method = parse_method(
