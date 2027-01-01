@@ -7173,6 +7173,159 @@ fn event_subscription_with_missing_handler_yields_no_edge() {
     );
 }
 
+/// `ПродолжитьВызов` inside `&Вместо` calls the original method of the configuration module
+/// the extension module extends, whatever the kind of that module, and through every route
+/// that resolves a call.
+#[test]
+fn proceed_call_of_an_interceptor_targets_its_original() {
+    use hir::call_graph::{CallerId, EdgeKind, EdgeProvenance, ResolvedTarget};
+    use hir::graph_index::{resolve_summary_via_index, GraphIndex};
+    use hir::ConfigsDatabase;
+
+    const FIRST: &str = "&Вместо(\"М\")\nПроцедура Р1_М()\nПродолжитьВызов();\nКонецПроцедуры";
+    const SECOND: &str = "&Вместо(\"М\")\nПроцедура Р2_М()\nПродолжитьВызов();\nКонецПроцедуры";
+    let modules = [
+        "CommonModules/Общий/Ext/Module.bsl",
+        "Catalogs/Товары/Ext/ObjectModule.bsl",
+        "Catalogs/Товары/Ext/ManagerModule.bsl",
+        "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl",
+        "Catalogs/Товары/Commands/Печать/Ext/CommandModule.bsl",
+        "InformationRegisters/Цены/Ext/RecordSetModule.bsl",
+    ];
+    // The original is deliberately not exported: handlers of forms and objects never are.
+    let mut files: Vec<(String, String)> = Vec::new();
+    for module in modules {
+        files.push((format!("cf/{module}"), "Процедура М()\nКонецПроцедуры".to_owned()));
+        files.push((format!("cfe1/{module}"), FIRST.to_owned()));
+        files.push((format!("cfe2/{module}"), SECOND.to_owned()));
+    }
+    files.push((
+        "cf/CommonModules/Случаи/Ext/Module.bsl".to_owned(),
+        [
+            "Условие",
+            "Попытка_",
+            "Дважды",
+            "Директива",
+            "МёртваяВетка",
+            "Тихий",
+            "До",
+            "После",
+            "Правка",
+            "Тёзка",
+            "English",
+        ]
+        .map(|name| format!("Процедура {name}() Экспорт\nКонецПроцедуры\n"))
+        .concat(),
+    ));
+    files.push((
+        "cfe1/CommonModules/Случаи/Ext/Module.bsl".to_owned(),
+        "&Вместо(\"условие\")\nПроцедура Р_Условие()\n\
+         Если Истина Тогда\nПродолжитьВызов();\nКонецЕсли;\nКонецПроцедуры\n\
+         &Вместо(\"Попытка_\")\nПроцедура Р_Попытка_()\n\
+         Попытка\nПродолжитьВызов();\nИсключение\nКонецПопытки;\nКонецПроцедуры\n\
+         &Вместо(\"Дважды\")\nПроцедура Р_Дважды()\n\
+         ПродолжитьВызов();\nпродолжитьвызов();\nКонецПроцедуры\n\
+         &Вместо(\"Директива\")\nПроцедура Р_Директива()\n\
+         #Если Сервер Тогда\nПродолжитьВызов();\n#КонецЕсли\nКонецПроцедуры\n\
+         &Вместо(\"МёртваяВетка\")\nПроцедура Р_МёртваяВетка()\n\
+         #Если Сервер И Не Сервер Тогда\nПродолжитьВызов();\n#КонецЕсли\nКонецПроцедуры\n\
+         &Вместо(\"Тихий\")\nПроцедура Р_Тихий()\nКонецПроцедуры\n\
+         &Перед(\"До\")\nПроцедура Р_До()\nПродолжитьВызов();\nКонецПроцедуры\n\
+         &После(\"После\")\nПроцедура Р_После()\nПродолжитьВызов();\nКонецПроцедуры\n\
+         &ИзменениеИКонтроль(\"Правка\")\nПроцедура Р_Правка()\nПродолжитьВызов();\nКонецПроцедуры\n\
+         &Вместо(\"Тёзка\")\nПроцедура Тёзка()\nПродолжитьВызов();\nКонецПроцедуры\n\
+         &Instead(\"English\")\nProcedure R_English()\nProceedWithCall();\nEndProcedure\n\
+         &Вместо(\"НетТакого\")\nПроцедура Р_НетТакого()\nПродолжитьВызов();\nКонецПроцедуры\n\
+         Процедура Обычная()\nПродолжитьВызов();\nКонецПроцедуры\n"
+            .to_owned(),
+    ));
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(
+        vec![
+            (None, temp.path().join("cf")),
+            (Some("Р1".to_owned()), temp.path().join("cfe1")),
+            (Some("Р2".to_owned()), temp.path().join("cfe2")),
+        ],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    let mut file_set = FileSet::new();
+    for (id, (path, _)) in files.iter().enumerate() {
+        let path = temp.path().join(path);
+        file_set.insert(FileId(id as u32), VfsPath::new(path.to_string_lossy().as_ref()));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    let mut ids = Vec::new();
+    for (id, (_, text)) in files.iter().enumerate() {
+        let file = FileId(id as u32);
+        db.set_file_source_root(file, SourceRootId(0));
+        db.set_file_text(file, text);
+        ids.push(ModuleId::new(file));
+    }
+    let index = GraphIndex::build(&db, &ids);
+
+    let mut calls = Vec::new();
+    let mut unresolved = Vec::new();
+    for &module in &ids {
+        let salsa = db.resolved_module_summary(module);
+        let raw = db.module_call_summary(module);
+        assert_eq!(resolve_summary_via_index(&db, module, &raw, &index), *salsa);
+        for edge in &salsa.edges {
+            assert_eq!(edge.kind, EdgeKind::DirectQualifiedModule);
+            let CallerId::Method(caller) = edge.caller else { panic!("module code calls nothing") };
+            let from = format!("{}::{}", files[module.file_id.0 as usize].0, caller.name.as_str());
+            match edge.target {
+                ResolvedTarget::Method(target) => {
+                    assert_eq!(edge.provenance, EdgeProvenance::Resolved);
+                    let to = &files[target.module.file_id.0 as usize].0;
+                    calls.push((from, format!("{to}::{}", target.local_id.name.as_str())));
+                }
+                _ => unresolved.push(from),
+            }
+        }
+
+        // The editor's call hierarchy resolves a reduced copy of the summary.
+        let pairs = |summary: &hir::ResolvedModuleSummary| {
+            let pairs = summary
+                .edges
+                .iter()
+                .filter_map(|edge| hir::MethodCallPair::from_resolved_edge(module, edge));
+            let mut pairs: Vec<_> =
+                pairs.map(|p| (p.caller.local_id.name, p.target.local_id.name)).collect();
+            pairs.dedup();
+            pairs
+        };
+        let reduced = resolve_summary_via_index(&db, module, &raw.method_pair_subset(), &index);
+        assert_eq!(pairs(&reduced), pairs(&salsa));
+    }
+
+    let mut expected = Vec::new();
+    for module in modules {
+        expected.push((format!("cfe1/{module}::р1_м"), format!("cf/{module}::м")));
+        expected.push((format!("cfe2/{module}::р2_м"), format!("cf/{module}::м")));
+    }
+    // A repeated call is a repeated call site of one edge, as for an ordinary call.
+    for name in ["условие", "попытка_", "дважды", "дважды", "директива"]
+    {
+        expected.push((
+            format!("cfe1/CommonModules/Случаи/Ext/Module.bsl::р_{name}"),
+            format!("cf/CommonModules/Случаи/Ext/Module.bsl::{name}"),
+        ));
+    }
+    // An interceptor named like its original calls the other module, not itself.
+    for (interceptor, original) in [("r_english", "english"), ("тёзка", "тёзка")] {
+        expected.push((
+            format!("cfe1/CommonModules/Случаи/Ext/Module.bsl::{interceptor}"),
+            format!("cf/CommonModules/Случаи/Ext/Module.bsl::{original}"),
+        ));
+    }
+    calls.sort();
+    expected.sort();
+    assert_eq!(calls, expected);
+    assert_eq!(unresolved, ["cfe1/CommonModules/Случаи/Ext/Module.bsl::р_неттакого"]);
+}
+
 /// Proof of the weaving inference fallback: a `&Вместо` interceptor in an extension
 /// module calls a base-module function `БазХелпер` (which returns 1) and assigns its
 /// result. Inferred via `infer_weaving` the call resolves through the base sibling

@@ -49,6 +49,7 @@ use crate::{
     },
     call_hierarchy_index::MethodCallPair,
     configs::{BodySearch, ConfigsDatabase},
+    intercepted_calls::resolve_intercepted_call,
     module_index::{module_key_for_path, ModuleKey},
     name::Name,
     resolver::Resolver,
@@ -636,6 +637,11 @@ pub fn resolve_summary_via_index(
                         edge.kind,
                     ),
                 }
+            }
+            CallTarget::InterceptedMethod { method_name } => {
+                resolve_intercepted_call(db, module, edge, |extended| {
+                    index.find_method(extended, method_name).map(|m| m.local_id)
+                })
             }
             CallTarget::ThisObjectMethod { .. }
             | CallTarget::DynamicMethod { .. }

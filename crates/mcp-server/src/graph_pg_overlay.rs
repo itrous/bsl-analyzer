@@ -1040,14 +1040,14 @@ pub(crate) fn build_pg_graph_overlay(
                     .chain(profile.declared_lower.symmetric_difference(&old_declared))
                     .collect();
                 let norm = canonical.to_string_lossy().replace('\\', "/");
-                let scope = ide::scope_for_path(&norm);
-                if gained && scope.is_none() {
+                if gained && ide::scope_for_path(&norm).is_none() {
                     return Ok(PgOverlayOutcome::Fallback(format!(
                         "sig-changed module {} added exports on non-indexable scope",
                         pair.1
                     )));
                 }
-                if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
+                if !moved.is_empty() {
+                    let scope = ide::reference_scope_for_path(&norm);
                     target_scopes.push(scope.clone());
                     if let Some(folded) = ide::folded_scope_for_path(&norm) {
                         if folded != scope {
@@ -2005,5 +2005,98 @@ mod tests {
             !overlay.is_pg_node_masked(&mdo_node),
             "mdo node sharing the BSL path must stay unmasked"
         );
+    }
+
+    /// The overlay finds an interceptor waiting for the method it names even when that
+    /// method is private, in a module other code reaches by name and in one it does not.
+    #[test]
+    #[ignore = "requires an isolated live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn postgres_overlay_reprojects_the_interceptor_of_a_new_private_method() {
+        let pg_url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to an isolated live Postgres");
+        let modules =
+            ["CommonModules/Ядро/Ext/Module.bsl", "CommonForms/Форма/Ext/Form/Module.bsl"];
+        for (case, module) in modules.into_iter().enumerate() {
+            let schema = format!("test_graph_around_{}_{case}", std::process::id());
+            let adapter = PostgresGraphBaselineAdapter::new(&pg_url, &schema, Some(2)).unwrap();
+            adapter.migrate().unwrap();
+
+            let tmp = stdx::test_temp::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::write(
+                root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+            )
+            .unwrap();
+            let write = |config: &str, text: &str| {
+                let path = root.join(config).join(module);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                write_test_config_xml(&root.join(config), &["Ядро"]);
+                std::fs::write(path, text).unwrap();
+            };
+            write("cf", "Процедура Другая()\nКонецПроцедуры\n");
+            write("cfe", "&Вместо(\"М\")\nПроцедура Р_М()\nПродолжитьВызов();\nКонецПроцедуры\n");
+            let sqlite_base = root.join(".baseline.db");
+            build_sqlite_graph_for_cli(
+                root,
+                &sqlite_base,
+                bsl_platform::ProcessPlatform::instance(),
+            )
+            .unwrap();
+            publish_sqlite_graph_to_postgres(
+                &sqlite_base,
+                &adapter,
+                "graph:develop:v1",
+                Some("develop"),
+                Some("111111111111"),
+                None,
+                false,
+            )
+            .unwrap();
+            let snapshot = adapter
+                .resolve_snapshot(Some("develop"), Some("111111111111"), None)
+                .unwrap()
+                .expect("published snapshot must resolve");
+
+            write("cf", "Процедура Другая()\nКонецПроцедуры\nПроцедура М()\nКонецПроцедуры\n");
+            let layout = crate::cache::WorkspaceCacheLayout::for_project(
+                &crate::project::at(root).unwrap(),
+                None,
+                root,
+                None,
+            );
+            let exclusions = layout.unwrap().exclusions(root);
+            let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
+            let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+            let fp = crate::graph::scan::fingerprint_of_project(
+                &universe.stats,
+                &project,
+                bsl_platform::PlatformDataInner::instance().snapshot_fingerprint(),
+            )
+            .unwrap();
+            let outcome = build_pg_graph_overlay(
+                &adapter,
+                &snapshot,
+                &project,
+                &universe,
+                fp,
+                crate::graph::build::GRAPH_BUILD_BATCH,
+            );
+            let mut client = postgres::Client::connect(&pg_url, postgres::NoTls).unwrap();
+            client.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE;")).unwrap();
+            let overlay = match outcome.unwrap() {
+                PgOverlayOutcome::Ready(overlay) => overlay,
+                PgOverlayOutcome::Fallback(reason) => panic!("{module}: {reason}"),
+            };
+            let calls: Vec<_> = overlay
+                .edges_by_from
+                .values()
+                .flatten()
+                .filter(|edge| edge.from.ends_with("Р_М") && edge.kind == "call")
+                .collect();
+            assert_eq!(calls.len(), 1, "{module}: {calls:?}");
+            assert!(calls[0].to.ends_with('М') && !calls[0].to.ends_with("Р_М"), "{calls:?}");
+            assert_eq!(calls[0].provenance, "resolved");
+        }
     }
 }

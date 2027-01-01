@@ -10575,6 +10575,330 @@ extensions = [
             .to_string()
     }
 
+    /// An interceptor waits in the reverse index for the method it names, and goes back there
+    /// when the method is gone. The method may be private, and its module may be one no other
+    /// call reaches by name, as a form is.
+    #[test]
+    fn a_private_original_that_comes_and_goes_reprojects_its_interceptor() {
+        let form = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+        let common = "CommonModules/Ядро/Ext/Module.bsl";
+        let without = "Процедура Другая()\nКонецПроцедуры\n";
+        let with = format!("{without}Процедура М()\nКонецПроцедуры\n");
+        for module in [common, form] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(
+                root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+            )
+            .unwrap();
+            for config in ["cf", "cfe"] {
+                write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+                write_common_module(&root.join(config), "Ядро", true, "");
+            }
+            write(root, &format!("cf/{module}"), without);
+            write(
+                root,
+                &format!("cfe/{module}"),
+                "&Вместо(\"М\")\nПроцедура Р_М()\nПродолжитьВызов();\nПродолжитьВызов();\nКонецПроцедуры\n",
+            );
+            let meta = || crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let database = |name: &str| root.join(".build").join(name);
+            fs::create_dir_all(root.join(".build")).unwrap();
+            build_whole_graph(root, &database("before.db"), 1, &meta()).expect("pre build");
+            let (_, edges, _, unresolved) = dump_data(&database("before.db"));
+            assert!(edges.is_empty(), "{edges:?}");
+            assert_eq!(unresolved.len(), 1, "{module}: the call is counted once: {unresolved:?}");
+
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let original = root.join("cf").join(module).canonicalize().unwrap();
+            let interceptor = root.join("cfe").join(module).canonicalize().unwrap();
+            let key = original.to_string_lossy().into_owned();
+            for (from, to, text) in
+                [("before.db", "added.db", with.as_str()), ("added.db", "gone.db", without)]
+            {
+                write(root, &format!("cf/{module}"), text);
+                let profiles =
+                    recompute_profiles_for_test(root, std::slice::from_ref(&original)).unwrap();
+                let callers = crate::graph_db::caller_delta_plan(
+                    &database(from),
+                    &[(key.as_str(), &profiles[&key])],
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .expect("a private method keeps the update incremental");
+                assert_eq!(callers, std::slice::from_ref(&interceptor), "{module}: {to}");
+                let changed = [original.clone(), interceptor.clone()];
+                update_bodies_for_test(root, &database(from), &database(to), &changed, 1, &meta())
+                    .unwrap();
+                let full = database(&format!("full-{to}"));
+                build_whole_graph(root, &full, usize::MAX, &meta()).expect("full rebuild");
+                assert_eq!(dump_data(&database(to)), dump_data(&full), "{module}: {to}");
+            }
+            assert_eq!(dump_data(&database("gone.db")), dump_data(&database("before.db")));
+
+            let (_, edges, _, unresolved) = dump_data(&database("added.db"));
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            let id = if module == common {
+                "method/ext/Р/common/Ядро/Р_М".to_owned()
+            } else {
+                format!("method/file/cfe/{module}::Р_М")
+            };
+            assert!(edges.iter().all(|edge| edge.contains(&id)), "{edges:?}");
+            let answer = GraphDb::open(&database("added.db"))
+                .unwrap()
+                .neighbors(
+                    &asking_for_call_sites(&id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.edges.len(), 1, "two calls are one edge: {:?}", answer.edges);
+            assert_eq!(answer.edges[0].call_sites_total, Some(2), "{:?}", answer.edges);
+
+            // Retargeting `&Вместо("М")` to `&Вместо("Н")` on disk without rebuilding must mark
+            // the stale edge to `М` as drifted rather than confirming `ПродолжитьВызов` for `М`.
+            write(
+                root,
+                &format!("cfe/{module}"),
+                "&Вместо(\"Н\")\nПроцедура Р_М()\nПродолжитьВызов();\nПродолжитьВызов();\nКонецПроцедуры\n",
+            );
+            let drifted = GraphDb::open(&database("added.db"))
+                .unwrap()
+                .neighbors(
+                    &asking_for_call_sites(&id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(drifted.edges.len(), 1, "{:?}", drifted.edges);
+            assert_eq!(
+                drifted.edges[0].call_sites_unavailable,
+                Some(ide::SOURCE_DRIFTED),
+                "{module}: retargeted &Вместо must drift: {:?}",
+                drifted.edges[0]
+            );
+        }
+    }
+
+    /// Empty or NUL-containing `&Вместо(...)` targets must not leak into `unresolved_calls`, and
+    /// overwriting an ordinary call span with `ПродолжитьВызов()` must not confirm that edge.
+    #[test]
+    fn proceed_call_rejects_impossible_unresolved_names_and_unannotated_drift() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+        )
+        .unwrap();
+        for config in ["cf", "cfe"] {
+            write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+        }
+        write_common_module(
+            &root.join("cf"),
+            "Цель",
+            true,
+            "Процедура ДлинноеИмя1() Экспорт\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
+            "ProceedWithCall",
+            true,
+            "Процедура Считать() Экспорт\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
+            "Вызывающий",
+            true,
+            "Процедура П()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n\
+             Процедура ОбычныйМодуль()\nProceedWithCall.Считать();\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cf"),
+            "Ядро",
+            true,
+            "Процедура Цель(Цель) Экспорт\nКонецПроцедуры\n\
+             Процедура ДлинноеИмя1() Экспорт\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cfe"),
+            "Вызывающий",
+            true,
+            "&Вместо(\"\")\nПроцедура Пустой()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"А\0Б\")\nПроцедура СНулём()\nПродолжитьВызов();\nКонецПроцедуры\n",
+        );
+        write_common_module(
+            &root.join("cfe"),
+            "Ядро",
+            true,
+            "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nЦель.ДлинноеИмя1();\nКонецПроцедуры\n\
+             &Вместо(\"Цель\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов // вызов\n(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n    ПродолжитьВызов();\nКонецПроцедуры\n\
+             \x20\x20&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_БезАннотации()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"Цель\")\nПроцедура Расш_Оборван(Цель)\nПродолжитьВызов // вызов\n(Цель);\nКонецПроцедуры\n",
+        );
+
+        assert_eq!(
+            "Цель.ДлинноеИмя1()".len(),
+            "ПродолжитьВызов()".len(),
+            "replacement must keep exact byte offsets"
+        );
+        assert_eq!("Цель".len(), "Иное".len(), "target rename must keep exact byte offsets");
+
+        let db_path = root.join(".build/graph.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        build_whole_graph(root, &db_path, 1, &meta).expect("build");
+        let (_, _, _, unresolved) = dump_data(&db_path);
+        assert!(unresolved.is_empty(), "empty/NUL &Вместо targets must be skipped: {unresolved:?}");
+
+        // Overwrite `Цель.ДлинноеИмя1()` with `ПродолжитьВызов()` of the exact same byte length
+        // in an ordinary non-interceptor method: call_sites must report source_drifted.
+        write_common_module(
+            &root.join("cf"),
+            "Вызывающий",
+            true,
+            "Процедура П()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             Процедура ОбычныйМодуль()\nProceedWithCall.Считать();\nКонецПроцедуры\n",
+        );
+        // Same-byte drift inside an `&Вместо` extension module:
+        // 1) `Расш_Перехват`: ordinary call to another base module (`Цель.ДлинноеИмя1()`) replaced
+        //    with `ПродолжитьВызов()` of identical byte length -> must NOT confirm stale edge to `Цель`;
+        // 2) `Расш_Аргумент`: `&Вместо("Цель")` renamed to `&Вместо("Иное")` while argument `Цель`
+        //    remains inside `ПродолжитьВызов // вызов\n(Цель)` -> must drift;
+        // 3) `Расш_Коммент`: `    ПродолжитьВызов();` commented out as `//  ПродолжитьВызов();`
+        //    keeping identical byte offsets -> must drift;
+        // 4) `Расш_БезАннотации`: `  &Вместо(...)` commented out before `src_start` as
+        //    `//&Вместо(...)` keeping identical byte offsets -> must drift.
+        write_common_module(
+            &root.join("cfe"),
+            "Ядро",
+            true,
+            "&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Перехват()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"Иное\")\nПроцедура Расш_Аргумент(Цель)\nПродолжитьВызов // вызов\n(Цель);\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Коммент()\n//  ПродолжитьВызов();\nКонецПроцедуры\n\
+             //&Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_БезАннотации()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"ДлинноеИмя1\")\nПроцедура Расш_Живой()\nПродолжитьВызов();\nКонецПроцедуры\n\
+             &Вместо(\"Иное\")\nПроцедура Расш_Оборван(Цель)\nПродолжитьВызов // Цель метода\n(Цель);\nКонецПроцедуры\n",
+        );
+        let project = crate::graph::ProjectSnapshot::load(root);
+        let db = GraphDb::open(&db_path).unwrap();
+        let assert_drifted = |method_id: &str, why: &str| {
+            let answer = db
+                .neighbors(
+                    &asking_for_call_sites(method_id, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.edges.len(), 1, "{why}: {:?}", answer.edges);
+            assert_eq!(
+                answer.edges[0].call_sites_unavailable,
+                Some(ide::SOURCE_DRIFTED),
+                "{why}: {:?}",
+                answer.edges[0]
+            );
+        };
+        assert_drifted(
+            "method/common/Вызывающий/П",
+            "ordinary call overwritten with same-byte ПродолжитьВызов must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Перехват",
+            "call to another base module overwritten with same-byte ПродолжитьВызов must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Аргумент",
+            "&Вместо target rename must drift even with comment between ПродолжитьВызов and (arg)",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Оборван",
+            "truncated ПродолжитьВызов prefix with old target name inside comment must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_Коммент",
+            "commented-out ПродолжитьВызов at identical byte offsets must drift",
+        );
+        assert_drifted(
+            "method/ext/Р/common/Ядро/Расш_БезАннотации",
+            "commenting out &Вместо before src_start at identical byte offsets must drift",
+        );
+        let live = db
+            .neighbors(
+                &asking_for_call_sites("method/ext/Р/common/Ядро/Расш_Живой", ide::Direction::Out),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.edges.len(), 1, "{:?}", live.edges);
+        assert!(
+            live.edges[0].call_sites_unavailable.is_none(),
+            "unchanged &Вместо ПродолжитьВызов must stay confirmed: {:?}",
+            live.edges[0]
+        );
+        assert_eq!(live.edges[0].call_sites_total, Some(1));
+
+        // A qualified call on a common module literally named `ProceedWithCall` is an ordinary
+        // call, NOT a bare `ПродолжитьВызов(...)` call, so its call site must stay confirmed.
+        let qualified = db
+            .neighbors(
+                &asking_for_call_sites(
+                    "method/common/Вызывающий/ОбычныйМодуль",
+                    ide::Direction::Out,
+                ),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(qualified.edges.len(), 1, "{:?}", qualified.edges);
+        assert!(
+            qualified.edges[0].call_sites_unavailable.is_none(),
+            "qualified ProceedWithCall.Считать() must stay confirmed: {:?}",
+            qualified.edges[0]
+        );
+        assert_eq!(qualified.edges[0].call_sites_total, Some(1));
+
+        // Inverted declaration bounds in a corrupted SQLite row must report source_drifted
+        // rather than panicking when building `TextRange`.
+        drop(db);
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "UPDATE nodes SET src_start = 2, src_end = 1 WHERE id = 'method/ext/Р/common/Ядро/Расш_Живой'",
+                [],
+            )
+            .unwrap();
+        let db = GraphDb::open(&db_path).unwrap();
+        let corrupted = db
+            .neighbors(
+                &asking_for_call_sites("method/ext/Р/common/Ядро/Расш_Живой", ide::Direction::Out),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(corrupted.edges.len(), 1, "{:?}", corrupted.edges);
+        assert_eq!(
+            corrupted.edges[0].call_sites_unavailable,
+            Some(ide::SOURCE_DRIFTED),
+            "inverted src_start/src_end must report source_drifted without panicking: {:?}",
+            corrupted.edges[0]
+        );
+    }
+
     /// Two calls to one method from one body are ONE edge with TWO places, and each place
     /// cuts the call it stands for.
     ///

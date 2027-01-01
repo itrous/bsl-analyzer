@@ -25,6 +25,7 @@ use crate::graph_pg_overlay::PgGraphBackend;
 use crate::tools::location as loc;
 use bsl_search::FileKey;
 
+mod call_site_verify;
 mod completeness;
 pub(crate) use completeness::GraphCompletenessHints;
 
@@ -1329,7 +1330,7 @@ impl GraphDb {
         rows: &[&StoredEdge],
         roots: Option<&bsl_search::WorkspaceRoots>,
         from: Option<&StoredNode>,
-        to_name: Option<&str>,
+        to: Option<&StoredNode>,
         texts: &mut AnswerTexts,
         max_sites: usize,
     ) -> CallSitePlaces {
@@ -1382,17 +1383,10 @@ impl GraphDb {
 
         // Offsets come from the artefact, the text from disk NOW. The one thing a call site
         // can be checked against is the name it calls: BSL is case-insensitive, and a handler
-        // named in a string literal sits inside the same expression. An unnameable target
+        // named in a string literal sits inside the same expression. An interceptor calls its
+        // original by the platform name instead. An unnameable target
         // leaves nothing to check against, which is not the same as checking and passing.
-        let confirmed = to_name.is_some_and(|name| {
-            let needle = name.to_lowercase();
-            !needle.is_empty()
-                && spans.iter().all(|(start, end)| {
-                    text.get(*start as usize..*end as usize)
-                        .is_some_and(|slice| names_whole(&slice.to_lowercase(), &needle))
-                })
-        });
-        if !confirmed {
+        if !call_site_verify::call_sites_confirmed(roots, text, from, to, &spans) {
             return CallSitePlaces::unavailable(ide::SOURCE_DRIFTED);
         }
 
@@ -1827,15 +1821,14 @@ impl GraphDb {
             let first = rows[0];
             let sites = if params.call_sites {
                 let from = self.fetch_node(first.from.as_str())?;
-                // The name the edge calls is the only thing a recorded span can be checked
-                // against, so an endpoint the artefact cannot name leaves the span
-                // unverifiable — never verified-by-default against an empty needle.
-                let to_name = self.fetch_node(first.to.as_str())?.map(|node| node.name);
+                // The target node anchors both the called name and, for `ПродолжитьВызов`,
+                // the extended base module; a missing target leaves the span unverifiable.
+                let to = self.fetch_node(first.to.as_str())?;
                 self.call_site_places(
                     rows,
                     roots,
                     from.as_ref(),
-                    to_name.as_deref(),
+                    to.as_ref(),
                     &mut texts,
                     params.max_call_sites,
                 )

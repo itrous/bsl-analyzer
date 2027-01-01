@@ -1,10 +1,18 @@
 use rustc_hash::FxHashMap;
 use vfs::FileId;
 
-use hir::graph_index::{encode_folded_scope, encode_scope, BatchQueryRefs, GraphRowEncoder};
+use hir::graph_index::{encode_folded_scope, BatchQueryRefs, GraphRowEncoder};
 use hir::{GraphNode, ModuleId};
 
-use super::module_key_for_path;
+use super::{module_key_for_path, scope_for_path};
+
+/// The scope the reverse index keeps an unresolved call under. Only an interceptor calls into
+/// a module the metadata index does not key by name (a form, a command), and such modules
+/// share one scope: a lookup by method name may then return an interceptor of a namesake in
+/// another form, which costs a needless reprojection and never misses one.
+pub fn reference_scope_for_path(path: &str) -> String {
+    scope_for_path(path).unwrap_or_else(|| "file".to_owned())
+}
 
 /// Folded durable scope for a common or manager module path. Used for reverse references
 /// captured from semantic qualified calls; delegates NFC normalization and wire formatting
@@ -19,15 +27,13 @@ pub(super) fn encode_unresolved_calls(
     paths: &FxHashMap<FileId, String>,
     out: &mut Vec<(String, String, String)>,
 ) {
-    let scope_of = |m: ModuleId| -> Option<String> {
-        paths
-            .get(&m.file_id)
-            .and_then(|p| module_key_for_path(p))
-            .map(|k| encode_folded_scope(&k).unwrap_or_else(|| encode_scope(&k)))
+    let scope_of = |path: &String| {
+        folded_scope_for_path(path).unwrap_or_else(|| reference_scope_for_path(path))
     };
     for (caller, target, method_lower) in unresolved {
-        if let (Some(scope), Some(file)) = (scope_of(target), paths.get(&caller.file_id)) {
-            out.push((scope, method_lower, file.clone()));
+        if let (Some(target), Some(file)) = (paths.get(&target.file_id), paths.get(&caller.file_id))
+        {
+            out.push((scope_of(target), method_lower, file.clone()));
         }
     }
     for (caller, scope, method_lower) in unresolved_without_body {

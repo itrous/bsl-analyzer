@@ -69,6 +69,13 @@ pub fn interceptor_target(method: &SyntaxNode) -> Option<Interception> {
     })
 }
 
+/// Whether a bare call name is the platform `ПродолжитьВызов` / `ProceedWithCall` global, the
+/// call that re-enters the original base method from an `&Вместо` interceptor.
+pub fn is_proceed_with_call(name: &str) -> bool {
+    stdx::case::eq_ignore_case(name, "продолжитьвызов")
+        || name.eq_ignore_ascii_case("proceedwithcall")
+}
+
 /// A way an interceptor method's signature diverges from the base method it weaves onto.
 ///
 /// 1C requires every weaving method to declare the same parameter list as the extended

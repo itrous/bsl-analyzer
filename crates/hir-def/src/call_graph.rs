@@ -16,12 +16,16 @@ use intern::NormName;
 
 mod field_callee;
 
-pub(crate) use field_callee::merge_implicit_member_shadows;
+pub use crate::intercepted_calls::{
+    collect_intercepted_calls, confirm_around_proceed_call_sites,
+    slice_requires_proceed_verification,
+};
+use field_callee::resolve_inline_common_module_calls;
 pub use field_callee::{
     body_has_field_call, extract_body_qualified_module_calls, shadowed_field_bases,
     ModuleMemberShadowScopes, QualifiedModuleCall,
 };
-use field_callee::{resolve_inline_common_module_calls, DeadExprFilter};
+pub(crate) use field_callee::{merge_implicit_member_shadows, DeadExprFilter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleCallSummary {
@@ -168,6 +172,7 @@ impl ModuleCallSummary {
                         CallTarget::Local { .. }
                             | CallTarget::QualifiedModule { .. }
                             | CallTarget::ManagerAccess { method_name: Some(_), .. }
+                            | CallTarget::InterceptedMethod { .. }
                     )
             })
             .filter(|edge| seen_edges.insert((edge.caller, edge.target.clone(), edge.kind)))
@@ -474,6 +479,11 @@ pub enum CallTarget {
         /// `true` when the receiver was a bare identifier shadowed by a local/parameter/member
         /// binding; `false` for chained or computed receivers (`А.Б.Метод()`, `Ф().Метод()`).
         bare_receiver: bool,
+    },
+    /// `ПродолжитьВызов(…)` inside `&Вместо("M")`: a call of the method `M` the
+    /// interceptor replaces, in the configuration module its own module extends.
+    InterceptedMethod {
+        method_name: Name,
     },
     Unresolved,
 }
