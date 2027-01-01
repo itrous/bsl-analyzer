@@ -15077,12 +15077,13 @@ mod form_twin_tests {
         }
     }
 
-    /// Adding a symlink alias over an extension form changes its walked form key without changing
-    /// its canonical `.bsl` content hash. Editing the base form's `Form.xml` must fall back to a
-    /// full rebuild rather than drop the extension form's items under the old shared prefix.
+    /// Adding or removing a symlink alias over an extension form changes its walked form key
+    /// without changing its canonical `.bsl` content hash. Editing a `Form.xml` must fall back
+    /// to a full rebuild in both directions rather than drop or leak rows under the old key.
     #[cfg(unix)]
     #[test]
-    fn form_xml_edit_falls_back_when_namesake_form_gains_symlink_alias() {
+    fn form_xml_edit_falls_back_when_namesake_form_symlink_changes() {
+        // Case 1: symlink added after the initial build.
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_extension_workspace(root, false);
@@ -15094,11 +15095,31 @@ mod form_twin_tests {
         let xml = root.join("CommonForms/Card/Ext/Form.xml");
         let text = std::fs::read_to_string(&xml).unwrap();
         std::fs::write(&xml, text.replace("Code", "Number")).unwrap();
-
         assert!(
             matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
-            "symlinked namesake form must trigger a full rebuild on Form.xml edit"
+            "adding a symlink over a namesake form must trigger a full rebuild on Form.xml edit"
         );
+
+        // Case 2: symlink removed after the initial build (both base namesakes: Card and Alias).
+        for base_form in ["CommonForms/Card", "CommonForms/Alias"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            write_form_with_item(root, base_form, "Code");
+            write_form_with_item(root, "ext/a/CommonForms/Card", "Price");
+            let link = root.join("ext/a/CommonForms/Alias");
+            std::os::unix::fs::symlink("Card", &link).unwrap();
+            let graph = started_graph(root);
+
+            std::fs::remove_file(&link).unwrap();
+            let xml = root.join(format!("{base_form}/Ext/Form.xml"));
+            let text = std::fs::read_to_string(&xml).unwrap();
+            std::fs::write(&xml, text.replace("Code", "Number")).unwrap();
+            assert!(
+                matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
+                "removing a form symlink must trigger a full rebuild on {base_form}/Ext/Form.xml edit"
+            );
+        }
     }
 
     #[test]

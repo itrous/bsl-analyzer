@@ -539,6 +539,19 @@ impl GraphDbWriter {
         Ok(())
     }
 
+    /// Persist whether any form module in this build was reached through a symlinked path.
+    /// Incremental `Form.xml` updates read this flag so deleting a form symlink still triggers
+    /// a full rebuild instead of leaving stale rows under the previous walked form key.
+    pub(crate) fn write_has_symlinked_forms(&mut self, has_symlinked: bool) -> anyhow::Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', ?1)",
+                params![if has_symlinked { "1" } else { "0" }],
+            )
+            .context("writing has_symlinked_forms flag")?;
+        Ok(())
+    }
+
     /// Persist unresolved casing conflicts into a single `meta` row
     /// (`casing_variants`, newline-joined). The incremental fast path reads it to
     /// refuse a body-only update that touches such an object. Empty for the common,
@@ -1444,6 +1457,7 @@ pub(crate) fn build_graph_database_inner(
     let file_rows = file_rows?;
     writer.write_files(&file_rows)?;
     writer.write_casing_variants(&summary.casing_variant_objects)?;
+    writer.write_has_symlinked_forms(completeness::universe_has_symlinked_form(universe))?;
     writer.write_unresolved_calls(&summary.unresolved_calls)?;
     writer.write_dynamic_calls(&summary.dynamic_calls)?;
     writer.write_dynamic_queries(&summary.dynamic_queries)?;
@@ -1812,7 +1826,7 @@ pub(crate) fn local_metadata_delta(
             return Ok(None);
         }
     }
-    if !completeness::append_namesake_forms(universe, &mut owners, &mut forms) {
+    if !completeness::append_namesake_forms(&conn, universe, &mut owners, &mut forms)? {
         return Ok(None);
     }
     owners.sort();
@@ -2658,6 +2672,12 @@ fn write_body_patch(
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('casing_variants', ?1)",
                 params![set.into_iter().collect::<Vec<_>>().join("\n")],
+            )?;
+        }
+        if completeness::universe_has_symlinked_form(universe) {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', '1')",
+                [],
             )?;
         }
 

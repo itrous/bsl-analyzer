@@ -1,5 +1,5 @@
 use anyhow::Context;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use stdx::case::CaseExt;
@@ -349,43 +349,59 @@ pub(super) fn is_full_rebuild_only_mdo_owner(owner: &str) -> bool {
         || owner.starts_with("mdo/ExternalReport/")
 }
 
+/// Whether any form module in `universe` is reached through a symlinked path (its walked
+/// spelling differs from its canonical path and either spelling parses as a form module).
+pub(super) fn universe_has_symlinked_form(
+    universe: &crate::graph::universe::ScannedUniverse,
+) -> bool {
+    universe.files.iter().any(|(_, module_path)| {
+        let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
+        !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path)
+            && (ide::form_key_for_path(&walked.to_string_lossy().replace('\\', "/")).is_some()
+                || ide::form_key_for_path(&module_path.to_string_lossy().replace('\\', "/"))
+                    .is_some())
+    })
+}
+
 /// Add every form sharing a graph node with a `form/` id already in `owners`, together with its
 /// module. A base form and the extension form of the same name are one node, so replacing the
 /// rows of one takes away the rows of the other unless both are projected again.
 ///
-/// Returns `false` if any form module in `universe` is reached through a symlinked path while a
-/// `form/` owner is being replaced: a new or retargeted symlink can shift a form's walked key
-/// without changing its canonical `.bsl` fingerprint, so incremental prefix deletion must fall
-/// back to a full rebuild.
+/// Returns `Ok(false)` if any form module is currently reached through a symlinked path or was
+/// reached through one when the stored graph was built: creating, retargeting, or deleting a
+/// symlink can shift a form's walked key without changing its canonical `.bsl` fingerprint, so
+/// incremental prefix deletion must fall back to a full rebuild.
 pub(super) fn append_namesake_forms(
+    conn: &Connection,
     universe: &crate::graph::universe::ScannedUniverse,
     owners: &mut Vec<String>,
     forms: &mut Vec<PathBuf>,
-) -> bool {
+) -> anyhow::Result<bool> {
     let touched = collect_touched_form_keys(owners);
     if touched.is_empty() {
-        return true;
+        return Ok(true);
+    }
+    if universe_has_symlinked_form(universe) {
+        return Ok(false);
+    }
+    let had_symlinked_forms = conn
+        .query_row("SELECT value FROM meta WHERE key = 'has_symlinked_forms'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .is_none_or(|value| value != "0");
+    if had_symlinked_forms {
+        return Ok(false);
     }
     for (_, module_path) in &universe.files {
-        let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
-        let walked_text = walked.to_string_lossy().replace('\\', "/");
-        let walked_key = ide::form_key_for_path(&walked_text);
-        if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path) {
-            if walked_key.is_some()
-                || ide::form_key_for_path(&module_path.to_string_lossy().replace('\\', "/"))
-                    .is_some()
-            {
-                return false;
-            }
-            continue;
-        }
-        let Some((owner, form_name)) = walked_key else { continue };
+        let text = module_path.to_string_lossy().replace('\\', "/");
+        let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
         if touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
             owners.push(format_form_owner_id(owner, &form_name));
             forms.push(module_path.clone());
         }
     }
-    true
+    Ok(true)
 }
 
 /// Collect form owners and BSL paths owned by the MDO owners of a single XML file.
