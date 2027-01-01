@@ -197,6 +197,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 quote_corrections,
                 literal_map,
                 dynamic,
+                right_boundary_open,
             }) = query_fragment::extract_query_source(node, &value, torn)
             {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
@@ -232,6 +233,8 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     || completed_elsewhere
                     || (forgot_unclosed && error_ranges_in_bsl.is_empty());
 
+                let right_boundary_open =
+                    right_boundary_open || completed_elsewhere || forgot_unclosed;
                 let query = syntax::SdblQuery {
                     query_text: sdbl_text,
                     query_ast: Some(sdbl_ast),
@@ -239,6 +242,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     error_ranges_in_bsl,
                     literal_map,
                     incomplete,
+                    right_boundary_open,
                 };
 
                 ctx.pending_sdbl.push((node.text_range(), query));

@@ -158,11 +158,15 @@ pub(crate) fn lower_body_queries(
 /// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
 /// metadata-column source maps, and SDBL diagnostics while keeping the lowered
 /// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
+///
+/// The second tuple element carries `query_text.len()` when the fragment has an open right
+/// boundary (a subsequent operand or later write may continue an identifier standing at the
+/// very end of `query_text`).
 pub(crate) fn lower_body_queries_for_graph(
     db: &dyn ConfigsDatabase,
     file_id: FileId,
     body: &crate::Body,
-) -> Vec<sdbl_hir::SdblPackage> {
+) -> Vec<(sdbl_hir::SdblPackage, Option<syntax::TextSize>)> {
     let mut result = Vec::new();
     let mut resolver_ref: Option<Option<&dyn QueryMetadataResolver>> = None;
     let resolver = DbSdblResolver { db, file_id };
@@ -171,7 +175,11 @@ pub(crate) fn lower_body_queries_for_graph(
         let resolver_ref = *resolver_ref.get_or_insert_with(|| {
             db.file_has_visible_config(file_id).then_some(&resolver as &dyn QueryMetadataResolver)
         });
-        result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref));
+        let right_edge = query
+            .right_boundary_open
+            .then(|| syntax::TextSize::try_from(query.query_text.len()).ok())
+            .flatten();
+        result.push((sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref), right_edge));
     }
     result
 }

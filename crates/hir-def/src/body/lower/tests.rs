@@ -422,31 +422,25 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         collected_query_texts(r#"Начало() + "; УНИЧТОЖИТЬ ""ВТ""""#),
         ["; УНИЧТОЖИТЬ \"ВТ\""]
     );
-    // Adjacent constant operands inside a dynamic concatenation are joined into one run,
-    // preserving queries split across literals or following a query tail and `;`.
+    // A query after a separator or after a completed `//` comment in a later constant operand
+    // stays visible, and a package literal after a non-query prefix stays extracted.
     assert_eq!(
         collected_query_texts(
             r#"Начало() + " ИЗ Т" + "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
         ),
-        [" ИЗ Т; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
-    );
-    assert_eq!(
-        collected_query_texts(r#""ВЫБРАТЬ Т.Ссылка " + "ИЗ Справочник.Товары КАК Т" + Код"#),
-        ["ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
-    );
-    assert_eq!(
-        collected_query_texts(r#"Условие + "ВЫБРАТЬ * " + "ИЗ Справочник.Товары""#),
-        ["ВЫБРАТЬ * ИЗ Справочник.Товары"]
-    );
-    assert_eq!(
-        collected_query_texts(r#""ВЫБРАТЬ " + "1 КАК Поле ИЗ Справочник.Товары" + Код"#),
-        ["ВЫБРАТЬ 1 КАК Поле ИЗ Справочник.Товары"]
+        ["; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
     );
     assert_eq!(
         collected_query_texts(
             "Начало() + \"// цены\" + \"\n|ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т\""
         ),
-        ["// цены\nВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
+        ["\nВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
+    );
+    assert_eq!(
+        collected_query_texts(
+            r#""Запрос: " + Имя + "ВЫБРАТЬ 1 КАК Один; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т"]
     );
     // A trailing `//` comment in the opening does not swallow the following piece.
     assert_eq!(
@@ -470,6 +464,8 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
         r#"Имя + "; select item from catalog.""#,
         r#"Имя + "; select item from catalog. Retry later""#,
         r#"Имя + " выбрать файл " + "из каталога""#,
+        r#"Имя + " выбрать файл " + "из каталога как шаблон""#,
+        r#""Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон""#,
         r#"Имя + "; выбрать другой из списка""#,
         r#"Имя + "; select another item from list""#,
         r#"Имя + "; уничтожить их?""#,
@@ -486,13 +482,13 @@ fn a_separator_does_not_make_a_piece_of_text_a_query() {
     ] {
         assert!(collected_query_texts(value).is_empty(), "{value}");
     }
-    // A `//` comment started across adjacent constant operands swallows `; ВЫБРАТЬ ...` into
-    // the comment token instead of extracting a second query.
+    // A `//` comment started in the immediately preceding constant operand swallows `; ВЫБРАТЬ ...`
+    // in the next literal so it is not extracted as a separate query.
     assert_eq!(
         collected_query_texts(
             r#""ВЫБРАТЬ 1 КАК Один // " + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т" + Символы.ПС + Дополнение()"#
         ),
-        ["ВЫБРАТЬ 1 КАК Один // ; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т\n"]
+        ["ВЫБРАТЬ 1 КАК Один // "]
     );
     assert_eq!(
         collected_query_texts(

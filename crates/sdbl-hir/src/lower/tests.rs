@@ -5042,7 +5042,7 @@ mod condition_index_coverage {
                 q.hir.collect_dereference_chains(&mut chains);
                 q.hir.collect_referenced_objects(&mut objs);
             }
-            let table_keys: Vec<_> = tables.into_iter().cloned().collect();
+            let table_keys: Vec<_> = tables.into_iter().map(|(t, _)| t.clone()).collect();
             (table_keys, attrs, chains, objs)
         };
 

@@ -69,10 +69,10 @@ impl SdblHir {
     /// FROM/JOIN sources plus tables nested in subqueries, unions, and expression
     /// subqueries (WHERE/HAVING/SELECT/JOIN-ON/IN/CASE/virtual-table params).
     /// Unresolved (by-name-only) and temp tables carry no metadata and are absent.
-    pub fn collect_resolved_tables<'a>(&'a self, out: &mut Vec<&'a ResolvedTable>) {
+    pub fn collect_resolved_tables<'a>(&'a self, out: &mut Vec<(&'a ResolvedTable, TextRange)>) {
         for table in self.all_tables() {
             if let Some(meta) = &table.metadata {
-                out.push(meta);
+                out.push((meta, table.range));
             }
             for param in &table.virtual_table_params {
                 collect_expr_tables(param, out);
@@ -540,7 +540,7 @@ pub(crate) fn walk_level_expr<'a>(
 
 /// Recurse an expression, descending into embedded subqueries to collect their
 /// metadata-resolved tables.
-fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<&'a ResolvedTable>) {
+fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<(&'a ResolvedTable, TextRange)>) {
     match expr {
         ExprHir::Subquery { query, .. } => query.collect_resolved_tables(out),
         ExprHir::In { expr: inner, values, .. } => {

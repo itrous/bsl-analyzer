@@ -219,7 +219,9 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить(Имя + "; выбрать другой из списка");"#,
         r#"	Сообщить(Имя + "; уничтожить их?");"#,
         r#"	Сообщить("Не удалось пользователю " + Имя + " выбрать файл " + "из каталога");"#,
+        r#"	Сообщить("Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон");"#,
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога");"#,
+        r#"	Сообщить(Имя + " выбрать файл " + "из каталога как шаблон");"#,
     ] {
         let source = method(prose);
         assert!(
@@ -245,11 +247,11 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         1,
         "{implicit_alias_at_end}"
     );
-    // An implicit alias split across adjacent string literals receives `КАК ` right before the
-    // first piece of the alias (never between `+` and the second literal).
-    let split_alias = method(
-        "\tВозврат Новый Запрос(\"ВЫБРАТЬ Т.Код Co\" + \"de ИЗ Справочник.Товары КАК Т\" + Условие);",
-    );
+    // An implicit alias split across adjacent string literals in a constant concatenation
+    // receives `КАК ` right before the first piece of the alias (never between `+` and the
+    // second literal).
+    let split_alias =
+        method("\tВозврат Новый Запрос(\"ВЫБРАТЬ Т.Код Co\" + \"de ИЗ Справочник.Товары КАК Т\");");
     let split_diags = diagnostics_of(&split_alias, DiagnosticCode::AssignAliasFieldsInQuery);
     assert_eq!(split_diags.len(), 1, "{split_alias}");
     let edit = &split_diags[0].fixes[0].edits[0];

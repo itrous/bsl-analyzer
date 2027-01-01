@@ -2045,7 +2045,7 @@ fn rls_condition_objects(
         query.hir.collect_resolved_tables(&mut resolved);
         query.hir.collect_referenced_objects(&mut referenced);
     }
-    let tables = resolved.into_iter().filter_map(|table| match table {
+    let tables = resolved.into_iter().filter_map(|(table, _)| match table {
         sdbl_hir::ResolvedTable::Metadata { mdo_type, name, .. }
         | sdbl_hir::ResolvedTable::Register { mdo_type, name, .. } => {
             Some((*mdo_type, name.clone()))

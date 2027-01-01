@@ -17,7 +17,7 @@ use syntax::{SyntaxKind, SyntaxNode};
 use text_size::{TextRange, TextSize};
 
 use super::utils::{
-    first_member_is_strict_sdbl, has_sdbl_package_member, is_query_opener, looks_like_sdbl,
+    has_sdbl_package_member, has_sdbl_package_member_tokens, is_query_opener, looks_like_sdbl,
     split_first_significant_word,
 };
 
@@ -28,14 +28,15 @@ pub(super) enum ConcatRole {
     /// The first literal of a concatenation all of whose operands are constant strings; the
     /// pieces are the operands in order.
     Head(Vec<ConcatPiece>),
-    /// A later literal of a constant concatenation or of a maximal constant run inside a
-    /// dynamic concatenation: its text is part of the run's first literal.
+    /// A later literal of an all-constant concatenation: its text is part of the head's.
     Tail,
-    /// The first literal of a maximal consecutive constant run inside a concatenation that
-    /// also contains a run-time operand. `opening` holds the constant operands at the start
-    /// of the enclosing concatenation before the first run-time operand; `run` holds the
-    /// consecutive constant operands around this literal with no run-time operand between them.
-    Dynamic { opening: Vec<ConcatPiece>, run: Vec<ConcatPiece> },
+    /// An operand of a concatenation with a value known only at run time.
+    /// `opening` holds the constant operands at the start of the enclosing concatenation
+    /// before the first run-time operand; `preceding` holds the consecutive constant operands
+    /// immediately before this literal with no run-time operand between them;
+    /// `right_boundary_open` is true when a subsequent operand may continue an identifier
+    /// standing at the very end of this literal.
+    Dynamic { opening: Vec<ConcatPiece>, preceding: Vec<ConcatPiece>, right_boundary_open: bool },
 }
 
 pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
@@ -71,7 +72,7 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
             ConcatRole::Tail
         };
     }
-    let run = match inner_root {
+    let preceding = match inner_root {
         Some(run_root) => {
             let mut run_operands = Vec::new();
             let operands = if run_root == outer_root {
@@ -85,21 +86,62 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
                 while start > 0 && constant_piece(&operands[start - 1]).is_some() {
                     start -= 1;
                 }
-                let mut end = pos + 1;
-                while end < operands.len() && constant_piece(&operands[end]).is_some() {
-                    end += 1;
-                }
-                operands[start..end].iter().filter_map(constant_piece).collect()
+                operands[start..pos].iter().filter_map(constant_piece).collect()
             } else {
-                vec![ConcatPiece::Literal(literal.clone())]
+                Vec::new()
             }
         }
-        None => vec![ConcatPiece::Literal(literal.clone())],
+        None => Vec::new(),
     };
-    if first_literal(&run) == Some(literal) {
-        ConcatRole::Dynamic { opening, run }
-    } else {
-        ConcatRole::Tail
+    ConcatRole::Dynamic {
+        opening,
+        preceding,
+        right_boundary_open: next_operand_may_continue_ident(literal),
+    }
+}
+
+/// Whether the operand immediately following `literal` in an enclosing concatenation may
+/// continue an identifier standing at the very end of `literal` (either a dynamic operand or
+/// a constant string whose first character is an identifier character).
+fn next_operand_may_continue_ident(literal: &SyntaxNode) -> bool {
+    let mut current = literal.clone();
+    loop {
+        let top = unwrap_up(&current);
+        let Some(parent) = top.parent() else { return false };
+        if is_concatenation(&parent) {
+            let mut root = parent.clone();
+            loop {
+                let root_top = unwrap_up(&root);
+                match root_top.parent() {
+                    Some(p) if is_concatenation(&p) => root = p,
+                    _ => break,
+                }
+            }
+            let mut operands = Vec::new();
+            collect_operands(&root, &mut operands);
+            if let Some(pos) = operands.iter().position(|op| op == &current) {
+                for next in &operands[pos + 1..] {
+                    match constant_piece(next) {
+                        Some(ConcatPiece::Char(..)) => return false,
+                        Some(ConcatPiece::Literal(next_lit)) => {
+                            let Some(text) = extract_string_literal(&next_lit) else {
+                                return true;
+                            };
+                            if let Some(first) = text.chars().next() {
+                                return first.is_alphanumeric() || first == '_';
+                            }
+                        }
+                        None => return true,
+                    }
+                }
+            }
+            current = root;
+        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
+        {
+            current = parent;
+        } else {
+            return false;
+        }
     }
 }
 
@@ -115,6 +157,7 @@ pub(super) struct ExtractedQuerySource {
     pub(super) quote_corrections: Vec<(usize, usize)>,
     pub(super) literal_map: Option<LiteralTextMap>,
     pub(super) dynamic: bool,
+    pub(super) right_boundary_open: bool,
 }
 
 /// Extracts the SDBL query text and source mapping for a string literal when it holds a
@@ -133,23 +176,15 @@ pub(super) fn extract_query_source(
                 quote_corrections: Vec::new(),
                 literal_map: Some(map),
                 dynamic: false,
+                right_boundary_open: false,
             }),
         ConcatRole::Alone => {
-            looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false))
+            looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false, false))
         }
-        ConcatRole::Dynamic { opening, run } => {
-            if matches!(run.as_slice(), [ConcatPiece::Literal(_)]) {
-                holds_query(&opening, value).then(|| single_literal_source(node, value, torn, true))
-            } else {
-                extract_concatenated_text(&run).filter(|(text, _)| holds_query(&opening, text)).map(
-                    |(text, map)| ExtractedQuerySource {
-                        text,
-                        quote_corrections: Vec::new(),
-                        literal_map: Some(map),
-                        dynamic: true,
-                    },
-                )
-            }
+        ConcatRole::Dynamic { opening, preceding, right_boundary_open } => {
+            let known_query_opening = classify_dynamic_query(&opening, value)?;
+            active_after_preceding(&preceding, value, known_query_opening)
+                .then(|| single_literal_source(node, value, torn, true, right_boundary_open))
         }
     }
 }
@@ -159,6 +194,7 @@ fn single_literal_source(
     value: &str,
     torn: Option<(String, LiteralTextMap)>,
     dynamic: bool,
+    right_boundary_open: bool,
 ) -> ExtractedQuerySource {
     match torn {
         Some((text, map)) => ExtractedQuerySource {
@@ -166,6 +202,7 @@ fn single_literal_source(
             quote_corrections: Vec::new(),
             literal_map: Some(map),
             dynamic,
+            right_boundary_open,
         },
         None => match extract_sdbl_literal(node) {
             Some(extracted) => ExtractedQuerySource {
@@ -173,15 +210,47 @@ fn single_literal_source(
                 quote_corrections: extracted.quote_corrections,
                 literal_map: extracted.literal_map,
                 dynamic,
+                right_boundary_open,
             },
             None => ExtractedQuerySource {
                 text: value.to_owned(),
                 quote_corrections: Vec::new(),
                 literal_map: None,
                 dynamic,
+                right_boundary_open,
             },
         },
     }
+}
+
+/// Uses the SDBL lexer on `preceding + value` to verify that `value` still holds an active
+/// SDBL query rather than being swallowed by an unclosed `//` comment, string literal, or
+/// split token started in the immediately preceding constant operands.
+fn active_after_preceding(
+    preceding: &[ConcatPiece],
+    value: &str,
+    known_query_opening: bool,
+) -> bool {
+    if preceding.is_empty() {
+        return true;
+    }
+    let mut combined = String::new();
+    for piece in preceding {
+        match piece {
+            ConcatPiece::Literal(node) => {
+                let Some(part) = extract_string_literal(node) else {
+                    return true;
+                };
+                combined.push_str(&part);
+            }
+            ConcatPiece::Char(ch, _) => combined.push(*ch),
+        }
+    }
+    let prefix_len = combined.len();
+    combined.push_str(value);
+    let tokens = lexer::sdbl::tokenize_sdbl(&combined);
+    let start_idx = tokens.partition_point(|tok| tok.offset < prefix_len);
+    has_sdbl_package_member_tokens(&tokens[start_idx..], known_query_opening)
 }
 
 enum OpeningKind {
@@ -229,33 +298,32 @@ fn classify_opening(pieces: &[ConcatPiece]) -> OpeningKind {
     }
 }
 
-/// Whether a constant run concatenated with a run-time value holds a query; `opening` is what
-/// the assembled text is known to open with.
+/// Returns `Some(known_query_opening)` when a literal concatenated with a run-time value
+/// holds a query, or `None` otherwise; `opening` is what the assembled text is known to open with.
 ///
-/// The first word of the run does not settle the question: a piece of a package may open with
-/// a separator or with the end of an earlier query. Ordinary text can also hold words of the
-/// query language (`"Не удалось " + Имя + " выбрать файл из каталога"` or `"; выбрать файл из
-/// каталога"`), so a concatenation known to open with non-query text is never treated as a
-/// package and only extracts a piece that itself opens with strongly attested SDBL; when the
-/// opening is unknown, every candidate member must carry unambiguous SDBL structure.
-pub(super) fn holds_query(opening: &[ConcatPiece], piece: &str) -> bool {
+/// The first word of the literal does not settle the question: a piece of a package may open
+/// with a separator or with the end of an earlier query. Ordinary text can also hold `;`
+/// followed by words of the query language, so parts of a piece count only when the assembled
+/// text opens with a query, or — if the beginning is unknown — when the piece opens with `;`
+/// and a member carries SDBL structure beyond plain prose.
+fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str) -> Option<bool> {
+    if looks_like_sdbl(piece) {
+        return Some(true);
+    }
+    if !piece.contains(';') {
+        return None;
+    }
     match classify_opening(opening) {
+        OpeningKind::NonQuery => None,
         OpeningKind::Query(opening_text) => {
-            if looks_like_sdbl(piece) {
-                return true;
-            }
-            if !piece.contains(';') {
-                return false;
-            }
             let in_package = looks_like_sdbl(&opening_text)
                 || skip_sdbl_trivia(piece).starts_with(';')
                 || looks_like_sdbl(&format!("{opening_text}\n{piece}"));
-            in_package && has_sdbl_package_member(piece, true)
+            (in_package && has_sdbl_package_member(piece, true)).then_some(true)
         }
-        OpeningKind::NonQuery => looks_like_sdbl(piece) && first_member_is_strict_sdbl(piece),
-        OpeningKind::Unknown => {
-            (looks_like_sdbl(piece) || piece.contains(';')) && has_sdbl_package_member(piece, false)
-        }
+        OpeningKind::Unknown => (skip_sdbl_trivia(piece).starts_with(';')
+            && has_sdbl_package_member(piece, false))
+        .then_some(false),
     }
 }
 

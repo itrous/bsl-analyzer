@@ -296,7 +296,7 @@ fn inline_table_subquery_and_outer_alias_attributes_are_collected_for_graph() {
             "outer alias attribute `Задание.Комментарий` inside inline table must be collected: {attrs:?}"
         );
         assert!(
-            tables.iter().any(|t| matches!(
+            tables.iter().any(|(t, _)| matches!(
                 t,
                 sdbl_hir::ResolvedTable::Metadata { mdo_type: MdoType::Catalog, name, .. }
                     if name == "Причины"

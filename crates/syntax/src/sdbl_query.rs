@@ -50,6 +50,11 @@ pub struct SdblQuery {
     /// later by concatenation or substitution, or carries placeholders. Its parse
     /// errors are those of the piece, not of a query the platform executes.
     pub incomplete: bool,
+
+    /// Whether a following operand or later write may continue an identifier standing
+    /// at the very end of `query_text`, so a resolved table reaching `query_text.len()`
+    /// may be only a prefix of the runtime name.
+    pub right_boundary_open: bool,
 }
 
 impl SdblQuery {

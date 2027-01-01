@@ -46,20 +46,18 @@ pub(super) fn is_query_opener(word: &str) -> bool {
 /// paired with `AS`/`WHERE`), and `DROP` must name a single table target (identifier or SDBL
 /// vocabulary word, `&param`, parenthesized word/param, or string literal).
 pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> bool {
-    let tokens = tokenize_sdbl(text);
+    has_sdbl_package_member_tokens(&tokenize_sdbl(text), known_query_opening)
+}
+
+/// Token-slice variant of [`has_sdbl_package_member`] so callers that already tokenized a
+/// wider SDBL prefix can inspect the remaining tokens without re-lexing.
+pub(super) fn has_sdbl_package_member_tokens(
+    tokens: &[SdblToken],
+    known_query_opening: bool,
+) -> bool {
     tokens
         .split(|tok| tok.kind == SdblTokenKind::Semicolon)
         .any(|member| is_sdbl_package_member(member, known_query_opening))
-}
-
-/// Whether the first `;`-delimited member of `text` is a strongly attested SDBL query
-/// (`known_query_opening = false`).
-pub(super) fn first_member_is_strict_sdbl(text: &str) -> bool {
-    let tokens = tokenize_sdbl(text);
-    tokens
-        .split(|tok| tok.kind == SdblTokenKind::Semicolon)
-        .next()
-        .is_some_and(|member| is_sdbl_package_member(member, false))
 }
 
 fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bool {
