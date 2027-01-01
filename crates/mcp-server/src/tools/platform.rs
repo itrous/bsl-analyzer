@@ -93,24 +93,15 @@ pub(crate) fn list_platform(
     name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let needle_raw = name.map(str::to_lowercase);
-    let needle_decoded = needle_raw.as_deref().map(bsl_platform::display_type_name);
-    let matches_name = |text: &str| {
-        let Some(decoded) = needle_decoded.as_deref() else { return true };
-        if text.contains(decoded) {
-            return true;
-        }
-        let Some(raw) = needle_raw.as_deref() else { return false };
-        raw.contains('&')
-            && text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").contains(raw)
-    };
+    let needle = name.map(str::to_lowercase);
     let entries: Vec<&CatalogEntry> = platform_catalog(platform)
         .entries
         .iter()
         .filter(|entry| kind.is_none_or(|kind| entry.reference.kind == kind))
         .filter(|entry| {
-            matches_name(&entry.name_lower)
-                || entry.english_lower.as_deref().is_some_and(matches_name)
+            needle.as_deref().is_none_or(|needle| {
+                entry.search_names.iter().any(|candidate| candidate.contains(needle))
+            })
         })
         .collect();
     let shown = shown_within_budget(&entries, max_output_tokens.saturating_mul(4))?;
@@ -190,8 +181,8 @@ struct PlatformCatalog {
 struct CatalogEntry {
     reference: PlatformReference,
     line: String,
-    name_lower: String,
-    english_lower: Option<String>,
+    /// Lowercased decoded names plus raw corpus forms when HTML entities were decoded.
+    search_names: Vec<String>,
     /// Serialized length of `reference` as an item of the answer.
     item_bytes: usize,
     /// Length of `line` inside the answer's escaped text, without quotes.
@@ -199,7 +190,7 @@ struct CatalogEntry {
 }
 
 impl CatalogEntry {
-    fn new(reference: PlatformReference) -> Self {
+    fn new(reference: PlatformReference, mut raw_lower: Vec<String>) -> Self {
         let line = if reference.owner.is_empty() {
             format!("{}: {} [{}]", reference.kind.as_str(), reference.name, reference.reference_id)
         } else {
@@ -211,9 +202,12 @@ impl CatalogEntry {
                 reference.reference_id
             )
         };
+        raw_lower.push(reference.name.to_lowercase());
+        if let Some(english) = reference.english_name.as_deref() {
+            raw_lower.push(english.to_lowercase());
+        }
         Self {
-            name_lower: reference.name.to_lowercase(),
-            english_lower: reference.english_name.as_deref().map(str::to_lowercase),
+            search_names: raw_lower,
             item_bytes: serialized_bytes(&reference),
             line_bytes: serialized_bytes(&line) - 2,
             line,
@@ -271,33 +265,50 @@ fn platform_catalog(platform: &'static PlatformDataInner) -> &'static PlatformCa
                 + platform.all_constructors().len()
                 + platform.all_global_functions().len(),
         );
-        targets.extend(
-            platform
-                .all_types()
-                .iter()
-                .enumerate()
-                .map(|(index, item)| (reference_for_type(item), CatalogTarget::Type(index))),
-        );
-        targets.extend(platform.all_methods().iter().enumerate().map(|(index, item)| {
-            (reference_for_method(platform, item), CatalogTarget::Method(index))
-        }));
-        targets.extend(platform.all_properties().iter().enumerate().map(|(index, item)| {
-            (reference_for_property(platform, item), CatalogTarget::Property(index))
-        }));
-        targets.extend(platform.all_constructors().iter().enumerate().map(|(index, item)| {
-            (reference_for_constructor(platform, item), CatalogTarget::Constructor(index))
-        }));
-        targets.extend(platform.all_global_functions().iter().enumerate().map(|(index, item)| {
-            (reference_for_global_function(platform, item), CatalogTarget::GlobalFunction(index))
-        }));
+        let mut push = |reference, target, name: &str, english: &str| {
+            let raw = [name, english]
+                .into_iter()
+                .filter(|s| s.contains('&'))
+                .map(str::to_lowercase)
+                .collect();
+            targets.push((reference, target, raw));
+        };
+        for (i, item) in platform.all_types().iter().enumerate() {
+            push(reference_for_type(item), CatalogTarget::Type(i), &item.name, &item.english_name);
+        }
+        for (i, item) in platform.all_methods().iter().enumerate() {
+            let reference = reference_for_method(platform, item);
+            push(reference, CatalogTarget::Method(i), &item.name, &item.english_name);
+        }
+        for (i, item) in platform.all_properties().iter().enumerate() {
+            let reference = reference_for_property(platform, item);
+            push(reference, CatalogTarget::Property(i), &item.name, &item.english_name);
+        }
+        for (i, item) in platform.all_constructors().iter().enumerate() {
+            let reference = reference_for_constructor(platform, item);
+            push(reference, CatalogTarget::Constructor(i), &constructor_name(item), "");
+        }
+        for (i, item) in platform.all_global_functions().iter().enumerate() {
+            let reference = reference_for_global_function(platform, item);
+            push(reference, CatalogTarget::GlobalFunction(i), &item.name, &item.english_name);
+        }
 
         let by_reference_id = index_reference_ids(
-            targets.iter().map(|(reference, target)| (reference.reference_id.clone(), *target)),
+            targets.iter().map(|(reference, target, _)| (reference.reference_id.clone(), *target)),
         );
-        let mut references: Vec<_> = targets.into_iter().map(|(reference, _)| reference).collect();
-        sort_platform_references(&mut references);
+        targets.sort_by_cached_key(|(item, _, _)| {
+            (
+                item.kind,
+                item.owner.to_lowercase(),
+                item.name.to_lowercase(),
+                item.reference_id.clone(),
+            )
+        });
         PlatformCatalog {
-            entries: references.into_iter().map(CatalogEntry::new).collect(),
+            entries: targets
+                .into_iter()
+                .map(|(reference, _, raw_lower)| CatalogEntry::new(reference, raw_lower))
+                .collect(),
             by_reference_id,
         }
     })
@@ -624,12 +635,6 @@ fn reference_for_global_function(
         platform.get_global_function_docs(item.id).and_then(|docs| non_empty(&docs.description)),
         json!(["global_function", item.name.as_str(), english_name, signature]),
     )
-}
-
-fn sort_platform_references(references: &mut [PlatformReference]) {
-    references.sort_by_cached_key(|item| {
-        (item.kind, item.owner.to_lowercase(), item.name.to_lowercase(), item.reference_id.clone())
-    });
 }
 
 /// The id is built from the names as the catalog keeps them, so ids handed out earlier still open;
@@ -1538,29 +1543,12 @@ fn search_member_of_type(
         return Ok(card);
     }
     if let Some(owner) = platform.get_type(type_name) {
-        if is_name_pattern(&owner.name) {
-            let exact = (!platform.is_ambiguous_type_name(type_name))
-                .then(|| {
-                    [&owner.name, &owner.english_name].into_iter().find_map(|candidate| {
-                        (!candidate.is_empty()
-                            && !stdx::case::eq_ignore_case(candidate, type_name)
-                            && !platform.is_ambiguous_type_name(candidate))
-                        .then(|| lookup_direct_member(platform, candidate, member_name))
-                        .flatten()
-                    })
-                })
-                .flatten();
-            if let Some(card) =
-                exact.or_else(|| lookup_template_member(platform, owner, member_name))
-            {
-                return Ok(card);
-            }
-        } else if !platform.is_ambiguous_type_name(type_name) {
-            // Legacy English aliases (e.g. `NotifyDescription`) and unique XDTO aliases
-            // resolve through `get_type` to a canonical type whose members are keyed under
-            // its canonical names rather than the alias itself. Only unambiguous canonical
-            // names may be consulted so a unique name like `FormItems` never falls through
-            // a shared Russian name (`ЭлементыФормы`) onto another type's member.
+        if !platform.is_ambiguous_type_name(type_name) {
+            // Legacy English aliases (e.g. `NotifyDescription`), unique XDTO aliases, and
+            // pattern types resolve through `get_type` to a canonical type whose members may
+            // be keyed under its canonical names rather than the alias itself. Only unambiguous
+            // canonical names may be consulted so a unique name like `FormItems` never falls
+            // through a shared Russian name (`ЭлементыФормы`) onto another type's member.
             for candidate in [&owner.english_name, &owner.name] {
                 if !candidate.is_empty()
                     && !stdx::case::eq_ignore_case(candidate, type_name)
@@ -1570,6 +1558,11 @@ fn search_member_of_type(
                         return Ok(card);
                     }
                 }
+            }
+        }
+        if is_name_pattern(&owner.name) {
+            if let Some(card) = lookup_template_member(platform, owner, member_name) {
+                return Ok(card);
             }
         }
         return Err(SyntaxHelpUnresolved::Name);
@@ -3387,6 +3380,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(structured(&decoded)["total"], 1, "decoded query must match");
+        let entity_fragment =
+            list_platform(Some(PlatformReferenceKind::Type), Some("LT;DOCUMENT NAME"), 6_000)
+                .unwrap();
+        assert_eq!(
+            structured(&entity_fragment)["total"],
+            5,
+            "substring inside an HTML entity must keep matching"
+        );
     }
 
     #[test]
@@ -3466,6 +3467,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(structured(&partial_escaped)["total"], 2);
+        let entity_fragment = super::list_platform(
+            platform,
+            Some(PlatformReferenceKind::Type),
+            Some("LT;OTHER DOCUMENT"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&entity_fragment)["total"], 1);
+        let entity_suffix =
+            super::list_platform(platform, Some(PlatformReferenceKind::Type), Some("gt;"), 6_000)
+                .unwrap();
+        assert_eq!(structured(&entity_suffix)["total"], 2);
     }
 
     #[test]
@@ -3496,24 +3509,36 @@ mod tests {
                 }
             ]
         });
-        let snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
-            corpus.to_string().as_bytes(),
-            r#"{"schema_version":1,"method_parameter_overrides":[]}"#,
-        )
-        .unwrap();
-        let mut help = bsl_platform::PlatformHelp::missing(
-            bsl_platform::PlatformHelpRequest::Unselected,
-            "fixture",
-        );
-        help.snapshot = snapshot;
-        let platform: &'static PlatformDataInner =
-            Box::leak(Box::new(PlatformDataInner::from_help(help)));
+        for swap_properties in [false, true] {
+            let mut snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+                corpus.to_string().as_bytes(),
+                r#"{"schema_version":1,"method_parameter_overrides":[]}"#,
+            )
+            .unwrap();
+            if swap_properties {
+                snapshot.properties.swap(0, 1);
+            }
+            let mut help = bsl_platform::PlatformHelp::missing(
+                bsl_platform::PlatformHelpRequest::Unselected,
+                "fixture",
+            );
+            help.snapshot = snapshot;
+            let platform: &'static PlatformDataInner =
+                Box::leak(Box::new(PlatformDataInner::from_help(help)));
 
-        let opened =
-            super::bsl_syntax_help(platform, "Код", Some("ДокументОбъект.<Имя документа>"), 6_000)
-                .unwrap();
-        assert_eq!(structured(&opened)["owner_type"], "DocumentObject.<Document name>");
-        assert_eq!(platform.get_type_properties("ДокументОбъект.<Имя документа>").len(), 1);
+            let first_owner = "ДокументОбъект.<Имя документа>";
+            assert_eq!(platform.get_type_properties(first_owner)[0].id, 1);
+            assert_eq!(platform.get_property(first_owner, "Код").unwrap().id, 1);
+            let first = super::bsl_syntax_help(platform, "Код", Some(first_owner), 6_000).unwrap();
+            assert_eq!(structured(&first)["owner_type"], "DocumentObject.<Document name>");
+
+            let second_owner = "DocumentObject.<Document name>";
+            assert_eq!(platform.get_type_properties(second_owner)[0].id, 2);
+            assert_eq!(platform.get_property(second_owner, "Код").unwrap().id, 2);
+            let second =
+                super::bsl_syntax_help(platform, "Код", Some(second_owner), 6_000).unwrap();
+            assert_eq!(structured(&second)["owner_type"], "DocumentObject.<Other document>");
+        }
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
@@ -4232,7 +4257,8 @@ mod catalog_equivalence {
         );
         for count in [0, 1, 2, 3, 40] {
             let references = synthetic_references(count);
-            let entries: Vec<_> = references.iter().cloned().map(CatalogEntry::new).collect();
+            let entries: Vec<_> =
+                references.iter().cloned().map(|r| CatalogEntry::new(r, Vec::new())).collect();
             let whole = legacy_list_platform(&references, None, None, usize::MAX).unwrap();
             let mut shown_values = HashSet::new();
             for budget in 0..=serialized_bytes(&whole) / 4 + 1 {

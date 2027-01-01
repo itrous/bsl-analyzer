@@ -441,6 +441,7 @@ impl PlatformDataInner {
         let mut properties_by_name = FxHashMap::default();
         let mut properties_by_type: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
         let mut manager_properties_by_prefix: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
+        let mut ru_property_aliases = Vec::new();
         for (idx, prop) in properties.iter().enumerate() {
             let en_type_key: SmolStr = prop.type_name.fold_lower().into();
             let ru_prop_key: SmolStr = prop.name.fold_lower().into();
@@ -452,11 +453,14 @@ impl PlatformDataInner {
             }
             properties_by_name.insert((en_type_key.clone(), ru_prop_key.clone()), idx);
             properties_by_name.insert((en_type_key.clone(), en_prop_key.clone()), idx);
-
             if let Some(ru_type_key) = type_en_to_ru.get(&en_type_key) {
-                properties_by_name.insert((ru_type_key.clone(), ru_prop_key), idx);
-                properties_by_name.insert((ru_type_key.clone(), en_prop_key), idx);
+                ru_property_aliases.push((ru_type_key.clone(), ru_prop_key, en_prop_key, idx));
             }
+        }
+        // Insert Russian aliases after canonical English keys so aliases never overwrite them.
+        for (ru_type_key, ru_prop_key, en_prop_key, idx) in ru_property_aliases {
+            properties_by_name.entry((ru_type_key.clone(), ru_prop_key)).or_insert(idx);
+            properties_by_name.entry((ru_type_key, en_prop_key)).or_insert(idx);
         }
         crate::element_names::index_property_aliases(
             &properties,
@@ -675,23 +679,16 @@ impl PlatformDataInner {
         &self.methods
     }
 
+    fn canonical_type_key<'a>(&'a self, key: &'a SmolStr) -> &'a SmolStr {
+        self.types_by_name.get(key).map_or(key, |&idx| &self.type_en_folded[idx])
+    }
+
     pub fn get_type_methods(&self, type_name: &str) -> Vec<&PlatformMethod> {
-        let lookup = |key: &SmolStr| -> Option<&[usize]> {
-            let en_type_key = match self.types_by_name.get(key) {
-                Some(&idx) => &self.type_en_folded[idx],
-                None => key,
-            };
-            self.methods_by_type.get(en_type_key).map(Vec::as_slice)
-        };
         let type_key: SmolStr = type_name.fold_lower().into();
-        let idxs = lookup(&type_key).or_else(|| {
-            let escaped = escape_placeholder_key(&type_key)?;
-            lookup(&escaped)
-        });
-        match idxs {
-            Some(idxs) => idxs.iter().map(|&i| &self.methods[i]).collect(),
-            None => Vec::new(),
-        }
+        let lookup = |key: &SmolStr| self.methods_by_type.get(self.canonical_type_key(key));
+        let idxs = lookup(&type_key)
+            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)));
+        idxs.map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.methods[i]).collect())
     }
 
     pub fn get_manager_methods(&self, manager_prefix: &str) -> Vec<&PlatformMethod> {
@@ -770,15 +767,14 @@ impl PlatformDataInner {
     pub fn get_property(&self, type_name: &str, prop_name: &str) -> Option<&PlatformProperty> {
         let type_key: SmolStr = type_name.fold_lower().into();
         let prop_key: SmolStr = prop_name.fold_lower().into();
-        let idx = self
-            .properties_by_name
-            .get(&(type_key.clone(), prop_key.clone()))
-            .or_else(|| {
-                let escaped = escape_placeholder_key(&type_key)?;
-                self.properties_by_name.get(&(escaped, prop_key))
-            })
-            .copied()?;
-        self.properties.get(idx)
+        let lookup = |key: &SmolStr| {
+            self.properties_by_name
+                .get(&(self.canonical_type_key(key).clone(), prop_key.clone()))
+                .or_else(|| self.properties_by_name.get(&(key.clone(), prop_key.clone())))
+        };
+        let idx = lookup(&type_key)
+            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)))?;
+        self.properties.get(*idx)
     }
 
     /// Where a property is available. One without a list of its own, which is what a value
@@ -797,10 +793,7 @@ impl PlatformDataInner {
 
     pub fn get_type_properties(&self, type_name: &str) -> Vec<&PlatformProperty> {
         let type_key: SmolStr = type_name.fold_lower().into();
-        let lookup = |key: &SmolStr| {
-            let en_key = self.types_by_name.get(key).map_or(key, |&idx| &self.type_en_folded[idx]);
-            self.properties_by_type.get(en_key)
-        };
+        let lookup = |key: &SmolStr| self.properties_by_type.get(self.canonical_type_key(key));
         let idxs = lookup(&type_key)
             .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)));
         idxs.map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.properties[i]).collect())
