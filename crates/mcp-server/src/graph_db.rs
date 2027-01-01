@@ -637,6 +637,7 @@ impl GraphDbWriter {
         self.conn
             .execute_batch(completeness::DYNAMIC_INDEXES_DDL)
             .context("finalising dynamic completeness indexes")?;
+        self.conn.execute_batch(bsl_delete::INDEX).context("building node_files index")?;
         resolve_index::rebuild_resolve_chunks(&self.conn)
             .context("building resolve_chunks index")?;
         Ok(())
@@ -1641,15 +1642,7 @@ fn incremental_safety_check(
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
-    let old_sql = "SELECT DISTINCT e.to_id FROM edges e JOIN nodes n ON e.from_id = n.id \
-         JOIN changed_file_keys changed ON changed.root_id = n.file_root_id \
-             AND changed.path = n.file_path \
-         WHERE e.to_id LIKE 'mdo/%' OR e.to_id LIKE 'attribute/%'";
-    let old_aux: HashSet<String> = {
-        let mut stmt = conn.prepare(old_sql)?;
-        let it = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        it.collect::<rusqlite::Result<_>>()?
-    };
+    let old_aux = bsl_delete::old_refs(conn)?;
     for id in &old_aux {
         if touches_variant(id) {
             return Err(UnsafeAuxCasing(format!(
@@ -2314,112 +2307,10 @@ pub(crate) const PATCH_SQL_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(test)]
 pub(crate) const PATCH_SQL_BUDGET_NOT_UNDER_TEST: Duration =
     test_utils::wait::hang_guard(PATCH_SQL_BUDGET);
-const PATCH_LOCK_WAIT: Duration = Duration::from_millis(250);
-
-/// A patch written to the graph database and not yet committed. Dropping it rolls the
-/// transaction back before the connection closes.
-pub(crate) struct PatchTransaction {
-    conn: Option<Connection>,
-    summary: Option<GraphBuildSummary>,
-}
-
-impl PatchTransaction {
-    /// Make the patch durable. On failure the transaction is rolled back where it can be; the
-    /// caller settles what the file holds by its `publication_id`.
-    pub(crate) fn commit(mut self) -> rusqlite::Result<GraphBuildSummary> {
-        let conn = self.conn.take().expect("a patch transaction commits once");
-        let summary = self.summary.take().expect("a patch transaction holds its summary");
-        match conn.execute_batch("COMMIT") {
-            Ok(()) => Ok(summary),
-            Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
-        }
-    }
-}
-
-impl Drop for PatchTransaction {
-    fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.execute_batch("ROLLBACK");
-        }
-    }
-}
-
-/// Write `patch` into the published graph database `db_path` inside one transaction, without
-/// committing it. Nothing else has the file open in this process (the caller holds reads back).
-/// The journal is kept between transactions and truncated to nothing, so a crash leaves a
-/// journal the next open rolls back: the file holds the old publication or the new one, never
-/// a mix. Data, derived counts, unread files, `publication_id`, revision, fingerprints and the
-/// final `force_stale` are all in this transaction; nothing is written after it.
-pub(crate) fn begin_body_patch(
-    db_path: &Path,
-    project: &crate::graph::ProjectSnapshot,
-    universe: &crate::graph::universe::ScannedUniverse,
-    patch: &BodyPatch,
-    meta: &GraphMeta,
-    force_stale: bool,
-    budget: Duration,
-) -> Result<PatchTransaction, PatchError> {
-    let failed = |error: rusqlite::Error| PatchError::Failed(error.into());
-    let conn = Connection::open(db_path).map_err(failed)?;
-    conn.busy_timeout(PATCH_LOCK_WAIT).map_err(failed)?;
-    // The settings that make a commit durable are read back: a connection that silently kept
-    // another journal mode or `synchronous` would weaken the file it writes into.
-    let mode: String =
-        conn.query_row("PRAGMA journal_mode = PERSIST", [], |r| r.get(0)).map_err(failed)?;
-    conn.execute_batch("PRAGMA journal_size_limit = 0; PRAGMA synchronous = FULL;")
-        .map_err(failed)?;
-    let synchronous: i64 =
-        conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).map_err(failed)?;
-    if !mode.eq_ignore_ascii_case("persist") || synchronous != 2 {
-        return Err(PatchError::Failed(anyhow::anyhow!(
-            "graph database refused durable settings: journal_mode={mode}, synchronous={synchronous}"
-        )));
-    }
-    match conn.execute_batch("BEGIN IMMEDIATE") {
-        Ok(()) => {}
-        Err(rusqlite::Error::SqliteFailure(code, _))
-            if code.code == rusqlite::ErrorCode::DatabaseBusy =>
-        {
-            return Err(PatchError::Busy);
-        }
-        Err(error) => return Err(failed(error)),
-    }
-    let interrupt = conn.get_interrupt_handle();
-    let transaction = PatchTransaction { conn: Some(conn), summary: None };
-
-    // The budget interrupts the statement in flight; the rollback follows when the
-    // transaction is dropped.
-    let (finished, timeout) = std::sync::mpsc::channel::<()>();
-    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watchdog = {
-        let expired = Arc::clone(&expired);
-        std::thread::spawn(move || {
-            if timeout.recv_timeout(budget) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                expired.store(true, std::sync::atomic::Ordering::SeqCst);
-                interrupt.interrupt();
-            }
-        })
-    };
-    let conn = transaction.conn.as_ref().expect("the connection is open until commit");
-    let started = std::time::Instant::now();
-    let written = write_body_patch(conn, project, universe, patch, meta, force_stale);
-    drop(finished);
-    let _ = watchdog.join();
-    // Finishing late is an overrun too: the budget bounds how long the file is held.
-    let overran = expired.load(std::sync::atomic::Ordering::SeqCst) || started.elapsed() > budget;
-    match written {
-        Ok(_) | Err(_) if overran => Err(PatchError::Budget),
-        Ok(summary) => {
-            let mut transaction = transaction;
-            transaction.summary = Some(summary);
-            Ok(transaction)
-        }
-        Err(error) => Err(PatchError::Failed(error)),
-    }
-}
+mod bsl_delete;
+mod metadata_delete;
+mod patch_transaction;
+pub(crate) use patch_transaction::begin_body_patch;
 
 /// A patch applied to a COPY of `src_path` written to `out_path`: the shape the equivalence
 /// tests compare against a full rebuild. The SQL is not held to [`PATCH_SQL_BUDGET`]: which
@@ -2501,28 +2392,7 @@ fn write_body_patch(
         // `mdo`/`form` from-endpoints — never method/module — and the form pass is
         // full-build-only, so the kind filter keeps reprojection from dropping form
         // structure it cannot re-emit.
-        tx.execute(
-            "INSERT OR IGNORE INTO affected_degree (id)
-             SELECT DISTINCT to_id FROM edges WHERE from_id IN
-             (SELECT n.id FROM nodes n JOIN changed_file_keys changed
-              ON changed.root_id = n.file_root_id AND changed.path = n.file_path
-              WHERE n.kind IN ('method', 'module'))",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM edges WHERE from_id IN \
-             (SELECT n.id FROM nodes n JOIN changed_file_keys changed \
-              ON changed.root_id = n.file_root_id AND changed.path = n.file_path \
-              WHERE n.kind IN ('method', 'module'))",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM nodes WHERE id IN \
-             (SELECT n.id FROM nodes n JOIN changed_file_keys changed \
-              ON changed.root_id = n.file_root_id AND changed.path = n.file_path \
-              WHERE n.kind IN ('method', 'module'))",
-            [],
-        )?;
+        bsl_delete::remove(tx)?;
 
         // A cold workspace with no BSL modules emits no graph projection at all.
         // Dropping all derived rows here makes the last-module transition exact and
@@ -2535,6 +2405,9 @@ fn write_body_patch(
         }
 
         if !metadata_node_prefixes.is_empty() {
+            if metadata_node_prefixes.iter().any(|prefix| prefix.contains('\0')) {
+                anyhow::bail!("invalid metadata prefix in incremental graph");
+            }
             tx.execute_batch(
                 "DROP TABLE IF EXISTS temp.metadata_node_prefixes;
                  CREATE TEMP TABLE metadata_node_prefixes (prefix TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -2561,48 +2434,7 @@ fn write_body_patch(
                     stmt.execute(params![id])?;
                 }
             }
-            // Replacing an owner must replace its own outgoing structural edges. Keep
-            // references from unchanged BSL and neighboring forms when their target node
-            // still exists in the new projection; those consumers are outside this patch
-            // and cannot be reconstructed by the metadata-only projector. Drop incoming
-            // edges only when the referenced owner node disappeared.
-            tx.execute(
-                "INSERT OR IGNORE INTO affected_degree (id)
-                 SELECT DISTINCT edges.to_id FROM edges
-                 WHERE EXISTS (
-                    SELECT 1 FROM metadata_node_prefixes p
-                    WHERE edges.from_id = p.prefix OR substr(edges.from_id, 1, length(p.prefix) + 1) = p.prefix || '/'
-                 ) OR EXISTS (
-                    SELECT 1 FROM metadata_node_prefixes p
-                    WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
-                      AND (
-                        NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
-                      )
-                 )",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM edges WHERE EXISTS (
-                    SELECT 1 FROM metadata_node_prefixes p
-                    WHERE edges.from_id = p.prefix OR substr(edges.from_id, 1, length(p.prefix) + 1) = p.prefix || '/'
-                 ) OR EXISTS (
-                    SELECT 1 FROM metadata_node_prefixes p
-                    WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
-                      AND (
-                        NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
-                      )
-                 )",
-                [],
-            )?;
-            tx.execute(
-                "DELETE FROM nodes WHERE EXISTS (
-                    SELECT 1 FROM metadata_node_prefixes p
-                    WHERE nodes.id = p.prefix OR substr(nodes.id, 1, length(p.prefix) + 1) = p.prefix || '/'
-                 )",
-                [],
-            )?;
+            metadata_delete::remove(tx)?;
         }
 
         // Re-insert the reprojected nodes, canonicalising aux ids against the store.
