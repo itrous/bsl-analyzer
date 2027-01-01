@@ -805,26 +805,13 @@ pub(crate) fn dictionary<'a>(
     snapshot: crate::graph::OptionalGraphSnapshot<'a>,
 ) -> Box<dyn FailingNameSource + 'a> {
     match index {
-        Some(index) => Box::new(SessionNames { index, db: snapshot.snapshot().map(|s| &*s.graph) }),
+        Some(index) => Box::new(SessionNames {
+            graph: &index.graph,
+            files: &index.files,
+            db: snapshot.snapshot().map(|s| &*s.graph),
+            failure: std::sync::OnceLock::new(),
+        }),
         None => Box::new(graph_name_source(graph, snapshot)),
-    }
-}
-
-fn graph_provider_state(
-    status: &crate::graph::GraphStatus,
-    has_snapshot: bool,
-) -> ide::ProviderState {
-    match status {
-        crate::graph::GraphStatus::Ready { .. } | crate::graph::GraphStatus::Loading
-            if has_snapshot =>
-        {
-            ide::ProviderState::Answered
-        }
-        crate::graph::GraphStatus::Ready { .. }
-        | crate::graph::GraphStatus::Idle
-        | crate::graph::GraphStatus::Loading => ide::ProviderState::NotReady,
-        crate::graph::GraphStatus::Failed(_) => ide::ProviderState::Failed,
-        crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
     }
 }
 
@@ -835,13 +822,13 @@ fn graph_name_source<'a>(
     if let Some(failure) = graph.non_building_failure() {
         return crate::graph_query::GraphNameSource::failed(failure);
     }
-    let absent_state = || match graph.status() {
-        crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
-        _ => ide::ProviderState::NotReady,
-    };
+    let status = graph.status();
     match snapshot {
         crate::graph::OptionalGraphSnapshot::Ready(snapshot)
-            if graph_provider_state(&graph.status(), true) == ide::ProviderState::Answered =>
+            if matches!(
+                status,
+                crate::graph::GraphStatus::Ready { .. } | crate::graph::GraphStatus::Loading
+            ) =>
         {
             crate::graph_query::GraphNameSource::answering(
                 &snapshot.graph,
@@ -849,7 +836,7 @@ fn graph_name_source<'a>(
             )
         }
         crate::graph::OptionalGraphSnapshot::Busy { .. } => {
-            let state = match graph.status() {
+            let state = match status {
                 crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
                 _ => ide::ProviderState::Busy,
             };
@@ -857,17 +844,27 @@ fn graph_name_source<'a>(
         }
         crate::graph::OptionalGraphSnapshot::Ready(_)
         | crate::graph::OptionalGraphSnapshot::Absent => {
-            crate::graph_query::GraphNameSource::absent(absent_state())
+            let state = match status {
+                crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
+                _ => ide::ProviderState::NotReady,
+            };
+            crate::graph_query::GraphNameSource::absent(state)
         }
     }
 }
 
 struct SessionNames<'a> {
-    index: &'a super::SessionIndex,
+    graph: &'a SessionGraph,
+    files: &'a SessionFiles,
     db: Option<&'a GraphDb>,
+    failure: std::sync::OnceLock<String>,
 }
 
-impl FailingNameSource for SessionNames<'_> {}
+impl FailingNameSource for SessionNames<'_> {
+    fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+}
 
 impl ide::ExternalNameSource for SessionNames<'_> {
     fn provider(&self) -> ide::ProviderId {
@@ -883,10 +880,11 @@ impl ide::ExternalNameSource for SessionNames<'_> {
         true
     }
     fn candidates(&self, query: &str, limit: usize) -> Result<ide::ProviderHits, String> {
-        self.index
-            .graph
-            .resolve(&self.index.files, self.db, query, limit)
-            .map_err(|e| e.to_string())
+        self.graph.resolve(self.files, self.db, query, limit).map_err(|e| {
+            let msg = e.to_string();
+            let _ = self.failure.set(msg.clone());
+            msg
+        })
     }
 }
 
@@ -1365,17 +1363,34 @@ EndProcedure";
         assert_eq!(source.state(), ide::ProviderState::NotReady);
         assert_eq!(source.failure(), None);
 
-        // Unusable replacement awaiting rebuild also stays `not_ready`.
+        // Unusable replacement awaiting a scheduled retry stays `not_ready`, while an
+        // unusable replacement whose reload stopped without a scheduled build reports `failed`.
         let rebuilding = crate::graph::GraphState::for_workspace(root.to_path_buf());
+        rebuilding.ensure_first_build();
+        crate::graph::test_support::wait_ready(&rebuilding);
         crate::graph::test_support::mark_graph_unusable(
             &rebuilding,
             "graph unavailable: a replaced graph file could not be installed; it is rebuilt",
         );
+        rebuilding.record_forced_quietly(1);
         let source = graph_name_source(&rebuilding, crate::graph::OptionalGraphSnapshot::Absent);
         assert_eq!(source.state(), ide::ProviderState::NotReady);
         assert_eq!(source.failure(), None);
 
-        // Non-retrying `Failed` keeps its reason across `Absent`, `Busy`, and `Ready`.
+        let stopped_unusable = crate::graph::GraphState::for_workspace(root.to_path_buf());
+        stopped_unusable.ensure_first_build();
+        crate::graph::test_support::wait_ready(&stopped_unusable);
+        crate::graph::test_support::mark_graph_unusable(
+            &stopped_unusable,
+            "graph unavailable: replacement cannot be reopened",
+        );
+        let source =
+            graph_name_source(&stopped_unusable, crate::graph::OptionalGraphSnapshot::Absent);
+        assert_eq!(source.state(), ide::ProviderState::Failed);
+        assert_eq!(source.failure(), Some("graph unavailable: replacement cannot be reopened"));
+
+        // Exhausted operation failure (`Ripeness::Exhausted`) keeps its reason across `Absent`,
+        // `Busy`, and `Ready`, and yields back to `not_ready` once fresh marks schedule a build.
         let failed = crate::graph::GraphState::for_workspace(root.to_path_buf());
         failed.ensure_first_build();
         crate::graph::test_support::wait_ready(&failed);
@@ -1391,5 +1406,74 @@ EndProcedure";
             assert_eq!(source.state(), ide::ProviderState::Failed);
             assert_eq!(source.failure(), Some("boom"));
         }
+
+        failed.marks_placed(5, 8);
+        let source = graph_name_source(&failed, crate::graph::OptionalGraphSnapshot::Absent);
+        assert_eq!(source.state(), ide::ProviderState::NotReady);
+        assert_eq!(source.failure(), None);
+    }
+
+    #[test]
+    fn session_names_captures_base_graph_sql_failure() {
+        use ide::ExternalNameSource as _;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["base", "main-ext", "session-ext"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("Configuration.xml"), "<Configuration/>")
+                .unwrap();
+        }
+        let base = project_model::Project::with_config(
+            root,
+            project_model::ProjectConfig {
+                configuration_root: Some("base".into()),
+                extensions: Some(vec![project_model::ExtensionDecl::Path("main-ext".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = Arc::new(
+            base.with_worktree_extensions(&[("main-ext".into(), "session-ext".into())]).unwrap(),
+        );
+        let shared_roots =
+            bsl_search::WorkspaceRoots::build(root, &root.join("base"), &[root.join("main-ext")]).0;
+        let view_roots = bsl_search::WorkspaceRoots::build(
+            root,
+            &root.join("base"),
+            &[root.join("session-ext")],
+        )
+        .0;
+        let base_backend = backend(root, &[]);
+        let view_backend = ide_host_core::WorktreeBackend::prepare(
+            &base_backend.snapshot(),
+            &view,
+            ide_host_core::WorkspaceCatalog::new(),
+            |_| Ok(()),
+            || false,
+        )
+        .unwrap();
+        let mut charge = super::super::pool::Pool::default().reserve(0).unwrap();
+        let files = SessionFiles::build(
+            view,
+            &base_backend.snapshot(),
+            &view_backend.snapshot(),
+            shared_roots,
+            view_roots,
+            &mut charge,
+            &|| false,
+        )
+        .unwrap();
+        let graph = SessionGraph::default();
+        let broken = GraphDb::from_connection(rusqlite::Connection::open_in_memory().unwrap());
+        let source = SessionNames {
+            graph: &graph,
+            files: &files,
+            db: Some(&broken),
+            failure: std::sync::OnceLock::new(),
+        };
+        let err = source.candidates("Hit", 10).unwrap_err();
+        assert_eq!(source.failure(), Some(err.as_str()));
+        assert!(err.contains("no such table: nodes"), "{err}");
     }
 }

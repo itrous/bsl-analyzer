@@ -151,12 +151,10 @@ pub fn resolve(
 ) -> (Value, loc::Completeness) {
     let name_query =
         ide::NameQuery { text: query, limit, categories: None, require_location: false, workspace };
-    let found = ide::lookup_names(db, &name_query, &[graph as &dyn ide::ExternalNameSource]);
-
     let mut body = serde_json::Map::new();
     body.insert("query".into(), json!(query));
     let completeness =
-        crate::tools::name_answer::NameAnswer::render(db, roots, &found, graph.failure())
+        crate::tools::name_answer::NameAnswer::lookup_and_render(db, roots, &name_query, graph)
             .insert_into(&mut body);
     (Value::Object(body), completeness)
 }

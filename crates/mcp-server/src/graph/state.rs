@@ -878,20 +878,7 @@ impl GraphState {
         // Asked once, and not at all when the answer cannot matter: a terminal lease is
         // latched, and confirming ownership can go to disk.
         let owns = !terminal && self.lease.owns_caches_now();
-        let (status, reload) = {
-            let inner = lock_recover(&self.inner);
-            (inner.status.clone(), inner.published.as_ref().map(|p| p.reload.clone()))
-        };
-        Facts {
-            ready: matches!(status, GraphStatus::Ready { .. }),
-            failed: matches!(status, GraphStatus::Failed(_)),
-            idle: matches!(status, GraphStatus::Idle),
-            in_flight: matches!(status, GraphStatus::Loading)
-                || matches!(reload, Some(ReloadState::Running)),
-            owns,
-            terminal,
-            stopping: self.stop.is_stopped(),
-        }
+        Facts { owns, terminal, ..self.local_facts() }
     }
 
     /// What the graph owes right now, for a test that must see a debt rather than a flag.
@@ -999,8 +986,10 @@ impl GraphState {
         self.wake_watcher();
     }
 
-    /// What every debt says about itself right now. A debt whose turn is NOW has no alarm
+    /// What every debt says about itself right now, for a test that must assert a debt has an
+    /// owner rather than merely that some alarm exists. A debt whose turn is NOW has no alarm
     /// — it is the executor's — so reading `wake_at` alone cannot tell "owned" from "lost".
+    #[cfg(test)]
     pub(super) fn debt_standing(&self, now: Instant) -> crate::graph::debt::Standing {
         let facts = self.facts();
         lock_recover(&self.debt).standing(now, facts)
@@ -2588,9 +2577,10 @@ impl GraphState {
 
     #[cfg(test)]
     pub(super) fn fail_without_retry(&self, reason: &str) {
-        let mut inner = lock_recover(&self.inner);
-        inner.status = GraphStatus::Failed(reason.to_owned());
-        inner.build_ticker = None;
+        self.record_admission_failure(FailureKind::Operation, |inner| {
+            inner.status = GraphStatus::Failed(reason.to_owned());
+            inner.build_ticker = None;
+        });
     }
 
     /// Who watches this graph's drift, and how. A graph whose watcher never started or has
