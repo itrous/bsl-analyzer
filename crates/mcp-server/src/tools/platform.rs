@@ -3408,11 +3408,29 @@ mod tests {
             "fixture",
         );
         help.snapshot = snapshot;
-        let platform = PlatformDataInner::from_help(help);
-        let second = reference_for_property(&platform, &platform.all_properties()[1]);
+        let platform: &'static PlatformDataInner =
+            Box::leak(Box::new(PlatformDataInner::from_help(help)));
+        let second = reference_for_property(platform, &platform.all_properties()[1]);
         let opened =
-            super::bsl_syntax_help(&platform, &second.name, Some(&second.owner), 6_000).unwrap();
+            super::bsl_syntax_help(platform, &second.name, Some(&second.owner), 6_000).unwrap();
         assert_eq!(structured(&opened)["owner_type"], "DocumentObject.<Other document>");
+
+        let escaped = super::list_platform(
+            platform,
+            Some(PlatformReferenceKind::Type),
+            Some("DocumentObject.&lt;Other document&gt;"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&escaped)["total"], 1);
+        let decoded = super::list_platform(
+            platform,
+            Some(PlatformReferenceKind::Type),
+            Some("DocumentObject.<Other document>"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&decoded)["total"], 1);
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
