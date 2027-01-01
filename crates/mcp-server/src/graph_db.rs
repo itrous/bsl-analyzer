@@ -916,10 +916,16 @@ fn changed_file_key(
     file: &str,
 ) -> (Option<String>, Option<String>) {
     #[cfg(windows)]
-    if let Some(roots) = roots {
+    if let Some(roots) = roots.filter(|_| project_model::is_bsl_source_path(Path::new(file))) {
         // Verbatim Windows paths require native separators, including after the prefix.
-        let native = file.replace('/', "\\");
-        let path = Path::new(&native);
+        let native;
+        let file = if file.contains('/') {
+            native = file.replace('/', "\\");
+            &native
+        } else {
+            file
+        };
+        let path = Path::new(file);
         if let Some(key) = roots.root_of(path, path) {
             return (Some(key.root_id), Some(key.path));
         }

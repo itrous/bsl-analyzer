@@ -952,11 +952,13 @@ impl GraphState {
             tracing::info!("incremental reload: external symlink target needs a full rebuild");
             return self.note_incremental("external_symlink_target");
         }
-        let diff = super::scan::classify_changes_with_roots(
+        let Some(diff) = super::scan::classify_changes_with_roots(
             &stored_fp,
             &pre.stats,
             project.search_roots.as_ref(),
-        );
+        ) else {
+            return self.note_incremental("unresolved_removed_key");
+        };
         let bsl_added =
             diff.added.iter().filter(|p| project_model::is_bsl_source_path(Path::new(p))).count();
         let bsl_removed =
@@ -3011,15 +3013,15 @@ fn catch_up_straddled_candidate(
             pending.resumable = false;
             return Ok(None);
         }
-        let diff = super::scan::classify_changes_with_roots(
+        let Some(diff) = super::scan::classify_changes_with_roots(
             &db.stored_fingerprints(),
             &universe.stats,
             project.search_roots.as_ref(),
-        );
-        if !diff.added.is_empty() || !diff.removed.is_empty() {
+        )
+        .filter(|diff| diff.added.is_empty() && diff.removed.is_empty()) else {
             pending.resumable = false;
             return Ok(None);
-        }
+        };
         let mut paths: std::collections::HashSet<PathBuf> =
             diff.modified.iter().map(PathBuf::from).collect();
         let by_key: std::collections::HashMap<_, _> = universe
@@ -10422,7 +10424,8 @@ extensions = [
             &stored,
             &scan_file_stats(root),
             project.search_roots.as_ref(),
-        );
+        )
+        .unwrap();
         assert!(
             diff.is_empty(),
             "unchanged workspace ⇒ empty diff: {:?}",
@@ -14127,7 +14130,8 @@ extensions = [
             &stored,
             &scan_file_stats(root),
             project.search_roots.as_ref(),
-        );
+        )
+        .unwrap();
         assert!(!diff.is_empty());
 
         let ends = |v: &[String], suffix: &str| {
@@ -14175,10 +14179,15 @@ extensions = [
         let stored =
             std::collections::HashMap::from([(key.clone(), before.persisted_content_hash())]);
         let changed = FileStat::for_test(&external_path, 2, 1);
-        let modified = classify_changes_with_roots(&stored, &[changed], Some(&roots));
-        let removed = classify_changes_with_roots(&stored, &[], Some(&roots));
+        let modified = classify_changes_with_roots(&stored, &[changed], Some(&roots)).unwrap();
+        let removed = classify_changes_with_roots(&stored, &[], Some(&roots)).unwrap();
         assert_eq!(modified.modified.as_slice(), std::slice::from_ref(&external_path));
-        assert_eq!(removed.removed, [external_path]);
+        let expected_removed = if cfg!(windows) {
+            roots.resolve_walked(&key).unwrap().to_string_lossy().into_owned()
+        } else {
+            external_path
+        };
+        assert_eq!(removed.removed, [expected_removed]);
 
         let expected = format!("{}/{}", key.root_id, key.path);
         assert_eq!(
@@ -15023,6 +15032,49 @@ mod form_twin_tests {
         let expected = full_projection(&cold);
         assert_eq!(served.0, expected.0, "nodes match a cold build");
         assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_rename_in_junction_extension_reloads_the_stored_root() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = &base.join("cf");
+        let ext = base.join("ext");
+        sample_workspace(root);
+        write(root, "Configuration.xml", "<Configuration/>");
+        write(&ext, "Configuration.xml", "<Configuration/>");
+        write(root, "bsl-analyzer.toml", "[source]\nroot = \".\"\nextensions = [{ name = \"Alias\", path = \"Alias\", scope = \"InfoBase\" }]\n");
+        write(
+            &ext,
+            "CommonModules/First/Ext/Module.bsl",
+            "Процедура Проба() Экспорт\nКонецПроцедуры",
+        );
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", r"cf\Alias", "ext"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let graph = started_graph(root);
+        let db = crate::cache::graph_db_path(root);
+        let keys = || {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn.prepare("SELECT file_root_id, file_path FROM nodes WHERE kind='method' AND name='Проба'").unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = keys();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].0.is_empty(), "{before:?}");
+        std::fs::rename(ext.join("CommonModules/First"), ext.join("CommonModules/FIRST")).unwrap();
+        assert_incremental_publish_matches_cold_build(&graph, root);
+        assert_eq!(
+            keys(),
+            vec![(before[0].0.clone(), "CommonModules/FIRST/Ext/Module.bsl".to_owned())]
+        );
     }
 
     /// A base form and the extension form of the same name share one node, so a patch that

@@ -493,11 +493,13 @@ pub(crate) struct WorkspaceDiff {
     pub(crate) modified: Vec<String>,
 }
 
+/// None means a removal cannot be attributed to its stored root. Never publish
+/// a point patch against a different file in that case.
 pub(crate) fn classify_changes_with_roots(
     stored: &std::collections::HashMap<bsl_search::FileKey, [u8; 32]>,
     current: &[FileStat],
     roots: Option<&bsl_search::WorkspaceRoots>,
-) -> WorkspaceDiff {
+) -> Option<WorkspaceDiff> {
     let mut added = Vec::new();
     let mut modified = Vec::new();
     let mut seen = HashSet::with_capacity(current.len());
@@ -516,6 +518,19 @@ pub(crate) fn classify_changes_with_roots(
     }
     let mut removed = Vec::new();
     for key in stored.keys().filter(|key| !seen.contains(*key)) {
+        // Patch identities must use the scan's spelling, even after a case-only rename.
+        // A declared extension junction can itself be below another canonical root.
+        #[cfg(windows)]
+        if project_model::is_bsl_source_path(Path::new(&key.path)) {
+            let roots = roots?;
+            let walked = roots.resolve_walked(key)?;
+            let text = walked.to_str()?;
+            if roots.root_of(&walked, &walked).as_ref() != Some(key) {
+                return None;
+            }
+            removed.push(text.to_owned());
+            continue;
+        }
         if let Some(path) = roots.and_then(|roots| roots.resolve(key)) {
             removed.push(path.to_string_lossy().into_owned());
         } else {
@@ -525,7 +540,7 @@ pub(crate) fn classify_changes_with_roots(
     added.sort();
     modified.sort();
     removed.sort();
-    WorkspaceDiff { added, removed, modified }
+    Some(WorkspaceDiff { added, removed, modified })
 }
 
 impl WorkspaceDiff {
@@ -1034,6 +1049,26 @@ pub(crate) fn classify_changes(
 #[cfg(test)]
 mod diff_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn removed_module_cannot_silently_move_to_a_nested_root() {
+        use bsl_search::WorkspaceRoots;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ext = root.join("ext");
+        let nested = ext.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let cf = root.join("cf");
+        std::fs::create_dir_all(&cf).unwrap();
+        let (previous, _) = WorkspaceRoots::build(&root, &cf, std::slice::from_ref(&ext));
+        let path = nested.join("Module.bsl");
+        let key = previous.root_of(&path, &path).unwrap();
+        let stored = std::collections::HashMap::from([(key, [0; 32])]);
+        let (current, rejected) = WorkspaceRoots::build(&root, &cf, &[ext, nested]);
+        assert!(rejected.is_empty());
+        assert!(classify_changes_with_roots(&stored, &[], Some(&current)).is_none());
+    }
 
     #[test]
     fn metadata_drift_is_seen_in_any_extension_spelling() {
