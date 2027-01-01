@@ -166,6 +166,24 @@ mod tests {
     }
 
     #[test]
+    fn a_function_added_to_the_built_in_facts_is_checked_in_form_code() {
+        let fixture = r#"
+//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+&НаКлиенте
+Процедура НаКлиенте()
+    УстановитьОтключениеЗащитыОтОпасныхДействий(Истина);
+КонецПроцедуры
+
+&НаСервере
+Процедура НаСервере()
+    УстановитьОтключениеЗащитыОтОпасныхДействий(Истина);
+КонецПроцедуры
+"#;
+        let diags = env_diags(fixture);
+        assert_eq!(diags.len(), 1, "only the client call is out of place: {diags:?}");
+    }
+
+    #[test]
     fn preprocessor_guard_narrows_environments() {
         let fixture = r#"
 //- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
