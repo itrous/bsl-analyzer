@@ -71,23 +71,35 @@ pub fn collect_intercepted_calls(
     }
 }
 
-/// Whether `slice` starts with a bare `ПродолжитьВызов` / `ProceedWithCall` call
-/// (`IDENT` followed — skipping BSL trivia — by `(`), as opposed to a qualified call on a
-/// receiver with that name (`ProceedWithCall.Method()`).
-pub fn slice_is_bare_proceed_call(slice: &str) -> bool {
+/// Whether `slice` must be verified as an interceptor's `ПродолжитьВызов` / `ProceedWithCall`
+/// call rather than by substring name matching.
+///
+/// Any slice starting with `ПродолжитьВызов` / `ProceedWithCall` goes through full-file
+/// interceptor verification unless its non-trivia tokens form a qualified call on a receiver
+/// with that name (`ProceedWithCall.Method(...)` or `ProceedWithCall[i].Method(...)`).
+/// Truncated or commented prefixes (such as `ПродолжитьВызов // Цель метода`) therefore never
+/// fall through to substring matching.
+pub fn slice_requires_proceed_verification(slice: &str) -> bool {
     let trimmed = slice.trim_start();
     let ident_end =
         trimmed.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(trimmed.len());
     if !is_proceed_with_call(&trimmed[..ident_end]) {
         return false;
     }
-    let mut tokens = lexer::tokenize(trimmed).into_iter().filter(|t| !t.kind.is_trivia());
-    let Some(first) = tokens.next() else {
+    let tokens: Vec<_> =
+        lexer::tokenize(trimmed).into_iter().filter(|t| !t.kind.is_trivia()).collect();
+    let Some(first) = tokens.first() else {
         return false;
     };
-    first.kind == lexer::TokenKind::Ident
-        && is_proceed_with_call(&first.text)
-        && matches!(tokens.next().map(|t| t.kind), Some(lexer::TokenKind::LParen))
+    if first.kind != lexer::TokenKind::Ident || !is_proceed_with_call(&first.text) {
+        return false;
+    }
+    let is_qualified_call =
+        matches!(
+            tokens.get(1).map(|t| t.kind),
+            Some(lexer::TokenKind::Dot | lexer::TokenKind::LBracket)
+        ) && matches!(tokens.last().map(|t| t.kind), Some(lexer::TokenKind::RParen));
+    !is_qualified_call
 }
 
 /// Whether `file_text` still parses a single `&Вместо("<expected_target>")` method at exact

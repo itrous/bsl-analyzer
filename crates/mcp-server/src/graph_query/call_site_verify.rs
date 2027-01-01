@@ -100,7 +100,7 @@ pub(super) fn call_sites_confirmed(
         let Some(slice) = text.get(start as usize..end as usize) else {
             return false;
         };
-        if hir::call_graph::slice_is_bare_proceed_call(slice) {
+        if hir::call_graph::slice_requires_proceed_verification(slice) {
             proceed_ranges.push(TextRange::new(start.into(), end.into()));
         } else if !names_whole(&slice.to_lowercase(), &needle) {
             return false;
