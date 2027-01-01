@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use super::{
-    is_self_name, EnvMemberKind, InferenceContext, InferenceDiagnostic, UnresolvedMethodKind,
+    is_self_name, BareNameOrigin, EnvMemberKind, InferenceContext, InferenceDiagnostic,
+    UnresolvedMethodKind,
 };
 use crate::field_enum::FieldInfo;
 use bsl_types::builders::Builders;
 use bsl_types::kind::TypeId;
 use hir_def::execution_env::EnvFlags;
 use hir_def::hir::Expr;
+use hir_def::resolver::Resolver;
 use hir_def::{ExprId, Name};
 use stdx::case::CaseExt;
 
@@ -335,6 +337,32 @@ impl InferenceContext<'_> {
         }
         self.form_self_receiver_name(base)?;
         crate::form_self::form_extension_property(self.db, &resolver, field)
+    }
+
+    /// The owner of a name the body writes. A write to an attribute of the form or the module's
+    /// own object gives that member a value: it does not make the name a local of the body, so
+    /// later reads keep the owner while their type still follows the written value.
+    pub(super) fn written_name_origin(
+        &self,
+        resolver: &Resolver,
+        name: &Name,
+        shadowed: bool,
+    ) -> BareNameOrigin {
+        if shadowed {
+            return BareNameOrigin::FlowLocal;
+        }
+        if !self.in_method_without_form_context()
+            && (crate::form_attr::is_form_attribute(self.db, resolver, name)
+                || crate::form_self::ordinary_form_surface_owns_name(self.db, resolver, name))
+        {
+            return BareNameOrigin::FormMember;
+        }
+        if crate::this_object_attr::is_writable_this_object_member(self.db, resolver, name)
+            || crate::this_object_attr::is_writable_this_record_set_member(self.db, resolver, name)
+        {
+            return BareNameOrigin::ObjectMember;
+        }
+        BareNameOrigin::FlowLocal
     }
 
     /// `ЭтотОбъект.Метод()` inside a client common module: select among sibling declarations

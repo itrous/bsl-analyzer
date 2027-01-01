@@ -29,15 +29,11 @@ pub(crate) fn lexical_object_field(owner: &MetadataObject, field: &FieldInfo) ->
     }
 }
 
-/// A member of the module's own object: of `ЭтотОбъект` in an object module, and of
-/// the value manager in a constant's value-manager module. There `ДополнительныеСвойства`,
-/// `Значение`, `ОбменДанными` and a separator the constant belongs to compile as bare names
-/// on 8.3.17 and 8.3.27, while a name the value manager lacks is "Переменная не определена".
-pub(crate) fn resolve_this_object_member(
+fn resolve_this_object_member_info(
     db: &dyn HirDatabase,
     resolver: &Resolver,
     name: &Name,
-) -> Option<TypeId> {
+) -> Option<(TypeId, bool)> {
     let (mdo_type, kind, mdo_name) =
         match crate::this_object::resolve_this_object_owner(db, resolver) {
             Some((mdo_type, mdo_name)) => {
@@ -57,7 +53,7 @@ pub(crate) fn resolve_this_object_member(
         if metadata.mdo.as_ref().is_some_and(|owner| !lexical_object_field(owner, &field)) {
             return None;
         }
-        return Some(field.ty);
+        return Some((field.ty, field.is_readonly));
     }
     // A data separator with `SeparatedDataUse::Independently` is hidden from separated
     // application sessions (so `lookup_field` omits it), yet compiles and evaluates as a
@@ -76,7 +72,43 @@ pub(crate) fn resolve_this_object_member(
     }) {
         return None;
     }
-    Some(crate::field_enum::attribute_type_to_typeid(db, &sep.attr_type, &obj_resolver))
+    Some((crate::field_enum::attribute_type_to_typeid(db, &sep.attr_type, &obj_resolver), false))
+}
+
+/// A member of the module's own object: of `ЭтотОбъект` in an object module, and of
+/// the value manager in a constant's value-manager module. There `ДополнительныеСвойства`,
+/// `Значение`, `ОбменДанными` and a separator the constant belongs to compile as bare names
+/// on 8.3.17 and 8.3.27, while a name the value manager lacks is "Переменная не определена".
+pub(crate) fn resolve_this_object_member(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> Option<TypeId> {
+    resolve_this_object_member_info(db, resolver, name).map(|(ty, _)| ty)
+}
+
+/// Whether `name` is a writable member of the module's own object (excluding read-only platform
+/// properties such as `Движения` or `Ссылка`, which cannot be assigned as object members).
+pub(crate) fn is_writable_this_object_member(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    resolve_this_object_member_info(db, resolver, name).is_some_and(|(_, readonly)| !readonly)
+}
+
+fn resolve_this_record_set_member_info(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> Option<(TypeId, bool)> {
+    let (mdo_type, mdo_name) = crate::this_object::resolve_this_record_set_owner(db, resolver)?;
+    let kind = hir_def::ty::MetadataKind::record_set_kind_for(mdo_type)?;
+    let module_id = resolver.module_id()?;
+    let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
+    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT);
+    crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name)
+        .map(|info| (info.ty, info.is_readonly))
 }
 
 pub(crate) fn resolve_this_record_set_member(
@@ -84,12 +116,15 @@ pub(crate) fn resolve_this_record_set_member(
     resolver: &Resolver,
     name: &Name,
 ) -> Option<TypeId> {
-    let (mdo_type, mdo_name) = crate::this_object::resolve_this_record_set_owner(db, resolver)?;
-    let kind = hir_def::ty::MetadataKind::record_set_kind_for(mdo_type)?;
-    let module_id = resolver.module_id()?;
-    let obj_resolver = crate::object_resolver::DbObjectResolver::new(db, module_id.file_id);
-    let receiver_id = db.metadata_ref(kind, mdo_name.as_str().to_string(), &FixedConfigCtx::ROOT);
-    crate::field_lookup::lookup_field(db, &obj_resolver, receiver_id, name).map(|info| info.ty)
+    resolve_this_record_set_member_info(db, resolver, name).map(|(ty, _)| ty)
+}
+
+pub(crate) fn is_writable_this_record_set_member(
+    db: &dyn HirDatabase,
+    resolver: &Resolver,
+    name: &Name,
+) -> bool {
+    resolve_this_record_set_member_info(db, resolver, name).is_some_and(|(_, readonly)| !readonly)
 }
 
 /// Whether `name` is a field of the module's own object that the borrowing rule keeps

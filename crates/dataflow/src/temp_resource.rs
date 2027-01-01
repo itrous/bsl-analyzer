@@ -8,6 +8,8 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+pub mod address;
+
 use crate::{DataflowResult, DataflowSolver, Direction, Lattice, Transfer, DEFAULT_MAX_ITERATIONS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

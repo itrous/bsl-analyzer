@@ -1,4 +1,4 @@
-use hir::{HirDatabase, TypeKernelDb, TypeKind};
+use hir::{DefDatabase, HirDatabase, TypeKernelDb, TypeKind};
 use ide::Analysis;
 use ide_db::base_db::{SourceDatabase, SourceRoot, SourceRootId};
 use ide_db::RootDatabaseImpl;
@@ -197,4 +197,57 @@ fn an_item_found_by_name_may_become_the_current_one() {
     let (db, file) = setup(source, "ФормаЭлемента");
     let diagnostics = mismatches(&db, file);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// The owners inference gives `Объект`, an attribute of the form, in the order of the source.
+fn owners_of_the_attribute(source: &str) -> Vec<Option<hir::BareNameOrigin>> {
+    let (db, file) = setup(source, "ФормаЭлемента");
+    let bodies = db.module_bodies_ref(hir::ModuleId::new(file));
+    let mut owners = Vec::new();
+    for (method, body) in bodies.iter_bodies() {
+        let inference = hir::infer_owner(&db, file, hir::DefWithBodyId::Method(method));
+        for (expr, node) in body.exprs_iter() {
+            if !matches!(node, hir::Expr::Path(name) if name.as_str() == "Объект") {
+                continue;
+            }
+            let written = match inference.assignment_target_resolution(expr) {
+                Some(hir::BareNameResolution::Resolved { origin, .. }) => Some(*origin),
+                _ => None,
+            };
+            owners.push(inference.bare_name_read_origin(expr).or(written));
+        }
+    }
+    owners
+}
+
+#[test]
+fn a_written_attribute_stays_a_member_of_the_form() {
+    use hir::BareNameOrigin::{FlowLocal, FormMember};
+
+    let method = |directive: &str, declaration: &str| {
+        format!(
+            "&{directive}\nПроцедура Тест()\n{declaration}    Объект = Новый Структура(\"Код\", 1);\n    Сообщить(Объект);\nКонецПроцедуры"
+        )
+    };
+    for directive in ["НаКлиенте", "НаСервере"] {
+        assert_eq!(
+            owners_of_the_attribute(&method(directive, "")),
+            [Some(FormMember), Some(FormMember)],
+            "{directive}"
+        );
+    }
+    let contextless = owners_of_the_attribute(&method("НаСервереБезКонтекста", ""));
+    assert_eq!(contextless.last(), Some(&Some(FlowLocal)), "{contextless:?}");
+    let declared = owners_of_the_attribute(&method("НаСервере", "    Перем Объект;\n"));
+    assert!(!declared.contains(&Some(FormMember)), "{declared:?}");
+}
+
+#[test]
+fn a_read_after_the_write_keeps_the_type_of_the_value() {
+    let source = "&НаСервере\nПроцедура Тест()\n    Объект = Новый ТаблицаЗначений;\n    Сообщить(Объект);\nКонецПроцедуры";
+    let (db, file) = setup(source, "ФормаЭлемента");
+    let analysis = Analysis::from_database(db);
+    let read = source.find("Сообщить(Объект)").unwrap() + "Сообщить(".len();
+    let hover = analysis.hover(file, read as u32, ide::Locale::Ru).expect("attribute hover");
+    assert!(hover.markup.contains("ТаблицаЗначений"), "{}", hover.markup);
 }

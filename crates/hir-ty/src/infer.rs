@@ -8716,26 +8716,28 @@ impl<'db> InferenceContext<'db> {
                 || crate::this_object_attr::standard_member_presence_unknown(
                     self.db, &resolver, name,
                 ));
+        let flow_origin =
+            self.written_name_origin(&resolver, name, user_shadows || body_binding_shadows);
         if !assignment_receiver_surface_missing {
             if bodywide_local
                 && !body_binding_shadows
                 && !self.assigned_var_names.contains(&flow_key)
             {
-                return found(self.db.unknown(), BareNameOrigin::FlowLocal, all_env);
+                return found(self.db.unknown(), flow_origin, all_env);
             }
             if scope_sensitive {
                 if assigned_in_body {
                     let ty = self.flow_local_type_at(name, expr_id);
                     let ty = self.refine_flow_local_type(name, expr_id, ty);
-                    return found(ty, BareNameOrigin::FlowLocal, all_env);
+                    return found(ty, flow_origin, all_env);
                 }
             } else {
                 if self.reset_vars.contains(&flow_key) {
-                    return found(self.db.unknown(), BareNameOrigin::FlowLocal, all_env);
+                    return found(self.db.unknown(), flow_origin, all_env);
                 }
                 if let Some(ty) = self.var_types.get(&flow_key).copied() {
                     let ty = self.refine_flow_local_type(name, expr_id, ty);
-                    return found(ty, BareNameOrigin::FlowLocal, all_env);
+                    return found(ty, flow_origin, all_env);
                 }
             }
         }

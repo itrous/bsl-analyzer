@@ -724,6 +724,18 @@ pub trait AnalysisProvider {
         hir::ValueOrigin::Unproven(hir::Unproven::OpaqueDefinition)
     }
 
+    /// Subset of `exprs` holding an object of the platform type with these Russian and English
+    /// names, by inference or by the documentation of the parameter they read.
+    fn platform_object_exprs(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _exprs: &[hir::ExprId],
+        _names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        rustc_hash::FxHashSet::default()
+    }
+
     /// Text facts of the requested comparison operands, proven in the given body. A provider
     /// that knows nothing proves nothing.
     fn text_comparison_facts(

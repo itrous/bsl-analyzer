@@ -10,6 +10,7 @@ pub mod db;
 mod definite_init;
 pub mod doc_see;
 pub mod doc_type_validation;
+mod documented_type;
 pub mod field_enum;
 pub mod field_lookup;
 pub mod form_attr;
@@ -73,6 +74,7 @@ pub use call_resolution::{
     PlatformSignatureSlot, TypeFallback, UserMethodId,
 };
 pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
+pub use documented_type::platform_object_exprs;
 pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
 pub use form_items::{
