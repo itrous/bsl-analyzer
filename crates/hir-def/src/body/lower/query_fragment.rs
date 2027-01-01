@@ -300,20 +300,23 @@ fn holds_query(
     let &first_semi = semi_offsets.first()?;
     let before_semi = &piece[..first_semi];
     let starts_with_semi = skip_sdbl_trivia(before_semi).is_empty();
-    let (first_word, after_first) = split_first_significant_word(opening);
-    let in_package = if !first_word.is_empty() {
-        let opening_is_sdbl = if starts_with_semi {
-            cached_opening_is_sdbl.unwrap_or_else(|| looks_like_sdbl(opening))
-        } else {
-            cached_opening_is_sdbl == Some(true)
-                || looks_like_sdbl(&format!("{opening}\n{before_semi}"))
-        };
-        opening_is_sdbl
-            || (is_query_opener(first_word)
-                && skip_sdbl_trivia(after_first).is_empty()
-                && starts_with_semi)
+    let in_package = if cached_opening_is_sdbl == Some(true) {
+        true
     } else {
-        starts_with_semi
+        let (first_word, after_first) = split_first_significant_word(opening);
+        if !first_word.is_empty() {
+            let opening_is_sdbl = if starts_with_semi {
+                cached_opening_is_sdbl.unwrap_or_else(|| looks_like_sdbl(opening))
+            } else {
+                looks_like_sdbl(&format!("{opening}\n{before_semi}"))
+            };
+            opening_is_sdbl
+                || (is_query_opener(first_word)
+                    && skip_sdbl_trivia(after_first).is_empty()
+                    && starts_with_semi)
+        } else {
+            starts_with_semi
+        }
     };
     if !in_package {
         return None;
