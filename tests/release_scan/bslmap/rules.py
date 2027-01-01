@@ -19,7 +19,7 @@ from .server import Down, Server, clean_env, crashed, ready
 from .units import variants
 
 BAD = re.compile("еправильн|е рекоменд|рабатыван|шибочн|лохо|отмечает|некорректн", re.I)
-NEEDS_OBJECTS = {"UnresolvedMetadataPath"}  # в примере «Правильно» названы объекты, которых в эталоне нет
+NEEDS_OBJECTS = {"UnresolvedMetadataPath", "DocCommentRefLink"}  # в примере «Правильно» названы объекты, которых в эталоне нет
 GOOD = re.compile("^правильн|^корректн|исправлен|^рекоменд|^лучше|^хорошо", re.I)
 
 

@@ -1348,6 +1348,14 @@ class Summary(unittest.TestCase):
         scan.stops(new, old, diff, [])
         self.assertIn("  b: проверка раньше проходила", report.summary(new, diff))
 
+    def test_names_new_failures(self) -> None:
+        """Выпуск они не останавливают, поэтому имя в сводке - единственная подсказка, что смотреть на карте."""
+        old, new = rep("1.0.0", check("a", "fail")), rep("1.1.0", check("a", "fail"), check("rule.R.верный", "fail"), check("rule.R.есть"))
+        self.assertIn("  новые сбои  rule.R.верный\n", report.summary(new, report.compare(new, old)))
+        self.assertNotIn("  новые сбои  ", report.summary(old, report.compare(old, old)))
+        new["checks"] += [check(f"n{k}", "fail") for k in range(10)]
+        self.assertIn(", n8 и ещё 1\n", report.summary(new, report.compare(new, old)))
+
 
 class Shape(unittest.TestCase):
     def shape(self, text: str, kind: str = "ok") -> list[str]:
