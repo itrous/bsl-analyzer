@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{InitializeRequestParams, InitializeResult};
 use rmcp::service::{RequestContext, ServerInitializeError};
@@ -14,6 +14,8 @@ pub enum InitializationFailure {
     TimedOut,
     /// The owner failed before the MCP service could start.
     Failed,
+    /// Nothing of the project may be read before `until`, its settings included.
+    Paused { until: SystemTime },
 }
 
 impl InitializationFailure {
@@ -29,6 +31,7 @@ impl InitializationFailure {
                 "failed",
                 "owner_initialization_failed",
             ),
+            Self::Paused { until } => return paused(until),
         };
         ErrorData::internal_error(
             message,
@@ -38,6 +41,23 @@ impl InitializationFailure {
             })),
         )
     }
+}
+
+fn paused(until: SystemTime) -> ErrorData {
+    let remaining = until.duration_since(SystemTime::now()).map_or(0, |left| left.as_secs());
+    let signal = format!("{}/{}", stdx::read_gate::SIGNAL_DIR, stdx::read_gate::SIGNAL_FILE);
+    ErrorData::internal_error(
+        format!(
+            "MCP workspace preparation is held back: reading of the project sources is paused \
+             by {signal} for another {remaining} s; connect again when the pause ends"
+        ),
+        Some(serde_json::json!({
+            "phase": "owner_initialization", "state": "paused",
+            "reason_code": "owner_initialization_paused", "retryable": true,
+            "until_epoch_secs": until.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()),
+            "remaining_seconds": remaining,
+        })),
+    )
 }
 
 struct RefusedInitialization(InitializationFailure);
@@ -80,13 +100,23 @@ where
     }
 }
 
+/// [`refuse_initialization`] for a client on the standard streams of this process.
+pub async fn refuse_stdio(failure: InitializationFailure) -> anyhow::Result<()> {
+    refuse_initialization(rmcp::transport::stdio(), CancellationToken::new(), failure).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn workspace_refusal_preserves_the_json_rpc_error_instead_of_a_silent_eof() {
-        for failure in [InitializationFailure::TimedOut, InitializationFailure::Failed] {
+        let until = SystemTime::now() + Duration::from_secs(600);
+        for failure in [
+            InitializationFailure::TimedOut,
+            InitializationFailure::Failed,
+            InitializationFailure::Paused { until },
+        ] {
             let (client, server) = tokio::io::duplex(4096);
             let refusal =
                 tokio::spawn(refuse_initialization(server, CancellationToken::new(), failure));
