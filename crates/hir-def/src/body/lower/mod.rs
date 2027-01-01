@@ -230,9 +230,6 @@ impl LoweringCtx {
         self.local_vars.insert(key, (name, range));
     }
 
-    // Lowering runs on a tree rooted at the lowered node itself, so every
-    // range read off it is already relative to that root; these three and
-    // `emit` are where that fact is stamped into the type.
     pub(crate) fn without_concat_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.concat_chain.take();
         let result = f(self);
@@ -263,6 +260,9 @@ impl LoweringCtx {
         result
     }
 
+    // Lowering runs on a tree rooted at the lowered node itself, so every
+    // range read off it is already relative to that root; these three and
+    // `emit` are where that fact is stamped into the type.
     pub(crate) fn alloc_expr(&mut self, expr: Expr, range: TextRange) -> ExprIdx {
         let id = self.body.exprs.alloc(expr);
         self.source_map.record_expr(id, LocalRange::of_detached_node(range));

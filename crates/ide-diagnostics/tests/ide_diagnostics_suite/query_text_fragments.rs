@@ -225,6 +225,15 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         fixed.contains("\"ВЫБРАТЬ Т.Код КАК Co\" + \"de ИЗ Справочник.Товары КАК Т\""),
         "{fixed}"
     );
+    // Spaces on both sides of `+` do not swallow a standalone `SELECT` in the next literal.
+    let adjacent_spaces = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один; \" + \" ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т\" + Условие);",
+    );
+    assert_eq!(
+        diagnostics_of(&adjacent_spaces, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{adjacent_spaces}"
+    );
     // A `UNION` tail belonging to an earlier query before `;` is masked so its branch is not
     // misdiagnosed as a standalone main `SELECT`, and prose after a closing quote or a prose
     // opening (`"Выбрать файл: "`) is not treated as a query package.

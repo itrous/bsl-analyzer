@@ -418,6 +418,19 @@ fn a_piece_opening_with_the_end_of_a_query_holds_the_query_after_it() {
         collected_query_texts(r#""ВЫБРАТЬ " + Поля() + "; УНИЧТОЖИТЬ ВТ""#),
         ["; УНИЧТОЖИТЬ ВТ"]
     );
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1, " + ?(Флаг, "2", "3") + "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т""#
+        ),
+        ["; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т"]
+    );
+    // Adjacent spaces across `+` do not suppress a standalone query in the second literal.
+    assert_eq!(
+        collected_query_texts(
+            r#""ВЫБРАТЬ 1 КАК Один; " + " ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т" + Условие"#
+        ),
+        ["ВЫБРАТЬ 1 КАК Один; ", " ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т"]
+    );
     // A literal that closes a string opened in the immediately preceding constant operand has
     // its closing quote and pre-`;` tail masked so the query after `;` stays visible.
     let after_quote = collected_query_texts(
@@ -495,6 +508,7 @@ fn a_text_that_does_not_open_with_a_query_is_not_a_package() {
         r#"Имя + " не найден; выбрать файл из каталога?""#,
         r#""" + Символы.ПС + "Файл " + Имя + "; выбрать файл из каталога?""#,
         r#""Выбрать файл: " + Имя + "; выбрать другой из списка""#,
+        r#""Выбрать файл вручную" + "; выбрать другой из списка " + Имя"#,
         r#""Шаг " + Имя + ": в меню """ + ?(Флаг, "Файл"" выбрать файл из списка; нажать ОК", "Сервис"" открыть настройки")"#,
         r#""Найдено: " + Количество + "; уничтожить их?""#,
         r#""Склад: " + ?(Флаг, "; выбрать склад из списка", Имя)"#,

@@ -21,12 +21,15 @@ use super::utils::{
 };
 
 /// Cached summary of an enclosing `+` concatenation chain, computed once at its outermost `+`
-/// so every nested literal reads its role and opening in O(1) without re-walking the chain.
+/// so every nested literal reads its role and opening in O(1) without re-walking or re-decoding.
 pub(crate) enum ConcatChain {
     /// All operands of the enclosing `+` chain are constant strings or char constants.
     AllConstant { pieces: Vec<ConcatPiece>, first_literal: Option<TextRange> },
-    /// At least one operand is dynamic; `opening` holds the leading constant pieces.
-    Dynamic { opening: Vec<ConcatPiece> },
+    /// At least one operand is dynamic; `opening_text` holds the decoded leading constant operands
+    /// before the first dynamic operand, and `opening_offsets` records each leading literal's start
+    /// offset in `opening_text` so a literal inside the leading run sees only text strictly before
+    /// itself.
+    Dynamic { opening_text: String, opening_offsets: Vec<(TextRange, usize)> },
 }
 
 pub(super) fn analyze_concat_chain(root: &SyntaxNode) -> ConcatChain {
@@ -35,7 +38,20 @@ pub(super) fn analyze_concat_chain(root: &SyntaxNode) -> ConcatChain {
     // A `?()` operand is no constant piece: its branch is chosen at run time.
     let pieces: Vec<_> = operands.iter().map_while(constant_piece).collect();
     if pieces.len() < operands.len() {
-        return ConcatChain::Dynamic { opening: pieces };
+        let mut opening_text = String::new();
+        let mut opening_offsets = Vec::new();
+        for piece in &pieces {
+            match piece {
+                ConcatPiece::Literal(node) => {
+                    opening_offsets.push((node.text_range(), opening_text.len()));
+                    if let Some(part) = extract_string_literal(node) {
+                        opening_text.push_str(&part);
+                    }
+                }
+                ConcatPiece::Char(ch, _) => opening_text.push(*ch),
+            }
+        }
+        return ConcatChain::Dynamic { opening_text, opening_offsets };
     }
     let first_literal = pieces.iter().find_map(|piece| match piece {
         ConcatPiece::Literal(node) => Some(node.text_range()),
@@ -74,14 +90,15 @@ pub(super) fn extract_query_source(
                 },
             )
         }
-        Some(ConcatChain::Dynamic { opening }) => {
+        Some(ConcatChain::Dynamic { opening_text, opening_offsets }) => {
             if !looks_like_sdbl(value) && !value.contains(';') {
                 return None;
             }
             let preceding = preceding_constant_pieces(node);
             let swallowed_len = swallowed_prefix_len(&preceding, value);
             let active = value.get(swallowed_len..).unwrap_or("");
-            let extra_mask = holds_query(opening, active, swallowed_len > 0)?;
+            let opening_before_node = opening_before_literal(opening_text, opening_offsets, node);
+            let extra_mask = holds_query(opening_before_node, active, swallowed_len > 0)?;
             let mask_len = swallowed_len + extra_mask;
             let mut source = single_literal_source(node, value, torn, true);
             if mask_len > 0 {
@@ -180,9 +197,25 @@ fn collect_trailing_constants(expr: &SyntaxNode, rev_out: &mut Vec<ConcatPiece>)
     }
 }
 
+fn opening_before_literal<'a>(
+    opening_text: &'a str,
+    opening_offsets: &[(TextRange, usize)],
+    node: &SyntaxNode,
+) -> &'a str {
+    let range = node.text_range();
+    if opening_offsets.last().is_some_and(|(last_range, _)| range.start() <= last_range.start()) {
+        if let Ok(idx) = opening_offsets.binary_search_by_key(&range.start(), |(r, _)| r.start()) {
+            if opening_offsets[idx].0 == range {
+                return &opening_text[..opening_offsets[idx].1];
+            }
+        }
+    }
+    opening_text
+}
+
 /// Uses the SDBL lexer on `preceding + value` to find how many leading bytes of `value` are
-/// absorbed by an unclosed `//` comment, string literal, or split token started in the
-/// immediately preceding constant operands.
+/// absorbed by an unclosed `//` comment, string literal, or split non-whitespace token started
+/// in the immediately preceding constant operands.
 fn swallowed_prefix_len(preceding: &[ConcatPiece], value: &str) -> usize {
     if preceding.is_empty() {
         return 0;
@@ -203,12 +236,21 @@ fn swallowed_prefix_len(preceding: &[ConcatPiece], value: &str) -> usize {
     combined.push_str(value);
     let tokens = lexer::sdbl::tokenize_sdbl(&combined);
     let mut start_idx = tokens.partition_point(|tok| tok.offset < prefix_len);
-    if start_idx > 0 && tokens[start_idx - 1].kind == lexer::sdbl::SdblTokenKind::String {
-        while tokens
-            .get(start_idx)
-            .is_some_and(|tok| tok.kind == lexer::sdbl::SdblTokenKind::String)
-        {
-            start_idx += 1;
+    if start_idx > 0 {
+        let prev = &tokens[start_idx - 1];
+        if matches!(
+            prev.kind,
+            lexer::sdbl::SdblTokenKind::Whitespace | lexer::sdbl::SdblTokenKind::Newline
+        ) {
+            return 0;
+        }
+        if prev.kind == lexer::sdbl::SdblTokenKind::String {
+            while tokens
+                .get(start_idx)
+                .is_some_and(|tok| tok.kind == lexer::sdbl::SdblTokenKind::String)
+            {
+                start_idx += 1;
+            }
         }
     }
     let active_offset = tokens.get(start_idx).map_or(combined.len(), |tok| tok.offset);
@@ -216,7 +258,8 @@ fn swallowed_prefix_len(preceding: &[ConcatPiece], value: &str) -> usize {
 }
 
 /// Returns `Some(extra_mask_len)` when a literal concatenated with a run-time value holds a
-/// query, or `None` otherwise; `opening` is what the assembled text is known to open with.
+/// query, or `None` otherwise; `opening` is what the assembled text is known to open with
+/// strictly before this literal.
 ///
 /// The first word of the literal does not settle the question: a piece of a package may open
 /// with a separator or with the end of an earlier query. But ordinary text has a `;` followed by
@@ -229,11 +272,7 @@ fn swallowed_prefix_len(preceding: &[ConcatPiece], value: &str) -> usize {
 // assemble runtime values, does not reject prose starting directly with `; выбрать ... из ...`
 // when the opening is unknown, and does not track split tokens across an open right seam;
 // upgrade to CFG-backed query-text assembly if corpus false positives warrant it.
-fn holds_query(
-    opening: &[ConcatPiece],
-    piece: &str,
-    starts_inside_preceding_token: bool,
-) -> Option<usize> {
+fn holds_query(opening: &str, piece: &str, starts_inside_preceding_token: bool) -> Option<usize> {
     if !starts_inside_preceding_token && looks_like_sdbl(piece) {
         return Some(0);
     }
@@ -248,18 +287,18 @@ fn holds_query(
     let &first_semi = semi_offsets.first()?;
     let before_semi = &piece[..first_semi];
     let starts_with_semi = skip_sdbl_trivia(before_semi).is_empty();
-    let opening = extract_concatenated_text(opening)
-        .map(|(text, _)| text)
-        .filter(|text| !split_first_significant_word(text).0.is_empty());
-    let in_package = match opening {
-        Some(opening) => {
-            let (first_word, after_first) = split_first_significant_word(&opening);
-            looks_like_sdbl(&format!("{opening}\n{before_semi}"))
-                || (is_query_opener(first_word)
-                    && skip_sdbl_trivia(after_first).is_empty()
-                    && starts_with_semi)
-        }
-        None => starts_with_semi,
+    let (first_word, after_first) = split_first_significant_word(opening);
+    let in_package = if !first_word.is_empty() {
+        let rest_trimmed = skip_sdbl_trivia(after_first).trim_end();
+        let opens_select_list = is_query_opener(first_word)
+            && (rest_trimmed.is_empty()
+                || rest_trimmed.ends_with(',')
+                || rest_trimmed
+                    .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '*' | '&' | '(')));
+        looks_like_sdbl(&format!("{opening}\n{before_semi}"))
+            || (opens_select_list && starts_with_semi)
+    } else {
+        starts_with_semi
     };
     if !in_package {
         return None;
