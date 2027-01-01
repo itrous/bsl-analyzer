@@ -610,11 +610,6 @@ fn lower_return_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     Some(Stmt::Return { value })
 }
 
-fn has_platform_type_check(condition_node: &SyntaxNode) -> bool {
-    let text = condition_node.text().to_string().fold_lower();
-    text.contains("linux") || text.contains("windows") || text.contains("macos")
-}
-
 /// A `#Вставка` / `#Удаление` directive region carries extension code whose body is kept as raw
 /// tokens in the standalone parse and is materialized only by the configuration merge. A branch
 /// holding such a region is therefore not an empty code block, even though it lowers to no
@@ -629,11 +624,6 @@ fn lower_if_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
     let mut children = active_children(node).peekable();
 
     let condition_node = children.next()?;
-
-    let saved_platform_guard = ctx.in_platform_guard;
-    if has_platform_type_check(&condition_node) {
-        ctx.in_platform_guard = true;
-    }
 
     let condition = lower_expr_node(ctx, &condition_node);
     ctx.record_header(node, condition);
@@ -713,8 +703,6 @@ fn lower_if_stmt(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Option<Stmt> {
             ctx.emit(BodyDiagnostic::IfElseIfEndsWithElse { range });
         }
     }
-
-    ctx.in_platform_guard = saved_platform_guard;
 
     Some(Stmt::If(Box::new(crate::hir::IfStmt {
         condition,

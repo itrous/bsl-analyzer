@@ -1,16 +1,17 @@
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode};
-use hir::platform_facts::{DeprecationEntry, LifecycleGroup};
+use hir::platform_facts::DeprecationEntry;
 use hir::LocalRange;
 
 use super::deprecated_platform_api;
 use super::deprecated_platform_facts::{
-    applicable_replacement, canonical_name_for, global_function_fact, global_function_message,
-    is_russian_alias, replacement_absent_from_configuration, replacement_for_name,
+    applicable_replacement, canonical_name_for, global_function_message, is_russian_alias,
+    replacement_absent_from_configuration, replacement_for_name,
 };
 
 pub fn from_hir(
     name: &str,
+    fact: &DeprecationEntry,
     range: LocalRange,
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
@@ -23,7 +24,6 @@ pub fn from_hir(
         return None;
     }
 
-    let fact = global_function_fact(name, LifecycleGroup::UserNotification)?;
     let message = get_message(name, fact, ctx)?;
 
     Some(Diagnostic {

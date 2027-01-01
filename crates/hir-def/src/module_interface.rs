@@ -456,6 +456,10 @@ impl ModuleInterface {
         }
     }
 
+    pub fn has_torn_method(&self, key: NormName) -> bool {
+        self.torn_methods.contains(&key)
+    }
+
     /// Aggregated `#Если` compilation scopes for every module-level `Перем`
     /// declared in this module, merging multiple conditional declarations of the
     /// same name via [`crate::common_module_ref::EnvScope::union`].

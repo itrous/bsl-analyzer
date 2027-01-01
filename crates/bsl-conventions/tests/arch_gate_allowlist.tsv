@@ -1,8 +1,3 @@
 # Clean / PoEAA / SSOT architectural gate ratchet allowlist (shrinking frontier).
 # Format: <rule>	<target>	<count>
-# Rules with zero rows here (`g1_*`, `g2_*`, `g3_*`, `g4_lower_no_db`,
-# `g4_no_debug_locale_dispatch`, `g4_no_to_lowercase_in_domain`, `g5_*`, `g6_*`)
-# are locked at 0; every remaining row is an exact-count ratchet that can only move down.
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/diagnostics.rs	48
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/expr.rs	17
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/platform_helpers.rs	1
+# All architectural gates (`g1_*`, `g2_*`, `g3_*`, `g4_*`, `g5_*`, `g6_*`) are locked at 0.

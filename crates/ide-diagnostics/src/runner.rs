@@ -653,6 +653,7 @@ mod tests {
             ("SDBL_HIR_DIAGNOSTICS", SDBL_HIR_DIAGNOSTICS),
             ("DATAFLOW_DIAGNOSTICS", DATAFLOW_DIAGNOSTICS),
             ("BODY_DIAGNOSTICS", crate::body::BODY_DIAGNOSTICS),
+            ("PLATFORM_BODY_DIAGNOSTICS", crate::platform_body_checks::PLATFORM_BODY_DIAGNOSTICS),
             ("HIR_DIAGNOSTICS", crate::hir_dispatch::HIR_DIAGNOSTICS),
             ("METADATA_DIAGNOSTICS", crate::metadata_dispatch::METADATA_DIAGNOSTICS),
             ("INFERENCE_DIAGNOSTICS", crate::hir_inference_dispatch::INFERENCE_DIAGNOSTICS),
@@ -674,9 +675,9 @@ mod tests {
             DiagnosticCode::RedundantAccessToObject,
             DiagnosticCode::MissedRequiredParameter,
             DiagnosticCode::DeprecatedPlatformApi,
-            // Two emitters by design: the constructor is a syntactic fact and
-            // stays in lowering, the bare call needs the shadowing guard and is
-            // judged in inference.
+            // Two emitters by design: the constructor is checked per body in
+            // platform_body_checks, the bare call needs the shadowing guard and
+            // is judged in inference.
             DiagnosticCode::FileSystemAccess,
             // Область по умолчанию — метод, и её судит тело; свод по файлу
             // (`analyzeFile=true`) остаётся файловым. Оба входа читают один

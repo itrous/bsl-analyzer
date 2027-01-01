@@ -1,15 +1,16 @@
 use crate::BodyContext;
 use crate::{Diagnostic, DiagnosticCode, Fix, TextEdit};
-use hir::platform_facts::LifecycleGroup;
+use hir::platform_facts::DeprecationEntry;
 use hir::LocalRange;
 
 use super::deprecated_platform_api;
 use super::deprecated_platform_facts::{
-    applicable_replacement, global_function_fact, global_function_message, module_owns_bare_call,
+    applicable_replacement, global_function_message, module_owns_bare_call,
 };
 
 pub fn from_hir(
     name: &str,
+    fact: &DeprecationEntry,
     range: LocalRange,
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
@@ -22,7 +23,6 @@ pub fn from_hir(
         return None;
     }
 
-    let fact = global_function_fact(name, LifecycleGroup::DateTime)?;
     let replacement = applicable_replacement(fact, name, ctx);
     let message = global_function_message(name, fact, replacement)?;
 

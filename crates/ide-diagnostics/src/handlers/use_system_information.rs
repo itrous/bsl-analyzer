@@ -106,4 +106,44 @@ mod tests {
               severity: Warning"#]],
         );
     }
+
+    #[test]
+    fn test_new_with_type_ctor() {
+        let code = r#"
+Процедура Тест()
+    А = Новый(Тип("СистемнаяИнформация"));
+    Б = New(Type("SystemInfo"));
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UseSystemInformation,
+            expect![[r#"
+            UseSystemInformation @ 3:9..3:42
+              message: Use of system information
+              severity: Warning
+            UseSystemInformation @ 4:9..4:32
+              message: Use of system information
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn mobile_client_type_ctor_is_not_shadowed_by_server_only_method() {
+        let src = r#"#Если Сервер Тогда
+Функция Тип(Имя)
+    Возврат ТипЗнч(0);
+КонецФункции
+#КонецЕсли
+Процедура Тест()
+#Если МобильноеПриложениеКлиент Тогда
+    А = Новый(Тип("СистемнаяИнформация"));
+#КонецЕсли
+КонецПроцедуры"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(src, DiagnosticCode::UseSystemInformation)
+                .len(),
+            1
+        );
+    }
 }

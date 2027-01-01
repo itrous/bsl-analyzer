@@ -567,6 +567,15 @@ impl AnalysisProvider for SalsaProvider<'_> {
         )
     }
 
+    fn owner_compilation_modes(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        let (eff, weav) = (self.effective_for(file_id), self.weaving_for(file_id));
+        hir::routed_owner_compilation_modes(self.db, file_id, owner, eff, weav)
+    }
+
     fn platform_call_effects(
         &self,
         file_id: FileId,
@@ -816,7 +825,8 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn method_cfg(&self, method_id: hir::MethodId) -> Arc<hir::cfg::ControlFlowGraph> {
-        self.db.method_cfg(hir::MethodIdInput::new(self.db, method_id))
+        self.effective_method_cfg(method_id)
+            .unwrap_or_else(|| self.db.method_cfg(hir::MethodIdInput::new(self.db, method_id)))
     }
 
     fn method_path_terminates(

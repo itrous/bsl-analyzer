@@ -237,26 +237,50 @@ fn shadowed_type_function_is_not_a_type_name_wrapper() {
 
     let caller = "Процедура Тест()\n    Х = Новый(Тип(\"Массив\"));\nКонецПроцедуры\n";
 
-    let db = build_db(caller);
+    let mut db = build_db(caller);
+    db.set_file_text(FileId::from_raw(NONGLOBAL_ID), caller);
     let array = {
         use hir::Builders;
         db.array(None)
     };
     assert_eq!(
-        db.infer(FileId::from_raw(CALLER_ID)).var_types.get("х").copied(),
+        db.infer(FileId::from_raw(NONGLOBAL_ID)).var_types.get("х").copied(),
         Some(array),
         "control: with no user-defined Тип the platform wrapper must still be unwrapped"
     );
 
     let mut db = build_db(caller);
+    db.set_file_text(FileId::from_raw(NONGLOBAL_ID), caller);
     db.set_file_text(
         FileId::from_raw(GLOBAL_ID),
         "Функция Тип(Имя) Экспорт\n    Возврат \"ТаблицаЗначений\";\nКонецФункции\n",
     );
     assert_eq!(
-        db.infer(FileId::from_raw(CALLER_ID)).var_types.get("х").copied(),
+        db.infer(FileId::from_raw(NONGLOBAL_ID)).var_types.get("х").copied(),
         None,
-        "a global export named Тип shadows the platform function, so the literal says nothing"
+        "a reachable global export named Тип shadows the platform function in a server module"
+    );
+    let array_in_second_db = {
+        use hir::Builders;
+        db.array(None)
+    };
+    assert_eq!(
+        db.infer(FileId::from_raw(CALLER_ID)).var_types.get("х").copied(),
+        Some(array_in_second_db),
+        "a server-only non-ServerCall global export does not shadow platform Тип in a client module"
+    );
+
+    let torn_db = build_db(
+        "#Если ВнешнееСоединение Тогда\nФункция Другая(Имя)\n#Иначе\nФункция Тип(Имя)\n#КонецЕсли\nВозврат ТипЗнч(Новый Структура);\nКонецФункции\nПроцедура Проба()\nХ = Новый(Тип(\"Массив\"));\nКонецПроцедуры\n",
+    );
+    let array_in_torn_db = {
+        use hir::Builders;
+        torn_db.array(None)
+    };
+    assert_ne!(
+        torn_db.infer(FileId::from_raw(CALLER_ID)).var_types.get("х").copied(),
+        Some(array_in_torn_db),
+        "torn local header defining Тип must prevent unwrapping Новый(Тип(...))"
     );
 }
 

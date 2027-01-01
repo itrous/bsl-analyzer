@@ -10,6 +10,7 @@ mod hir_inference_dispatch;
 mod metadata;
 mod metadata_dispatch;
 mod parameters;
+mod platform_body_checks;
 mod query;
 mod result;
 mod runner;
@@ -431,7 +432,12 @@ pub fn apply_extension_merge_with_suppressed<'db>(
             if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
                 || matches!(
                     d.code,
-                    DiagnosticCode::SelfAssign | DiagnosticCode::QueryParameterNotSet
+                    DiagnosticCode::SelfAssign
+                        | DiagnosticCode::QueryParameterNotSet
+                        | DiagnosticCode::UsingObjectNotAvailableUnix
+                        | DiagnosticCode::UseSystemInformation
+                        | DiagnosticCode::DeprecatedPlatformApi
+                        | DiagnosticCode::CodeAfterAsyncCall
                 )
             {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
@@ -622,6 +628,18 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
         result.extend(body::for_each_body_context(
             ctx,
             handlers::type_name_compared_as_text::check_body,
+        ));
+    }
+    // The base can shadow `Тип`/`Type` inside `Тип("...")` / `Новый(Тип("..."))` and
+    // narrow compilation modes for `CodeAfterAsyncCall` in interceptors / `#Вставка`.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UsingObjectNotAvailableUnix)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::UseSystemInformation)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::DeprecatedPlatformApi)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::CodeAfterAsyncCall)
+    {
+        result.extend(body::for_each_body_context(
+            ctx,
+            platform_body_checks::collect_body_base_sensitive_platform_diagnostics,
         ));
     }
     // A type comment `// см. Функция` in an extension body can reference a function defined only

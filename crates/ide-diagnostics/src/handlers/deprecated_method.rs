@@ -5,14 +5,16 @@ use hir::LocalRange;
 use stdx::case::CaseExt;
 
 use super::deprecated_platform_api;
-use super::deprecated_platform_facts::{deprecated_method_fact, replacement_for_name};
+use super::deprecated_platform_facts::replacement_for_name;
 
 pub fn from_hir(
     name: &str,
+    fact: &DeprecationEntry,
     range: LocalRange,
     ctx: &BodyContext,
 ) -> Option<Diagnostic<LocalRange>> {
-    let (code, replacement) = get_diagnostic_code_and_replacement(name)?;
+    let code = DiagnosticCode::DeprecatedPlatformApi;
+    let replacement = replacement_for_name(fact, name)?;
 
     if ctx.is_disabled_with_metadata(code) {
         return None;
@@ -33,15 +35,6 @@ pub fn from_hir(
         tags: ctx.tags(code),
         fixes: vec![],
     })
-}
-
-fn get_diagnostic_code_and_replacement(name: &str) -> Option<(DiagnosticCode, &'static str)> {
-    let entry = deprecated_method_fact(name)?;
-    Some((DiagnosticCode::DeprecatedPlatformApi, replacement_for_method(entry, name)?))
-}
-
-fn replacement_for_method(entry: &DeprecationEntry, name: &str) -> Option<&'static str> {
-    replacement_for_name(entry, name)
 }
 
 fn get_message(method_name: &str, replacement: Option<&str>) -> String {
