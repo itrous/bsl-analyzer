@@ -22,6 +22,9 @@ pub(crate) struct AdmittedEngine {
     admission: Mutex<Admission>,
     turn: Condvar,
     engine: Mutex<Option<SearchEngine>>,
+    /// What the latest holder found in the slot. Outside the lock, because a search keeps the
+    /// lock for its whole run and a readiness answer must not wait for it.
+    published: std::sync::atomic::AtomicBool,
     /// The daemon is shutting down: background owners stop waiting for the engine.
     closing: std::sync::atomic::AtomicBool,
     /// Run between the last look at the stop and the attempt on the lock, so a test can put
@@ -90,6 +93,7 @@ impl AdmittedEngine {
             disk_gate: Default::default(),
             admission: Mutex::new(Admission::default()),
             turn: Condvar::new(),
+            published: std::sync::atomic::AtomicBool::new(engine.is_some()),
             engine: Mutex::new(engine),
             closing: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -115,6 +119,23 @@ impl AdmittedEngine {
     pub(crate) fn close(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
         self.turn.notify_all();
+    }
+
+    /// Every acquisition hands its guard out through here.
+    fn note_holder<'a>(
+        &self,
+        guard: MutexGuard<'a, Option<SearchEngine>>,
+    ) -> MutexGuard<'a, Option<SearchEngine>> {
+        self.published.store(guard.is_some(), std::sync::atomic::Ordering::Release);
+        guard
+    }
+
+    /// Whether the engine is there, for a caller [`Self::try_snapshot`] turned away: the
+    /// holder in its way has already looked. `None` after a holder panicked, because no
+    /// request can take the engine any more.
+    pub(crate) fn published_while_busy(&self) -> Option<bool> {
+        (!self.engine.is_poisoned())
+            .then(|| self.published.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn is_closing(&self) -> bool {
@@ -161,7 +182,7 @@ impl AdmittedEngine {
                     #[cfg(test)]
                     self.note_served(&ticket);
                     drop(ticket);
-                    return Ok(guard);
+                    return Ok(self.note_holder(guard));
                 }
                 Err(TryLockError::Poisoned(_)) => return Err(OwnerLockRefused::Poisoned),
                 Err(TryLockError::WouldBlock) => std::thread::sleep(ACQUIRE_POLL),
@@ -230,7 +251,7 @@ impl AdmittedEngine {
             admission.raw_waiters += 1;
             admission.most_raw_waiters = admission.most_raw_waiters.max(admission.raw_waiters);
         }
-        let guard = self.engine.lock();
+        let guard = self.engine.lock().map(|guard| self.note_holder(guard));
         #[cfg(test)]
         {
             self.admission().raw_waiters -= 1;
@@ -248,7 +269,7 @@ impl AdmittedEngine {
         if !admission.queue.is_empty() {
             return None;
         }
-        self.engine.try_lock().ok()
+        self.engine.try_lock().ok().map(|guard| self.note_holder(guard))
     }
 
     /// Take the engine only if nobody is queued for it and nobody holds it.
@@ -263,7 +284,7 @@ impl AdmittedEngine {
         if self.admission().queue.front() != Some(&ticket.number) {
             return Err(TryLockError::WouldBlock);
         }
-        let taken = self.engine.try_lock();
+        let taken = self.engine.try_lock().map(|guard| self.note_holder(guard));
         #[cfg(test)]
         if taken.is_ok() {
             self.note_served(&ticket);
@@ -380,7 +401,7 @@ pub(super) fn acquire_engine_within<'a>(
                 }
                 #[cfg(test)]
                 engine.note_served(&ticket);
-                return Ok(guard);
+                return Ok(engine.note_holder(guard));
             }
             Err(TryLockError::Poisoned(_)) => return Err(AcquireFailure::Poisoned),
             Err(TryLockError::WouldBlock) => {
@@ -408,6 +429,36 @@ mod tests {
         assert!(engine.try_snapshot().is_none());
         drop(held);
         assert!(engine.try_snapshot().is_some());
+    }
+
+    #[test]
+    fn a_busy_engine_still_tells_whether_it_is_published() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let engine = Arc::new(super::AdmittedEngine::new(None));
+        let mut held = engine.lock().unwrap();
+        assert_eq!(engine.published_while_busy(), Some(false));
+        *held = Some(bsl_search::SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
+        drop(held);
+
+        for request in [true, false] {
+            let held = if request {
+                try_acquire_engine(&engine, &Default::default()).ok().unwrap()
+            } else {
+                engine.lock().unwrap()
+            };
+            assert!(engine.try_snapshot().is_none());
+            assert_eq!(engine.published_while_busy(), Some(true), "request: {request}");
+            drop(held);
+        }
+
+        let holder = engine.clone();
+        let panicked = std::thread::spawn(move || {
+            let _held = holder.lock().unwrap();
+            panic!("a search that fails with the engine in hand");
+        });
+        assert!(panicked.join().is_err());
+        assert!(engine.try_snapshot().is_none());
+        assert_eq!(engine.published_while_busy(), None, "no request can use it any more");
     }
 
     use super::{acquire_engine_within, try_acquire_engine, AcquireFailure};

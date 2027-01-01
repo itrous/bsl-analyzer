@@ -954,19 +954,17 @@ impl SharedState {
                 }
                 Err(_) => (false, false, false),
             };
-        let Some(engine) = self.search_engine.try_snapshot() else {
-            let semantic = match &sample {
-                Some(sample)
-                    if sample.pass_id.is_some()
-                        && sample.state != bsl_search::IndexPassState::Ready =>
-                {
-                    Target::native(Kind::Semantic, sample)
-                }
-                _ => Target::unknown(Kind::Semantic).with_attempt(sample.as_ref()),
-            };
-            return Indexing::workspace(Target::unknown(Kind::Lexical), semantic, sample.as_ref());
+        let slot = self.search_engine.try_snapshot();
+        let engine = slot.as_ref().and_then(|slot| slot.as_ref());
+        // A search keeps the engine for its whole run, so under parallel calls a busy engine is
+        // ordinary and no reason to doubt that it is there.
+        let published = match &slot {
+            Some(slot) => Some(slot.is_some()),
+            None => self.search_engine.published_while_busy(),
         };
-        let lexical = if engine.is_some() {
+        let lexical = if published.is_none() {
+            Target::unknown(Kind::Lexical)
+        } else if published == Some(true) {
             Target::new(Kind::Lexical, State::Ready, None)
         } else if self.workspace_search_initializing.load(Ordering::Relaxed) {
             Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
@@ -1015,6 +1013,9 @@ impl SharedState {
             Target::native(Kind::Semantic, sample)
         } else if runtime_failed {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
+        } else if slot.is_none() {
+            // Everything below is read from the engine or behind locks its holder may keep.
+            Target::unknown(Kind::Semantic)
         } else if self.embed_flight.is_in_flight()
             || self
                 .overlay_retry
@@ -1030,7 +1031,7 @@ impl SharedState {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
         } else if matches!(warmup, Some(State::Superseded)) {
             Target::new(Kind::Semantic, State::Superseded, Some(Reason::Superseded))
-        } else if let Some(engine) = engine.as_ref() {
+        } else if let Some(engine) = engine {
             match engine.try_workspace_overlay_retry_signals() {
                 None => Target::unknown(Kind::Semantic),
                 Some(signals) if signals.demands_a_pass() || signals.pending_dirty_paths > 0 => {
@@ -1133,7 +1134,7 @@ impl SharedState {
             if matches!(self.workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay)
                 && lexical.state == State::Ready
             {
-                match (self.baseline.try_external(), engine.as_ref()) {
+                match (self.baseline.try_external(), engine) {
                     (Some(baseline), Some(engine)) => match baseline {
                         Some(baseline) => {
                             // Semantic identity and coverage do not gate lexical search, so an

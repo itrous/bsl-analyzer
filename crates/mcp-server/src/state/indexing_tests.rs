@@ -99,6 +99,27 @@ fn indexing_local_qualification_projection() {
     assert_eq!(targets(&state)[1]["reason_code"], "native_failure");
 }
 
+/// Parallel calls meet a busy engine all the time, and "unknown" next to hits from that very
+/// index contradicts itself.
+#[test]
+fn a_running_search_does_not_hide_that_the_index_is_ready() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
+    *state.search_engine.lock().unwrap() =
+        Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
+    let free = targets(&state);
+    assert_eq!(free[0]["state"], "ready");
+    assert_eq!(free[1]["state"], "disabled");
+
+    let mut held = state.search_engine.lock().unwrap();
+    assert_eq!(targets(&state), free);
+    *held = None;
+    drop(held);
+
+    let _held = state.search_engine.lock().unwrap();
+    assert_eq!(targets(&state)[0]["state"], "waiting", "an empty slot is not a ready index");
+}
+
 #[tokio::test]
 async fn indexing_workspace_responses() {
     let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
