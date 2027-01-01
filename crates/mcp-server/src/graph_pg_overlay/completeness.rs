@@ -1,7 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use bsl_search::{GraphDynamicCallRecord, GraphDynamicQueryRecord, WorkspaceRoots};
+use bsl_search::{
+    GraphDynamicCallRecord, GraphDynamicQueryRecord, GraphEdgeRecord, GraphSnapshotRecord,
+    PostgresGraphBaselineAdapter, WorkspaceRoots,
+};
 use rusqlite::Connection;
+use stdx::case::CaseExt;
 
 pub(super) fn read_sqlite_completeness(
     conn: &Connection,
@@ -68,6 +73,131 @@ pub(super) fn collect_overlay_completeness(
     Ok((calls, queries))
 }
 
+/// Pure aux-object casing check against baseline `casing_variants` and the masked outgoing edges.
+/// Returns `Err(fallback_reason)` when incremental overlay reprojection could split an undeclared
+/// or inconsistently-cased aux object instead of matching a cold rebuild.
+pub(super) fn check_overlay_aux_casing_local(
+    casing_variants: &[String],
+    rows: &ide::ReprojectedRows,
+    masked_pg_edges: &[GraphEdgeRecord],
+) -> Result<(), String> {
+    if !rows.casing_variant_objects.is_empty() {
+        return Err(format!(
+            "overlay reprojection introduced casing-variant objects: {}",
+            rows.casing_variant_objects.join(", ")
+        ));
+    }
+
+    let variant_keys: HashSet<&str> =
+        casing_variants.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    let aux_key = |etype: &str, obj: &str| format!("{}/{}", etype.fold_lower(), obj.fold_lower());
+    let touches_variant = |id: &str| -> bool {
+        crate::graph_db::aux_object(id)
+            .is_some_and(|(etype, obj)| variant_keys.contains(aux_key(etype, obj).as_str()))
+    };
+
+    let mut masked_obj: HashMap<(String, String), &str> = HashMap::new();
+    for edge in masked_pg_edges {
+        if touches_variant(&edge.to_id) {
+            return Err(format!("overlay drops/keeps casing-variant object {}", edge.to_id));
+        }
+        if let Some((etype, obj)) = crate::graph_db::aux_object(&edge.to_id) {
+            masked_obj.entry((etype.fold_lower(), obj.fold_lower())).or_insert(obj);
+        }
+    }
+
+    let reprojected_aux = rows
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
+    for id in reprojected_aux {
+        if touches_variant(id) {
+            return Err(format!("overlay touches casing-variant object {id}"));
+        }
+        if let Some((etype, obj)) = crate::graph_db::aux_object(id) {
+            if let Some(&stored) = masked_obj.get(&(etype.fold_lower(), obj.fold_lower())) {
+                if stored != obj {
+                    return Err(format!(
+                        "overlay aux object casing drift ({obj} vs stored {stored})"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fetch existing PG aux node IDs for `rows` and mirror SQLite's `incremental_safety_check`
+/// for aux-object casing so PG overlay never splits an undeclared object into two nodes.
+pub(super) fn existing_aux_and_check_casing(
+    adapter: &PostgresGraphBaselineAdapter,
+    snapshot: &GraphSnapshotRecord,
+    rows: &ide::ReprojectedRows,
+    masked_pg_edges: &[GraphEdgeRecord],
+    is_body_node_kind: fn(&str) -> bool,
+) -> anyhow::Result<Result<HashSet<String>, String>> {
+    if let Err(reason) =
+        check_overlay_aux_casing_local(&snapshot.casing_variants, rows, masked_pg_edges)
+    {
+        return Ok(Err(reason));
+    }
+
+    let mut aux_ids: Vec<String> = Vec::new();
+    for row in &rows.nodes {
+        if row.file.is_none() || !is_body_node_kind(row.kind) {
+            aux_ids.push(row.id.clone());
+        }
+    }
+    aux_ids.sort();
+    aux_ids.dedup();
+    let existing_aux = adapter
+        .existing_node_ids(&snapshot.snapshot_id, &aux_ids)
+        .map_err(|e| anyhow::anyhow!("checking existing PG aux nodes: {e}"))?;
+
+    // For brand-new aux IDs not exact-matched in PG baseline, verify no differently-cased
+    // object of the same kind and MDO type already lives in PG baseline (e.g. referenced by
+    // an unmasked module).
+    let mut new_aux_by_kind_type: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    let reprojected_aux = rows
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
+    for id in reprojected_aux {
+        if !existing_aux.contains(id) {
+            if let (Some((kind, _)), Some((etype, obj))) =
+                (id.split_once('/'), crate::graph_db::aux_object(id))
+            {
+                new_aux_by_kind_type.entry((kind, etype)).or_default().push(obj);
+            }
+        }
+    }
+    for ((kind, etype), objs) in new_aux_by_kind_type {
+        let prefix = format!("{kind}/{etype}/");
+        let existing = adapter
+            .fetch_nodes_by_kind_prefix(&snapshot.snapshot_id, kind, &prefix)
+            .map_err(|e| anyhow::anyhow!("checking PG aux casing for {prefix}: {e}"))?;
+        let mut stored_by_folded: HashMap<String, String> = HashMap::new();
+        for node in existing {
+            if let Some((_, obj)) = crate::graph_db::aux_object(&node.id) {
+                stored_by_folded.entry(obj.fold_lower()).or_insert_with(|| obj.to_owned());
+            }
+        }
+        for obj in objs {
+            if let Some(stored) = stored_by_folded.get(&obj.fold_lower()) {
+                if stored != obj {
+                    return Ok(Err(format!(
+                        "overlay aux object casing drift ({obj} vs PG baseline {stored})"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(Ok(existing_aux))
+}
+
 /// Build a portable SQLite call-graph database for `workspace_root` at `out_path` for CLI
 /// baseline publishing (`bsl-analyzer graph baseline publish`). Returns the number of `.bsl`
 /// modules indexed.
@@ -108,4 +238,74 @@ pub fn build_sqlite_graph_for_cli(
         None,
     )?;
     Ok(summary.modules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_rows() -> ide::ReprojectedRows {
+        ide::ReprojectedRows {
+            declared_names: Default::default(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            sig_hashes: Default::default(),
+            casing_variant_objects: Vec::new(),
+            unresolved_calls: Vec::new(),
+            dynamic_calls: Vec::new(),
+            dynamic_queries: Vec::new(),
+        }
+    }
+
+    fn edge_to(to_id: &str) -> ide::graph_index::EdgeRow {
+        ide::graph_index::EdgeRow {
+            from_id: "method/common/МодульБ/Б".to_owned(),
+            to_id: to_id.to_owned(),
+            kind: "manager_access",
+            provenance: "static",
+            call_start: None,
+            call_end: None,
+            call_site_absent: None,
+            crosses: false,
+        }
+    }
+
+    fn pg_edge_to(to_id: &str) -> GraphEdgeRecord {
+        GraphEdgeRecord {
+            from_id: "method/common/МодульБ/Б".to_owned(),
+            to_id: to_id.to_owned(),
+            kind: "manager_access".to_owned(),
+            provenance: "static".to_owned(),
+            call_start: None,
+            call_end: None,
+            call_absent: None,
+            crosses: false,
+        }
+    }
+
+    #[test]
+    fn overlay_casing_check_rejects_baseline_casing_variant_and_masked_drift() {
+        let mut rows = empty_rows();
+        rows.edges.push(edge_to("mdo/Catalog/НЕОБЪЯВЛЕННЫЙ"));
+
+        let err = check_overlay_aux_casing_local(&["catalog/необъявленный".to_owned()], &rows, &[])
+            .unwrap_err();
+        assert!(err.contains("casing-variant"), "{err}");
+
+        let err =
+            check_overlay_aux_casing_local(&[], &rows, &[pg_edge_to("mdo/Catalog/Необъявленный")])
+                .unwrap_err();
+        assert!(err.contains("casing drift"), "{err}");
+
+        let ok_rows = ide::ReprojectedRows {
+            edges: vec![edge_to("mdo/Catalog/Товары")],
+            ..empty_rows()
+        };
+        assert!(check_overlay_aux_casing_local(
+            &["catalog/необъявленный".to_owned()],
+            &ok_rows,
+            &[pg_edge_to("mdo/Catalog/Товары")],
+        )
+        .is_ok());
+    }
 }

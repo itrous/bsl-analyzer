@@ -152,8 +152,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 46: a piece of a query text concatenated with a run-time value yields the `query_ref` edges of
 // every query in it, not only of a piece whose first word starts a query. Older graphs lack
 // those edges for unchanged sources, so they must be rebuilt before serving.
-// 47: `unresolved_calls` holds the manager calls of an object without a manager module. Without
-// those rows a patch that adds the module never finds the callers it takes over.
+// 47: `unresolved_calls` stores canonical folded scopes for common/manager modules, including
+// manager calls of objects without a manager module. Older graphs lack those rows or store
+// unfolded scopes, so they must be rebuilt before serving.
 pub(crate) const SCHEMA_VERSION: u32 = 47;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
@@ -1527,7 +1528,7 @@ fn split_attribute_id(id: &str) -> Option<(&'static str, &str)> {
 /// Split an aux durable id into its `(EnglishType, object)` segments. `None` for a
 /// `method`/`module` id. Object/type segments never contain `/` (BSL identifiers and
 /// english type names exclude it), so the split is unambiguous.
-fn aux_object(id: &str) -> Option<(&str, &str)> {
+pub(crate) fn aux_object(id: &str) -> Option<(&str, &str)> {
     if let Some(rest) = id.strip_prefix("mdo/") {
         return rest.split_once('/');
     }

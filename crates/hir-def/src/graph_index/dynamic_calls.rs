@@ -1,57 +1,119 @@
 use rustc_hash::FxHashMap;
-use stdx::case::CaseExt;
+use stdx::case::{fold_lower_per_char, CaseExt};
 
 use super::GraphIndex;
 use crate::{
-    call_graph::GraphNode, configs::ConfigsDatabase, resolver::Resolver, BodySearch, MethodId,
-    ModuleId,
+    call_graph::GraphNode, configs::ConfigsDatabase, name::Name, resolver::Resolver, BodySearch,
+    MethodId, ModuleId, ModuleKey,
 };
 
-pub(super) fn extract_scoped_unresolved_refs(
+/// Folded durable scope for a name-keyed common or manager module.
+/// Normalizes Unicode to NFC before case folding so paths and BSL identifiers
+/// produce identical keys, then delegates wire formatting to [`super::encode_scope`].
+pub fn encode_folded_scope(key: &ModuleKey) -> Option<String> {
+    match key {
+        ModuleKey::Common { name } => {
+            let folded = stdx::unicode::normalize_nfc(name).fold_lower();
+            Some(super::encode_scope(&ModuleKey::Common { name: folded }))
+        }
+        ModuleKey::Manager { mdo_type, name } => {
+            let folded = stdx::unicode::normalize_nfc(name).fold_lower();
+            Some(super::encode_scope(&ModuleKey::Manager { mdo_type: *mdo_type, name: folded }))
+        }
+        _ => None,
+    }
+}
+
+/// Extract both body-located unresolved refs (`(target_module, method_lower)`) and
+/// scope-keyed unresolved refs for modules without a body (or global idle handlers)
+/// in a single pass over `summary.call_edges`, so each module lookup runs once.
+pub(super) fn extract_all_unresolved_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &crate::call_graph::ModuleCallSummary,
     index: &GraphIndex,
-) -> Vec<(ModuleId, String, String)> {
-    use crate::call_graph::CallTarget;
+) -> (Vec<(ModuleId, String)>, Vec<(ModuleId, String, String)>) {
+    use crate::call_graph::{CallTarget, NotifyTarget};
 
-    let mut refs = super::idle_handlers::extract_idle_handler_refs(db, module, summary, index);
-    if let Some(module_name_owner) = db.has_config_root(module.file_id).then_some(module.file_id) {
-        let resolver = Resolver::with_workspace_scope(module);
-        for edge in &summary.call_edges {
-            let (scope, method_name) = match &edge.target {
-                CallTarget::QualifiedModule { module_name, method_name } => {
-                    if resolver.locate_common_module_candidates(db, module_name).is_ok()
-                        || db
-                            .resolve_common_module(module_name_owner, module_name.as_str())
-                            .is_none()
-                    {
-                        continue;
+    let resolver = Resolver::with_workspace_scope(module);
+    let module_name_owner = db.has_config_root(module.file_id).then_some(module.file_id);
+    let mut located = Vec::new();
+    let mut scoped = super::idle_handlers::extract_idle_handler_refs(db, module, summary, index);
+
+    let mut push_located = |candidates: crate::resolver::CommonModuleCandidates, name: &Name| {
+        let candidates = candidates.reflagged(|m| index.is_unread(m));
+        let targets = super::reference_targets(&candidates, |m| index.find_method(m, name));
+        if targets.is_empty() {
+            return;
+        }
+        let lower = fold_lower_per_char(name.as_str());
+        for target in targets {
+            located.push((target, lower.clone()));
+        }
+    };
+
+    for edge in &summary.call_edges {
+        match &edge.target {
+            CallTarget::QualifiedModule { module_name, method_name } => {
+                match resolver.locate_common_module_candidates(db, module_name) {
+                    Ok(c) => push_located(c, method_name),
+                    Err(_) => {
+                        if let Some(owner) = module_name_owner {
+                            if db.resolve_common_module(owner, module_name.as_str()).is_some() {
+                                if let Some(scope) = encode_folded_scope(&ModuleKey::Common {
+                                    name: module_name.as_str().to_owned(),
+                                }) {
+                                    scoped.push((
+                                        module,
+                                        scope,
+                                        fold_lower_per_char(method_name.as_str()),
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    (format!("common/{}", module_name.as_str().fold_lower()), method_name)
                 }
-                // Until the object gets a manager module, the call is an access to the object
-                // itself, and nothing else tells which callers the new module takes over.
-                CallTarget::ManagerAccess {
-                    manager_type,
-                    object_name,
-                    method_name: Some(method_name),
-                    ..
-                } => {
-                    if resolver.locate_manager_module(db, *manager_type, object_name).is_ok() {
-                        continue;
+            }
+            // Until the object gets a manager module, the call is an access to the object
+            // itself, and nothing else tells which callers the new module takes over.
+            // `locate_manager_module` resolves via `module_index` even without `Configuration.xml`,
+            // so missing manager calls are tracked regardless of `has_config_root`.
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: Some(method_name),
+                ..
+            } => match resolver.locate_manager_module(db, *manager_type, object_name) {
+                Ok(c) => push_located(c, method_name),
+                Err(_) => {
+                    if let Some(scope) = encode_folded_scope(&ModuleKey::Manager {
+                        mdo_type: manager_type.to_mdo_type(),
+                        name: object_name.as_str().to_owned(),
+                    }) {
+                        scoped.push((module, scope, fold_lower_per_char(method_name.as_str())));
                     }
-                    let kind = manager_type.to_mdo_type().english_name();
-                    (format!("manager/{kind}/{}", object_name.as_str().fold_lower()), method_name)
                 }
-                _ => continue,
-            };
-            refs.push((module, scope, stdx::case::fold_lower_per_char(method_name.as_str())));
+            },
+            _ => {}
         }
     }
-    refs.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
-    refs.dedup();
-    refs
+
+    // `Новый ОписаниеОповещения("Метод", ОбщийМодуль)` missing/non-exported handlers; `ЭтотОбъект`
+    // is covered by the module's own summary, and global idle handlers use folded scopes.
+    for reg in &summary.notify_regs {
+        if reg.callback_name.as_str().is_empty() || reg.callback_name.as_str().contains('\0') {
+            continue;
+        }
+        if let NotifyTarget::Module(module_name) = &reg.target {
+            if let Ok(c) = resolver.locate_common_module_candidates(db, module_name) {
+                push_located(c, &reg.callback_name);
+            }
+        }
+    }
+
+    scoped.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
+    scoped.dedup();
+    (located, scoped)
 }
 
 pub(super) fn extract_dynamic_calls(

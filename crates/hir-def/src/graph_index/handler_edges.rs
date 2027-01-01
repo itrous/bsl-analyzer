@@ -1,6 +1,5 @@
 use bsl_metadata::MdoType;
 use rustc_hash::FxHashSet;
-use stdx::case::CaseExt;
 use vfs::FileId;
 
 use crate::call_graph::{CallSite, EdgeKind, EdgeProvenance, GraphNode, WorkspaceCallEdge};
@@ -179,10 +178,14 @@ fn project_handler_edges<DB: ConfigsDatabase>(
         }
 
         let Some((module_id, local_id)) = resolved else {
+            let target_scope = super::encode_folded_scope(&crate::ModuleKey::Common {
+                name: module_name.as_str().to_owned(),
+            })
+            .expect("common module always has a folded scope");
             unresolved.push(UnresolvedMetadataHandler {
                 mdo_type,
                 owner_name: owner_name.clone(),
-                target_scope: format!("common/{}", module_name.as_str().fold_lower()),
+                target_scope,
                 method_lower: stdx::case::fold_lower_per_char(method_name.as_str()),
             });
             continue;

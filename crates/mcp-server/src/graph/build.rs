@@ -15205,6 +15205,7 @@ mod form_twin_tests {
                 build(root, &cold);
                 let served = crate::cache::graph_db_path(root);
                 assert_eq!(full_projection(&served), full_projection(&cold));
+                assert_eq!(unresolved_calls_dump(&served), unresolved_calls_dump(&cold));
                 assert_eq!(dynamic_calls(&served), 0, "a manager call is not a dynamic one");
             };
 
@@ -15217,6 +15218,130 @@ mod form_twin_tests {
             }
             assert_patched();
         }
+    }
+
+    #[test]
+    fn a_manager_method_survives_delete_and_case_rename_with_uniform_unresolved_scope() {
+        use super::super::test_support::write_common_module as write_common;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog_attribute(root, "Товары", "Артикул");
+        write_common(
+            root,
+            "Обмен",
+            true,
+            "Процедура Тест() Экспорт\n\tСправочники.Товары.подобрать();\nКонецПроцедуры\n",
+        );
+        let original = "Catalogs/Товары/Ext/ManagerModule.bsl";
+        let renamed = "Catalogs/ТОВАРЫ/Ext/ManagerModule.bsl";
+        write(root, original, "Процедура Иное() Экспорт\nКонецПроцедуры\n");
+        let graph = started_graph(root);
+
+        let assert_matches_cold = |revision: u64| {
+            assert!(matches!(
+                graph.try_incremental_reload(root, revision, 0),
+                PublishAttemptOutcome::Published
+            ));
+            let cold = root.join(format!("cold_{revision}.db"));
+            build(root, &cold);
+            let served = crate::cache::graph_db_path(root);
+            assert_eq!(full_projection(&served), full_projection(&cold));
+            assert_eq!(unresolved_calls_dump(&served), unresolved_calls_dump(&cold));
+        };
+
+        // Deleting a manager module that did not declare `Подобрать` leaves `unresolved_calls`
+        // matching the cold build's canonical folded scope.
+        std::fs::remove_file(root.join(original)).unwrap();
+        assert_matches_cold(2);
+
+        // Re-adding the manager module under a different directory casing (or same on case-insensitive FS)
+        // with `Подобрать() Экспорт` must resolve the caller via the canonical folded scope.
+        write(root, renamed, "Процедура Подобрать() Экспорт\nКонецПроцедуры\n");
+        assert_matches_cold(3);
+    }
+
+    #[test]
+    fn a_manager_method_takes_over_callers_without_configuration_xml() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "CommonModules/Обмен/Ext/Module.bsl",
+            "Процедура Тест() Экспорт\n\tСправочники.Товары.подобрать();\nКонецПроцедуры\n",
+        );
+        let graph = started_graph(root);
+        write(
+            root,
+            "Catalogs/Товары/Ext/ManagerModule.bsl",
+            "Процедура Подобрать() Экспорт\nКонецПроцедуры\n",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = crate::cache::graph_db_path(root);
+        assert_eq!(full_projection(&served), full_projection(&cold));
+        assert_eq!(unresolved_calls_dump(&served), unresolved_calls_dump(&cold));
+    }
+
+    #[test]
+    fn a_manager_method_matches_nfd_and_nfc_object_names() {
+        use super::super::test_support::write_common_module as write_common;
+
+        let nfd = "\u{1100}\u{1161}";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog_attribute(root, nfd, "Артикул");
+        write_common(
+            root,
+            "Обмен",
+            true,
+            &format!(
+                "Процедура Тест() Экспорт\n\tСправочники.{nfd}.подобрать();\nКонецПроцедуры\n"
+            ),
+        );
+        let graph = started_graph(root);
+        let manager = format!("Catalogs/{nfd}/Ext/ManagerModule.bsl");
+        let served = crate::cache::graph_db_path(root);
+        let scopes: Vec<String> = Connection::open(&served)
+            .unwrap()
+            .prepare("SELECT target_scope FROM unresolved_calls WHERE method_lower = 'подобрать'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(scopes, vec![ide::folded_scope_for_path(&manager).unwrap()]);
+
+        write(root, &manager, "Процедура Подобрать() Экспорт\nКонецПроцедуры\n");
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        assert_eq!(full_projection(&served), full_projection(&cold));
+        assert_eq!(unresolved_calls_dump(&served), unresolved_calls_dump(&cold));
+    }
+
+    fn unresolved_calls_dump(graph: &Path) -> Vec<(String, String, String, String)> {
+        Connection::open(graph)
+            .unwrap()
+            .prepare(
+                "SELECT target_scope, method_lower, caller_root_id, caller_path \
+                 FROM unresolved_calls \
+                 ORDER BY target_scope, method_lower, caller_root_id, caller_path",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     }
 
     fn dynamic_calls(graph: &Path) -> i64 {
