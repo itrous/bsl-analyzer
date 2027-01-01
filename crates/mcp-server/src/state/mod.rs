@@ -815,7 +815,7 @@ impl SharedState {
     /// take the guard through the admission above; a request path takes it through the
     /// cancellable acquire and applies here, so the two differ only in how they waited.
     pub(super) fn apply_to_engine<T>(
-        guard: &mut std::sync::MutexGuard<'_, Option<bsl_search::SearchEngine>>,
+        guard: &mut Option<bsl_search::SearchEngine>,
         lease: &crate::workspace_lease::WorkspaceLease,
         apply: impl FnOnce(
             &mut bsl_search::SearchEngine,
@@ -975,7 +975,17 @@ impl SharedState {
         };
         let remote =
             matches!(self.workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay);
-        let warmup = if remote {
+        let active_native_pass = sample.as_ref().filter(|sample| {
+            sample.pass_id.is_some()
+                && matches!(
+                    sample.state,
+                    bsl_search::IndexPassState::Running
+                        | bsl_search::IndexPassState::Failed
+                        | bsl_search::IndexPassState::Cancelled
+                        | bsl_search::IndexPassState::Superseded
+                )
+        });
+        let warmup = if remote && slot.is_some() {
             self.overlay_warmup.try_lock().ok().map(|state| match &*state {
                 OverlayWarmupState::Failed(_) | OverlayWarmupState::EmbeddingFailed(_) => {
                     State::Failed
@@ -992,29 +1002,27 @@ impl SharedState {
         } else {
             None
         };
-        let semantic = if sample.is_none() || !runtime_known {
+        let semantic = if sample.is_none() {
             Target::unknown(Kind::Semantic)
+        } else if !runtime_known {
+            // Even when `semantic_runtime` is contended, an already-read non-ready pass snapshot
+            // still carries authoritative phase, counters, and terminal state.
+            match active_native_pass {
+                Some(sample) => Target::native(Kind::Semantic, sample),
+                None => Target::unknown(Kind::Semantic),
+            }
         } else if runtime_disabled {
             Target::new(Kind::Semantic, State::Disabled, Some(Reason::SemanticDisabled))
         } else if self.workspace_lease.is_superseded() {
             Target::new(Kind::Semantic, State::Superseded, Some(Reason::Superseded))
         } else if self.workspace_lease.is_released() {
             Target::new(Kind::Semantic, State::Cancelled, Some(Reason::Cancelled))
-        } else if let Some(sample) = sample.as_ref().filter(|sample| {
-            sample.pass_id.is_some()
-                && matches!(
-                    sample.state,
-                    bsl_search::IndexPassState::Running
-                        | bsl_search::IndexPassState::Failed
-                        | bsl_search::IndexPassState::Cancelled
-                        | bsl_search::IndexPassState::Superseded
-                )
-        }) {
+        } else if let Some(sample) = active_native_pass {
             Target::native(Kind::Semantic, sample)
         } else if runtime_failed {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
         } else if slot.is_none() {
-            // Everything below is read from the engine or behind locks its holder may keep.
+            // Everything below inspects the search engine or overlay retry state.
             Target::unknown(Kind::Semantic)
         } else if self.embed_flight.is_in_flight()
             || self

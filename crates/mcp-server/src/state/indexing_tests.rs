@@ -120,6 +120,25 @@ fn a_running_search_does_not_hide_that_the_index_is_ready() {
     assert_eq!(targets(&state)[0]["state"], "waiting", "an empty slot is not a ready index");
 }
 
+#[test]
+fn running_semantic_pass_progress_survives_contended_engine_and_runtime() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
+    *state.search_engine.lock().unwrap() =
+        Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
+    *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Indexing;
+    let pass = state.index_progress.begin_pass();
+    pass.token().set_totals(1, 5, 1);
+    pass.token().advance(3, 0);
+
+    let _engine = state.search_engine.lock().unwrap();
+    let _runtime = state.semantic_runtime.lock().unwrap();
+    let observed = targets(&state);
+    assert_eq!(observed[0]["state"], "ready", "{observed}");
+    assert_eq!(observed[1]["state"], "running", "{observed}");
+    assert_eq!(observed[1]["progress"]["completed"], 3, "{observed}");
+}
+
 #[tokio::test]
 async fn indexing_workspace_responses() {
     let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
@@ -733,6 +752,10 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
         }
         assert_eq!(targets(&state)[0]["state"], "ready");
         assert_eq!(targets(&state)[1]["state"], "ready");
+        let _held = state.search_engine.lock().unwrap();
+        let busy = targets(&state);
+        assert_eq!(busy[0]["state"], "unknown", "remote lexical requires engine snapshot: {busy}");
+        assert_eq!(busy[0]["reason_code"], "snapshot_unavailable", "{busy}");
     }
     baseline.seed_status_cache_for_test(qualified.clone(), std::time::Duration::ZERO);
     state
