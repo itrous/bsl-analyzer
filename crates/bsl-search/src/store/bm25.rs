@@ -1,12 +1,61 @@
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
 
 use super::*;
-use crate::engine::SearchHit;
-use crate::lexical::{fts5_match_query, query_terms, rank_score, Bm25, CorpusStats};
+use crate::domain::IndexedDocument;
+use crate::lexical::{fts5_match_query, query_terms, Bm25, CorpusStats};
 
 /// Row of the `_data` table of an FTS5 index that holds its totals: the number of rows, then the
 /// number of tokens of every column, each a varint. An index that never had a row stores nothing.
 const TOTALS_ROWID: i64 = 1;
+
+/// Maximum number of `(root_id, path)` pairs bound in one batched hidden-chunk query (2 SQLite
+/// bind parameters per pair, well below `SQLITE_MAX_VARIABLE_NUMBER`).
+const HIDDEN_PATH_BATCH_SIZE: usize = 200;
+
+/// Top persisted `code` chunks and visible-corpus [`Bm25`] read from one SQLite read snapshot.
+pub(crate) struct VisibleCodeSearch {
+    pub(crate) persisted: Vec<(f64, ChunkInfo)>,
+    pub(crate) bm25: Bm25,
+}
+
+/// Candidate kept in a bounded max-heap of size `limit`: the largest (worst) candidate sits at
+/// the top so `pop()` evicts the worst entry and `into_sorted_vec()` yields exact ascending
+/// `(rank, root_id, path, line_start, symbol_name)` order.
+struct RankedCandidate {
+    rank: f64,
+    root_id: String,
+    path: String,
+    line_start: u32,
+    symbol_name: String,
+    chunk_id: i64,
+}
+
+impl Ord for RankedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank
+            .total_cmp(&other.rank)
+            .then_with(|| self.root_id.cmp(&other.root_id))
+            .then_with(|| self.path.cmp(&other.path))
+            .then_with(|| self.line_start.cmp(&other.line_start))
+            .then_with(|| self.symbol_name.cmp(&other.symbol_name))
+            .then_with(|| self.chunk_id.cmp(&other.chunk_id))
+    }
+}
+
+impl PartialOrd for RankedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedCandidate {}
 
 impl Store {
     /// The statistics behind the `rank` of [`Store::text_search`], for ranking documents that
@@ -18,47 +67,79 @@ impl Store {
         Ok(Bm25::from_corpus_stats(self.corpus_stats_in_tx(query, None)?))
     }
 
-    /// Reads persisted `code` hits (excluding `hidden_paths`) and, when `collect_stats` is true,
-    /// the visible persisted corpus BM25 statistics (subtracting chunks belonging to
-    /// `hidden_paths`) within a single SQLite read transaction.
-    pub(crate) fn ranked_code_hits_with_corpus_stats(
+    /// Computes visible-corpus BM25 (`chunks_fts` minus `hidden_paths` plus `overlay_documents`)
+    /// and selects the top-`limit` surviving persisted `code` chunks under that exact visible
+    /// corpus, all within a single SQLite read snapshot.
+    pub(crate) fn visible_code_search(
         &self,
         query: &str,
         limit: usize,
         hidden_paths: &HashSet<FileKey>,
-        collect_stats: bool,
-    ) -> Result<(Vec<(f64, SearchHit)>, Option<CorpusStats>), SearchError> {
+        overlay_documents: &[IndexedDocument],
+    ) -> Result<VisibleCodeSearch, SearchError> {
+        if limit == 0 {
+            return Ok(VisibleCodeSearch { persisted: Vec::new(), bm25: Bm25::empty() });
+        }
+        let Some(match_query) = fts5_match_query(query) else {
+            return Ok(VisibleCodeSearch { persisted: Vec::new(), bm25: Bm25::empty() });
+        };
+
         let _read = self.conn.unchecked_transaction()?;
-        let results = self.text_search(query, limit, Some("code"))?;
-        let ids: Vec<i64> = results.iter().map(|result| result.chunk_id).collect();
-        let infos = self.chunks_by_ids(&ids)?;
-        let mut hits = Vec::with_capacity(results.len());
-        for result in results {
-            if let Some(info) = infos.get(&result.chunk_id).cloned() {
-                if hidden_paths.contains(&FileKey::new(&info.root_id, &info.file_path)) {
-                    continue;
+        let mut stats = self.corpus_stats_in_tx(query, Some(hidden_paths))?;
+        stats.add_documents(overlay_documents.iter());
+        let bm25 = Bm25::from_corpus_stats(stats);
+
+        let hidden_refs: HashSet<(&str, &str)> =
+            hidden_paths.iter().map(|k| (k.root_id.as_str(), k.path.as_str())).collect();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT chunks_fts.rowid, chunks_fts.rank, f.root_id, f.path,
+                    c.line_start, c.symbol_name, c.text
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1 AND f.collection = 'code'",
+        )?;
+
+        let mut heap: BinaryHeap<RankedCandidate> = BinaryHeap::with_capacity(limit + 1);
+        let mut rows = stmt.query([match_query])?;
+        while let Some(row) = rows.next()? {
+            let root_id: String = row.get(2)?;
+            let path: String = row.get(3)?;
+            if !hidden_refs.is_empty() && hidden_refs.contains(&(root_id.as_str(), path.as_str())) {
+                continue;
+            }
+            let chunk_id: i64 = row.get(0)?;
+            let fts_rank: f64 = row.get(1)?;
+            let line_start: u32 = row.get(4)?;
+            let symbol_name: String = row.get(5)?;
+            let text: String = row.get(6)?;
+            let rank = bm25.rank_fields(&symbol_name, &text).unwrap_or(fts_rank);
+            let candidate =
+                RankedCandidate { rank, root_id, path, line_start, symbol_name, chunk_id };
+            if heap.len() < limit {
+                heap.push(candidate);
+            } else if let Some(worst) = heap.peek() {
+                if &candidate < worst {
+                    heap.pop();
+                    heap.push(candidate);
                 }
-                let hit = SearchHit {
-                    collection: info.collection,
-                    root_id: info.root_id,
-                    file_path: info.file_path,
-                    symbol_name: info.symbol_name,
-                    kind: info.kind,
-                    text: info.text,
-                    line_start: info.line_start,
-                    line_end: info.line_end,
-                    score: rank_score(result.rank),
-                    source_span: info.source_span,
-                };
-                hits.push((result.rank, hit));
             }
         }
-        let stats = if collect_stats && !query_terms(query).is_empty() {
-            Some(self.corpus_stats_in_tx(query, Some(hidden_paths))?)
-        } else {
-            None
-        };
-        Ok((hits, stats))
+        drop(rows);
+        drop(stmt);
+
+        let winners = heap.into_sorted_vec();
+        let ids: Vec<i64> = winners.iter().map(|w| w.chunk_id).collect();
+        let infos = self.chunks_by_ids(&ids)?;
+        let mut persisted = Vec::with_capacity(winners.len());
+        for winner in winners {
+            if let Some(info) = infos.get(&winner.chunk_id).cloned() {
+                persisted.push((winner.rank, info));
+            }
+        }
+
+        Ok(VisibleCodeSearch { persisted, bm25 })
     }
 
     fn corpus_stats_in_tx(
@@ -88,23 +169,32 @@ impl Store {
         let mut stats = CorpusStats::new(rows, columns.iter().sum(), terms);
 
         if let Some(hidden) = hidden_code_paths.filter(|h| !h.is_empty()) {
-            let mut stmt = self.conn.prepare(
-                "SELECT fts.symbol_name, fts.text
-                 FROM chunks c
-                 JOIN files f ON f.id = c.file_id
-                 JOIN chunks_fts fts ON fts.rowid = c.id
-                 WHERE f.collection = 'code' AND f.root_id = ?1 AND f.path = ?2",
-            )?;
-            let mut hidden_chunks: Vec<(String, String)> = Vec::new();
-            for key in hidden {
-                let rows = stmt.query_map(params![key.root_id, key.path], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
-                for row in rows {
-                    hidden_chunks.push(row?);
+            let hidden_keys: Vec<&FileKey> = hidden.iter().collect();
+            for batch in hidden_keys.chunks(HIDDEN_PATH_BATCH_SIZE) {
+                let predicates = (0..batch.len())
+                    .map(|_| "(f.root_id = ? AND f.path = ?)")
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let sql = format!(
+                    "SELECT fts.symbol_name, fts.text
+                     FROM chunks c
+                     JOIN files f ON f.id = c.file_id
+                     JOIN chunks_fts fts ON fts.rowid = c.id
+                     WHERE f.collection = 'code' AND ({predicates})"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut params_vec: Vec<&str> = Vec::with_capacity(batch.len() * 2);
+                for key in batch {
+                    params_vec.push(key.root_id.as_str());
+                    params_vec.push(key.path.as_str());
+                }
+                let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+                while let Some(row) = rows.next()? {
+                    let symbol_name: String = row.get(0)?;
+                    let text: String = row.get(1)?;
+                    stats.subtract_document(&symbol_name, &text);
                 }
             }
-            stats.subtract(hidden_chunks.iter().map(|(s, t)| (s.as_str(), t.as_str())));
         }
 
         Ok(stats)
@@ -194,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn ranked_code_hits_skips_stats_when_not_requested_and_subtracts_hidden_chunks() {
+    fn visible_code_search_subtracts_hidden_chunks_and_respects_zero_limit() {
         let dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
             dir.path().join("Alpha.bsl"),
@@ -212,16 +302,12 @@ mod tests {
         let store = engine.store();
 
         let hidden = HashSet::from([FileKey::new("", "Alpha.bsl")]);
-        let (hits_no_stats, stats_none) =
-            store.ranked_code_hits_with_corpus_stats("Остаток", 10, &hidden, false).unwrap();
-        assert!(stats_none.is_none());
-        assert_eq!(hits_no_stats.len(), 1);
-        assert_eq!(hits_no_stats[0].1.file_path, "Beta.bsl");
+        let zero = store.visible_code_search("Остаток", 0, &hidden, &[]).unwrap();
+        assert!(zero.persisted.is_empty());
 
-        let (hits_with_stats, stats_some) =
-            store.ranked_code_hits_with_corpus_stats("Остаток", 10, &hidden, true).unwrap();
-        assert_eq!(hits_with_stats.len(), 1);
-        let bm25_after_hide = Bm25::from_corpus_stats(stats_some.expect("stats collected"));
+        let visible = store.visible_code_search("Остаток", 10, &hidden, &[]).unwrap();
+        assert_eq!(visible.persisted.len(), 1);
+        assert_eq!(visible.persisted[0].1.file_path, "Beta.bsl");
 
         let fresh_dir = stdx::test_temp::tempdir().unwrap();
         std::fs::write(
@@ -235,12 +321,38 @@ mod tests {
         let fresh_hits = fresh_engine.store().text_search("Остаток", 10, Some("code")).unwrap();
         assert_eq!(fresh_hits.len(), 1);
 
-        let beta = &hits_with_stats[0].1;
-        let rank = bm25_after_hide.rank_fields(&beta.symbol_name, &beta.text).unwrap();
+        let rank = visible.persisted[0].0;
         assert!(
             (rank - fresh_hits[0].rank).abs() <= fresh_hits[0].rank.abs() * 1e-9,
             "hidden-adjusted rank {rank} != fresh rank {}",
             fresh_hits[0].rank
         );
+    }
+
+    #[test]
+    fn text_search_tie_breaks_deterministically_with_and_without_collection_filter() {
+        let mut store = Store::in_memory().unwrap();
+        let make_chunk = |name: &str| Chunk {
+            kind: code_chunk::ChunkKind::Procedure,
+            name: name.to_owned(),
+            line_start: 1,
+            line_end: 3,
+            text: format!("Процедура {name}()\n\tx = Needle;\nКонецПроцедуры\n"),
+            annotations: Vec::new(),
+            is_export: false,
+        };
+        store
+            .reindex_file(crate::CONFIGURATION_ROOT_ID, "z.bsl", b"h1", &[make_chunk("Zeta")], None)
+            .unwrap();
+        store
+            .reindex_file(crate::CONFIGURATION_ROOT_ID, "a.bsl", b"h2", &[make_chunk("Alfa")], None)
+            .unwrap();
+
+        let first_path = |coll: Option<&str>| {
+            let hit = &store.text_search("Needle", 1, coll).unwrap()[0];
+            store.chunk_by_id(hit.chunk_id).unwrap().unwrap().file_path
+        };
+        assert_eq!(first_path(Some("code")), "a.bsl");
+        assert_eq!(first_path(None), "a.bsl");
     }
 }

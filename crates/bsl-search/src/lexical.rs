@@ -54,11 +54,47 @@ pub(crate) fn lexical_hits_for_documents<'a>(
         .collect()
 }
 
-/// Split lowercased `text` into word runs of letters and digits (underscores separate words, as
-/// in SQLite FTS5 `unicode61`).
-// shortcut: approximates FTS5 `unicode61` with `char::is_alphanumeric` + `to_lowercase` without
-// diacritic folding or combining-mark tables; upgrade if Latin diacritics or NFD text need exact
-// overlay/FTS5 parity.
+/// Case-folds and removes single Latin diacritics plus standalone combining marks to match
+/// SQLite FTS5's default `unicode61` (`remove_diacritics 1`) tokenizer: precomposed Latin letters
+/// with a single combining mark fold to their lowercase ASCII base, standalone combining marks
+/// are dropped without splitting tokens, and Cyrillic `ё`/`й` stay distinct.
+fn fold_fts5_unicode61(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if unicode_normalization::char::is_combining_mark(ch) {
+            continue;
+        }
+        let mut decomposed = ['\0'; 4];
+        let mut len = 0usize;
+        unicode_normalization::char::decompose_canonical(ch, |part| {
+            if len < decomposed.len() {
+                decomposed[len] = part;
+            }
+            len += 1;
+        });
+        if len == 2
+            && decomposed[0].is_ascii_alphabetic()
+            && unicode_normalization::char::is_combining_mark(decomposed[1])
+        {
+            out.push(decomposed[0].to_ascii_lowercase());
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+/// Split folded `text` into word runs of letters and digits (underscores separate words, as in
+/// SQLite FTS5 `unicode61`).
 fn words(text: &str) -> Vec<&str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect()
 }
@@ -116,12 +152,12 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     }
 
     // A symbol whose name is exactly the whole query is the strongest possible lexical signal.
-    let symbol = document.symbol_name.to_lowercase();
-    if symbol == query.trim().to_lowercase() {
+    let symbol = fold_fts5_unicode61(&document.symbol_name);
+    if symbol == fold_fts5_unicode61(query.trim()) {
         return Some(1.0);
     }
 
-    let text = document.text.to_lowercase();
+    let text = fold_fts5_unicode61(&document.text);
     let symbol = words(&symbol);
     let text = words(&text);
 
@@ -132,7 +168,7 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     let mut best = 0.0f32;
     let mut matched = 0usize;
     for term in &terms {
-        let term = term.to_lowercase();
+        let term = fold_fts5_unicode61(term);
         let phrase = words(&term);
         let term_score = if phrase_occurrences(&symbol, &phrase) > 0 {
             0.95
@@ -169,22 +205,23 @@ impl CorpusStats {
         let terms = terms
             .into_iter()
             .map(|(term, holders)| {
-                let lower = term.to_lowercase();
-                let phrase = words(&lower).into_iter().map(str::to_owned).collect();
+                let folded = fold_fts5_unicode61(term);
+                let phrase = words(&folded).into_iter().map(str::to_owned).collect();
                 (phrase, holders)
             })
             .collect();
         Self { rows, tokens, terms }
     }
 
-    /// Subtracts documents that are hidden from the persisted index (e.g. replaced or deleted in
-    /// the workspace overlay) so BM25 reflects only the visible corpus.
-    pub(crate) fn subtract<'a>(&mut self, documents: impl Iterator<Item = (&'a str, &'a str)>) {
-        let (rows, tokens, holders) = self.count_documents(documents);
-        self.rows = self.rows.saturating_sub(rows);
+    /// Subtracts one persisted document hidden by the workspace overlay from the corpus totals.
+    pub(crate) fn subtract_document(&mut self, symbol_name: &str, text: &str) {
+        let (tokens, matched_terms) = self.measure_document(symbol_name, text);
+        self.rows = self.rows.saturating_sub(1);
         self.tokens = self.tokens.saturating_sub(tokens);
-        for ((_, total), delta) in self.terms.iter_mut().zip(holders) {
-            *total = total.saturating_sub(delta);
+        for ((_, total), matched) in self.terms.iter_mut().zip(matched_terms) {
+            if matched {
+                *total = total.saturating_sub(1);
+            }
         }
     }
 
@@ -193,39 +230,33 @@ impl CorpusStats {
         &mut self,
         documents: impl Iterator<Item = &'a IndexedDocument>,
     ) {
-        let (rows, tokens, holders) = self
-            .count_documents(documents.map(|doc| (doc.symbol_name.as_str(), doc.text.as_str())));
-        self.rows = self.rows.saturating_add(rows);
-        self.tokens = self.tokens.saturating_add(tokens);
-        for ((_, total), delta) in self.terms.iter_mut().zip(holders) {
-            *total = total.saturating_add(delta);
-        }
-    }
-
-    fn count_documents<'a>(
-        &self,
-        documents: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> (u64, u64, Vec<u64>) {
-        let mut rows = 0u64;
-        let mut tokens = 0u64;
-        let mut holders = vec![0u64; self.terms.len()];
-        let phrase_slices: Vec<Vec<&str>> =
-            self.terms.iter().map(|(p, _)| p.iter().map(String::as_str).collect()).collect();
-        for (symbol_name, text) in documents {
-            rows += 1;
-            let symbol = symbol_name.to_lowercase();
-            let text = text.to_lowercase();
-            let (symbol_words, text_words) = (words(&symbol), words(&text));
-            tokens += (symbol_words.len() + text_words.len()) as u64;
-            for (count, phrase) in holders.iter_mut().zip(&phrase_slices) {
-                if phrase_occurrences(&symbol_words, phrase) > 0
-                    || phrase_occurrences(&text_words, phrase) > 0
-                {
-                    *count += 1;
+        for doc in documents {
+            let (tokens, matched_terms) = self.measure_document(&doc.symbol_name, &doc.text);
+            self.rows = self.rows.saturating_add(1);
+            self.tokens = self.tokens.saturating_add(tokens);
+            for ((_, total), matched) in self.terms.iter_mut().zip(matched_terms) {
+                if matched {
+                    *total = total.saturating_add(1);
                 }
             }
         }
-        (rows, tokens, holders)
+    }
+
+    fn measure_document(&self, symbol_name: &str, text: &str) -> (u64, Vec<bool>) {
+        let symbol = fold_fts5_unicode61(symbol_name);
+        let text = fold_fts5_unicode61(text);
+        let (symbol_words, text_words) = (words(&symbol), words(&text));
+        let tokens = (symbol_words.len() + text_words.len()) as u64;
+        let matched = self
+            .terms
+            .iter()
+            .map(|(phrase, _)| {
+                let phrase: Vec<&str> = phrase.iter().map(String::as_str).collect();
+                phrase_occurrences(&symbol_words, &phrase) > 0
+                    || phrase_occurrences(&text_words, &phrase) > 0
+            })
+            .collect();
+        (tokens, matched)
     }
 }
 
@@ -233,12 +264,16 @@ impl CorpusStats {
 /// Only ranks of one formula over one corpus can be sorted together: on any other scale a
 /// document changes its place because it was edited, whatever the edit was.
 pub(crate) struct Bm25 {
-    /// Pre-split lowercased query term phrases with their inverse document frequency.
+    /// Pre-split folded query term phrases with their inverse document frequency.
     terms: Vec<(Vec<String>, f64)>,
     average_length: f64,
 }
 
 impl Bm25 {
+    pub(crate) fn empty() -> Self {
+        Self { terms: Vec::new(), average_length: 1.0 }
+    }
+
     pub(crate) fn from_corpus_stats(stats: CorpusStats) -> Self {
         let rows = stats.rows as f64;
         let rarity = |holders: u64| {
@@ -272,8 +307,8 @@ impl Bm25 {
     pub(crate) fn rank_fields(&self, symbol_name: &str, text: &str) -> Option<f64> {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
-        let symbol = symbol_name.to_lowercase();
-        let text = text.to_lowercase();
+        let symbol = fold_fts5_unicode61(symbol_name);
+        let text = fold_fts5_unicode61(text);
         let (symbol, text) = (words(&symbol), words(&text));
         let length = (symbol.len() + text.len()) as f64;
         let saturation = K1 * (1.0 - B + B * length / self.average_length);
@@ -728,11 +763,14 @@ mod tests {
             .unwrap());
         assert_eq!(order(&eq_engine, "Needle", 1), before[..1]);
 
-        // Case 3: overlay-only search on an empty persisted index computes avgdl from overlay docs.
+        // Case 3: overlay-only search on an empty persisted index computes exact avgdl from
+        // overlay docs (both order and scores match a freshly built index, and 0 < tokens < rows
+        // is not clamped to 1.0).
         let dir3 = stdx::test_temp::tempdir().unwrap();
         let ws3 = dir3.path();
         std::fs::write(ws3.join("А.bsl"), "Остаток").unwrap();
-        std::fs::write(ws3.join("Б.bsl"), "Процедура Остаток()\nКонецПроцедуры\n").unwrap();
+        std::fs::write(ws3.join("Б.bsl"), "Процедура Остаток()\n\tОстаток = 1;\nКонецПроцедуры\n")
+            .unwrap();
         std::fs::write(
             ws3.join("В.bsl"),
             format!("Процедура В()\n{}КонецПроцедуры\n", "\tСообщить(1);\n".repeat(50)),
@@ -743,14 +781,123 @@ mod tests {
         empty_idx.prime_workspace_overlay().unwrap();
         let mut fresh3 = crate::SearchEngine::fts_only(&ws3.join("fresh.db")).unwrap();
         fresh3.index_directory_fts(ws3).unwrap();
-        let paths = |e: &crate::SearchEngine| {
-            e.text_search("Остаток", 10, Some("code"))
-                .unwrap()
-                .into_iter()
-                .map(|h| h.file_path)
-                .collect::<Vec<_>>()
+        let empty_hits = empty_idx.text_search("Остаток", 10, Some("code")).unwrap();
+        let fresh_hits = fresh3.text_search("Остаток", 10, Some("code")).unwrap();
+        assert_eq!(
+            empty_hits.iter().map(|h| &h.file_path).collect::<Vec<_>>(),
+            fresh_hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+        );
+        for (lhs, rhs) in empty_hits.iter().zip(fresh_hits.iter()) {
+            assert!(
+                (lhs.score - rhs.score).abs() <= 1e-6,
+                "empty index score {} != fresh score {} for {}",
+                lhs.score,
+                rhs.score,
+                lhs.file_path
+            );
+        }
+        // Explicitly verify average_length < 1.0 (0 < tokens < rows) is not clamped to 1.0.
+        let sub_unit =
+            super::Bm25::from_corpus_stats(super::CorpusStats::new(4, 2, vec![("needle", 1)]));
+        let clamped =
+            super::Bm25::from_corpus_stats(super::CorpusStats::new(4, 4, vec![("needle", 1)]));
+        assert!(
+            sub_unit.rank_fields("", "needle").unwrap()
+                > clamped.rank_fields("", "needle").unwrap(),
+            "sub-unit average_length (0.5) must penalize length-1 doc more than average_length 1.0"
+        );
+
+        // Case 4: lengthening an unrelated file shifts avgdl so persisted D rises from #4 to #1
+        // even for limit=1 (must not be dropped by an old-rank shortlist).
+        let dir4 = stdx::test_temp::tempdir().unwrap();
+        let ws4 = dir4.path();
+        let write4 = |name: &str, body: &str| {
+            std::fs::write(
+                ws4.join(format!("{name}.bsl")),
+                format!("Процедура {name}()\n{body}КонецПроцедуры\n"),
+            )
+            .unwrap();
         };
-        assert_eq!(paths(&empty_idx), paths(&fresh3));
+        for name in ["A", "B", "C"] {
+            write4(name, "\tx = Needle;\n");
+        }
+        write4("D", "\tx = Needle; y = Needle; z = 0; z = 0; z = 0; z = 0;\n");
+        write4("E", "\tx = 0;\n");
+        let mut engine4 = crate::SearchEngine::fts_only(&ws4.join("running.db")).unwrap();
+        engine4.index_directory_fts(ws4).unwrap();
+        engine4.set_workspace_root(ws4);
+        engine4.enable_workspace_watcher_mode();
+        engine4.prime_workspace_overlay().unwrap();
+        write4("E", &"\tx = 0;\n".repeat(50));
+        assert!(engine4.mark_workspace_path_dirty(ws4.join("E.bsl")).unwrap());
+        let mut fresh4 = crate::SearchEngine::fts_only(&ws4.join("fresh.db")).unwrap();
+        fresh4.index_directory_fts(ws4).unwrap();
+        assert_eq!(order(&engine4, "Needle", 1), ["D"]);
+        assert_eq!(order(&engine4, "Needle", 1), order(&engine4, "Needle", 2)[..1]);
+        assert_eq!(order(&engine4, "Needle", 1), order(&fresh4, "Needle", 1));
+
+        // Case 5: Latin diacritics on persisted chunks preserve unicode61 matching during overlay
+        // re-ranking.
+        let dir5 = stdx::test_temp::tempdir().unwrap();
+        let ws5 = dir5.path();
+        let write5 = |name: &str, body: &str| {
+            std::fs::write(
+                ws5.join(format!("{name}.bsl")),
+                format!("Процедура {name}()\n{body}КонецПроцедуры\n"),
+            )
+            .unwrap();
+        };
+        write5("A", "\tx = \"Café Target\";\n");
+        write5("B", "\tx = \"Cafe Target Extra\";\n");
+        write5("C", "\tx = 0;\n");
+        let mut engine5 = crate::SearchEngine::fts_only(&ws5.join("running.db")).unwrap();
+        engine5.index_directory_fts(ws5).unwrap();
+        engine5.set_workspace_root(ws5);
+        engine5.enable_workspace_watcher_mode();
+        engine5.prime_workspace_overlay().unwrap();
+        assert_eq!(order(&engine5, "Cafe Target", 2), ["A", "B"]);
+        write5("C", "\tx = 11;\n");
+        assert!(engine5.mark_workspace_path_dirty(ws5.join("C.bsl")).unwrap());
+        assert_eq!(order(&engine5, "Cafe Target", 2), ["A", "B"]);
+
+        // Case 6: editing a file to empty/comments leaves lexical_documents empty while hiding its
+        // old chunks; visible-corpus stats must still subtract the hidden file.
+        let dir6 = stdx::test_temp::tempdir().unwrap();
+        let ws6 = dir6.path();
+        let write6 = |name: &str, body: &str| {
+            std::fs::write(
+                ws6.join(format!("{name}.bsl")),
+                format!("Процедура {name}()\n{body}КонецПроцедуры\n"),
+            )
+            .unwrap();
+        };
+        write6("Alpha", &format!("\tx = Needle;\n{}", "\ty = 0;\n".repeat(60)));
+        write6("Beta", "\tx = Needle;\n");
+        write6("Gamma", "\tx = Needle; y = Needle; z = 0; z = 0;\n");
+        let mut engine6 = crate::SearchEngine::fts_only(&ws6.join("running.db")).unwrap();
+        engine6.index_directory_fts(ws6).unwrap();
+        engine6.set_workspace_root(ws6);
+        engine6.enable_workspace_watcher_mode();
+        engine6.prime_workspace_overlay().unwrap();
+        std::fs::write(ws6.join("Alpha.bsl"), "// комментарий\n").unwrap();
+        assert!(engine6.mark_workspace_path_dirty(ws6.join("Alpha.bsl")).unwrap());
+        let mut fresh6 = crate::SearchEngine::fts_only(&ws6.join("fresh.db")).unwrap();
+        fresh6.index_directory_fts(ws6).unwrap();
+        let hits6 = engine6.text_search("Needle", 10, Some("code")).unwrap();
+        let fresh_hits6 = fresh6.text_search("Needle", 10, Some("code")).unwrap();
+        assert_eq!(
+            hits6.iter().map(|h| &h.symbol_name).collect::<Vec<_>>(),
+            fresh_hits6.iter().map(|h| &h.symbol_name).collect::<Vec<_>>()
+        );
+        for (lhs, rhs) in hits6.iter().zip(fresh_hits6.iter()) {
+            assert!(
+                (lhs.score - rhs.score).abs() <= 1e-6,
+                "emptied-file score {} != fresh score {} for {}",
+                lhs.score,
+                rhs.score,
+                lhs.symbol_name
+            );
+        }
     }
 
     /// Every query answers the same from memory and from the FTS5 table the documents are
@@ -764,6 +911,8 @@ mod tests {
             doc("underscore.bsl", "Расш_Общий", "Возврат;"),
             doc("upper.bsl", "Дельта", "ОБЩИЙ.ГАММА();"),
             doc("apart.bsl", "Эта", "Общий = 1; Гамма();"),
+            doc("diacritic.bsl", "Кафе", "Текст = \"Café\"; Иначе = \"Ещё\";"),
+            doc("nfd.bsl", "КафеНфд", "Текст = \"Cafe\u{0301}\";"),
         ];
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -778,9 +927,19 @@ mod tests {
             .unwrap();
         }
 
-        for query in
-            ["Общий", "общий гамма", "Общий.Гамма", "Общий.Гамма()", "Расш", "Гам", "Расш_Общий"]
-        {
+        for query in [
+            "Общий",
+            "общий гамма",
+            "Общий.Гамма",
+            "Общий.Гамма()",
+            "Расш",
+            "Гам",
+            "Расш_Общий",
+            "Cafe",
+            "Café",
+            "Ещё",
+            "Еще",
+        ] {
             let mut persisted: Vec<String> = conn
                 .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1")
                 .unwrap()
