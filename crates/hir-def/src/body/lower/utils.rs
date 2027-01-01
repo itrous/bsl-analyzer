@@ -33,46 +33,42 @@ pub(super) fn is_query_opener(word: &str) -> bool {
         || stdx::case::eq_ignore_case(word, "уничтожить")
 }
 
-/// How strongly a candidate `;`-separated member must attest itself as SDBL.
-#[derive(Clone, Copy)]
-pub(super) enum MemberAttestation {
-    /// The enclosing concatenation opens with a known query (`SELECT`/`DROP`): any `SELECT`
-    /// with a clause keyword or any non-empty `DROP` suffices.
-    KnownQueryOpening,
-    /// The literal stands at position 0 of a dynamic concatenation (e.g. an opening `?()`
-    /// branch) and begins with `SELECT`/`DROP`: requires a non-prose SDBL marker or `AS`/`WHERE`
-    /// (or a single-target `DROP`), rejecting bare `"Выбрать значение из списка"` while keeping
-    /// select lists like `"ВЫБРАТЬ Т.Ссылка, Т.Код КАК Код "`.
-    OpeningBranch,
-    /// The piece opens with `;` or with `SELECT`/`DROP` after a dynamic prefix: requires a
-    /// non-prose SDBL marker, `FROM` paired with `AS`/`WHERE`, or a single-target `DROP`.
-    DelimitedOrQueryPiece,
-    /// The piece follows a non-query prefix or carries arbitrary text before `;` after an
-    /// unknown prefix (e.g. `" КАК Т; ВЫБРАТЬ ..."` vs `" не найден; выбрать файл из каталога
-    /// как шаблон"`): requires an unambiguous non-prose SDBL marker (`MdoRoot.Ident`, `*`,
-    /// `&param`, or a structural query clause/modifier).
-    StrongMarkerOnly,
-}
-
-/// Whether any `;`-separated member of `text` is an SDBL query at the given attestation level.
+/// Whether any `;`-separated member of `text` is an SDBL query.
 ///
 /// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
-pub(super) fn has_sdbl_package_member(text: &str, attestation: MemberAttestation) -> bool {
-    has_sdbl_package_member_tokens(&tokenize_sdbl(text), attestation)
+/// Every `SELECT` member must carry at least one clause keyword (`AS`, `FROM`, `WHERE`, `JOIN`,
+/// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
+/// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
+/// false, `SELECT` must also carry a non-prose SDBL marker (an adjacent metadata-root qualifier
+/// `MdoRoot.Name`, `*`, `&param`, a structural query clause/modifier, a literal immediately
+/// followed by `AS`/`КАК`, or an adjacent same-script dotted field `Alias.Field` paired with
+/// `AS`/`WHERE` or a trailing `FROM`), and `DROP` must name a single table target (accepted only
+/// when `allow_drop` is true).
+pub(super) fn has_sdbl_package_member(
+    text: &str,
+    known_query_opening: bool,
+    allow_drop: bool,
+) -> bool {
+    has_sdbl_package_member_tokens(&tokenize_sdbl(text), known_query_opening, allow_drop)
 }
 
 /// Token-slice variant of [`has_sdbl_package_member`] so callers that already tokenized a
 /// wider SDBL prefix can inspect the remaining tokens without re-lexing.
 pub(super) fn has_sdbl_package_member_tokens(
     tokens: &[SdblToken],
-    attestation: MemberAttestation,
+    known_query_opening: bool,
+    allow_drop: bool,
 ) -> bool {
     tokens
         .split(|tok| tok.kind == SdblTokenKind::Semicolon)
-        .any(|member| is_sdbl_package_member(member, attestation))
+        .any(|member| is_sdbl_package_member(member, known_query_opening, allow_drop))
 }
 
-fn is_sdbl_package_member(tokens: &[SdblToken], attestation: MemberAttestation) -> bool {
+fn is_sdbl_package_member(
+    tokens: &[SdblToken],
+    known_query_opening: bool,
+    allow_drop: bool,
+) -> bool {
     let sig: Vec<&SdblToken> = tokens
         .iter()
         .filter(|t| {
@@ -87,13 +83,13 @@ fn is_sdbl_package_member(tokens: &[SdblToken], attestation: MemberAttestation) 
     };
     let rest = &sig[1..];
     match first.kind {
-        SdblTokenKind::KwDrop => match attestation {
-            MemberAttestation::KnownQueryOpening => !rest.is_empty(),
-            MemberAttestation::OpeningBranch | MemberAttestation::DelimitedOrQueryPiece => {
-                is_drop_table_target(rest)
+        SdblTokenKind::KwDrop => {
+            if known_query_opening {
+                !rest.is_empty()
+            } else {
+                allow_drop && is_drop_table_target(rest)
             }
-            MemberAttestation::StrongMarkerOnly => false,
-        },
+        }
         SdblTokenKind::KwSelect => {
             let has_clause_kw = rest.iter().any(|t| {
                 matches!(
@@ -112,23 +108,45 @@ fn is_sdbl_package_member(tokens: &[SdblToken], attestation: MemberAttestation) 
             if !has_clause_kw {
                 return false;
             }
-            if matches!(attestation, MemberAttestation::KnownQueryOpening) {
+            if known_query_opening {
                 return true;
             }
-            let (mut has_from, mut has_as_or_where) = (false, false);
+            let (mut has_as_or_where, mut has_qualified_field) = (false, false);
             for (idx, tok) in rest.iter().enumerate() {
                 match tok.kind {
-                    SdblTokenKind::KwFrom => has_from = true,
-                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
+                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => {
+                        has_as_or_where = true;
+                        if tok.kind == SdblTokenKind::KwAs
+                            && idx > 0
+                            && matches!(
+                                rest[idx - 1].kind,
+                                SdblTokenKind::Decimal
+                                    | SdblTokenKind::Float
+                                    | SdblTokenKind::String
+                                    | SdblTokenKind::LitTrue
+                                    | SdblTokenKind::LitFalse
+                                    | SdblTokenKind::LitNull
+                                    | SdblTokenKind::LitUndefined
+                            )
+                        {
+                            return true;
+                        }
+                    }
                     SdblTokenKind::Dot
                         if idx > 0
-                            && rest[idx - 1].kind.is_mdo_root()
                             && rest[idx - 1].offset + rest[idx - 1].text.len() == tok.offset
                             && rest.get(idx + 1).is_some_and(|next| {
                                 tok.offset + tok.text.len() == next.offset && is_word_or_param(next)
                             }) =>
                     {
-                        return true;
+                        if rest[idx - 1].kind.is_mdo_root() {
+                            return true;
+                        }
+                        if is_word_or_param(rest[idx - 1])
+                            && same_script(&rest[idx - 1].text, &rest[idx + 1].text)
+                        {
+                            has_qualified_field = true;
+                        }
                     }
                     SdblTokenKind::Star
                     | SdblTokenKind::Parameter
@@ -146,15 +164,16 @@ fn is_sdbl_package_member(tokens: &[SdblToken], attestation: MemberAttestation) 
                     _ => {}
                 }
             }
-            match attestation {
-                MemberAttestation::KnownQueryOpening => true,
-                MemberAttestation::OpeningBranch => has_as_or_where,
-                MemberAttestation::DelimitedOrQueryPiece => has_from && has_as_or_where,
-                MemberAttestation::StrongMarkerOnly => false,
-            }
+            has_qualified_field
+                && (has_as_or_where || rest.last().is_some_and(|t| t.kind == SdblTokenKind::KwFrom))
         }
         _ => false,
     }
+}
+
+fn same_script(a: &str, b: &str) -> bool {
+    let is_cyrillic = |s: &str| s.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'));
+    is_cyrillic(a) == is_cyrillic(b)
 }
 
 fn is_word_or_param(tok: &SdblToken) -> bool {

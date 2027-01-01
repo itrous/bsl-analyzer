@@ -225,9 +225,13 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить(Имя + "выбрать нужный файл из каталога");"#,
         r#"	Сообщить("Ошибка: " + Имя + "выбрать товар цена из списка");"#,
         r#"	Сообщить(Имя + " не найден; выбрать файл из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + " не найден" + "; выбрать файл из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + "; выбрать файл из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + " выбрать файл из каталога как шаблон");"#,
         r#"	Сообщить(Имя + "; выбрать сумму > 0 из списка");"#,
         r#"	Сообщить(Имя + "; выбрать значение из списка, выбрать период из календаря");"#,
         r#"	Сообщить(?(Флаг, "Выбрать значение из списка", "Выбрать значение из справочника") + Имя);"#,
+        r#"	Сообщить(?(Флаг, "Выбрать файл из каталога как шаблон", "Выбрать значение из справочника") + Имя);"#,
     ] {
         let source = method(prose);
         assert!(
@@ -270,6 +274,13 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&split_like, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{split_like}"
     );
+    let split_escape = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБНО &Маска СПЕЦСИМ\" + \"ВОЛ \"\"!\"\" КАК Совпало ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&split_escape, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{split_escape}"
+    );
     let split_implicit_alias = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Ссылка Валюта\" + ?(Флаг, \"Учета ИЗ Справочник.Валюты КАК Т\", \"Документа ИЗ Справочник.Валюты КАК Т\"));",
     );
@@ -277,6 +288,21 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&split_implicit_alias, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{split_implicit_alias}"
+    );
+    let split_total_alias_ternary = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Код Итог\" + ?(Флаг, \"ПоГруппе ИЗ Справочник.Валюты КАК Т\", \"ПоВалюте ИЗ Справочник.Валюты КАК Т\"));",
+    );
+    assert_eq!(
+        diagnostics_of(&split_total_alias_ternary, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{split_total_alias_ternary}"
+    );
+    let split_total_alias_const =
+        method("\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Сумма Итог\" + \"ы \" + Имя);");
+    assert_eq!(
+        diagnostics_of(&split_total_alias_const, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{split_total_alias_const}"
     );
     // Initial ternary branches and temp-table queries after a dynamic prefix stay checked.
     let initial_ternary_select = method(
@@ -286,6 +312,14 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&initial_ternary_select, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{initial_ternary_select}"
+    );
+    let initial_ternary_from = method(
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ Т.Ссылка ИЗ \", \"ВЫБРАТЬ Т.Код КАК Код ИЗ \") + \"Справочник.Валюты КАК Т\");",
+    );
+    assert_eq!(
+        diagnostics_of(&initial_ternary_from, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{initial_ternary_from}"
     );
     let temp_table_after_ternary = method(
         "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;\", \"ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;\") + \"ВЫБРАТЬ Т.Номер ИЗ ВТ КАК Т\");",

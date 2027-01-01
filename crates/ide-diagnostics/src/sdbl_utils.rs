@@ -510,12 +510,12 @@ pub(crate) fn suppressed_by_incomplete_fragment(
                     )
                     .is_empty()
                 }
-                Some(alias) => {
-                    // Only suppress at an open right seam when the apparent implicit alias could
-                    // be a split SDBL continuation keyword (`Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` + `НО`).
-                    query_info.right_boundary_open
+                Some(_) => {
+                    // Suppress only when a statically known following operand merges with the
+                    // trailing word at the seam to form an SDBL vocabulary word (e.g.
+                    // `Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` + `НО`, `СПЕЦСИМ` + `ВОЛ`).
+                    query_info.right_word_splits_keyword
                         && usize::from(range.end()) >= query_info.query_text.len()
-                        && syntax::sdbl_query::is_sdbl_continuation_keyword_prefix(alias)
                 }
             }
         }

@@ -29,6 +29,11 @@ pub struct SdblQueryInfo {
     /// at the very end of `query_text`, so a token reaching `query_text.len()` may be
     /// only a prefix of the runtime name or keyword.
     pub right_boundary_open: bool,
+
+    /// Whether a statically known following operand merges with the trailing word of
+    /// `query_text` to form an SDBL vocabulary word (e.g. `Т.Ссылка КА` + `К`,
+    /// `Т.Код ПОДОБ` + `НО`, `СПЕЦСИМ` + `ВОЛ`).
+    pub right_word_splits_keyword: bool,
 }
 
 /// The parsed query of one string literal without the literal's position —
@@ -60,6 +65,10 @@ pub struct SdblQuery {
     /// at the very end of `query_text`, so a resolved table reaching `query_text.len()`
     /// may be only a prefix of the runtime name.
     pub right_boundary_open: bool,
+
+    /// Whether a statically known following operand merges with the trailing word of
+    /// `query_text` to form an SDBL vocabulary word.
+    pub right_word_splits_keyword: bool,
 }
 
 impl SdblQuery {
@@ -83,6 +92,7 @@ impl SdblQueryInfo {
             literal_map: query.literal_map.clone(),
             incomplete: query.incomplete,
             right_boundary_open: query.right_boundary_open,
+            right_word_splits_keyword: query.right_word_splits_keyword,
         }
     }
 
@@ -102,6 +112,7 @@ impl SdblQueryInfo {
             literal_map: None,
             incomplete: false,
             right_boundary_open: false,
+            right_word_splits_keyword: false,
         }
     }
 
@@ -112,59 +123,6 @@ impl SdblQueryInfo {
     pub fn syntax_node(&self) -> Option<SyntaxNode> {
         self.query_ast.as_ref().map(|p| p.syntax_node())
     }
-}
-
-/// Whether `word` is a strict case-insensitive prefix of an SDBL keyword that can legally
-/// follow a selected-field expression (an alias/clause keyword such as `КАК`/`AS`/`ИЗ`/`FROM`
-/// or a word-spelled expression operator such as `ПОДОБНО`/`МЕЖДУ`/`LIKE`/`BETWEEN`).
-///
-/// Used at an open concatenation seam to distinguish a split keyword (`Т.Код ПОДОБ` + `НО`,
-/// `Т.Ссылка КА` + `К`) from a real implicit alias (`Т.Ссылка Валюта` + `Учета`).
-pub fn is_sdbl_continuation_keyword_prefix(word: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "как",
-        "as",
-        "из",
-        "from",
-        "поместить",
-        "into",
-        "где",
-        "where",
-        "сгруппировать",
-        "group",
-        "имеющие",
-        "having",
-        "упорядочить",
-        "order",
-        "объединить",
-        "union",
-        "итоги",
-        "totals",
-        "для",
-        "for",
-        "автоупорядочивание",
-        "autoorder",
-        "индексировать",
-        "index",
-        "и",
-        "and",
-        "или",
-        "or",
-        "не",
-        "not",
-        "в",
-        "in",
-        "между",
-        "between",
-        "подобно",
-        "like",
-        "есть",
-        "is",
-        "ссылка",
-        "refs",
-    ];
-    let lower = stdx::case::fold_lower_per_char(word);
-    !lower.is_empty() && KEYWORDS.iter().any(|kw| kw.len() > lower.len() && kw.starts_with(&lower))
 }
 
 /// Every parse error of an SDBL query, in the coordinates of the query text itself.

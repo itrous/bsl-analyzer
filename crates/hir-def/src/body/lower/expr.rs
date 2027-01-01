@@ -198,6 +198,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 literal_map,
                 dynamic,
                 right_boundary_open,
+                right_word_splits_keyword,
             }) = query_fragment::extract_query_source(node, &value, torn)
             {
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
@@ -243,6 +244,7 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                     literal_map,
                     incomplete,
                     right_boundary_open,
+                    right_word_splits_keyword,
                 };
 
                 ctx.pending_sdbl.push((node.text_range(), query));
