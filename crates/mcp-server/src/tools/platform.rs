@@ -10,11 +10,13 @@ use std::fmt::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod constructor;
+mod type_text;
 
 use constructor::{
     callable_from_constructor, constructor_card, constructor_name, constructor_signature,
-    constructor_title, format_constructor,
+    constructor_title,
 };
+use type_text::format_type_info;
 
 pub const REFERENCE_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 
@@ -23,6 +25,10 @@ pub const REFERENCE_DOCUMENT_SCHEMA_VERSION: u32 = 1;
 /// member's card via `type_name` instead of the whole type.
 const BUDGET_NOTE: &str = "\n-- карточка усечена под max_output_tokens; повысьте бюджет или \
                            запросите один метод: name=\"ИмяМетода\", type_name=\"ИмяТипа\" --\n";
+
+const PROPERTY_BUDGET_NOTE: &str = "\n-- карточка усечена под max_output_tokens; повысьте бюджет \
+                                    или запросите одно свойство: name=\"ИмяСвойства\", \
+                                    type_name=\"ИмяТипа\" --\n";
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, Serialize,
@@ -371,12 +377,8 @@ pub fn build_reference_documents_from(platform: &PlatformDataInner) -> Vec<bsl_s
                         .collect(),
                 ),
                 names(
-                    platform
-                        .all_properties()
+                    properties_of_type(platform, item, lookup)
                         .iter()
-                        .filter(|value| {
-                            value.type_name == item.name || value.type_name == item.english_name
-                        })
                         .map(|value| format!("{} / {}", value.name, value.english_name))
                         .collect(),
                 ),
@@ -1013,6 +1015,14 @@ fn syntax_help_result(
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
     let refusal = CardRefusal::new(platform, &item);
+    let budget_note = match &item {
+        SyntaxHelpItem::Type { methods, properties, .. }
+            if methods.is_empty() && !properties.is_empty() =>
+        {
+            PROPERTY_BUDGET_NOTE
+        }
+        _ => BUDGET_NOTE,
+    };
     let mut body = serde_json::to_value(SyntaxHelpResponse::Card {
         schema_version: SyntaxHelpSchemaVersion::V3,
         item,
@@ -1025,7 +1035,7 @@ fn syntax_help_result(
     // over-ceiling check below — an answer with a truncated rendering and a naming card becomes
     // an empty envelope. What the identity needs is reserved before the text is cut.
     let text_budget = max_output_tokens.saturating_sub(identity_bytes(&body).div_ceil(4));
-    let text_truncated = truncate_text_to_budget(&mut text, text_budget, BUDGET_NOTE);
+    let text_truncated = truncate_text_to_budget(&mut text, text_budget, budget_note);
     body["text_truncated"] = json!(text_truncated);
     let budget_exhausted = fit_card_to_budget(&mut body, max_output_tokens, text.len());
     body["budget_exhausted"] = json!(budget_exhausted);
@@ -1435,6 +1445,27 @@ fn type_lookup_name<'a>(platform: &PlatformDataInner, ru: &'a str, en: &'a str) 
     }
 }
 
+/// Properties owned by `item`: uses the indexed `get_type_properties` fast path whenever
+/// `lookup` resolves back to `item`, falling back to an exact English-key match only when
+/// both names of `item` are shadowed by other types.
+fn properties_of_type<'a>(
+    platform: &'a PlatformDataInner,
+    item: &bsl_platform::PlatformType,
+    lookup: &str,
+) -> Vec<&'a bsl_platform::PlatformProperty> {
+    if platform.get_type(lookup).is_none_or(|resolved| {
+        stdx::case::eq_ignore_case(&resolved.english_name, &item.english_name)
+    }) {
+        platform.get_type_properties(lookup)
+    } else {
+        platform
+            .all_properties()
+            .iter()
+            .filter(|property| stdx::case::eq_ignore_case(&property.type_name, &item.english_name))
+            .collect()
+    }
+}
+
 fn type_card(
     platform: &PlatformDataInner,
     item: &bsl_platform::PlatformType,
@@ -1459,12 +1490,8 @@ fn type_card(
                 .map(|constructor| callable_from_constructor(platform, constructor))
                 .collect(),
             methods: platform.get_type_methods(lookup).into_iter().map(method_summary).collect(),
-            properties: platform
-                .all_properties()
-                .iter()
-                .filter(|property| {
-                    property.type_name == item.name || property.type_name == item.english_name
-                })
+            properties: properties_of_type(platform, item, lookup)
+                .into_iter()
                 .map(|property| property_summary(platform, property))
                 .collect(),
         },
@@ -1806,35 +1833,6 @@ fn format_global_function(
     out
 }
 
-fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformType) -> String {
-    let display_ru = display_type_name(&pt.name);
-    let display_en = display_type_name(&pt.english_name);
-    let lookup = type_lookup_name(platform, &pt.name, &pt.english_name);
-    let mut out = format!("# {display_ru} / {display_en}\n\n");
-
-    format_constructors(&mut out, platform, &pt.name, lookup);
-
-    let methods = platform.get_type_methods(lookup);
-    if methods.is_empty() {
-        // Only call a type method-less if it also has no constructor surface — otherwise
-        // the constructor section above already carries its real API.
-        if platform.get_constructors(lookup).is_empty() {
-            let _ = writeln!(out, "Методов нет.");
-        }
-    } else {
-        let _ = writeln!(out, "## Методы ({})\n", methods.len());
-        let _ = writeln!(out, "| Имя | English | Возвращает |");
-        let _ = writeln!(out, "|-----|---------|------------|");
-        for m in &methods {
-            let ret = m.return_type.as_deref().unwrap_or("—");
-            let _ = writeln!(out, "| {} | {} | {ret} |", m.name, m.english_name);
-        }
-        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{}\")` для подробной справки.", display_type_name(lookup));
-    }
-
-    out
-}
-
 fn format_keyword_docs(kw: &bsl_platform::KeywordDocs) -> String {
     let mut out = format!("# {} / {}\n\n", kw.keyword_ru, kw.keyword_en);
     let _ = writeln!(out, "## Синтаксис\n\n```bsl\n{}\n```\n", kw.syntax);
@@ -1915,24 +1913,6 @@ fn format_doc_body(
     }
     if let Some(notes) = notes {
         let _ = writeln!(out, "## Примечания\n\n{notes}\n");
-    }
-}
-
-/// Render a type's constructors (`Новый Тип(…)`). A type whose entire API is its
-/// constructor (`ОписаниеОповещения`, `Граница`, `ОписаниеТипов`) would otherwise show
-/// only "Методов нет." and hide its real surface.
-fn format_constructors(out: &mut String, platform: &PlatformDataInner, name: &str, lookup: &str) {
-    let constructors = platform.get_constructors(lookup);
-    if constructors.is_empty() {
-        return;
-    }
-    let _ = writeln!(out, "## Конструкторы ({})\n", constructors.len());
-    let many = constructors.len() > 1;
-    for ctor in &constructors {
-        if many {
-            let _ = writeln!(out, "### {}\n", constructor_name(ctor));
-        }
-        format_constructor(out, platform, name, ctor);
     }
 }
 
@@ -2405,6 +2385,137 @@ mod tests {
             !text.contains("Методов нет."),
             "must not claim no surface when a constructor exists"
         );
+    }
+
+    /// A client that hands the model only the text must still see the members of a type.
+    #[test]
+    fn a_type_text_lists_the_properties_of_its_card() {
+        if PlatformDataInner::instance().all_types().is_empty() {
+            return;
+        }
+        for name in ["Запрос", "ТаблицаЗначений", "ВидСравнения"] {
+            let result = bsl_syntax_help(name, None, 50_000).unwrap();
+            let text = extract_text(&result);
+            let properties = structured(&result)["properties"].as_array().unwrap();
+
+            assert!(!properties.is_empty(), "{name} has properties in the catalog");
+            assert!(text.contains(&format!("## Свойства ({})", properties.len())), "{text}");
+            for property in properties {
+                let row = format!(
+                    "| {} | {} |",
+                    property["name"].as_str().unwrap(),
+                    property["english_name"].as_str().unwrap()
+                );
+                assert!(text.contains(&row), "{name}: no row {row} in {text}");
+            }
+            assert!(!text.contains("Методов нет."), "{name} has a surface: {text}");
+        }
+    }
+
+    #[test]
+    fn a_type_does_not_inherit_properties_whose_owner_matches_its_russian_name() {
+        let src = r#"{"types":[{"name":"Товар","english_name":"Widget"},{"name":"Widget","english_name":"Other"}],"properties":[{"id":1,"type_name":"Widget","name":"Код","english_name":"Code","property_types":["Строка"]}]}"#;
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            src.as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+        )
+        .expect("valid snapshot");
+        let platform = PlatformDataInner::from_help(help);
+        let other = platform.all_types().iter().find(|item| item.english_name == "Other").unwrap();
+        let (text, card) = type_card(&platform, other);
+        assert!(serde_json::to_value(card).unwrap()["properties"].as_array().unwrap().is_empty());
+        assert!(!text.contains("| Код | Code |"), "{text}");
+        assert!(text.contains("Методов нет."), "{text}");
+
+        let widget =
+            platform.all_types().iter().find(|item| item.english_name == "Widget").unwrap();
+        let (widget_text, widget_card) = type_card(&platform, widget);
+        assert_eq!(
+            serde_json::to_value(widget_card).unwrap()["properties"].as_array().unwrap().len(),
+            1
+        );
+        assert!(widget_text.contains("| Код | Code | Строка |"), "{widget_text}");
+    }
+
+    #[test]
+    fn a_type_keeps_its_own_properties_when_both_names_are_shadowed() {
+        let src = r#"{"types":[{"name":"Тёзка","english_name":"Widget","xdto_name":"WidgetX"},{"name":"Тёзка","english_name":"Peer"},{"name":"Widget","english_name":"Other"}],"properties":[{"id":1,"type_name":"Widget","name":"Свой","english_name":"Own"},{"id":2,"type_name":"Peer","name":"Чужой","english_name":"Foreign"}]}"#;
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            src.as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+        )
+        .expect("valid snapshot");
+        let platform = PlatformDataInner::from_help(help);
+        let (text, card) = super::syntax_help_card(&platform, "WidgetX", None).unwrap();
+        let properties =
+            serde_json::to_value(card).unwrap()["properties"].as_array().unwrap().clone();
+        assert_eq!(properties.len(), 1);
+        assert_eq!(properties[0]["english_name"], "Own");
+        assert!(text.contains("| Свой | Own |"), "{text}");
+        assert!(!text.contains("| Чужой | Foreign |"), "{text}");
+
+        let docs = build_reference_documents_from(&platform);
+        let doc = docs
+            .iter()
+            .find(|doc| doc.kind == "type" && doc.title == "Тёзка / Widget")
+            .expect("Widget document");
+        assert!(doc.body.contains("Свой / Own"), "{}", doc.body);
+        assert!(!doc.body.contains("Чужой / Foreign"), "{}", doc.body);
+    }
+
+    #[test]
+    fn truncated_property_only_type_suggests_property_lookup() {
+        if PlatformDataInner::instance().all_types().is_empty() {
+            return;
+        }
+        let result = bsl_syntax_help("ВидСравнения", None, 300).unwrap();
+        let text = extract_text(&result);
+        assert_eq!(structured(&result)["text_truncated"], true);
+        assert!(text.contains("## Свойства"), "{text}");
+        assert!(text.contains("запросите одно свойство"), "{text}");
+        assert!(!text.contains("запросите один метод"), "{text}");
+    }
+
+    #[test]
+    fn member_name_collision_hint_points_to_reference_id() {
+        let src = r#"{"types":[{"name":"Виджет","english_name":"Widget"}],"methods":[{"id":1,"type_name":"Widget","name":"Статус","english_name":"Status"}],"properties":[{"id":2,"type_name":"Widget","name":"Статус","english_name":"Status"}]}"#;
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            src.as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+        )
+        .expect("valid snapshot");
+        let platform = PlatformDataInner::from_help(help);
+        let (text, _) = super::syntax_help_card(&platform, "Widget", None).unwrap();
+        assert!(text.contains("reference_id"), "{text}");
+
+        if !PlatformDataInner::instance().all_types().is_empty() {
+            let table = bsl_syntax_help("ТаблицаЗначений", None, 50_000).unwrap();
+            assert!(!extract_text(&table).contains("reference_id"));
+        }
+    }
+
+    /// The hint is a call the reader repeats as written, so it names the published tool.
+    #[test]
+    fn a_type_text_points_at_the_published_tool() {
+        if PlatformDataInner::instance().all_types().is_empty() {
+            return;
+        }
+        let result = bsl_syntax_help("ТаблицаЗначений", None, 50_000).unwrap();
+        let text = extract_text(&result);
+        assert!(text.contains("`syntax_help` с name="), "{text}");
+        assert!(!text.contains("bsl_syntax_help"), "{text}");
     }
 
     #[test]
