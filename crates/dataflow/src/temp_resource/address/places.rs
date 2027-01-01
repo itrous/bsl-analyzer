@@ -601,61 +601,6 @@ impl Places {
         observed
     }
 
-    pub(super) fn address_roots(
-        &self,
-        body: &Body,
-        calls: &FxHashMap<ExprIdx, AddressCall>,
-    ) -> BTreeSet<Place> {
-        let mut roots = BTreeSet::new();
-        let mut worklist = Vec::new();
-        for call in calls.values() {
-            let expr = match *call {
-                AddressCall::Read(e)
-                | AddressCall::Release(e)
-                | AddressCall::Put(e)
-                | AddressCall::Check { address: e, proves_address: true } => e,
-                AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => {
-                    continue
-                }
-            };
-            if let Some(Some(place)) = self.by_expr.get(&expr) {
-                if roots.insert(*place) {
-                    worklist.push(*place);
-                }
-            }
-        }
-        let mut sources_of: Vec<Vec<Place>> = vec![Vec::new(); self.shapes.len()];
-        for (target, source) in self.copy_edges(body) {
-            sources_of[target as usize].push(source);
-        }
-        let mut proper_parts = Vec::new();
-        let mut seen_parts = FxHashSet::default();
-        while let Some(place) = worklist.pop() {
-            for &source in &sources_of[place as usize] {
-                if roots.insert(source) {
-                    worklist.push(source);
-                }
-            }
-            proper_parts.clear();
-            seen_parts.clear();
-            proper_parts.extend(&self.shape(place).parts);
-            while let Some(part) = proper_parts.pop() {
-                if !seen_parts.insert(part) {
-                    continue;
-                }
-                for &source in &sources_of[part as usize] {
-                    if let Some(renamed) = self.renamed(place, part, source) {
-                        if roots.insert(renamed) {
-                            worklist.push(renamed);
-                        }
-                    }
-                }
-                proper_parts.extend(&self.shape(part).parts);
-            }
-        }
-        roots
-    }
-
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {
         let mut through = vec![Vec::new(); self.shapes.len()];
         for place in 0..self.shapes.len() as Place {

@@ -37,13 +37,13 @@ impl AliasState {
         other.same == self.same && self.may_alias.is_subset(&other.may_alias)
     }
 
-    /// Cost `(lost_root_kept, lost_kept_groups, lost_same_edges)` of folding `self` with `other`,
+    /// Cost `(lost_call_owned, lost_kept_owned, lost_same_edges)` of folding `self` with `other`,
     /// computed in linear time over the places present in `same`.
     pub(super) fn merge_cost(
         &self,
         other: &Self,
         kept: &BTreeSet<Place>,
-        roots: &BTreeSet<Place>,
+        direct_calls: &BTreeSet<Place>,
     ) -> (usize, usize, usize) {
         let mut right_group_of: FxHashMap<Place, usize> = FxHashMap::default();
         for (idx, group) in other.same.iter().enumerate() {
@@ -51,40 +51,44 @@ impl AliasState {
                 right_group_of.insert(place, idx);
             }
         }
-        let mut merged_root_kept = 0usize;
-        let mut merged_kept = 0usize;
+        let mut merged_call_owned = 0usize;
+        let mut merged_kept_owned = 0usize;
         let mut merged_edges = 0usize;
-        let mut overlaps: FxHashMap<usize, (usize, bool, usize)> = FxHashMap::default();
+        let mut overlaps: FxHashMap<usize, (usize, bool, usize, usize)> = FxHashMap::default();
         for left in &self.same {
             overlaps.clear();
             for &place in left {
                 let Some(&right_idx) = right_group_of.get(&place) else { continue };
-                let entry = overlaps.entry(right_idx).or_insert((0, false, 0));
+                let entry = overlaps.entry(right_idx).or_insert((0, false, 0, 0));
                 entry.0 += 1;
                 if kept.contains(&place) {
                     entry.1 = true;
-                } else if roots.contains(&place) {
+                } else {
                     entry.2 += 1;
+                    if direct_calls.contains(&place) {
+                        entry.3 += 1;
+                    }
                 }
             }
-            for &(count, has_kept, root_count) in overlaps.values() {
+            for &(count, has_kept, non_kept_count, call_count) in overlaps.values() {
                 if count > 1 {
                     merged_edges += count - 1;
                     if has_kept {
-                        merged_kept += 1;
-                        merged_root_kept += root_count;
+                        merged_kept_owned += non_kept_count;
+                        merged_call_owned += call_count;
                     }
                 }
             }
         }
-        let lost_root_kept = (root_kept_links(&self.same, kept, roots)
-            + root_kept_links(&other.same, kept, roots))
-        .saturating_sub(2 * merged_root_kept);
-        let lost_kept = (kept_links(&self.same, kept) + kept_links(&other.same, kept))
-            .saturating_sub(2 * merged_kept);
+        let lost_call_owned = (call_owned_count(&self.same, kept, direct_calls)
+            + call_owned_count(&other.same, kept, direct_calls))
+        .saturating_sub(2 * merged_call_owned);
+        let lost_kept_owned = (kept_owned_count(&self.same, kept)
+            + kept_owned_count(&other.same, kept))
+        .saturating_sub(2 * merged_kept_owned);
         let lost_edges =
             (same_edges(&self.same) + same_edges(&other.same)).saturating_sub(2 * merged_edges);
-        (lost_root_kept, lost_kept, lost_edges)
+        (lost_call_owned, lost_kept_owned, lost_edges)
     }
 
     pub(super) fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
@@ -162,18 +166,21 @@ fn same_edges(same: &[BTreeSet<Place>]) -> usize {
     same.iter().map(|group| group.len().saturating_sub(1)).sum()
 }
 
-fn kept_links(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
-    same.iter().filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p))).count()
+fn kept_owned_count(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
+    same.iter()
+        .filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p)))
+        .map(|group| group.iter().filter(|p| !kept.contains(p)).count())
+        .sum()
 }
 
-fn root_kept_links(
+fn call_owned_count(
     same: &[BTreeSet<Place>],
     kept: &BTreeSet<Place>,
-    roots: &BTreeSet<Place>,
+    direct_calls: &BTreeSet<Place>,
 ) -> usize {
     same.iter()
         .filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p)))
-        .map(|group| group.iter().filter(|p| !kept.contains(p) && roots.contains(p)).count())
+        .map(|group| group.iter().filter(|p| !kept.contains(p) && direct_calls.contains(p)).count())
         .sum()
 }
 
@@ -206,27 +213,6 @@ pub(super) fn kept_same_key(
             (projected.len() > 1 && projected.iter().any(|p| kept.contains(p))).then_some(projected)
         })
         .collect();
-    key.sort();
-    key
-}
-
-pub(super) fn root_owners_key(
-    same: &[BTreeSet<Place>],
-    kept: &BTreeSet<Place>,
-    roots: &BTreeSet<Place>,
-) -> Vec<(Place, BTreeSet<Place>)> {
-    let mut key = Vec::new();
-    for group in same {
-        if group.len() <= 1 || !group.iter().any(|p| kept.contains(p)) {
-            continue;
-        }
-        let owners: BTreeSet<Place> = group.iter().copied().filter(|p| kept.contains(p)).collect();
-        for &place in group {
-            if !kept.contains(&place) && roots.contains(&place) {
-                key.push((place, owners.clone()));
-            }
-        }
-    }
     key.sort();
     key
 }

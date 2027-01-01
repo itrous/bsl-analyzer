@@ -17,7 +17,7 @@ use rustc_hash::FxHashMap;
 
 use self::aliases::{
     compute_must_copies, group_in, kept_same_key, must_container_may_index_targets,
-    relevant_same_key, root_owners_key, slot_aliases_with, stable_targets, AliasState,
+    relevant_same_key, slot_aliases_with, stable_targets, AliasState,
 };
 use self::compact::{collapse_vec, greedy_fold_to_limit, group_and_fold, normalize_vec};
 use self::places::{local_name, state_name, Place, Places, Shape, EXTERNALLY_OWNED};
@@ -86,10 +86,20 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
-    let address_roots = places.address_roots(body, &calls);
+    let direct_calls: BTreeSet<Place> = calls
+        .values()
+        .filter_map(|call| match *call {
+            AddressCall::Read(e)
+            | AddressCall::Release(e)
+            | AddressCall::Put(e)
+            | AddressCall::Check { address: e, proves_address: true } => {
+                places.by_expr.get(&e).copied().flatten()
+            }
+            AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => None,
+        })
+        .collect();
     let named_through = places.named_through();
-    let compaction =
-        Arc::new(CompactionSets { relevant, kept: places.kept.clone(), address_roots });
+    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone(), direct_calls });
     let transfer = AddressTransfer { calls, places, named_through, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
     solver.set_header_widening_threshold(HEADER_WIDENING_THRESHOLD);
@@ -117,7 +127,7 @@ struct Addresses(Option<AnalysisState>);
 struct CompactionSets {
     relevant: BTreeSet<Place>,
     kept: BTreeSet<Place>,
-    address_roots: BTreeSet<Place>,
+    direct_calls: BTreeSet<Place>,
 }
 
 /// Program-point analysis state: a bounded set of alias/ownership environments for starting new
@@ -498,27 +508,14 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     if envs.len() <= MAX_PATHS {
         return;
     }
-    if envs.iter().any(|env| {
-        !root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots).is_empty()
-    }) {
-        group_and_fold(
-            envs,
-            |env| root_owners_key(&env.aliases.same, &compaction.kept, &compaction.address_roots),
-            EnvState::fold_in_place,
-            EnvState::dominated_by,
-        );
-        if envs.len() <= MAX_PATHS {
-            return;
-        }
-    }
     greedy_fold_to_limit(
         envs,
         |a, b| {
-            let (lost_root_kept, lost_kept, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.address_roots);
+            let (lost_call_owned, lost_kept_owned, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.direct_calls);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
-            (lost_root_kept, lost_kept, lost_owned, lost_edges)
+            (lost_call_owned, lost_kept_owned, lost_owned, lost_edges)
         },
         EnvState::fold_in_place,
         EnvState::dominated_by,
@@ -571,14 +568,14 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
                 .saturating_sub(2 * a.kept.intersection(&b.kept).count());
             let lost_holders = (a.holders.len() + b.holders.len())
                 .saturating_sub(2 * a.holders.intersection(&b.holders).count());
-            let (lost_root_kept, lost_kept_groups, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.address_roots);
+            let (lost_call_owned, lost_kept_owned, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.direct_calls);
             (
                 loses_all_kept,
                 lost_kept_owners,
                 lost_holders,
-                lost_root_kept,
-                lost_kept_groups,
+                lost_call_owned,
+                lost_kept_owned,
                 lost_edges,
             )
         },

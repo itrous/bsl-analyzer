@@ -1397,6 +1397,53 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         1
     );
+
+    // Reusing the container variable after the read does not let unrelated packages outvote the
+    // read field's owners during compaction before the read.
+    let other_packages: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nИст{i} = Настройки.А{i};\nИначе\nИст{i} = Настройки.Б{i};\nКонецЕсли;\nП{i}.Адрес = Ист{i};\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Пакет, П1, П2, П3, П4, Ф1, Ф2, Ф3, Ф4, Флаг, Номер",
+            &format!(
+                "{other_packages}\
+                 Если Флаг Тогда\nПакет.Адрес = АдресСхемы;\nИначе\nПакет.Адрес = Кэш;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(Пакет.Адрес);\n\
+                 Если Номер = 1 Тогда\nПакет = П1;\nИначеЕсли Номер = 2 Тогда\nПакет = П2;\n\
+                 ИначеЕсли Номер = 3 Тогда\nПакет = П3;\nИначе\nПакет = П4;\nКонецЕсли;\n\
+                 Возврат Пакет;"
+            )
+        ),
+        0
+    );
+
+    // A temporary shared owner on a copied field does not collapse branch-dependent future state
+    // containers (`Цель = Кэш / Настройки`) before the address is moved into them.
+    let target_logs: String = (1..=4)
+        .map(|i| {
+            format!("Если Ф{i} Тогда\nВариант{i} = Цель;\nСообщить(Вариант{i});\nКонецЕсли;\n")
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Пакет, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Пакет.Адрес = АдресСхемы;\n\
+                 Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+                 {target_logs}\
+                 Цель.Сохраненный = Пакет.Адрес;\n\
+                 АдресСхемы = Неопределено;\n\
+                 Копия = Пакет;\n\
+                 Д = ПолучитьИзВременногоХранилища(Копия.Адрес);"
+            )
+        ),
+        0
+    );
 }
 
 #[test]
