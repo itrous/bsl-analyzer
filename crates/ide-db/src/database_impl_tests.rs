@@ -4177,6 +4177,1000 @@ fn test_workspace_call_graph_query_ref_links_value_and_cast_objects() {
     assert_eq!(read, ["Номенклатура", "СерииНоменклатуры", "УпаковкиЕдиницыИзмерения"]);
 }
 
+/// Catalogs the queries of one module source read, by its `query_ref` edges.
+fn catalogs_read_by_module(source: &str) -> Vec<String> {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    for (index, name) in [
+        "Причины",
+        "Настройки",
+        "Настройки__",
+        "Склады",
+        "Reasons",
+        "Settings",
+        "A",
+        "AB",
+        "C0",
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6",
+        "C7",
+    ]
+    .iter()
+    .enumerate()
+    {
+        std::fs::write(
+            root.join(format!("Catalogs/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-0000000000{index:02}">
+        <Properties>
+            <Name>{name}</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/Отчеты/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, source);
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let mut read: Vec<String> = graph
+        .edges()
+        .filter(|e| e.kind == EdgeKind::QueryRef)
+        .filter_map(|e| match &e.to {
+            GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
+                Some(object_name.as_str().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    read.sort();
+    read
+}
+
+/// Catalogs the queries of one procedure with this body read, by its `query_ref` edges.
+fn catalogs_read_by_body(body: &str) -> Vec<String> {
+    catalogs_read_by_module(&format!(
+        "Процедура Считать(Флаг, Имя) Экспорт\n{body}\nКонецПроцедуры\n"
+    ))
+}
+
+/// Text appended to a query's holder by a later assignment is a part of the query: the
+/// objects it names are read by the method.
+#[test]
+fn test_workspace_call_graph_query_ref_reads_text_appended_to_a_query() {
+    let settings = ["Настройки", "Причины"];
+
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Query = New Query;
+    Query.Text = "SELECT
+    |	Reasons.Ref AS Ref
+    |FROM
+    |	Catalog.Reasons AS Reasons
+    |WHERE
+    |	NOT Reasons.DeletionMark";
+    Query.Text = Query.Text + "
+    |	AND Reasons.Parent <> VALUE(Catalog.Settings.EmptyRef)";"#
+        ),
+        ["Reasons", "Settings"],
+        "the example of the issue"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Запрос = Новый Запрос;
+    Запрос.Текст = "ВЫБРАТЬ
+    |	Т.Ссылка КАК Ссылка
+    |ИЗ
+    |	Справочник.Причины КАК Т
+    |ГДЕ
+    |	НЕ Т.ПометкаУдаления";
+    запрос.Text = Запрос.Текст + "
+    |	И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#
+        ),
+        settings,
+        "the same in Russian, the property named in either language and case"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т";
+    Текст = Текст + Символы.ПС + "ГДЕ Т.Ссылка В (ВЫБРАТЬ Н.Ссылка ИЗ Справочник.Настройки КАК Н)";"#
+        ),
+        settings,
+        "a table of a nested query appended through a local variable"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Запрос = Новый Запрос("ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т");
+    Запрос.Текст = Запрос.Текст + " ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#
+        ),
+        settings,
+        "the text given to the constructor is held by the property"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            r#"
+    Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";
+    Если Флаг Тогда
+        Текст = Текст + " И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";
+    Иначе
+        Текст = Текст + " И Т.Владелец <> ЗНАЧЕНИЕ(Справочник.Склады.ПустаяСсылка)";
+    КонецЕсли;"#
+        ),
+        ["Настройки", "Причины", "Склады"],
+        "every branch may run"
+    );
+}
+
+/// Only text appended to a holder of a recognised query is read as a query.
+#[test]
+fn test_workspace_call_graph_query_ref_ignores_text_appended_to_no_query() {
+    let base = r#"Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";"#;
+    let tail = r#"" И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)""#;
+    for (case, rest) in [
+        ("another holder", format!("Сообщение = \"Пусто\"; Сообщение = Сообщение + {tail};")),
+        ("a message quoting the query", format!("Сообщение = Текст + {tail};")),
+        (
+            "the holder is overwritten",
+            format!("Текст = \"Справочник.Настройки\"; Текст = Текст + {tail};"),
+        ),
+        (
+            "the query is replaced by a new object",
+            format!(
+                "Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК С ИЗ Справочник.Причины КАК Т\");\n\
+                 Запрос = Новый Запрос;\nЗапрос.Текст = Запрос.Текст + {tail};"
+            ),
+        ),
+        (
+            "a run-time value completes the name",
+            "Текст = Текст + \" И Т.Родитель = ЗНАЧЕНИЕ(Справочник.\" + Имя + \
+             \"Настройки.ПустаяСсылка) И Т.Владелец = ЗНАЧЕНИЕ(Справочник.Склады\" + Имя + \
+             \".ПустаяСсылка)\";"
+                .to_string(),
+        ),
+        (
+            "the holder is overwritten in the same branch",
+            format!("Если Флаг Тогда\nТекст = \"Пусто\";\nТекст = Текст + {tail};\nКонецЕсли;"),
+        ),
+    ] {
+        assert_eq!(catalogs_read_by_body(&format!("{base}\n{rest}")), ["Причины"], "{case}");
+    }
+    assert!(
+        catalogs_read_by_body(&format!("Текст = \"Пусто\";\nТекст = Текст + {tail};")).is_empty(),
+        "text appended to a string that is no query"
+    );
+}
+
+/// `#Если` branches are alternatives: a query of one is not continued by another, while
+/// text before or after the directive belongs with each branch.
+#[test]
+fn test_workspace_call_graph_query_ref_appended_text_and_preprocessor_branches() {
+    let base = r#"Текст = "ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА";"#;
+    let append =
+        r#"Текст = Текст + " И Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#;
+
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "#Если Сервер Тогда\nПерем Текст;\n{base}\n#Иначе\n{append}\n#КонецЕсли"
+        )),
+        ["Причины"],
+        "the query and the appended text never meet"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!("{base}\n#Если Сервер Тогда\n{append}\n#КонецЕсли")),
+        ["Настройки", "Причины"],
+        "appended inside a branch"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "#Если Сервер Тогда\n{base}\n#Иначе\nТекст = \"\";\n#КонецЕсли\n{append}"
+        )),
+        ["Настройки", "Причины"],
+        "assigned inside a branch, appended after it"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"\";\n#Если Сервер Тогда\n{base}\n#КонецЕсли\n\
+             #Если Не Сервер Тогда\n{append}\n#КонецЕсли"
+        )),
+        ["Причины"],
+        "disjoint preprocessor directives never join"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "{base}\n#Если Сервер И Не Сервер Тогда\n{append}\n#КонецЕсли"
+        )),
+        ["Причины"],
+        "unsatisfiable preprocessor branch is skipped"
+    );
+}
+
+#[test]
+fn test_workspace_call_graph_query_ref_appended_control_flow_and_holders() {
+    let base = r#"Текст = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Причины КАК Т";"#;
+    let append =
+        r#"Текст = Текст + " ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)";"#;
+
+    // Open `//` comment, unclosed string, or split identifier on one branch must not
+    // swallow an unconditional append on the other path.
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "{base}\nЕсли Флаг Тогда\nТекст = Текст + \" // отключить фильтр\";\nКонецЕсли;\n{append}"
+        )),
+        ["Настройки", "Причины"],
+        "optional branch ending with line comment keeps unappended path"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "{base}\nЕсли Флаг Тогда\nТекст = Текст + \" ГДЕ Т.Код = \"\"открыто\";\nКонецЕсли;\n{append}"
+        )),
+        ["Настройки", "Причины"],
+        "optional branch ending with unclosed quote keeps unappended path"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.\";\n\
+             Если Флаг Тогда\nТекст = Текст + \"Причины\";\nКонецЕсли;\n\
+             Текст = Текст + \"Настройки\";"
+        ),
+        ["Настройки"],
+        "optional branch extending split identifier keeps shorter prefix"
+    );
+
+    // Unconditional jumps (`Продолжить`, `Прервать`, `Перейти`) stop propagation to dead code
+    // and to statements after the enclosing branch.
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Для Н = 1 По 2 Цикл\nТекст = \"\";\nЕсли Н = 1 Тогда\n{base}\nПродолжить;\n\
+             КонецЕсли;\n{append}\nКонецЦикла;"
+        )),
+        ["Причины"],
+        "Continue does not leak held text past the branch"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Пока Истина Цикл\n{base}\nПрервать;\n{append}\nКонецЦикла;"
+        )),
+        ["Причины"],
+        "Break stops walking unreachable statements in the loop body"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!("{base}\nПерейти ~Конец;\n{append}\n~Конец:")),
+        ["Причины"],
+        "Goto stops walking unreachable statements before label"
+    );
+
+    // `Попытка / Исключение`: writes before an exception reach the handler, and an
+    // unconditional overwrite before `ВызватьИсключение` clears the old query.
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "{base}\nПопытка\nТекст = \"Ошибка\";\nВызватьИсключение \"Ошибка\";\n\
+             Исключение\n{append}\nКонецПопытки;"
+        )),
+        ["Причины"],
+        "overwrite before Raise hides previous query from Except"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Попытка\n{base}\nВыполнитьШаг();\nИсключение\n{append}\nКонецПопытки;"
+        )),
+        ["Настройки", "Причины"],
+        "query assigned before fallible call reaches Except"
+    );
+
+    // `.Text` and `.Текст` are distinct keys on non-Query objects such as `Структура`.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Данные = Новый Структура(\"Текст,Text\", \"\", \"Ошибка\");\n\
+             Данные.Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Причины КАК Т\";\n\
+             Данные.Text = Данные.Text + \" ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)\";"
+        ),
+        ["Причины"],
+        "Struct Text does not alias Struct Текст"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            "Данные = Новый Структура(\"Текст,Text\", \"\", \"\");\n\
+             Данные.Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Причины КАК Т\";\n\
+             Данные.Text = \"Ошибка\";\n\
+             Данные.Текст = Данные.Текст + \" ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)\";"
+        ),
+        ["Настройки", "Причины"],
+        "overwriting Struct Text does not clear Struct Текст"
+    );
+
+    // Copying held query text between holders seeds the destination holder.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т\";\n\
+             Запрос = Новый Запрос(Текст);\n\
+             Запрос.Текст = Запрос.Текст + \" ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)\";"
+        ),
+        ["Настройки", "Причины"],
+        "Query constructor seeded from local holder"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Причины КАК Т\";\n\
+             Запрос = Новый Запрос;\n\
+             Запрос.Текст = Текст;\n\
+             Запрос.Text = Запрос.Текст + \" ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки.ПустаяСсылка)\";"
+        ),
+        ["Настройки", "Причины"],
+        "Query.Text seeded from local holder and appended via bilingual property"
+    );
+
+    // Unknown run-time operand placeholder must never resolve to a declared metadata name
+    // such as `Настройки__`.
+    let dynamic_suffix = catalogs_read_by_body(
+        "Имя = \"\";\n\
+         Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Причины КАК Т\";\n\
+         Текст = Текст + \" ГДЕ Т.Родитель <> ЗНАЧЕНИЕ(Справочник.Настройки\" + Имя + \".ПустаяСсылка)\";"
+    );
+    assert_eq!(dynamic_suffix, ["Причины"], "unknown operand must not resolve to Настройки__");
+
+    // Module-level `#Если` scope around the method must also apply in `collect_module_query_refs`.
+    assert!(
+        catalogs_read_by_module(
+            "#Если Сервер Тогда\n\
+             Процедура Считать() Экспорт\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             #Если Не Сервер Тогда\n\
+             Текст = Текст + \" FROM Catalog.Settings\";\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n"
+        )
+        .is_empty(),
+        "outer module #Если scope narrows inner method branches"
+    );
+
+    // A branch ending mid-identifier must not emit the partial name before later appends.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Причины КАК Т ГДЕ ИСТИНА\";\n\
+             Если Флаг Тогда\n\
+             Текст = Текст + \" И Т.Ссылка ССЫЛКА Справочник.Настройки\";\n\
+             Иначе\n\
+             Текст = Текст + \" ИЛИ Т.Ссылка ССЫЛКА Справочник.Настройки\";\n\
+             КонецЕсли;\n\
+             Текст = Текст + \"__\";"
+        ),
+        ["Настройки__", "Причины"],
+        "split identifier across If/Else + trailing suffix resolves to full name only"
+    );
+
+    // Four sequential branches changing lexical context or splitting an identifier must never
+    // revive the unreachable pre-branch prefix.
+    let comment_block = "#Если Сервер Тогда\nТекст = Текст + \" // сервер\";\n\
+                         #Иначе\nТекст = Текст + \" // клиент\";\n#КонецЕсли\n";
+    assert!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n{}Текст = Текст + \" FROM Catalog.Settings\";",
+            comment_block.repeat(4)
+        ))
+        .is_empty(),
+        "repeated #Если comments stay commented out"
+    );
+    assert!(
+        catalogs_read_by_body(
+            "Текст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.\";\n\
+             Если Флаг Тогда Текст = Текст + \"1\"; Иначе Текст = Текст + \"2\"; КонецЕсли;\n\
+             Если Флаг Тогда Текст = Текст + \"3\"; Иначе Текст = Текст + \"4\"; КонецЕсли;\n\
+             Если Флаг Тогда Текст = Текст + \"5\"; Иначе Текст = Текст + \"6\"; КонецЕсли;\n\
+             Если Флаг Тогда Текст = Текст + \"7\"; Иначе Текст = Текст + \"8\"; КонецЕсли;\n\
+             Текст = Текст + \"Причины КАК Т\";"
+        )
+        .is_empty(),
+        "four sequential If/Else branches never revive unreachable pre-branch prefix"
+    );
+
+    // Reading an initialized local variable in `Try` does not throw, so overwrite hides old query.
+    assert!(
+        catalogs_read_by_body(
+            "Замена = \"Ошибка\";\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Попытка\n\
+             Текст = Замена;\n\
+             ВызватьИсключение \"Ошибка\";\n\
+             Исключение\n\
+             Текст = Текст + \" FROM Catalog.Settings\";\n\
+             КонецПопытки;"
+        )
+        .is_empty(),
+        "overwrite from initialized local before Raise hides old query in Except"
+    );
+
+    // Unreferenced intermediate labels after `Goto` stay unreachable.
+    assert!(
+        catalogs_read_by_body(
+            "Перейти ~Финиш;\n\
+             ~Пропуск:\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Текст = Текст + \" FROM Catalog.Settings\";\n\
+             ~Финиш:\n\
+             Возврат;"
+        )
+        .is_empty(),
+        "label without incoming Goto does not revive dead code"
+    );
+
+    // `Continue` on the final iteration exits the loop with the updated holder.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"\";\n\
+             Для Н = 1 По 1 Цикл\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Продолжить;\n\
+             КонецЦикла;\n\
+             Текст = Текст + \" FROM Catalog.Settings\";"
+        ),
+        ["Settings"],
+        "Continue preserves state for loop exit"
+    );
+
+    // `Query` reference aliasing shares the mutable `.Текст`/`.Text` cell.
+    assert!(
+        catalogs_read_by_body(
+            "Запрос = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Копия = Запрос;\n\
+             Запрос.Текст = \"\";\n\
+             Копия.Text = Копия.Text + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "clearing Query.Text clears aliased variable too"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            "Запрос = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Копия = Запрос;\n\
+             Копия.Text = Копия.Text + \" FROM Catalog.Settings\";"
+        ),
+        ["Settings"],
+        "appending through aliased Query variable sees original text"
+    );
+
+    // Mixed-environment Query vs Struct handles `.Text`/`.Текст` independently per environment.
+    assert!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\n\
+             Данные = Новый Запрос;\n\
+             #Иначе\n\
+             Данные = Новый Структура(\"Текст,Text\", \"\", \"Ошибка\");\n\
+             Данные.Текст = \"SELECT 1 AS N\";\n\
+             #КонецЕсли\n\
+             Данные.Текст = Данные.Text + \" \";\n\
+             Данные.Текст = Данные.Текст + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "mixed-env Query/Struct clears Struct.Текст when assigned Struct.Text + ..."
+    );
+
+    // Overwriting a non-Query `.Текст` field clears nested sub-paths held beneath it.
+    assert!(
+        catalogs_read_by_body(
+            "Данные = Новый Структура(\"Текст\");\n\
+             Данные.Текст = Новый Структура(\"SQL\");\n\
+             Данные.Текст.SQL = \"SELECT 1 AS N\";\n\
+             Данные.Текст = Новый Структура(\"SQL\", \"\");\n\
+             Данные.Текст.SQL = Данные.Текст.SQL + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "replacing non-Query .Текст clears nested .Текст.SQL holder"
+    );
+
+    // Clearing Query.Text through a must-alias after `If/Else` or `#Если` clears the shared cell.
+    assert!(
+        catalogs_read_by_body(
+            "Если Флаг Тогда Q = Новый Запрос(\"SELECT 1 AS N\"); \
+             Иначе Q = Новый Запрос(\"SELECT 2 AS N\"); КонецЕсли;\n\
+             Копия = Q;\n\
+             Q.Text = \"\";\n\
+             Копия.Text = Копия.Text + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "clearing Query.Text clears post-branch must-alias too"
+    );
+    assert_eq!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\n\
+             Запрос = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Запрос.Текст = Запрос.Текст + \" FROM Catalog.A\";\n\
+             Копия = Запрос;\n\
+             #Иначе\n\
+             Запрос = Новый Запрос(\"SELECT 1 AS N\");\n\
+             #КонецЕсли\n\
+             Запрос.Текст = \"\";\n\
+             Копия.Текст = Копия.Текст + \"B\";"
+        ),
+        ["A"],
+        "clearing Query.Text across disjoint #Если environments finishes A and clears Копия"
+    );
+
+    // Appending through an alias bound only on Server does not mutate the object on NotServer.
+    assert!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"SELECT 1 AS N //\");\n\
+             #Если Сервер Тогда\nA = Q;\n#Иначе\nA = Новый Запрос(\"SELECT 2 AS N\");\n#КонецЕсли\n\
+             A.Text = A.Text + Символы.ПС;\n\
+             #Если Не Сервер Тогда\nQ.Text = Q.Text + \" FROM Catalog.Settings\";\n#КонецЕсли"
+        )
+        .is_empty(),
+        "alias append is restricted to the alias binding EnvScope"
+    );
+
+    // Unchanged arm of ternary self-assignment preserves `appended`.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"ВЫБРАТЬ 1 КАК Н\");\n\
+             Q.Text = Q.Text + \" ИЗ Справочник.Настройки\";\n\
+             Q.Text = ?(Флаг, Q.Text + \"__\", Q.Text);"
+        ),
+        ["Настройки", "Настройки__"],
+        "ternary keeping unchanged Q.Text still emits prior appended text"
+    );
+
+    // RHS holding Query on NotServer does not prevent clearing Query.Text on Server.
+    assert!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\nДанные = Новый Запрос(\"SELECT 1 AS N\");\nЗамена = \"\";\n\
+             #Иначе\nДанные = Новый Структура(\"Текст\");\nЗамена = Новый Запрос;\n#КонецЕсли\n\
+             Данные.Текст = Замена;\n\
+             #Если Сервер Тогда\nДанные.Текст = Данные.Текст + \" FROM Catalog.Settings\";\n#КонецЕсли"
+        )
+        .is_empty(),
+        "mixed-env RHS Query does not skip clearing Query.Text on Server"
+    );
+
+    // Per-EnvScope throw narrowing: defined local on Server cannot throw on Server.
+    assert!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\nЗамена = \"Ошибка\";\nТекст = \"SELECT 1 AS N\";\n\
+             #Иначе\nЕсли Флаг Тогда Замена = \"Ошибка\"; КонецЕсли;\nТекст = \"\";\n#КонецЕсли\n\
+             Попытка\nТекст = Замена;\nВызватьИсключение \"Ошибка\";\n\
+             Исключение\nТекст = Текст + \" FROM Catalog.Settings\";\nКонецПопытки;"
+        )
+        .is_empty(),
+        "throw from uninitialized local on NotServer does not carry Server query into Except"
+    );
+
+    // Parameters stay known-defined across `Goto`/`Label`.
+    assert!(
+        catalogs_read_by_body(
+            "Перейти ~Старт;\n~Старт:\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Попытка\nТекст = Имя;\nВызватьИсключение \"Ошибка\";\n\
+             Исключение\nТекст = Текст + \" FROM Catalog.Settings\";\nКонецПопытки;"
+        )
+        .is_empty(),
+        "method parameter remains defined after Goto/Label"
+    );
+
+    // `Пока Истина` never exits through `Продолжить`.
+    assert!(
+        catalogs_read_by_body(
+            "Текст = \"\";\n\
+             Пока Истина Цикл\n\
+             Если Флаг Тогда\nТекст = \"SELECT 1 AS N\";\nФлаг = Ложь;\nПродолжить;\nКонецЕсли;\n\
+             Текст = \"\";\nПрервать;\nКонецЦикла;\n\
+             Текст = Текст + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "Continue inside Пока Истина does not exit the loop"
+    );
+
+    // Partitioning 8 predecessor variants across a 3-way branch keeps all 8 catalogs.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 1 Тогда Текст = Текст + \" FROM Catalog.C0\";\n\
+             ИначеЕсли Флаг = 2 Тогда Текст = Текст + \" FROM Catalog.C1\";\n\
+             ИначеЕсли Флаг = 3 Тогда Текст = Текст + \" FROM Catalog.C2\";\n\
+             ИначеЕсли Флаг = 4 Тогда Текст = Текст + \" FROM Catalog.C3\";\n\
+             ИначеЕсли Флаг = 5 Тогда Текст = Текст + \" FROM Catalog.C4\";\n\
+             ИначеЕсли Флаг = 6 Тогда Текст = Текст + \" FROM Catalog.C5\";\n\
+             ИначеЕсли Флаг = 7 Тогда Текст = Текст + \" FROM Catalog.C6\";\n\
+             Иначе Текст = Текст + \" FROM Catalog.C7\"; КонецЕсли;\n\
+             Если Флаг = 1 Тогда Текст = Текст + \" WHERE 1=1\";\n\
+             ИначеЕсли Флаг = 2 Тогда Текст = Текст + \" WHERE 2=2\";\n\
+             Иначе Текст = Текст + \" WHERE 3=3\"; КонецЕсли;"
+        ),
+        ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7"],
+        "8 predecessor variants across 3 branches retain all 8 catalogs"
+    );
+
+    // Conditional swap of two Query variables does not make them must-aliases.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             R = Новый Запрос(\"SELECT 2 AS N\");\n\
+             Если Флаг Тогда Буфер = Q; Q = R; R = Буфер; Буфер = Неопределено; КонецЕсли;\n\
+             Q.Text = \"\";\n\
+             R.Text = R.Text + \" FROM Catalog.Settings\";"
+        ),
+        ["Settings"],
+        "swapped Q and R stay distinct so clearing Q does not clear R"
+    );
+
+    // May-alias update propagates new Query.Text to aliases that may share the object.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"ВЫБРАТЬ 1 КАК Н\");\n\
+             Копия = Q;\n\
+             Если Флаг Тогда Q = Новый Запрос(\"ВЫБРАТЬ 2 КАК Н\"); КонецЕсли;\n\
+             Q.Текст = \"ВЫБРАТЬ 1 КАК Н ИЗ Справочник.\";\n\
+             Копия.Текст = Копия.Текст + \"Настройки\";"
+        ),
+        ["Настройки"],
+        "may-alias update reaches Копия on the branch where Q was not replaced"
+    );
+
+    // Ternary reading unchanged query text through a must-alias preserves `appended`.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Копия = Q;\n\
+             Q.Text = Q.Text + \" FROM Catalog.A\";\n\
+             Q.Text = ?(Флаг, Q.Text + \"B\", Копия.Текст);"
+        ),
+        ["A", "AB"],
+        "ternary keeping unchanged must-alias Копия.Текст still emits prior appended text"
+    );
+
+    // `Пока Истина` back-edge feeds a second iteration so `Прервать` carries prior appends.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"\";\n\
+             Флаг = Истина;\n\
+             Пока Истина Цикл\n\
+             Если Флаг Тогда\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Текст = Текст + \" FROM Catalog.A\";\n\
+             Флаг = Ложь;\n\
+             Продолжить;\n\
+             КонецЕсли;\n\
+             Прервать;\n\
+             КонецЦикла;\n\
+             Текст = Текст + \"B\";"
+        ),
+        ["AB"],
+        "Пока Истина carries back-edge text to next iteration Break without premature emit"
+    );
+
+    // `Пока Истина` with both `Возврат` and `Прервать` emits both A and AB.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Текст = \"\";\n\
+             Флаг = Истина;\n\
+             Пока Истина Цикл\n\
+             Если Флаг Тогда\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Текст = Текст + \" FROM Catalog.A\";\n\
+             Флаг = Ложь;\n\
+             Продолжить;\n\
+             КонецЕсли;\n\
+             Если Имя Тогда Возврат; КонецЕсли;\n\
+             Прервать;\n\
+             КонецЦикла;\n\
+             Текст = Текст + \"B\";"
+        ),
+        ["A", "AB"],
+        "Return on pass 2 of Пока Истина is not suppressed by sibling Break"
+    );
+
+    // Sequential appends through Q followed by R stay linked on the non-rebound path.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             R = Q;\n\
+             Если Флаг Тогда Q = Новый Запрос(\"SELECT 2 AS N\"); КонецЕсли;\n\
+             Q.Text = Q.Text + \" FROM Catalog.\";\n\
+             Q.Text = Q.Text + \"Set\";\n\
+             R.Text = R.Text + \"tings\";"
+        ),
+        ["Settings"],
+        "sequential Q appends remain visible to alias R on the non-rebound branch"
+    );
+
+    // Mutually exclusive reference transfer across branches never shares writes.
+    assert!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос;\n\
+             R = Новый Запрос;\n\
+             Если Флаг Тогда R = Q; Q = Новый Запрос; КонецЕсли;\n\
+             Q.Text = \"SELECT 1 AS N FROM Catalog.\";\n\
+             R.Text = R.Text + \"Settings\";"
+        )
+        .is_empty(),
+        "mutually exclusive branch bindings for Q and R never share writes"
+    );
+
+    // Continuing a newly constructed Query in a branch does not prematurely emit its prefix.
+    assert_eq!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос;\n\
+             R = Q;\n\
+             Если Флаг Тогда\n\
+             Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Q.Text = Q.Text + \" FROM Catalog.A\";\n\
+             КонецЕсли;\n\
+             Q.Text = Q.Text + \"B\";"
+        ),
+        ["AB"],
+        "appending B after branch-local A emits only AB"
+    );
+
+    // Forward `Goto` into a `#Если` branch without fallthrough still revives at its label.
+    assert_eq!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\n\
+             Перейти ~Старт;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             ~Старт:\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Текст = Текст + \" FROM Catalog.Settings\";\n\
+             #КонецЕсли"
+        ),
+        ["Settings"],
+        "Goto into a #Если branch without fallthrough revives at Label"
+    );
+
+    // Loop merges preserve predecessor origin even when `#Если` reorders worlds inside the loop.
+    let loop_arms = (1..7)
+        .map(|i| format!("Если Флаг = {i} Тогда Текст = Текст + \" FROM Catalog.C{i}\";\n"))
+        .collect::<Vec<_>>()
+        .join("Иначе");
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             #Если Сервер Тогда\n\
+             Текст = Текст + \" FROM Catalog.C0\";\n\
+             #Иначе\n\
+             {loop_arms}Иначе Текст = Текст + \" FROM Catalog.C7\"; КонецЕсли;\n\
+             #КонецЕсли\n\
+             Пока Имя Цикл\n\
+             #Если Не Сервер Тогда\n\
+             Текст = Текст + \" WHERE 1=1\";\n\
+             #Иначе\n\
+             Текст = Текст + \" WHERE 2=2\";\n\
+             #КонецЕсли\n\
+             Прервать;\n\
+             КонецЦикла;"
+        )),
+        ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7"],
+        "loop merge preserves all 8 predecessor origins across reordered #Если branches"
+    );
+
+    // A branch with only one clean predecessor still keeps that clean representative.
+    let comment_arms = (1..7)
+        .map(|i| format!("ИначеЕсли Флаг = {i} Тогда Текст = Текст + \" //{i}\";\n"))
+        .collect::<String>();
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда Текст = Текст + \" \";\n\
+             {comment_arms}Иначе Текст = Текст + \" //7\"; КонецЕсли;\n\
+             Если Имя Тогда Текст = Текст + Символы.ПС + \" FROM Catalog.Reasons\";\n\
+             Иначе Текст = Текст + \" FROM Catalog.Settings\"; КонецЕсли;"
+        )),
+        ["Reasons", "Settings"],
+        "branch with a single clean predecessor is not starved by another branch"
+    );
+
+    // Branches modifying only unrelated locals never prematurely emit a live shared prefix.
+    let local_arms = (0..8)
+        .map(|i| format!("Если Флаг = {i} Тогда X{i} = 1;\n"))
+        .collect::<Vec<_>>()
+        .join("Иначе");
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             Q.Text = Q.Text + \" FROM Catalog.A\";\n\
+             {local_arms}Иначе X8 = 1; КонецЕсли;\n\
+             Q.Text = Q.Text + \"B\";"
+        )),
+        ["AB"],
+        "eviction does not emit a prefix still live in selected worlds"
+    );
+
+    // Assigning `Новый Запрос(?(...))` to `Q.Text` clears `Q`'s text cell instead of keeping SELECT.
+    assert!(
+        catalogs_read_by_body(
+            "Q = Новый Запрос(\"SELECT 1 AS N\");\n\
+             R = Q;\n\
+             Q.Text = Новый Запрос(?(Флаг, \"\", Имя));\n\
+             R.Текст = R.Текст + \" FROM Catalog.Settings\";"
+        )
+        .is_empty(),
+        "assigning Query constructor with ternary arg to Q.Text clears Q's held text"
+    );
+
+    // Same-named labels in disjoint `#Если` arms only consume gotos for their own EnvScope.
+    assert_eq!(
+        catalogs_read_by_body(
+            "#Если Сервер Тогда\n\
+             Перейти ~Старт;\n\
+             #ИначеЕсли ТонкийКлиент Тогда\n\
+             Перейти ~Старт;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             ~Старт:\n\
+             Возврат;\n\
+             #Иначе\n\
+             ~Старт:\n\
+             #Если ТонкийКлиент Тогда\n\
+             Текст = \"SELECT 1 AS N\";\n\
+             Текст = Текст + \" FROM Catalog.Settings\";\n\
+             #КонецЕсли\n\
+             #КонецЕсли"
+        ),
+        ["Settings"],
+        "Server label does not consume pending ThinClient goto to same-named label"
+    );
+
+    // Non-appended copies in selected worlds do not suppress emitting an evicted appended query,
+    // while an evicted prefix held in the *same* variable continues cleanly into trailing appends.
+    let copy_arms = (1..=7)
+        .map(|i| format!("ИначеЕсли Флаг = {i} Тогда Текст = Текст + \"{i}\";\n"))
+        .collect::<String>();
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда Текст = Текст + \" FROM Catalog.A\"; Копия = Текст; Текст = Текст + \"B\";\n\
+             {copy_arms}Иначе Текст = Текст + \" FROM Catalog.A\"; КонецЕсли;"
+        )),
+        ["A", "AB"],
+        "unappended copy in selected world does not suppress evicted final text A"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда Буфер = Текст; Буфер = Буфер + \" FROM Catalog.A\"; Текст = Буфер; Буфер = Буфер + \"B\";\n\
+             {copy_arms}Иначе Текст = Текст + \" FROM Catalog.A\"; КонецЕсли;\n\
+             Текст = Текст + \"B\";"
+        )),
+        ["AB"],
+        "evicted prefix held in the same variable hands off appended state to selected world"
+    );
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда\n\
+             #Если Сервер Тогда\n\
+             Буфер = Текст; Буфер = Буфер + \" FROM Catalog.A\"; Текст = Буфер; Буфер = Буфер + \"B\";\n\
+             #Иначе\n\
+             Возврат;\n\
+             #КонецЕсли\n\
+             {copy_arms}Иначе\n\
+             #Если Сервер Тогда\n\
+             Возврат;\n\
+             #Иначе\n\
+             Текст = Текст + \" FROM Catalog.A\";\n\
+             #КонецЕсли\n\
+             КонецЕсли;\n\
+             #Если Сервер Тогда\n\
+             Текст = Текст + \"B\";\n\
+             #КонецЕсли"
+        )),
+        ["A", "AB"],
+        "evicted non-Server text does not hand off appended state to a disjoint Server world"
+    );
+
+    // A deduplicated branch beyond MAX_WORLDS widens the selected world's EnvScope so another
+    // evicted branch holding the same text in the same variable hands off cleanly.
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда\n\
+             #Если Сервер Тогда\n\
+             Текст = Текст + \" FROM Catalog.A\";\n\
+             #Иначе\n\
+             Возврат;\n\
+             #КонецЕсли\n\
+             {copy_arms}ИначеЕсли Флаг = 8 Тогда Текст = Текст + \" FROM Catalog.A\";\n\
+             Иначе Текст = Текст + \" FROM Catalog.A\"; R = Новый Запрос;\n\
+             КонецЕсли;\n\
+             Текст = Текст + \"B\";"
+        )),
+        ["AB"],
+        "EnvScope union from skipped duplicate covers evicted world before trailing append"
+    );
+
+    // An evicted branch that transfers a Query to another variable (`R = Q`) preserves its
+    // accumulated text when only `Q` receives a later append.
+    let transfer_arms = (0..8)
+        .map(|i| format!("Если Флаг = {i} Тогда R.Text = R.Text + \"{i}\";\n"))
+        .collect::<Vec<_>>()
+        .join("Иначе");
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Q = Новый Запрос(\"SELECT 1 AS N\"); R = Новый Запрос(\"SELECT 2 AS F\"); \
+             Q.Text = Q.Text + \" FROM Catalog.A\";\n\
+             {transfer_arms}Иначе R = Q; Q = Новый Запрос(\"SELECT 2 AS F\"); КонецЕсли;\n\
+             Q.Text = Q.Text + \"B\"; Q.Выполнить(); R.Выполнить();"
+        )),
+        ["A", "AB"],
+        "evicted Query moved to R keeps A when only Q is appended after the merge"
+    );
+
+    // A ninth branch whose first output duplicates a selected world is already covered and does
+    // not evict a sibling output prematurely before a trailing identifier suffix.
+    let dup_branch_arms = (0..8)
+        .map(|i| format!("Если Флаг = {i} Тогда Текст = Текст + \", {i} AS M FROM Catalog.A\";\n"))
+        .collect::<Vec<_>>()
+        .join("Иначе");
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             {dup_branch_arms}Иначе Если Имя Тогда Текст = Текст + \", 0 AS M FROM Catalog.A\"; \
+             Иначе Текст = Текст + \", 8 AS M FROM Catalog.A\"; КонецЕсли; КонецЕсли;\n\
+             Текст = Текст + \"B\";"
+        )),
+        ["AB"],
+        "branch already covered by a matching selected duplicate does not prematurely evict sibling"
+    );
+
+    // Spare slots after covering all origins give an open-tail branch its clean representative.
+    let spare_arms = (1..6)
+        .map(|i| format!("ИначеЕсли Флаг = {i} Тогда Текст = Текст + \" //{i}\";\n"))
+        .collect::<String>();
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\";\n\
+             Если Флаг = 0 Тогда Текст = Текст + \" \";\n\
+             {spare_arms}Иначе Текст = Текст + \" //6\"; КонецЕсли;\n\
+             Если Имя = 0 Тогда Текст = Текст + Символы.ПС + \" FROM Catalog.Reasons\";\n\
+             ИначеЕсли Имя = 1 Тогда Текст = Текст + \" FROM Catalog.A\";\n\
+             Иначе Текст = Текст + \" FROM Catalog.Settings\"; КонецЕсли;"
+        )),
+        ["A", "Reasons", "Settings"],
+        "spare slot gives open-tail Settings branch its clean representative before round-robin"
+    );
+
+    // Two branches sharing the same unique clean origin on another variable keep all 8 origins
+    // alive so a sibling holder (`Текст`) is not prematurely finished before its trailing append.
+    let filter_arms = (1..7)
+        .map(|i| format!("ИначеЕсли Флаг = {i} Тогда Фильтр = Фильтр + \" //{i}\";\n"))
+        .collect::<String>();
+    assert_eq!(
+        catalogs_read_by_body(&format!(
+            "Текст = \"SELECT 1 AS N\"; Фильтр = \"SELECT 2 AS N\";\n\
+             Если Флаг = 0 Тогда Фильтр = Фильтр + \" \";\n\
+             {filter_arms}Иначе Фильтр = Фильтр + \" //7\"; Текст = Текст + \" FROM Catalog.A\"; КонецЕсли;\n\
+             Если Имя Тогда Фильтр = Фильтр + \" WHERE 1=1\"; Иначе Фильтр = Фильтр + \" WHERE 2=2\"; КонецЕсли;\n\
+             Текст = Текст + \"B\";"
+        )),
+        ["AB"],
+        "shared clean origin on Фильтр does not evict origin 7 before trailing append to Текст"
+    );
+}
+
 /// A method whose FROM table and `ЗНАЧЕНИЕ` name the same object in different case reads
 /// that object once in its outbound facts.
 #[test]
