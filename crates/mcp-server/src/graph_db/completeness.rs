@@ -5,7 +5,100 @@ use std::path::{Path, PathBuf};
 use stdx::case::CaseExt;
 use vfs::FileId;
 
-use super::{durable_file_key, durable_file_key_with_aliases};
+pub(super) fn durable_file_key(
+    roots: Option<&bsl_search::WorkspaceRoots>,
+    file: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(file) = file else { return (None, None) };
+    if let Some(roots) = roots {
+        if let Some(key) = roots.key_of_path(Path::new(file)) {
+            return (Some(key.root_id), Some(key.path));
+        }
+        // A source row outside the registered roots is deliberately not made
+        // readable through a guessed absolute fallback.
+        return (None, None);
+    }
+    // Unit fixtures that construct a writer without a project root use
+    // already-relative paths. Keep the legacy column populated only for those
+    // fixtures; production writers always install WorkspaceRoots.
+    (Some(String::new()), Some(file.replace('\\', "/")))
+}
+
+pub(super) fn durable_file_key_with_aliases(
+    roots: Option<&bsl_search::WorkspaceRoots>,
+    file: Option<&str>,
+    aliases: &FxHashMap<String, bsl_search::FileKey>,
+) -> (Option<String>, Option<String>) {
+    if let Some(file) = file {
+        if let Some(key) = aliases.get(file).or_else(|| aliases.get(&file.replace('\\', "/"))) {
+            return (Some(key.root_id.clone()), Some(key.path.clone()));
+        }
+    }
+    durable_file_key(roots, file)
+}
+
+/// Resolves a patch file path (live scanned path or removed canonical walk path) to its
+/// persisted `(root_id, path)` key without reopening the path on disk.
+///
+/// Live files hit `aliases` (from `ScannedUniverse::file_key_aliases`) first so a walked
+/// symlink/junction alias never shadows the file's canonical root. Removed paths come from
+/// `WorkspaceRoots::resolve_walked` and match directly via `WorkspaceRoots::root_of`
+/// without disk canonicalization, keeping case-only renames attributable to the old key.
+pub(super) fn changed_file_key_with_aliases(
+    roots: Option<&bsl_search::WorkspaceRoots>,
+    file: &str,
+    aliases: Option<&FxHashMap<String, bsl_search::FileKey>>,
+) -> (Option<String>, Option<String>) {
+    if let Some(aliases) = aliases {
+        if let Some(key) = aliases.get(file).or_else(|| aliases.get(&file.replace('\\', "/"))) {
+            return (Some(key.root_id.clone()), Some(key.path.clone()));
+        }
+    }
+    if let Some(roots) = roots {
+        #[cfg(windows)]
+        let native;
+        #[cfg(windows)]
+        let file = if file.contains('/') {
+            native = file.replace('/', "\\");
+            &native
+        } else {
+            file
+        };
+        let path = Path::new(file);
+        if let Some(key) = roots.root_of(path, path) {
+            return (Some(key.root_id), Some(key.path));
+        }
+    }
+    durable_file_key(roots, Some(file))
+}
+
+pub(super) fn install_changed_file_keys(
+    conn: &Connection,
+    changed_files: &[String],
+    roots: Option<&bsl_search::WorkspaceRoots>,
+    aliases: Option<&FxHashMap<String, bsl_search::FileKey>>,
+) -> anyhow::Result<()> {
+    // A pooled read handle outlives one plan; the table from the last plan on it is dropped.
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp.changed_file_keys;
+         CREATE TEMP TABLE changed_file_keys (
+             root_id TEXT NOT NULL,
+             path TEXT NOT NULL,
+             PRIMARY KEY (root_id, path)
+         ) WITHOUT ROWID;",
+    )?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO changed_file_keys (root_id, path) VALUES (?1, ?2)",
+    )?;
+    for file in changed_files {
+        let (Some(root_id), Some(path)) = changed_file_key_with_aliases(roots, file, aliases)
+        else {
+            anyhow::bail!("incremental update: changed file is outside registered roots: {file}");
+        };
+        insert.execute(params![root_id, path])?;
+    }
+    Ok(())
+}
 
 /// The canonical spelling depends on cross-module order, which only a full scan preserves.
 #[derive(Debug)]

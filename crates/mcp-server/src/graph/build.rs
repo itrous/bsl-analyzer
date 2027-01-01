@@ -82,20 +82,7 @@ impl std::fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-fn relative_event_path(
-    path: &Path,
-    workspace_root: &Path,
-    roots: Option<&bsl_search::WorkspaceRoots>,
-) -> String {
-    if let Ok(relative) = path.strip_prefix(workspace_root) {
-        return relative.to_string_lossy().replace('\\', "/");
-    }
-    let Some(key) = roots.and_then(|roots| roots.key_of_path(path)) else {
-        return "<unregistered>".to_owned();
-    };
-    let root_id = if key.root_id.is_empty() { "configuration" } else { &key.root_id };
-    format!("{root_id}/{}", key.path.replace('\\', "/"))
-}
+use super::scan::relative_event_path;
 
 fn install_failure(
     outcome: LeaseOperationOutcome<(), SnapshotInstallError>,
@@ -14506,12 +14493,27 @@ extensions = [
         let modified = classify_changes_with_roots(&stored, &[changed], Some(&roots)).unwrap();
         let removed = classify_changes_with_roots(&stored, &[], Some(&roots)).unwrap();
         assert_eq!(modified.modified.as_slice(), std::slice::from_ref(&external_path));
-        let expected_removed = if cfg!(windows) {
-            roots.resolve_walked(&key).unwrap().to_string_lossy().into_owned()
-        } else {
-            external_path
-        };
+        let expected_removed = roots.resolve_walked(&key).unwrap().to_string_lossy().into_owned();
         assert_eq!(removed.removed, [expected_removed]);
+
+        let config_removed = classify_changes_with_roots(
+            &std::collections::HashMap::from([(
+                bsl_search::FileKey::configuration("M.bsl"),
+                [0; 32],
+            )]),
+            &[],
+            Some(&roots),
+        )
+        .unwrap();
+        assert_eq!(
+            relative_event_path(
+                Path::new(&config_removed.removed[0]),
+                workspace.path(),
+                Some(&roots),
+            ),
+            "src/cf/M.bsl",
+            "removed configuration files keep their workspace-relative event path"
+        );
 
         let expected = format!("{}/{}", key.root_id, key.path);
         assert_eq!(
@@ -15399,6 +15401,100 @@ mod form_twin_tests {
             keys(),
             vec![(before[0].0.clone(), "CommonModules/FIRST/Ext/Module.bsl".to_owned())]
         );
+    }
+
+    #[test]
+    fn symlink_or_junction_alias_edit_triggers_incremental_safety_check() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        crate::graph::test_support::write_common_module(
+            root,
+            "Alpha",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nСправочники.Товары.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root,
+            "Beta",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nСправочники.ТОВАРЫ.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        let target = root.join("Z/CommonModules/Alpha");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(root.join("CommonModules/Alpha"), &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, root.join("CommonModules/Alpha")).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd.exe")
+                .current_dir(root)
+                .args([
+                    "/d",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    r"CommonModules\Alpha",
+                    r"Z\CommonModules\Alpha",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+
+        let graph = started_graph(root);
+        let db_path = crate::cache::graph_db_path(root);
+        let conn = Connection::open(&db_path).unwrap();
+        let before_mdos: Vec<String> = conn
+            .prepare("SELECT id FROM nodes WHERE kind = 'mdo' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        drop(conn);
+        assert!(
+            before_mdos.iter().any(|id| id.eq_ignore_ascii_case("mdo/Catalog/Товары")
+                || id == "mdo/Catalog/Товары"
+                || id == "mdo/Catalog/ТОВАРЫ"),
+            "control: initial graph must contain the undeclared catalog ref: {before_mdos:?}"
+        );
+        write(
+            root,
+            "CommonModules/Alpha/Ext/Module.bsl",
+            "&НаСервере\nПроцедура П() Экспорт\nКонецПроцедуры",
+        );
+        let outcome = graph.try_incremental_reload(root, 2, 0);
+        assert!(
+            matches!(outcome, PublishAttemptOutcome::FallBack),
+            "dropping a shared aux reference from a symlinked/junctioned module must fall back; decisions={:?}",
+            lock_recover(&graph.incremental_decisions)
+        );
+    }
+
+    #[test]
+    fn case_rename_of_form_dir_removes_old_form_xml_from_files() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_form_with_item(root, "CommonForms/Форма", "Поле1");
+
+        let graph = started_graph(root);
+        std::fs::rename(root.join("CommonForms/Форма/Ext"), root.join("CommonForms/Форма/EXT"))
+            .unwrap();
+        assert_incremental_publish_matches_cold_build(&graph, root);
+
+        let db = crate::cache::graph_db_path(root);
+        let conn = Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT root_id, path FROM files WHERE path LIKE '%Form.xml' ORDER BY path")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, vec![(String::new(), "CommonForms/Форма/EXT/Form.xml".to_owned())]);
     }
 
     /// A base form and the extension form of the same name share one node, so a patch that

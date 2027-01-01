@@ -36,6 +36,10 @@ use stdx::case::CaseExt;
 use vfs::FileId;
 
 mod completeness;
+use self::completeness::{
+    changed_file_key_with_aliases, durable_file_key, durable_file_key_with_aliases,
+    install_changed_file_keys,
+};
 pub(crate) use completeness::{incremental_fallback_reason, UnsafeAuxCasing};
 pub(crate) mod resolve_index;
 
@@ -889,88 +893,6 @@ pub(crate) fn read_stored_observations_in(
         .collect()
 }
 
-fn durable_file_key(
-    roots: Option<&bsl_search::WorkspaceRoots>,
-    file: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let Some(file) = file else { return (None, None) };
-    if let Some(roots) = roots {
-        if let Some(key) = roots.key_of_path(Path::new(file)) {
-            return (Some(key.root_id), Some(key.path));
-        }
-        // A source row outside the registered roots is deliberately not made
-        // readable through a guessed absolute fallback.
-        return (None, None);
-    }
-    // Unit fixtures that construct a writer without a project root use
-    // already-relative paths. Keep the legacy column populated only for those
-    // fixtures; production writers always install WorkspaceRoots.
-    (Some(String::new()), Some(file.replace('\\', "/")))
-}
-
-fn durable_file_key_with_aliases(
-    roots: Option<&bsl_search::WorkspaceRoots>,
-    file: Option<&str>,
-    aliases: &FxHashMap<String, bsl_search::FileKey>,
-) -> (Option<String>, Option<String>) {
-    if let Some(file) = file {
-        if let Some(key) = aliases.get(file).or_else(|| aliases.get(&file.replace('\\', "/"))) {
-            return (Some(key.root_id.clone()), Some(key.path.clone()));
-        }
-    }
-    durable_file_key(roots, file)
-}
-
-// Patch paths come from the canonical walk, including the old spelling of a removed
-// file. Reopening that spelling on Windows can resolve to its case-renamed successor.
-fn changed_file_key(
-    roots: Option<&bsl_search::WorkspaceRoots>,
-    file: &str,
-) -> (Option<String>, Option<String>) {
-    #[cfg(windows)]
-    if let Some(roots) = roots.filter(|_| project_model::is_bsl_source_path(Path::new(file))) {
-        // Verbatim Windows paths require native separators, including after the prefix.
-        let native;
-        let file = if file.contains('/') {
-            native = file.replace('/', "\\");
-            &native
-        } else {
-            file
-        };
-        let path = Path::new(file);
-        if let Some(key) = roots.root_of(path, path) {
-            return (Some(key.root_id), Some(key.path));
-        }
-    }
-    durable_file_key(roots, Some(file))
-}
-
-fn install_changed_file_keys(
-    conn: &Connection,
-    changed_files: &[String],
-    roots: Option<&bsl_search::WorkspaceRoots>,
-) -> anyhow::Result<()> {
-    // A pooled read handle outlives one plan; the table from the last plan on it is dropped.
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS temp.changed_file_keys;
-         CREATE TEMP TABLE changed_file_keys (
-             root_id TEXT NOT NULL,
-             path TEXT NOT NULL,
-             PRIMARY KEY (root_id, path)
-         ) WITHOUT ROWID;",
-    )?;
-    let mut insert = conn.prepare_cached(
-        "INSERT OR IGNORE INTO changed_file_keys (root_id, path) VALUES (?1, ?2)",
-    )?;
-    for file in changed_files {
-        let (Some(root_id), Some(path)) = changed_file_key(roots, file) else {
-            anyhow::bail!("incremental update: changed file is outside registered roots: {file}");
-        };
-        insert.execute(params![root_id, path])?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredFileKey {
     root_id: String,
@@ -1601,10 +1523,11 @@ fn incremental_safety_check(
     rows: &ide::ReprojectedRows,
     metadata_owner_ids: &[String],
     roots: Option<&bsl_search::WorkspaceRoots>,
+    aliases: Option<&FxHashMap<String, bsl_search::FileKey>>,
 ) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
 
-    install_changed_file_keys(conn, changed_files, roots)?;
+    install_changed_file_keys(conn, changed_files, roots, aliases)?;
 
     // (C) Objects without an unambiguous declaration and with inconsistent casing. Their
     // cross-module first-seen ordering is not reconstructable from the canonicalised
@@ -1812,12 +1735,15 @@ pub(crate) fn local_metadata_delta(
             (path.clone(), format!("mdo/{}/{}", kind.english_name(), object_name))
         })
         .collect();
+    let file_key_aliases =
+        roots.and_then(|roots| universe.file_key_aliases(roots)).unwrap_or_default();
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut owners = Vec::new();
     let mut forms = Vec::new();
 
     for xml_path in xml_paths {
-        let xml = xml_path.to_string_lossy().replace('\\', "/");
+        let xml_raw = xml_path.to_string_lossy();
+        let xml = xml_raw.replace('\\', "/");
         let mut found_owner = false;
         let current_owner = current_mdos.get(&xml);
         let mut previous_mdo_owners = Vec::new();
@@ -1825,7 +1751,9 @@ pub(crate) fn local_metadata_delta(
             owners.push(owner.clone());
             found_owner = true;
         }
-        if let (Some(root_id), Some(path)) = durable_file_key(roots, Some(&xml)) {
+        if let (Some(root_id), Some(path)) =
+            changed_file_key_with_aliases(roots, xml_raw.as_ref(), Some(&file_key_aliases))
+        {
             let mut stmt = conn.prepare(
                 "SELECT id FROM nodes WHERE kind = 'mdo' AND file_root_id = ?1 AND file_path = ?2",
             )?;
@@ -2266,12 +2194,15 @@ pub(crate) fn compute_body_patch_with_metadata(
 
     let metadata_node_prefixes = completeness::build_metadata_node_prefixes(&metadata_owner_ids);
 
-    // Normalised `(file_root_id, file_path)` keys for all changed modules (including
-    // deleted ones) — used both to gate the fast path and to scope the per-module deletes.
-    let changed_files: Vec<String> = effective_changed_paths
-        .iter()
-        .map(|p| universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
-        .collect();
+    // Canonical paths plus scan aliases resolve live symlink/junction modules to their
+    // stored FileKey while keeping removed paths attributable without reopening disk.
+    let file_key_aliases = project
+        .search_roots
+        .as_ref()
+        .and_then(|roots| universe.file_key_aliases(roots))
+        .unwrap_or_default();
+    let changed_files: Vec<String> =
+        effective_changed_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
 
     // Bail to a full rebuild for the aux-casing cases the DB-pinned canonicalisation
     // cannot reproduce (a no-op for normal, consistent-casing edits).
@@ -2284,6 +2215,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             &rows,
             &metadata_owner_ids,
             project.search_roots.as_ref(),
+            Some(&file_key_aliases),
         )?;
     }
 
@@ -2497,7 +2429,12 @@ fn write_body_patch(
 
     let changed_path_strings: Vec<String> =
         changed_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    install_changed_file_keys(conn, &changed_path_strings, project.search_roots.as_ref())?;
+    install_changed_file_keys(
+        conn,
+        &changed_path_strings,
+        project.search_roots.as_ref(),
+        Some(&file_key_aliases),
+    )?;
     {
         let tx = conn;
 
@@ -2736,9 +2673,12 @@ fn write_body_patch(
                     "incremental update: changed file disappeared from scan: {canonical}"
                 );
             };
-            let (Some(root_id), Some(path)) =
-                changed_file_key(project.search_roots.as_ref(), &canonical)
-            else {
+            let (Some(root_id), Some(path)) = (match project.search_roots.as_ref() {
+                Some(roots) => {
+                    stat.key(roots).map_or((None, None), |k| (Some(k.root_id), Some(k.path)))
+                }
+                None => durable_file_key(None, Some(&canonical)),
+            }) else {
                 anyhow::bail!(
                     "incremental update: changed file is outside registered roots: {canonical}"
                 );
@@ -2770,9 +2710,11 @@ fn write_body_patch(
             if stat_by_path.contains_key(&canonical) {
                 continue;
             }
-            let (Some(root_id), Some(path)) =
-                changed_file_key(project.search_roots.as_ref(), &canonical)
-            else {
+            let (Some(root_id), Some(path)) = changed_file_key_with_aliases(
+                project.search_roots.as_ref(),
+                &canonical,
+                Some(&file_key_aliases),
+            ) else {
                 anyhow::bail!(
                     "incremental update: removed file is outside registered roots: {canonical}"
                 );
@@ -2846,8 +2788,11 @@ fn write_body_patch(
                 .iter()
                 .filter_map(|path| {
                     let path_text = path.to_string_lossy();
-                    let (root_id, key_path) =
-                        changed_file_key(project.search_roots.as_ref(), path_text.as_ref());
+                    let (root_id, key_path) = changed_file_key_with_aliases(
+                        project.search_roots.as_ref(),
+                        path_text.as_ref(),
+                        Some(&file_key_aliases),
+                    );
                     root_id.zip(key_path).map(|(root, key)| bsl_search::FileKey::new(root, key))
                 })
                 .collect();
@@ -2965,7 +2910,7 @@ fn plan_caller_delta(
 ) -> anyhow::Result<Option<Vec<PathBuf>>> {
     let changed_file_names: Vec<String> =
         sig_changed.iter().map(|(file, _)| (*file).to_owned()).collect();
-    install_changed_file_keys(conn, &changed_file_names, roots)?;
+    install_changed_file_keys(conn, &changed_file_names, roots, None)?;
 
     // What the stored artefact recorded as unreadable. Compared verbatim: both this and
     // the keys of `sig_changed` are the raw canonical spelling of the same scanned
@@ -2977,7 +2922,7 @@ fn plan_caller_delta(
 
     let mut index_callers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (file, profile) in sig_changed {
-        let (root_id, path) = changed_file_key(roots, file);
+        let (root_id, path) = changed_file_key_with_aliases(roots, file, None);
         let Some(file_key) =
             root_id.zip(path).map(|(root_id, path)| bsl_search::FileKey::new(root_id, path))
         else {

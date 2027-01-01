@@ -518,21 +518,15 @@ pub(crate) fn classify_changes_with_roots(
     }
     let mut removed = Vec::new();
     for key in stored.keys().filter(|key| !seen.contains(*key)) {
-        // Patch identities must use the scan's spelling, even after a case-only rename.
-        // A declared extension junction can itself be below another canonical root.
-        #[cfg(windows)]
-        if project_model::is_bsl_source_path(Path::new(&key.path)) {
-            let roots = roots?;
+        if let Some(roots) = roots {
+            // Patch identities must keep the scan's canonical spelling even after a
+            // case-only rename on Windows/macOS, and never resolve into a different root.
             let walked = roots.resolve_walked(key)?;
             let text = walked.to_str()?;
             if roots.root_of(&walked, &walked).as_ref() != Some(key) {
                 return None;
             }
             removed.push(text.to_owned());
-            continue;
-        }
-        if let Some(path) = roots.and_then(|roots| roots.resolve(key)) {
-            removed.push(path.to_string_lossy().into_owned());
         } else {
             removed.push(key.path.clone());
         }
@@ -541,6 +535,29 @@ pub(crate) fn classify_changes_with_roots(
     modified.sort();
     removed.sort();
     Some(WorkspaceDiff { added, removed, modified })
+}
+
+pub(super) fn relative_event_path(
+    path: &Path,
+    workspace_root: &Path,
+    roots: Option<&bsl_search::WorkspaceRoots>,
+) -> String {
+    if let Some(relative) = stdx::path_exclusion::strip_within(path, workspace_root).or_else(|| {
+        roots
+            .and_then(|roots| stdx::path_exclusion::strip_within(path, roots.workspace_canonical()))
+    }) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    let Some(key) =
+        roots.and_then(|roots| roots.root_of(path, path).or_else(|| roots.key_of_path(path)))
+    else {
+        return "<unregistered>".to_owned();
+    };
+    if let Some(declared_rel) = roots.and_then(|roots| roots.declared_rel_from_workspace(&key)) {
+        return declared_rel;
+    }
+    let root_id = if key.root_id.is_empty() { "configuration" } else { &key.root_id };
+    format!("{root_id}/{}", key.path.replace('\\', "/"))
 }
 
 impl WorkspaceDiff {
@@ -1050,7 +1067,6 @@ pub(crate) fn classify_changes(
 mod diff_tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn removed_module_cannot_silently_move_to_a_nested_root() {
         use bsl_search::WorkspaceRoots;
@@ -1062,12 +1078,18 @@ mod diff_tests {
         let cf = root.join("cf");
         std::fs::create_dir_all(&cf).unwrap();
         let (previous, _) = WorkspaceRoots::build(&root, &cf, std::slice::from_ref(&ext));
-        let path = nested.join("Module.bsl");
-        let key = previous.root_of(&path, &path).unwrap();
-        let stored = std::collections::HashMap::from([(key, [0; 32])]);
-        let (current, rejected) = WorkspaceRoots::build(&root, &cf, &[ext, nested]);
-        assert!(rejected.is_empty());
-        assert!(classify_changes_with_roots(&stored, &[], Some(&current)).is_none());
+        for rel in ["Module.bsl", "Form.xml"] {
+            let path = nested.join(rel);
+            let key = previous.root_of(&path, &path).unwrap();
+            let stored = std::collections::HashMap::from([(key, [0; 32])]);
+            let (current, rejected) =
+                WorkspaceRoots::build(&root, &cf, &[ext.clone(), nested.clone()]);
+            assert!(rejected.is_empty());
+            assert!(
+                classify_changes_with_roots(&stored, &[], Some(&current)).is_none(),
+                "removed {rel} must refuse attribution when intercepted by a nested root"
+            );
+        }
     }
 
     #[test]
