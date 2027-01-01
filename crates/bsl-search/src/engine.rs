@@ -6528,16 +6528,6 @@ impl SearchEngine {
         limit: usize,
         collection: Option<&str>,
     ) -> Result<Vec<SearchHit>, SearchError> {
-        let ranked = self.ranked_persisted(query, limit, collection)?;
-        Ok(ranked.into_iter().map(|(_, hit)| hit).collect())
-    }
-
-    fn ranked_persisted(
-        &self,
-        query: &str,
-        limit: usize,
-        collection: Option<&str>,
-    ) -> Result<Vec<(f64, SearchHit)>, SearchError> {
         let results = self.store.text_search(query, limit, collection)?;
 
         let ids: Vec<i64> = results.iter().map(|result| result.chunk_id).collect();
@@ -6546,7 +6536,7 @@ impl SearchEngine {
         let mut hits = Vec::with_capacity(results.len());
         for result in results {
             if let Some(info) = infos.get(&result.chunk_id).cloned() {
-                let hit = SearchHit {
+                hits.push(SearchHit {
                     collection: info.collection,
                     root_id: info.root_id,
                     file_path: info.file_path,
@@ -6557,8 +6547,7 @@ impl SearchEngine {
                     line_end: info.line_end,
                     score: crate::lexical::rank_score(result.rank),
                     source_span: info.source_span,
-                };
-                hits.push((result.rank, hit));
+                });
             }
         }
 
@@ -6584,15 +6573,26 @@ impl SearchEngine {
             return Ok(None);
         }
 
-        let mut combined = self.ranked_persisted(query, limit * 3, Some("code"))?;
-        combined.retain(|(_, hit)| {
-            !overlay.hidden_paths.contains(&FileKey::new(&hit.root_id, &hit.file_path))
-        });
-        let bm25 = self.store.bm25(query)?;
-        combined.extend(bm25.hits(overlay.lexical_documents.iter(), limit));
-        // By the rank and not by the score: an `f32` cannot tell apart the ranks of a term that
-        // most of the rows contain.
-        combined.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+        let (mut combined, stats) = self.store.ranked_code_hits_with_corpus_stats(
+            query,
+            limit * 3,
+            &overlay.hidden_paths,
+            !overlay.lexical_documents.is_empty(),
+        )?;
+        if let Some(mut stats) = stats {
+            stats.add_documents(overlay.lexical_documents.iter());
+            let bm25 = crate::lexical::Bm25::from_corpus_stats(stats);
+            for (rank, hit) in &mut combined {
+                if let Some(updated) = bm25.rank_fields(&hit.symbol_name, &hit.text) {
+                    *rank = updated;
+                    hit.score = crate::lexical::rank_score(updated);
+                }
+            }
+            combined.extend(bm25.hits(overlay.lexical_documents.iter(), limit));
+            // By the rank and not by the score: an `f32` cannot tell apart the ranks of a term
+            // that most of the rows contain.
+            combined.sort_by(crate::lexical::cmp_ranked_hits);
+        }
         combined.truncate(limit);
         Ok(Some(combined.into_iter().map(|(_, hit)| hit).collect()))
     }

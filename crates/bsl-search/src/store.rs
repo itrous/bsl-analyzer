@@ -4543,7 +4543,7 @@ impl Store {
                  JOIN chunks c ON c.id = chunks_fts.rowid
                  JOIN files f ON f.id = c.file_id
                  WHERE chunks_fts MATCH ?1 AND f.collection = ?2
-                 ORDER BY chunks_fts.rank
+                 ORDER BY chunks_fts.rank, f.root_id, f.path, c.line_start, c.symbol_name
                  LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![match_query, coll, limit as i64], ranked)?;

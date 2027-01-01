@@ -155,21 +155,94 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     Some((best + breadth_bonus).min(1.0))
 }
 
-/// The `bm25` of FTS5 for documents held in memory, over the statistics of the index they are
-/// listed with. Only ranks of one formula over one corpus can be sorted together: on any other
-/// scale a document changes its place because it was edited, whatever the edit was.
+/// Corpus statistics of a lexical index for a specific query: total rows, total tokens across
+/// indexed columns, and per-term document frequencies.
+pub(crate) struct CorpusStats {
+    rows: u64,
+    tokens: u64,
+    /// Pre-split lowercased phrases of each query term with their document frequency (`holders`).
+    terms: Vec<(Vec<String>, u64)>,
+}
+
+impl CorpusStats {
+    pub(crate) fn new(rows: u64, tokens: u64, terms: Vec<(&str, u64)>) -> Self {
+        let terms = terms
+            .into_iter()
+            .map(|(term, holders)| {
+                let lower = term.to_lowercase();
+                let phrase = words(&lower).into_iter().map(str::to_owned).collect();
+                (phrase, holders)
+            })
+            .collect();
+        Self { rows, tokens, terms }
+    }
+
+    /// Subtracts documents that are hidden from the persisted index (e.g. replaced or deleted in
+    /// the workspace overlay) so BM25 reflects only the visible corpus.
+    pub(crate) fn subtract<'a>(&mut self, documents: impl Iterator<Item = (&'a str, &'a str)>) {
+        let (rows, tokens, holders) = self.count_documents(documents);
+        self.rows = self.rows.saturating_sub(rows);
+        self.tokens = self.tokens.saturating_sub(tokens);
+        for ((_, total), delta) in self.terms.iter_mut().zip(holders) {
+            *total = total.saturating_sub(delta);
+        }
+    }
+
+    /// Adds in-memory overlay documents into the corpus statistics.
+    pub(crate) fn add_documents<'a>(
+        &mut self,
+        documents: impl Iterator<Item = &'a IndexedDocument>,
+    ) {
+        let (rows, tokens, holders) = self
+            .count_documents(documents.map(|doc| (doc.symbol_name.as_str(), doc.text.as_str())));
+        self.rows = self.rows.saturating_add(rows);
+        self.tokens = self.tokens.saturating_add(tokens);
+        for ((_, total), delta) in self.terms.iter_mut().zip(holders) {
+            *total = total.saturating_add(delta);
+        }
+    }
+
+    fn count_documents<'a>(
+        &self,
+        documents: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> (u64, u64, Vec<u64>) {
+        let mut rows = 0u64;
+        let mut tokens = 0u64;
+        let mut holders = vec![0u64; self.terms.len()];
+        let phrase_slices: Vec<Vec<&str>> =
+            self.terms.iter().map(|(p, _)| p.iter().map(String::as_str).collect()).collect();
+        for (symbol_name, text) in documents {
+            rows += 1;
+            let symbol = symbol_name.to_lowercase();
+            let text = text.to_lowercase();
+            let (symbol_words, text_words) = (words(&symbol), words(&text));
+            tokens += (symbol_words.len() + text_words.len()) as u64;
+            for (count, phrase) in holders.iter_mut().zip(&phrase_slices) {
+                if phrase_occurrences(&symbol_words, phrase) > 0
+                    || phrase_occurrences(&text_words, phrase) > 0
+                {
+                    *count += 1;
+                }
+            }
+        }
+        (rows, tokens, holders)
+    }
+}
+
+/// The `bm25` of FTS5 for documents held in memory, over the statistics of the visible corpus.
+/// Only ranks of one formula over one corpus can be sorted together: on any other scale a
+/// document changes its place because it was edited, whatever the edit was.
 pub(crate) struct Bm25 {
-    /// Lowercased query terms with their inverse document frequency.
-    terms: Vec<(String, f64)>,
+    /// Pre-split lowercased query term phrases with their inverse document frequency.
+    terms: Vec<(Vec<String>, f64)>,
     average_length: f64,
 }
 
 impl Bm25 {
-    /// `terms` holds every query term with the number of indexed rows that contain it; `tokens`
-    /// is the length of all `rows` of the index together.
-    pub(crate) fn new(rows: u64, tokens: u64, terms: Vec<(&str, u64)>) -> Self {
+    pub(crate) fn from_corpus_stats(stats: CorpusStats) -> Self {
+        let rows = stats.rows as f64;
         let rarity = |holders: u64| {
-            let (rows, holders) = (rows as f64, holders as f64);
+            let holders = holders as f64;
             let idf = ((rows - holders + 0.5) / (holders + 0.5)).ln();
             // FTS5 floors the weight of a term found in half of the rows or more.
             if idf > 0.0 {
@@ -178,40 +251,47 @@ impl Bm25 {
                 1e-6
             }
         };
+        let average_length =
+            if stats.tokens > 0 { stats.tokens as f64 / stats.rows.max(1) as f64 } else { 1.0 };
         Self {
-            terms: terms
+            terms: stats
+                .terms
                 .into_iter()
-                .map(|(term, holders)| (term.to_lowercase(), rarity(holders)))
+                .map(|(phrase, holders)| (phrase, rarity(holders)))
                 .collect(),
-            // An index without rows has no average; the order of the documents does not need one.
-            average_length: (tokens as f64 / rows.max(1) as f64).max(1.0),
+            average_length,
         }
     }
 
     /// The `rank` FTS5 would give the document: negative, smaller is better. `None` when the
     /// document contains no term of the query.
     pub(crate) fn rank(&self, document: &IndexedDocument) -> Option<f64> {
+        self.rank_fields(&document.symbol_name, &document.text)
+    }
+
+    pub(crate) fn rank_fields(&self, symbol_name: &str, text: &str) -> Option<f64> {
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
-        let symbol = document.symbol_name.to_lowercase();
-        let text = document.text.to_lowercase();
+        let symbol = symbol_name.to_lowercase();
+        let text = text.to_lowercase();
         let (symbol, text) = (words(&symbol), words(&text));
         let length = (symbol.len() + text.len()) as f64;
         let saturation = K1 * (1.0 - B + B * length / self.average_length);
         let relevance: f64 = self
             .terms
             .iter()
-            .map(|(term, idf)| {
-                let phrase = words(term);
+            .map(|(phrase, idf)| {
+                let phrase: Vec<&str> = phrase.iter().map(String::as_str).collect();
                 let found =
                     phrase_occurrences(&symbol, &phrase) + phrase_occurrences(&text, &phrase);
-                idf * (found as f64 * (K1 + 1.0)) / (found as f64 + saturation)
+                idf * ((found as f64 * (K1 + 1.0)) / (found as f64 + saturation))
             })
             .sum();
         (relevance > 0.0).then_some(-relevance)
     }
 
-    /// The `limit` best of `documents` with their ranks, the best first.
+    /// The `limit` best of `documents` with their ranks, the best first (with deterministic
+    /// tie-breaking matching `Store::text_search`).
     pub(crate) fn hits<'a>(
         &self,
         documents: impl Iterator<Item = &'a IndexedDocument>,
@@ -219,13 +299,35 @@ impl Bm25 {
     ) -> Vec<(f64, SearchHit)> {
         let mut ranked: Vec<_> =
             documents.filter_map(|document| Some((self.rank(document)?, document))).collect();
-        ranked.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+        ranked.sort_by(|lhs, rhs| {
+            lhs.0
+                .total_cmp(&rhs.0)
+                .then_with(|| lhs.1.root_id.cmp(&rhs.1.root_id))
+                .then_with(|| lhs.1.path.cmp(&rhs.1.path))
+                .then_with(|| lhs.1.line_start.cmp(&rhs.1.line_start))
+                .then_with(|| lhs.1.symbol_name.cmp(&rhs.1.symbol_name))
+        });
         ranked
             .into_iter()
             .take(limit)
             .map(|(rank, document)| (rank, SearchHit::from_document(document, rank_score(rank))))
             .collect()
     }
+}
+
+/// Deterministic order for merged persisted and overlay BM25 hits: smaller `rank` first, breaking
+/// ties by `(root_id, file_path, line_start, symbol_name)` so moving a file into the overlay never
+/// flips equal-rank results.
+pub(crate) fn cmp_ranked_hits(
+    lhs: &(f64, SearchHit),
+    rhs: &(f64, SearchHit),
+) -> std::cmp::Ordering {
+    lhs.0
+        .total_cmp(&rhs.0)
+        .then_with(|| lhs.1.root_id.cmp(&rhs.1.root_id))
+        .then_with(|| lhs.1.file_path.cmp(&rhs.1.file_path))
+        .then_with(|| lhs.1.line_start.cmp(&rhs.1.line_start))
+        .then_with(|| lhs.1.symbol_name.cmp(&rhs.1.symbol_name))
 }
 
 /// FTS5 `rank` is negative and *smaller is better*. Map it to a [0,1) score that *increases*
@@ -553,10 +655,102 @@ mod tests {
 
         let mut fresh = crate::SearchEngine::fts_only(&workspace.join("fresh.db")).unwrap();
         fresh.index_directory_fts(workspace).unwrap();
-        for query in ["Остаток", "Остаток Средний", "Длинный", "Итог Остаток", "проверка"]
-        {
+        for query in [
+            "Остаток",
+            "Остаток Средний",
+            "Длинный",
+            "Итог Остаток",
+            "проверка",
+            "проверка Средний",
+        ] {
             assert_eq!(order(&engine, query, 10), order(&fresh, query, 10), "{query}");
         }
+        assert_eq!(
+            order(&engine, "проверка Средний", 1),
+            order(&fresh, "проверка Средний", 1),
+            "new word added by edit must not inflate its IDF over persisted matches"
+        );
+    }
+
+    #[test]
+    fn visible_corpus_and_equal_rank_ties_match_fresh_index() {
+        let order = |engine: &crate::SearchEngine, query: &str, limit: usize| {
+            let hits = engine.text_search(query, limit, Some("code")).unwrap();
+            hits.into_iter().map(|hit| hit.symbol_name).collect::<Vec<_>>()
+        };
+
+        // Case 1: editing a file changes avgdl enough to flip order unless visible corpus stats
+        // reflect the replacement.
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let ws = dir.path();
+        let write = |name: &str, body: &str| {
+            std::fs::write(
+                ws.join(format!("{name}.bsl")),
+                format!("Процедура {name}()\n{body}КонецПроцедуры\n"),
+            )
+            .unwrap();
+        };
+        write("Alpha", "\tx = Needle;\n");
+        write("Beta", "\tx = Needle; y = 0;\n");
+        let mut engine = crate::SearchEngine::fts_only(&ws.join("running.db")).unwrap();
+        engine.index_directory_fts(ws).unwrap();
+        engine.set_workspace_root(ws);
+        engine.enable_workspace_watcher_mode();
+        engine.prime_workspace_overlay().unwrap();
+
+        write("Alpha", "\tx = Needle; y = Needle; z = 0; z = 0; z = 0; z = 0; z = 0; z = 0;\n");
+        assert!(engine.mark_workspace_path_dirty(ws.join("Alpha.bsl")).unwrap());
+        let mut fresh = crate::SearchEngine::fts_only(&ws.join("fresh.db")).unwrap();
+        fresh.index_directory_fts(ws).unwrap();
+        assert_eq!(order(&engine, "Needle", 1), order(&fresh, "Needle", 1));
+
+        // Case 2: equal-rank procedures keep their order when the first one moves to overlay.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let ws2 = dir2.path();
+        let write2 = |name: &str, body: &str| {
+            std::fs::write(
+                ws2.join(format!("{name}.bsl")),
+                format!("Процедура {name}()\n{body}КонецПроцедуры\n"),
+            )
+            .unwrap();
+        };
+        write2("Alpha", "\tx = Needle;\n");
+        write2("Beta", "\tx = Needle;\n");
+        let mut eq_engine = crate::SearchEngine::fts_only(&ws2.join("running.db")).unwrap();
+        eq_engine.index_directory_fts(ws2).unwrap();
+        eq_engine.set_workspace_root(ws2);
+        eq_engine.enable_workspace_watcher_mode();
+        eq_engine.prime_workspace_overlay().unwrap();
+        let before = order(&eq_engine, "Needle", 2);
+        write2(&before[0], "\tother = Needle;\n");
+        assert!(eq_engine
+            .mark_workspace_path_dirty(ws2.join(format!("{}.bsl", before[0])))
+            .unwrap());
+        assert_eq!(order(&eq_engine, "Needle", 1), before[..1]);
+
+        // Case 3: overlay-only search on an empty persisted index computes avgdl from overlay docs.
+        let dir3 = stdx::test_temp::tempdir().unwrap();
+        let ws3 = dir3.path();
+        std::fs::write(ws3.join("А.bsl"), "Остаток").unwrap();
+        std::fs::write(ws3.join("Б.bsl"), "Процедура Остаток()\nКонецПроцедуры\n").unwrap();
+        std::fs::write(
+            ws3.join("В.bsl"),
+            format!("Процедура В()\n{}КонецПроцедуры\n", "\tСообщить(1);\n".repeat(50)),
+        )
+        .unwrap();
+        let mut empty_idx = crate::SearchEngine::fts_only(&ws3.join("empty.db")).unwrap();
+        empty_idx.set_workspace_root(ws3);
+        empty_idx.prime_workspace_overlay().unwrap();
+        let mut fresh3 = crate::SearchEngine::fts_only(&ws3.join("fresh.db")).unwrap();
+        fresh3.index_directory_fts(ws3).unwrap();
+        let paths = |e: &crate::SearchEngine| {
+            e.text_search("Остаток", 10, Some("code"))
+                .unwrap()
+                .into_iter()
+                .map(|h| h.file_path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&empty_idx), paths(&fresh3));
     }
 
     /// Every query answers the same from memory and from the FTS5 table the documents are
