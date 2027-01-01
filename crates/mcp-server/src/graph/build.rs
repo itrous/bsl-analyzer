@@ -15454,9 +15454,7 @@ mod form_twin_tests {
             .unwrap();
         drop(conn);
         assert!(
-            before_mdos.iter().any(|id| id.eq_ignore_ascii_case("mdo/Catalog/Товары")
-                || id == "mdo/Catalog/Товары"
-                || id == "mdo/Catalog/ТОВАРЫ"),
+            before_mdos.iter().any(|id| id == "mdo/Catalog/Товары" || id == "mdo/Catalog/ТОВАРЫ"),
             "control: initial graph must contain the undeclared catalog ref: {before_mdos:?}"
         );
         write(
@@ -15495,6 +15493,95 @@ mod form_twin_tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows, vec![(String::new(), "CommonForms/Форма/EXT/Form.xml".to_owned())]);
+    }
+
+    /// Replacing a removed module file with a symlink to another live module makes the removed
+    /// path the live module's walked alias. Incremental cleanup must still delete only the
+    /// removed module's own key and never touch the symlink target's rows.
+    #[cfg(unix)]
+    #[test]
+    fn removed_file_replaced_by_symlink_to_live_module_deletes_only_removed_key() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        crate::graph::test_support::write_common_module(
+            root,
+            "A",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляА() Экспорт\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root,
+            "Jobs",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляДжобс() Экспорт\nКонецПроцедуры",
+        );
+
+        let graph = started_graph(root);
+        let removed_bsl = root.join("CommonModules/A/Ext/Module.bsl");
+        let target_bsl = root.join("CommonModules/Jobs/Ext/Module.bsl");
+        std::fs::remove_file(&removed_bsl).unwrap();
+        std::os::unix::fs::symlink(&target_bsl, &removed_bsl).unwrap();
+
+        let scan = crate::graph::universe::ScannedUniverse::scan(&[root.to_path_buf()]);
+        let target_canonical = std::fs::canonicalize(&target_bsl).unwrap();
+        let walked_for_target = scan.walked_path_for(&target_canonical);
+        assert_eq!(
+            walked_for_target,
+            Some(
+                std::fs::canonicalize(root)
+                    .unwrap()
+                    .join("CommonModules/A/Ext/Module.bsl")
+                    .as_path()
+            ),
+            "control: removed path must win the walked alias for the live target"
+        );
+
+        let outcome = graph.try_incremental_reload(root, 2, 0);
+        assert!(
+            matches!(outcome, PublishAttemptOutcome::Published),
+            "incremental reload should publish when only A was removed; decisions={:?}",
+            lock_recover(&graph.incremental_decisions)
+        );
+
+        let db = crate::cache::graph_db_path(root);
+        let conn = Connection::open(&db).unwrap();
+        let bsl_files: Vec<String> = conn
+            .prepare(
+                "SELECT path FROM files WHERE path LIKE 'CommonModules/%/Module.bsl' ORDER BY path",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            bsl_files,
+            vec![
+                "CommonModules/Jobs/Ext/Module.bsl".to_owned(),
+                "CommonModules/Клиент/Ext/Module.bsl".to_owned(),
+                "CommonModules/Сервер/Ext/Module.bsl".to_owned(),
+            ]
+        );
+
+        let methods: Vec<(String, String)> = conn
+            .prepare("SELECT id, file_path FROM nodes WHERE kind = 'method' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            methods.iter().any(|(id, path)| {
+                id == "method/common/Jobs/ИзМодуляДжобс"
+                    && path == "CommonModules/Jobs/Ext/Module.bsl"
+            }),
+            "live symlink target method must survive: {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|(id, _)| id.contains("ИзМодуляА")),
+            "removed module method must be deleted: {methods:?}"
+        );
     }
 
     /// A base form and the extension form of the same name share one node, so a patch that

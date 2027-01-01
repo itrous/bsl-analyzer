@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use stdx::case::CaseExt;
 use vfs::FileId;
 
-pub(super) fn durable_file_key(
+fn durable_file_key(
     roots: Option<&bsl_search::WorkspaceRoots>,
     file: Option<&str>,
 ) -> (Option<String>, Option<String>) {
@@ -37,23 +37,19 @@ pub(super) fn durable_file_key_with_aliases(
     durable_file_key(roots, file)
 }
 
-/// Resolves a patch file path (live scanned path or removed canonical walk path) to its
+/// Resolves a patch file path (live canonical path or removed canonical walk path) to its
 /// persisted `(root_id, path)` key without reopening the path on disk.
 ///
-/// Live files hit `aliases` (from `ScannedUniverse::file_key_aliases`) first so a walked
-/// symlink/junction alias never shadows the file's canonical root. Removed paths come from
-/// `WorkspaceRoots::resolve_walked` and match directly via `WorkspaceRoots::root_of`
+/// Live files hit `ScannedUniverse::key_for_path` (keyed solely by canonical path) so a
+/// walked symlink/junction alias never collides with another file's removed path while
+/// out-of-root symlink targets still keep their walked root attribution. Removed paths come
+/// from `WorkspaceRoots::resolve_walked` and match directly via `WorkspaceRoots::root_of`
 /// without disk canonicalization, keeping case-only renames attributable to the old key.
-pub(super) fn changed_file_key_with_aliases(
+pub(super) fn changed_file_key(
     roots: Option<&bsl_search::WorkspaceRoots>,
+    universe: Option<&crate::graph::universe::ScannedUniverse>,
     file: &str,
-    aliases: Option<&FxHashMap<String, bsl_search::FileKey>>,
 ) -> (Option<String>, Option<String>) {
-    if let Some(aliases) = aliases {
-        if let Some(key) = aliases.get(file).or_else(|| aliases.get(&file.replace('\\', "/"))) {
-            return (Some(key.root_id.clone()), Some(key.path.clone()));
-        }
-    }
     if let Some(roots) = roots {
         #[cfg(windows)]
         let native;
@@ -65,7 +61,10 @@ pub(super) fn changed_file_key_with_aliases(
             file
         };
         let path = Path::new(file);
-        if let Some(key) = roots.root_of(path, path) {
+        if let Some(key) = universe
+            .and_then(|universe| universe.key_for_path(roots, path))
+            .or_else(|| roots.root_of(path, path))
+        {
             return (Some(key.root_id), Some(key.path));
         }
     }
@@ -76,7 +75,7 @@ pub(super) fn install_changed_file_keys(
     conn: &Connection,
     changed_files: &[String],
     roots: Option<&bsl_search::WorkspaceRoots>,
-    aliases: Option<&FxHashMap<String, bsl_search::FileKey>>,
+    universe: Option<&crate::graph::universe::ScannedUniverse>,
 ) -> anyhow::Result<()> {
     // A pooled read handle outlives one plan; the table from the last plan on it is dropped.
     conn.execute_batch(
@@ -91,8 +90,7 @@ pub(super) fn install_changed_file_keys(
         "INSERT OR IGNORE INTO changed_file_keys (root_id, path) VALUES (?1, ?2)",
     )?;
     for file in changed_files {
-        let (Some(root_id), Some(path)) = changed_file_key_with_aliases(roots, file, aliases)
-        else {
+        let (Some(root_id), Some(path)) = changed_file_key(roots, universe, file) else {
             anyhow::bail!("incremental update: changed file is outside registered roots: {file}");
         };
         insert.execute(params![root_id, path])?;
