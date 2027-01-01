@@ -594,10 +594,7 @@ impl PlatformDataInner {
     /// Whether `name` (any case, RU or EN) names more than one platform type,
     /// making per-entry facts resolved through it unreliable.
     pub fn is_ambiguous_type_name(&self, name: &str) -> bool {
-        let key: SmolStr = name.fold_lower().into();
-        self.ambiguous_type_names.contains(&key)
-            || escape_placeholder_key(&key)
-                .is_some_and(|escaped| self.ambiguous_type_names.contains(&escaped))
+        lookup_type_key(name, |k| self.ambiguous_type_names.contains(k).then_some(())).is_some()
     }
 
     /// Whether the curated overlays attest that the extracted `surface` of the
@@ -644,11 +641,7 @@ impl PlatformDataInner {
     }
 
     pub fn get_type(&self, name: &str) -> Option<&PlatformType> {
-        let key: SmolStr = name.fold_lower().into();
-        let idx = self.types_by_name.get(&key).copied().or_else(|| {
-            let escaped = escape_placeholder_key(&key)?;
-            self.types_by_name.get(&escaped).copied()
-        })?;
+        let idx = lookup_type_key(name, |k| self.types_by_name.get(k).copied())?;
         self.types.get(idx)
     }
 
@@ -684,11 +677,8 @@ impl PlatformDataInner {
     }
 
     pub fn get_type_methods(&self, type_name: &str) -> Vec<&PlatformMethod> {
-        let type_key: SmolStr = type_name.fold_lower().into();
-        let lookup = |key: &SmolStr| self.methods_by_type.get(self.canonical_type_key(key));
-        let idxs = lookup(&type_key)
-            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)));
-        idxs.map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.methods[i]).collect())
+        lookup_type_key(type_name, |k| self.methods_by_type.get(self.canonical_type_key(k)))
+            .map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.methods[i]).collect())
     }
 
     pub fn get_manager_methods(&self, manager_prefix: &str) -> Vec<&PlatformMethod> {
@@ -765,16 +755,25 @@ impl PlatformDataInner {
     }
 
     pub fn get_property(&self, type_name: &str, prop_name: &str) -> Option<&PlatformProperty> {
-        let type_key: SmolStr = type_name.fold_lower().into();
         let prop_key: SmolStr = prop_name.fold_lower().into();
-        let lookup = |key: &SmolStr| {
+        let get = |owner: &SmolStr| {
             self.properties_by_name
-                .get(&(self.canonical_type_key(key).clone(), prop_key.clone()))
-                .or_else(|| self.properties_by_name.get(&(key.clone(), prop_key.clone())))
+                .get(&(owner.clone(), prop_key.clone()))
+                .map(|&i| &self.properties[i])
         };
-        let idx = lookup(&type_key)
-            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)))?;
-        self.properties.get(*idx)
+        lookup_type_key(type_name, |key| {
+            // Only canonicalize a type's own RU/EN name; XDTO/legacy aliases stay out so
+            // `get_property` never outranks `get_method` on alias lookups.
+            let canonical = self.types_by_name.get(key).and_then(|&i| {
+                let en = &self.type_en_folded[i];
+                (en == key || self.types[i].name.fold_lower() == key.as_str()).then_some(en)
+            });
+            canonical
+                .and_then(|en| get(en).filter(|p| p.type_name.fold_lower() == en.as_str()))
+                .or_else(|| {
+                    (canonical.is_none() || self.is_ambiguous_type_name(key)).then(|| get(key))?
+                })
+        })
     }
 
     /// Where a property is available. One without a list of its own, which is what a value
@@ -792,11 +791,8 @@ impl PlatformDataInner {
     }
 
     pub fn get_type_properties(&self, type_name: &str) -> Vec<&PlatformProperty> {
-        let type_key: SmolStr = type_name.fold_lower().into();
-        let lookup = |key: &SmolStr| self.properties_by_type.get(self.canonical_type_key(key));
-        let idxs = lookup(&type_key)
-            .or_else(|| escape_placeholder_key(&type_key).and_then(|k| lookup(&k)));
-        idxs.map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.properties[i]).collect())
+        lookup_type_key(type_name, |k| self.properties_by_type.get(self.canonical_type_key(k)))
+            .map_or_else(Vec::new, |idxs| idxs.iter().map(|&i| &self.properties[i]).collect())
     }
 
     /// Folded names (RU and EN) of every standard property contributed by a
@@ -1613,6 +1609,11 @@ fn method_display_names_with(
 }
 
 pub type PlatformData = PlatformDataInner;
+
+fn lookup_type_key<T>(type_name: &str, f: impl Fn(&SmolStr) -> Option<T>) -> Option<T> {
+    let key: SmolStr = type_name.fold_lower().into();
+    f(&key).or_else(|| escape_placeholder_key(&key).and_then(|escaped| f(&escaped)))
+}
 
 /// Callers spell placeholder types bare (`<Catalog name>`) while the corpus
 /// keeps them HTML-escaped; return the escaped lookup key when `key` carries

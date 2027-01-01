@@ -2455,6 +2455,21 @@ mod tests {
             1
         );
         assert!(widget_text.contains("| Код | Code | Строка |"), "{widget_text}");
+
+        let reverse_src = r#"{"types":[{"name":"Товар","english_name":"Widget"},{"name":"Widget","english_name":"Other"}],"properties":[{"id":1,"type_name":"Other","name":"Код","english_name":"Code"}]}"#;
+        let mut reverse_help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        reverse_help.snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            reverse_src.as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[],"global_function_parameter_overrides":[]}"#,
+        )
+        .expect("valid snapshot");
+        let reverse_platform = PlatformDataInner::from_help(reverse_help);
+        assert!(reverse_platform.get_type_properties("Товар").is_empty());
+        assert!(reverse_platform.get_property("Товар", "Код").is_none());
+        assert_eq!(reverse_platform.get_property("Widget", "Код").unwrap().id, 1);
     }
 
     #[test]
@@ -3539,6 +3554,14 @@ mod tests {
                 super::bsl_syntax_help(platform, "Код", Some(second_owner), 6_000).unwrap();
             assert_eq!(structured(&second)["owner_type"], "DocumentObject.<Other document>");
         }
+    }
+
+    #[test]
+    fn xdto_alias_lookup_keeps_method_priority_over_same_named_property() {
+        let result = bsl_syntax_help("Write", Some("AccountingRegisterRecordSet"), 6_000).unwrap();
+        let card = structured(&result);
+        assert_eq!(card["kind"], "method");
+        assert_eq!(card["matches"][0]["name"], "Записать");
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
