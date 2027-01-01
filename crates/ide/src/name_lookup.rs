@@ -541,7 +541,11 @@ impl NameCandidate {
     /// sort first would hide one of them by accident.
     fn identity(&self) -> (NameCategory, String, Option<FileId>) {
         if let Some(place) = self.place {
-            return (self.category, self.display.fold_lower(), Some(place.file_id));
+            return (
+                self.category,
+                stdx::unicode::normalize_nfc(&self.display).fold_lower(),
+                Some(place.file_id),
+            );
         }
         // A candidate with a place is identified by its NAME IN ITS FILE, not by
         // its `symbol`. Both say the same thing — a module holds one member of a
@@ -813,6 +817,7 @@ struct PathPlaces<'a> {
     /// searched: confining the lookup to one of them places half the answers and
     /// silently leaves the other half unaddressed.
     roots: [RootPlaces; 2],
+    graph_ids: metadata_listing::GraphIdPlaces,
 }
 
 /// One root's lazily-resolved path lookup.
@@ -858,7 +863,8 @@ impl RootPlaces {
 
 impl<'a> PathPlaces<'a> {
     fn new(db: &'a RootDatabaseImpl) -> Self {
-        Self { db, roots: [RootPlaces::new(ROOT), RootPlaces::new(METADATA_ROOT)] }
+        let roots = [RootPlaces::new(ROOT), RootPlaces::new(METADATA_ROOT)];
+        Self { db, roots, graph_ids: Default::default() }
     }
 
     fn of(&mut self, path: &str) -> Option<NamePlace> {
@@ -1691,6 +1697,35 @@ mod tests {
             assert_eq!(merged.place, Some(NamePlace::whole_file(*file)), "{id}");
             assert_eq!(merged.graph_id.as_deref(), Some(id));
         }
+    }
+
+    /// Graph ids preserve the on-disk spelling, while the supplemental listing normalizes
+    /// names to NFC. Canonically equivalent spellings must still meet as one candidate.
+    #[test]
+    fn a_decomposed_graph_form_meets_its_nfc_listed_object() {
+        let mut db = db_with_files(&[]);
+        let mut fs = FileSet::new();
+        fs.insert(FileId(1), VfsPath::new("/ws/CommonForms/Настрои\u{306}ки.xml"));
+        db.set_source_root(METADATA_ROOT, SourceRoot::new_metadata(fs));
+        db.set_file_source_root(FileId(1), METADATA_ROOT);
+        db.set_file_text(FileId(1), "<MetaDataObject/>");
+        db.set_all_config_paths(vec![(None, "/ws".into())], None);
+        db.set_metadata_listing("/ws", MetadataListingData::default());
+
+        let row = NameCandidate::new(
+            "Настрои\u{306}ки",
+            NameCategory::Form,
+            NameMatchTier::Substring,
+            ProviderId::Graph,
+        )
+        .with_graph_id("form/common/Настрои\u{306}ки");
+        let source = FakeSource::answering(ProviderId::Graph, vec![row], 1);
+
+        let q = NameQuery::new("Настро", 20).with_categories(&[NameCategory::Form]);
+        let found = lookup_names(&db, &q, &[&source]);
+        assert_eq!(found.total, 1, "{:?}", found.candidates);
+        assert_eq!(found.candidates[0].place, Some(NamePlace::whole_file(FileId(1))));
+        assert_eq!(found.candidates[0].graph_id.as_deref(), Some("form/common/Настрои\u{306}ки"));
     }
 
     /// Narrowing the question is not trimming the answer: the providers that

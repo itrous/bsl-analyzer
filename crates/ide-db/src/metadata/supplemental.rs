@@ -1,6 +1,6 @@
-//! Lightweight per-root supplemental structure listings (`ReadObject`s, `ExternalDataSource`s
-//! and the collections only their file names list) and point-lookup helpers for `metadata tree` /
-//! `metadata info`.
+//! Lightweight per-root supplemental structure listings (`ReadObject`s and
+//! `ExternalDataSource`s for `metadata tree` / `metadata info` and name lookup, plus
+//! file-name-listed collections for name lookup) and point-lookup helpers.
 //!
 //! Kept in its own submodule to avoid growing `metadata.rs` / `database.rs` monoliths and
 //! to compute all roots in one O(N) pass over `METADATA_SOURCE_ROOT` without reading

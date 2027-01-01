@@ -3,7 +3,9 @@ use std::path::Path;
 use bsl_metadata::MdoType;
 use ide_db::base_db::SourceDatabase;
 use ide_db::RootDatabaseImpl;
+use rustc_hash::FxHashMap;
 use salsa::Database;
+use stdx::case::CaseExt;
 use vfs::FileId;
 
 use super::{Merge, NameCandidate, NameCategory, NamePlace, PathPlaces, ProviderId};
@@ -177,7 +179,16 @@ pub(super) fn from_metadata_listing(
 }
 
 const COMMON_FORMS: &str = "CommonForms";
+const EXTERNAL_DATA_SOURCES: &str = "ExternalDataSources";
 const COMMON_FORM_ID: &str = "form/common/";
+
+/// Lazily indexed `(xml_dir, folded NFC object name) -> FileId` for graph nodes
+/// that carry no file path (common forms, external data sources), built once per
+/// lookup in base-before-extensions order.
+#[derive(Default)]
+pub(super) struct GraphIdPlaces {
+    by_id: Option<FxHashMap<(&'static str, String), FileId>>,
+}
 
 /// Put a row of another source in the file the resident knows it by.
 ///
@@ -187,26 +198,41 @@ pub(super) fn settle_place(placed: &mut PathPlaces<'_>, candidate: &mut NameCand
     let path = candidate.source_path.take();
     candidate.place = candidate.place.or_else(|| match path {
         Some(path) => placed.of(&path),
-        None => place_by_graph_id(placed.db, candidate.graph_id.as_deref()?),
+        None => place_by_graph_id(placed, candidate.graph_id.as_deref()?),
     });
 }
 
-fn place_by_graph_id(db: &RootDatabaseImpl, id: &str) -> Option<NamePlace> {
+fn place_by_graph_id(placed: &mut PathPlaces<'_>, id: &str) -> Option<NamePlace> {
     let (collection, name) = match id.strip_prefix(COMMON_FORM_ID) {
         Some(name) => (COMMON_FORMS, name),
-        None => ("ExternalDataSources", id.strip_prefix("mdo/ExternalDataSource/")?),
+        None => (EXTERNAL_DATA_SOURCES, id.strip_prefix("mdo/ExternalDataSource/")?),
     };
-    let place_in = |root: &Path| {
-        db.root_supplemental_listing(root)
-            .objects()
-            .find(|(info, object, _)| {
-                info.xml_dir == collection && stdx::case::eq_ignore_case(object, name)
-            })
-            .map(|(_, _, main)| NamePlace::whole_file(main))
-    };
-    let paths = db.all_config_paths();
-    let (base, extensions): (Vec<_>, Vec<_>) = paths.iter().partition(|(label, _)| label.is_none());
-    base.into_iter().chain(extensions).find_map(|(_, root)| place_in(root))
+    let db = placed.db;
+    let table = placed.graph_ids.by_id.get_or_insert_with(|| {
+        let paths = db.all_config_paths();
+        let (base, extensions): (Vec<_>, Vec<_>) =
+            paths.iter().partition(|(label, _)| label.is_none());
+        let mut map = FxHashMap::default();
+        for (_, root) in base.into_iter().chain(extensions) {
+            db.unwind_if_revision_cancelled();
+            let supplemental = db.root_supplemental_listing(root);
+            for entry in &supplemental.external_data_sources {
+                let key =
+                    (EXTERNAL_DATA_SOURCES, stdx::unicode::normalize_nfc(&entry.name).fold_lower());
+                map.entry(key).or_insert(entry.main);
+            }
+            for entry in &supplemental.collection_objects {
+                if entry.collection.xml_dir == COMMON_FORMS {
+                    let key =
+                        (COMMON_FORMS, stdx::unicode::normalize_nfc(&entry.name).fold_lower());
+                    map.entry(key).or_insert(entry.main);
+                }
+            }
+        }
+        map
+    });
+    let key = (collection, stdx::unicode::normalize_nfc(name).fold_lower());
+    table.get(&key).copied().map(NamePlace::whole_file)
 }
 
 /// Dotted Russian/English aliases of a graph node id (`Цены.Метод`, `Роль.Кладовщик`,

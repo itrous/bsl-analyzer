@@ -1520,6 +1520,7 @@ fn collect_designer_object_commands(
 fn is_enrolled_by_main_discovery(dir_name: &str) -> bool {
     dir_name.is_ascii()
         && (dir_name.eq_ignore_ascii_case("EventSubscriptions")
+            || dir_name.eq_ignore_ascii_case("CommonAttributes")
             || crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
                 !matches!(
                     mdo,
@@ -1536,7 +1537,10 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
     let mut files: Vec<_> =
         discover_read_object_structure(root, tree).into_iter().map(|value| value.main).collect();
     for dir_os in tree.child_names(root) {
-        if dir_os.to_str().and_then(crate::mdo_collections::listed_by_file_names).is_some() {
+        if dir_os.to_str().is_some_and(|dir| {
+            crate::mdo_collections::listed_by_file_names(dir).is_some()
+                && !is_enrolled_by_main_discovery(dir)
+        }) {
             let items = collection_items(format, tree, &root.join(&dir_os));
             files.extend(items.into_iter().map(|(_, file)| file));
         }
@@ -1718,17 +1722,21 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
         [collection, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
-                || crate::mdo_collections::listed_by_file_names(collection).is_some()
-                || (crate::inspection_sources::is_owner_collection_dir(collection)
+                || ((crate::mdo_collections::listed_by_file_names(collection).is_some()
+                    || crate::inspection_sources::is_owner_collection_dir(collection))
                     && !is_enrolled_by_main_discovery(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
             (crate::read_object::ReadObjectKind::parse(collection).is_some()
-                || crate::mdo_collections::listed_by_file_names(collection).is_some()
+                || (crate::mdo_collections::listed_by_file_names(collection).is_some()
+                    && !is_enrolled_by_main_discovery(collection))
                 || crate::inspection_sources::is_owner_collection_dir(collection))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
-                && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
+                && Path::new(file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stdx::unicode::eq_nfc(stem, name))
         }
         [collection, _, ext, file]
             if collection.eq_ignore_ascii_case("ExchangePlans")
@@ -2731,13 +2739,30 @@ mod tests {
                 for (root, file) in [(&designer, xml), (&edt, mdo)] {
                     write(&file);
                     let discovered = discover_read_metadata_files(root, &bsl_conventions::RealFs);
-                    assert!(discovered.contains(&file), "{file:?}");
-                    assert!(is_read_metadata_file(root, &file), "{file:?}");
+                    if dir == "CommonAttributes" {
+                        // English `CommonAttributes` is enrolled by main discovery to avoid reading it twice.
+                        assert!(!discovered.contains(&file), "{file:?}");
+                        assert!(!is_read_metadata_file(root, &file), "{file:?}");
+                        assert!(
+                            discover_common_attribute_structure(root, &bsl_conventions::RealFs)
+                                .iter()
+                                .any(|attr| attr.main == file),
+                            "{file:?}"
+                        );
+                    } else {
+                        assert!(discovered.contains(&file), "{file:?}");
+                        assert!(is_read_metadata_file(root, &file), "{file:?}");
+                    }
                 }
             }
             checked += 1;
         }
         assert!(checked >= 18, "{checked}");
+
+        let nfd_mdo = edt.join("StyleItems/Синий/Синии\u{306}.mdo");
+        write(&nfd_mdo);
+        assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).contains(&nfd_mdo));
+        assert!(is_read_metadata_file(&edt, &nfd_mdo));
     }
 
     #[test]
