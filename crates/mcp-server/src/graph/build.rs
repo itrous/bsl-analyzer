@@ -12896,6 +12896,18 @@ extensions = [
             graph.try_incremental_reload(root2, 2, 0),
             PublishAttemptOutcome::FallBack
         ));
+
+        // Removing a previously-winning symlink also changes the walked form key back to
+        // the physical name; the patch must reject stale form prefixes rather than leak Alias.
+        std::fs::remove_file(root.join("ext/a/Catalogs/Номенклатура/Forms/Alias")).unwrap();
+        let ext_rel = "ext/a/Catalogs/Номенклатура/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+        write(root, ext_rel, &handler("c"));
+        let ext_changed = vec![root.join(ext_rel).canonicalize().unwrap()];
+        let db_after_rm = root.join(".build/after_rm.db");
+        assert!(
+            update_bodies_for_test(root, &db_pre, &db_after_rm, &ext_changed, 1, &meta()).is_err(),
+            "removing a winning form symlink must fall back instead of leaking old form edges"
+        );
     }
 
     #[test]

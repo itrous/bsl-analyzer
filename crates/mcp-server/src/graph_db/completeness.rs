@@ -157,6 +157,51 @@ pub(super) fn check_form_owner_casing(
     Ok(())
 }
 
+/// Ensure every stored form module touched by `changed_file_keys` still maps to a form
+/// prefix present in `metadata_owner_ids`. Removing or retargeting a form symlink can
+/// change a module's walked form key while leaving its canonical `file_path` unchanged.
+pub(super) fn check_stored_changed_form_keys(
+    conn: &Connection,
+    metadata_owner_ids: &[String],
+) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT n.id FROM nodes n \
+         JOIN changed_file_keys changed \
+           ON changed.root_id = n.file_root_id AND changed.path = n.file_path \
+         WHERE n.kind IN ('method', 'module') \
+           AND (n.id LIKE 'method/file/%' OR n.id LIKE 'module/file/%')",
+    )?;
+    let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for id in ids {
+        let id = id?;
+        let rel = if let Some(rest) = id.strip_prefix("method/file/") {
+            rest.rsplit_once("::").map(|(path, _)| path)
+        } else {
+            id.strip_prefix("module/file/")
+        };
+        let Some((stored_owner, stored_form)) = rel.and_then(ide::form_key_for_path) else {
+            continue;
+        };
+        let covered = metadata_owner_ids.iter().any(|owner_id| match &stored_owner {
+            None => owner_id.strip_prefix("form/common/") == Some(stored_form.as_str()),
+            Some((kind, obj)) => {
+                parse_form_owner_id(owner_id).is_some_and(|(etype, cur_obj, cur_form)| {
+                    etype == kind.english_name()
+                        && stdx::case::eq_ignore_case(cur_obj, obj)
+                        && cur_form == stored_form
+                })
+            }
+        });
+        if !covered {
+            return Err(super::UnsafeAuxCasing(format!(
+                "incremental update: stored form key changed for {id}; full rebuild"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Expand metadata owner IDs (`mdo/...`, `form/...`) into the SQLite node-ID prefixes
 /// replaced by the metadata delta.
 pub(super) fn build_metadata_node_prefixes(metadata_owner_ids: &[String]) -> Vec<String> {

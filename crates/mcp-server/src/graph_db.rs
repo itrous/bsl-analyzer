@@ -1621,6 +1621,7 @@ fn incremental_safety_check(
         }
     }
     completeness::check_form_owner_casing(metadata_owner_ids, rows, &variant_keys, &stored_obj)?;
+    completeness::check_stored_changed_form_keys(conn, metadata_owner_ids)?;
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
@@ -2130,7 +2131,7 @@ pub(crate) fn compute_body_patch_with_metadata(
         let walked = universe.walked_path_for(path).unwrap_or(path);
         let text = walked.to_string_lossy().replace('\\', "/");
         let walked_key = ide::form_key_for_path(&text);
-        if walked != path
+        if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, path)
             && (walked_key.is_some()
                 || ide::form_key_for_path(&path.to_string_lossy().replace('\\', "/")).is_some())
         {

@@ -233,7 +233,10 @@ pub fn descriptor_declared_name_matches_path(path: &std::path::Path) -> bool {
     let kind_dir = if bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION) {
         parent.file_name().and_then(|n| n.to_str())
     } else if bsl_conventions::has_extension(path, bsl_conventions::MDO_EXTENSION)
-        && parent.file_name().and_then(|n| n.to_str()) == Some(stem)
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|dir| stdx::unicode::eq_nfc(dir, stem))
     {
         parent.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
     } else {
@@ -650,5 +653,24 @@ mod tests {
         other = base.clone();
         other.mdo_type = MdoType::Document;
         assert!(!borrowed.adopts(&other));
+    }
+
+    #[test]
+    fn descriptor_name_check_recognizes_nfc_equivalent_edt_role_paths() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let path = dir.path().join("Roles/И\u{306}ога/Йога.mdo");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "<m:Role xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-000000000010'><name>Другая</name></m:Role>",
+        )
+        .unwrap();
+        assert!(!descriptor_declared_name_matches_path(&path));
+        std::fs::write(
+            &path,
+            "<m:Role xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='00000000-0000-0000-0000-000000000010'><name>Йога</name></m:Role>",
+        )
+        .unwrap();
+        assert!(descriptor_declared_name_matches_path(&path));
     }
 }
