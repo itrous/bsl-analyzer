@@ -8,7 +8,18 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use stdx::case::CaseExt;
 
-type VersionKey = (u32, u32, u32, u32);
+pub(crate) type VersionKey = (u32, u32, u32, u32);
+
+/// Returns the newest release key present across all dated sections of the original corpus.
+pub(crate) fn corpus_release(data: &Value) -> Option<VersionKey> {
+    ["types", "methods", "properties", "global_functions", "constructors"]
+        .iter()
+        .filter_map(|section| data.get(*section).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|record| record.get("min_version").and_then(Value::as_str))
+        .filter_map(parse_release_key)
+        .max()
+}
 
 /// A global function the extract lacks, declared in full. A corpus that carries it keeps
 /// its own record, and a corpus of a release before `min_version` goes without it.
@@ -37,49 +48,44 @@ pub(crate) fn allocate_free_u32_id(records: &[Value]) -> Result<u32, OverlayErro
         .filter_map(|id| u32::try_from(id).ok())
         .collect();
     if let Some(candidate) = used.iter().copied().max().unwrap_or(0).checked_add(1) {
-        if !used.contains(&candidate) {
-            return Ok(candidate);
-        }
+        return Ok(candidate);
     }
     (1..=u32::MAX)
         .find(|id| !used.contains(id))
-        .ok_or_else(|| OverlayError("no free u32 id left for global function record".to_owned()))
+        .ok_or_else(|| OverlayError("no free u32 id left for platform record".to_owned()))
 }
 
 fn collides_with_legacy_alias(functions: &[Value], russian_name: &str, english_name: &str) -> bool {
-    functions
-        .iter()
-        .filter_map(Value::as_object)
-        .filter_map(|record| record.get("name").and_then(Value::as_str))
-        .any(|existing_ru| {
-            crate::LEGACY_GLOBAL_FUNCTION_EN_ALIASES.iter().any(|(ru, legacy_en)| {
-                stdx::case::eq_ignore_case(existing_ru, ru)
-                    && (stdx::case::eq_ignore_case(russian_name, legacy_en)
-                        || stdx::case::eq_ignore_case(english_name, legacy_en))
-            })
+    functions.iter().filter_map(Value::as_object).any(|record| {
+        let existing_ru = record.get("name").and_then(Value::as_str);
+        let existing_en = record.get("english_name").and_then(Value::as_str);
+        crate::LEGACY_GLOBAL_FUNCTION_EN_ALIASES.iter().any(|(ru, legacy_en)| {
+            let existing_owns_legacy = existing_ru
+                .is_some_and(|name| stdx::case::eq_ignore_case(name, ru))
+                && (stdx::case::eq_ignore_case(russian_name, legacy_en)
+                    || stdx::case::eq_ignore_case(english_name, legacy_en));
+            let addition_owns_legacy = stdx::case::eq_ignore_case(russian_name, ru)
+                && (existing_ru.is_some_and(|name| stdx::case::eq_ignore_case(name, legacy_en))
+                    || existing_en.is_some_and(|name| stdx::case::eq_ignore_case(name, legacy_en)));
+            existing_owns_legacy || addition_owns_legacy
         })
+    })
 }
 
 /// Adds the global functions the extract lacks.
 ///
 /// A corpus of a release before the function goes without it, so a call there is still
-/// reported as unknown. The corpus names no release of its own at this point; it is of the
-/// newest one that dates any of its records.
+/// reported as unknown. `release` is measured on the original corpus before overlay
+/// stages synthesize additional records.
 pub(crate) fn apply_global_function_additions(
     data: &mut Value,
     overlay_source: &str,
+    release: Option<VersionKey>,
 ) -> Result<(), OverlayError> {
     let additions = parse_global_function_additions(overlay_source)?;
     if additions.is_empty() {
         return Ok(());
     }
-    let release = ["types", "methods", "properties", "global_functions", "constructors"]
-        .iter()
-        .filter_map(|section| data.get(*section).and_then(Value::as_array))
-        .flatten()
-        .filter_map(|record| record.get("min_version").and_then(Value::as_str))
-        .filter_map(parse_release_key)
-        .max();
     let functions =
         data.get_mut("global_functions").and_then(Value::as_array_mut).ok_or_else(|| {
             OverlayError("base platform data has no global_functions array".to_owned())
@@ -216,7 +222,7 @@ fn parse_global_function_addition(
 
 #[cfg(test)]
 mod tests {
-    use super::apply_global_function_additions;
+    use super::{apply_global_function_additions, corpus_release};
     use crate::PlatformSnapshot;
     use serde_json::{json, Value};
 
@@ -251,8 +257,10 @@ mod tests {
 
     fn apply(newest: &str, entries: Value) -> Result<Vec<Value>, String> {
         let mut data = corpus(newest);
+        let release = corpus_release(&data);
         let overlay = json!({"global_function_additions": entries}).to_string();
-        apply_global_function_additions(&mut data, &overlay).map_err(|error| error.to_string())?;
+        apply_global_function_additions(&mut data, &overlay, release)
+            .map_err(|error| error.to_string())?;
         Ok(data["global_functions"].as_array().unwrap().clone())
     }
 
@@ -328,6 +336,12 @@ mod tests {
     fn synthetic_ids_stay_within_u32_when_corpus_uses_high_ids() {
         let high_id_corpus = json!({
             "types": [{"name": "Массив", "english_name": "Array", "min_version": "8.3.27"}],
+            "methods": [
+                {"id": u32::MAX, "type_name": "Array", "name": "Проба", "english_name": "Probe"}
+            ],
+            "properties": [
+                {"id": u32::MAX, "type_name": "Array", "name": "Свойство", "english_name": "Prop"}
+            ],
             "global_functions": [
                 {"id": u32::MAX - 1, "name": "Проба", "english_name": "Probe", "min_version": "8.3.27"}
             ]
@@ -335,14 +349,32 @@ mod tests {
         let overlay = json!({
             "schema_version": 1,
             "method_parameter_overrides": [],
-            "removed_members": [{
-                "kind": "global_function",
-                "russian_name": "Удаленная",
-                "english_name": "RemovedFn",
-                "min_version": "8.3.20",
-                "removed_in": "8.5.1",
-                "evidence_source": "the help"
-            }],
+            "removed_members": [
+                {
+                    "kind": "global_function",
+                    "russian_name": "Удаленная",
+                    "english_name": "RemovedFn",
+                    "min_version": "8.3.20",
+                    "removed_in": "8.5.1",
+                    "evidence_source": "the help"
+                },
+                {
+                    "kind": "method",
+                    "canonical_type": "Array",
+                    "russian_name": "СтарыйМетод",
+                    "english_name": "OldMethod",
+                    "removed_in": "8.5.1",
+                    "evidence_source": "the help"
+                },
+                {
+                    "kind": "property",
+                    "canonical_type": "Array",
+                    "russian_name": "СтароеСвойство",
+                    "english_name": "OldProp",
+                    "removed_in": "8.5.1",
+                    "evidence_source": "the help"
+                }
+            ],
             "global_function_additions": [
                 addition("Первая", "FirstAdded"),
                 addition("Вторая", "SecondAdded")
@@ -354,6 +386,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(snapshot.global_functions.len(), 4);
+        assert_eq!(snapshot.methods.len(), 2);
+        assert_eq!(snapshot.properties.len(), 2);
+    }
+
+    #[test]
+    fn collisions_with_removed_members_and_reverse_legacy_order_are_refused() {
+        let colliding_removed = json!({
+            "schema_version": 1,
+            "method_parameter_overrides": [],
+            "global_function_additions": [addition("Новая", "New")],
+            "removed_members": [{
+                "kind": "global_function",
+                "russian_name": "Старая",
+                "english_name": "New",
+                "removed_in": "8.5.1",
+                "evidence_source": "the help"
+            }]
+        });
+        let error = PlatformSnapshot::from_corpus_json_with_overlays(
+            corpus("8.3.27").to_string().as_bytes(),
+            &colliding_removed.to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Новая") && error.contains("New"), "{error}");
+
+        let reverse_legacy =
+            json!([addition("Другая", "FileCopy"), addition("КопироватьФайл", "CopyFile")]);
+        let error = apply("8.5.1", reverse_legacy).unwrap_err();
+        assert!(error.contains("legacy alias"), "{error}");
     }
 
     #[test]

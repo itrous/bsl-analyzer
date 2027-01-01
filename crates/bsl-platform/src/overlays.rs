@@ -300,20 +300,6 @@ pub(crate) fn apply_removed_members(
         return Ok(());
     }
 
-    let next_id = |data: &Value, section: &str| -> u64 {
-        data.get(section)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("id").and_then(Value::as_u64))
-            .max()
-            .unwrap_or(0)
-            + 1
-    };
-
-    let mut next_method_id = next_id(data, "methods");
-    let mut next_prop_id = next_id(data, "properties");
-
     for entry in removed {
         match entry.kind.as_str() {
             "type" => {
@@ -408,8 +394,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_method_id.into()));
-                    next_method_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(methods)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("type_name".to_owned(), Value::String(owner));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
@@ -457,8 +443,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_prop_id.into()));
-                    next_prop_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(props)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("type_name".to_owned(), Value::String(owner));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
