@@ -33,6 +33,108 @@ pub(super) fn is_query_opener(word: &str) -> bool {
         || stdx::case::eq_ignore_case(word, "уничтожить")
 }
 
+/// Whether `word` is an SDBL clause keyword or expression operator that cannot stand as an
+/// implicit field alias (unlike function, virtual-table, or type names such as `Сумма` or
+/// `Остатки` which are valid implicit aliases in the parser).
+pub(super) fn is_sdbl_non_alias_keyword(word: &str) -> bool {
+    use SdblTokenKind as K;
+
+    let mut sig = tokenize_sdbl(word)
+        .into_iter()
+        .filter(|tok| !matches!(tok.kind, K::Whitespace | K::Newline));
+    matches!(
+        (sig.next(), sig.next()),
+        (Some(tok), None)
+            if matches!(
+                tok.kind,
+                K::KwFrom
+                    | K::KwInto
+                    | K::KwWhere
+                    | K::KwGroup
+                    | K::KwOrder
+                    | K::KwHaving
+                    | K::KwTotals
+                    | K::KwUnion
+                    | K::KwJoin
+                    | K::KwInner
+                    | K::KwLeft
+                    | K::KwRight
+                    | K::KwFull
+                    | K::KwOuter
+                    | K::KwOnOrBy
+                    | K::KwAs
+                    | K::KwIn
+                    | K::KwBetween
+                    | K::KwLike
+                    | K::KwEscape
+                    | K::KwIs
+                    | K::KwCase
+                    | K::KwWhen
+                    | K::KwThen
+                    | K::KwElse
+                    | K::KwEnd
+                    | K::OpAnd
+                    | K::OpOr
+                    | K::OpNot
+                    | K::KwAutoOrder
+                    | K::KwFor
+                    | K::KwIndex
+            )
+    )
+}
+
+/// Replaces `text[..swallowed_len]` byte-for-byte with ASCII spaces (preserving `\n`) so
+/// a prefix absorbed by an unclosed `//` comment or string from a preceding constant operand
+/// is never re-parsed as SDBL while every later byte offset stays identical.
+pub(super) fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
+    let limit = swallowed_len.min(text.len());
+    if limit == 0 || !text.is_char_boundary(limit) {
+        return;
+    }
+    let prefix: String =
+        text.as_bytes()[..limit].iter().map(|&b| if b == b'\n' { '\n' } else { ' ' }).collect();
+    text.replace_range(..limit, &prefix);
+}
+
+/// Placeholders a template carries for text substituted before execution — `#Имя`, `%1`,
+/// `%Имя%`, `[Имя]` — and the single quote WQL and SQL texts delimit strings with. None of them
+/// is part of the query language: outside a string and a comment of the query the platform
+/// rejects each, `'20200101'` included (8.3.17 and 8.3.27).
+pub(super) fn has_foreign_markers(query_text: &str) -> bool {
+    let mut chars = query_text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                // A string of the query: `""` inside it is one quote.
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '#' | '%' | '[' => {
+                if chars.peek().is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                    return true;
+                }
+            }
+            '\'' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether any `;`-separated member of `text` is an SDBL query.
 ///
 /// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
@@ -40,10 +142,9 @@ pub(super) fn is_query_opener(word: &str) -> bool {
 /// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
 /// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
 /// false, `SELECT` must also carry a non-prose SDBL marker (an adjacent metadata-root qualifier
-/// `MdoRoot.Name`, `*`, `&param`, a structural query clause/modifier, a literal immediately
-/// followed by `AS`/`КАК`, or an adjacent same-script dotted field `Alias.Field` paired with
-/// `AS`/`WHERE` or a trailing `FROM`), and `DROP` must name a single table target (accepted only
-/// when `allow_drop` is true).
+/// `MdoRoot.Name`, `*`, `&param`, a structural query clause/modifier, or a literal immediately
+/// followed by `AS`/`КАК`), and `DROP` must name a single table target (accepted only when
+/// `allow_drop` is true).
 pub(super) fn has_sdbl_package_member(
     text: &str,
     known_query_opening: bool,
@@ -111,13 +212,10 @@ fn is_sdbl_package_member(
             if known_query_opening {
                 return true;
             }
-            let (mut has_as_or_where, mut has_qualified_field) = (false, false);
             for (idx, tok) in rest.iter().enumerate() {
                 match tok.kind {
-                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => {
-                        has_as_or_where = true;
-                        if tok.kind == SdblTokenKind::KwAs
-                            && idx > 0
+                    SdblTokenKind::KwAs
+                        if idx > 0
                             && matches!(
                                 rest[idx - 1].kind,
                                 SdblTokenKind::Decimal
@@ -127,26 +225,19 @@ fn is_sdbl_package_member(
                                     | SdblTokenKind::LitFalse
                                     | SdblTokenKind::LitNull
                                     | SdblTokenKind::LitUndefined
-                            )
-                        {
-                            return true;
-                        }
+                            ) =>
+                    {
+                        return true;
                     }
                     SdblTokenKind::Dot
                         if idx > 0
+                            && rest[idx - 1].kind.is_mdo_root()
                             && rest[idx - 1].offset + rest[idx - 1].text.len() == tok.offset
                             && rest.get(idx + 1).is_some_and(|next| {
                                 tok.offset + tok.text.len() == next.offset && is_word_or_param(next)
                             }) =>
                     {
-                        if rest[idx - 1].kind.is_mdo_root() {
-                            return true;
-                        }
-                        if is_word_or_param(rest[idx - 1])
-                            && same_script(&rest[idx - 1].text, &rest[idx + 1].text)
-                        {
-                            has_qualified_field = true;
-                        }
+                        return true;
                     }
                     SdblTokenKind::Star
                     | SdblTokenKind::Parameter
@@ -164,16 +255,10 @@ fn is_sdbl_package_member(
                     _ => {}
                 }
             }
-            has_qualified_field
-                && (has_as_or_where || rest.last().is_some_and(|t| t.kind == SdblTokenKind::KwFrom))
+            false
         }
         _ => false,
     }
-}
-
-fn same_script(a: &str, b: &str) -> bool {
-    let is_cyrillic = |s: &str| s.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'));
-    is_cyrillic(a) == is_cyrillic(b)
 }
 
 fn is_word_or_param(tok: &SdblToken) -> bool {

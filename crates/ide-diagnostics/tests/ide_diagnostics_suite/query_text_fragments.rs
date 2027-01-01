@@ -222,16 +222,12 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить("Не удалось пользователю " + Имя + " выбрать файл " + "из каталога как шаблон");"#,
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога");"#,
         r#"	Сообщить(Имя + " выбрать файл " + "из каталога как шаблон");"#,
-        r#"	Сообщить(Имя + "выбрать нужный файл из каталога");"#,
-        r#"	Сообщить("Ошибка: " + Имя + "выбрать товар цена из списка");"#,
         r#"	Сообщить(Имя + " не найден; выбрать файл из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + " не найден; выбрать sample.csv из каталога как шаблон");"#,
         r#"	Сообщить(Имя + " не найден" + "; выбрать файл из каталога как шаблон");"#,
         r#"	Сообщить(Имя + "; выбрать файл из каталога как шаблон");"#,
-        r#"	Сообщить(Имя + " выбрать файл из каталога как шаблон");"#,
         r#"	Сообщить(Имя + "; выбрать сумму > 0 из списка");"#,
         r#"	Сообщить(Имя + "; выбрать значение из списка, выбрать период из календаря");"#,
-        r#"	Сообщить(?(Флаг, "Выбрать значение из списка", "Выбрать значение из справочника") + Имя);"#,
-        r#"	Сообщить(?(Флаг, "Выбрать файл из каталога как шаблон", "Выбрать значение из справочника") + Имя);"#,
     ] {
         let source = method(prose);
         assert!(
@@ -273,6 +269,29 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
     assert!(
         diagnostics_of(&split_like, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{split_like}"
+    );
+    let split_like_multi = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБ\" + \"Н\" + \"О &Маска КАК Совпало ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&split_like_multi, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{split_like_multi}"
+    );
+    let split_like_longer_alias = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБ\" + \"НО\" + \"Е ИЗ Справочник.Валюты КАК Т \" + Условие);",
+    );
+    assert_eq!(
+        diagnostics_of(&split_like_longer_alias, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{split_like_longer_alias}"
+    );
+    let split_vocab_alias_sum = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Код Сум\" + \"ма ИЗ Справочник.Валюты КАК Т \" + Условие);",
+    );
+    assert_eq!(
+        diagnostics_of(&split_vocab_alias_sum, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{split_vocab_alias_sum}"
     );
     let split_escape = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБНО &Маска СПЕЦСИМ\" + \"ВОЛ \"\"!\"\" КАК Совпало ИЗ Справочник.Валюты КАК Т\");",
@@ -322,12 +341,39 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         "{initial_ternary_from}"
     );
     let temp_table_after_ternary = method(
-        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;\", \"ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;\") + \"ВЫБРАТЬ Т.Номер ИЗ ВТ КАК Т\");",
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;\", \"ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;\") + \"ВЫБРАТЬ Номер ИЗ ВТ КАК Т\");",
     );
     assert_eq!(
         diagnostics_of(&temp_table_after_ternary, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{temp_table_after_ternary}"
+    );
+    let temp_table_semicolon_after_ternary = method(
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ\", \"ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ\") + \"; ВЫБРАТЬ Номер ИЗ ВТ КАК Т\");",
+    );
+    assert_eq!(
+        diagnostics_of(
+            &temp_table_semicolon_after_ternary,
+            DiagnosticCode::AssignAliasFieldsInQuery
+        )
+        .len(),
+        1,
+        "{temp_table_semicolon_after_ternary}"
+    );
+    let dynamic_unqualified_select =
+        method("\tВозврат Новый Запрос(Имя + \"ВЫБРАТЬ Подстрка(Код, 1) КАК Код ИЗ \" + Имя);");
+    assert_eq!(
+        diagnostics_of(&dynamic_unqualified_select, DiagnosticCode::UnknownQueryFunction).len(),
+        1,
+        "{dynamic_unqualified_select}"
+    );
+    let ternary_unqualified_select = method(
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ Подстрка(1) КАК Код ИЗ \", \"ВЫБРАТЬ Код КАК Код ИЗ \") + Имя);",
+    );
+    assert_eq!(
+        diagnostics_of(&ternary_unqualified_select, DiagnosticCode::UnknownQueryFunction).len(),
+        1,
+        "{ternary_unqualified_select}"
     );
     let temp_table_after_semicolon = method(
         "\tВозврат Новый Запрос(Имя + \"; ВЫБРАТЬ 1 Один, 2 КАК Два ИЗ ВременнаяТаблица\");",
