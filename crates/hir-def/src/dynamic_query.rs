@@ -19,8 +19,8 @@ use crate::{
     hir::{BinaryOp, Expr, ExprIdx, Stmt, StmtIdx},
     name::Name,
     query_text::{
-        expr_path_key, is_query_new, is_text_property, query_constructor_text_arg, static_text,
-        PathKey,
+        expr_path_key, is_query_new, is_static_string_expr, is_text_property,
+        query_constructor_text_arg, PathKey,
     },
 };
 
@@ -372,19 +372,10 @@ fn expr_constructs_query(body: &Body, idx: ExprIdx, query_paths: &FxHashSet<Path
     }
 }
 
-fn is_static_string_piece(body: &Body, idx: ExprIdx) -> bool {
-    match body.expr_idx(idx) {
-        Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
-            is_static_string_piece(body, *lhs) && is_static_string_piece(body, *rhs)
-        }
-        _ => static_text(body, idx).is_some(),
-    }
-}
-
 fn is_dynamic_string_expr(body: &Body, idx: ExprIdx, dynamic_paths: &FxHashSet<PathKey>) -> bool {
     match body.expr_idx(idx) {
         Expr::BinaryOp { lhs, rhs, op: BinaryOp::Add } => {
-            !(is_static_string_piece(body, *lhs) && is_static_string_piece(body, *rhs))
+            !(is_static_string_expr(body, *lhs) && is_static_string_expr(body, *rhs))
         }
         Expr::Call { callee, .. } => is_substitution_callee(body, *callee),
         Expr::MethodCall { method, .. } => is_substitution_name(method),

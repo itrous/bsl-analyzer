@@ -560,12 +560,119 @@ fn appended_query_text_is_kept_out_of_body_queries() {
     assert_eq!(query.query_text, "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т");
     assert!(!query.incomplete);
     assert_eq!(
-        crate::query_append::appended_query_texts(&result.body),
+        crate::query_append::appended_query_texts(
+            &result.body,
+            crate::common_module_ref::EnvScope::all()
+        ),
         [
-            "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ А",
+            "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ А И В",
             "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ ББ И В",
         ]
     );
+}
+
+#[test]
+fn appended_query_texts_stay_linear_over_sequential_branches() {
+    let measure = |n: usize, then_suffix: &str, else_suffix: &str| {
+        let block = format!(
+            "Если Флаг Тогда\nТекст = Текст + \"{then_suffix}\";\n\
+             Иначе\nТекст = Текст + \"{else_suffix}\";\nКонецЕсли;\n"
+        );
+        let code = format!(
+            "Процедура Тест(Флаг)\nТекст = \"SELECT 1 AS N WHERE 1=1\";\n{}КонецПроцедуры",
+            block.repeat(n)
+        );
+        let result = lower_method(&parse_method(&code), false);
+        crate::query_append::appended_query_texts(
+            &result.body,
+            crate::common_module_ref::EnvScope::all(),
+        )
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+    };
+
+    assert!(measure(512, " AND 1=1", " AND 2=2") <= 3 * measure(256, " AND 1=1", " AND 2=2"));
+
+    let measure_distinct = |n: usize, clause: &str| {
+        let mut body = String::from("Процедура Тест(Флаг)\nТекст = \"SELECT 1 AS N WHERE 1=1\";\n");
+        for i in 0..n {
+            body.push_str(&format!(
+                "Если Флаг Тогда\nТекст = Текст + \" {clause} {i}\";\n\
+                 Иначе\nТекст = Текст + \" {clause} {}\";\nКонецЕсли;\n",
+                i + n
+            ));
+        }
+        body.push_str("КонецПроцедуры");
+        let result = lower_method(&parse_method(&body), false);
+        crate::query_append::appended_query_texts(
+            &result.body,
+            crate::common_module_ref::EnvScope::all(),
+        )
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+    };
+
+    let and_256 = measure_distinct(256, "AND 1 =");
+    let and_512 = measure_distinct(512, "AND 1 =");
+    assert!(and_512 <= 3 * and_256, "and_512={and_512}, and_256={and_256}");
+
+    let union_256 = measure_distinct(256, "UNION ALL SELECT");
+    let union_512 = measure_distinct(512, "UNION ALL SELECT");
+    assert!(union_512 <= 3 * union_256, "union_512={union_512}, union_256={union_256}");
+
+    // Interleaved straight-line appends and `If/Else` branches stay linear in emitted bytes.
+    let interleaved = |n: usize| {
+        let block = "Текст = Текст + \" AND 1=1\";\n\
+                     Если Флаг Тогда\nТекст = Текст + \" AND 2=2\";\n\
+                     Иначе\nТекст = Текст + \" AND 3=3\";\nКонецЕсли;\n";
+        let code = format!(
+            "Процедура Тест(Флаг)\nТекст = \"SELECT 1 AS N WHERE 1=1\";\n{}КонецПроцедуры",
+            block.repeat(n)
+        );
+        let result = lower_method(&parse_method(&code), false);
+        crate::query_append::appended_query_texts(
+            &result.body,
+            crate::common_module_ref::EnvScope::all(),
+        )
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+    };
+    let inter_16 = interleaved(16);
+    let inter_32 = interleaved(32);
+    assert!(inter_32 <= 3 * inter_16, "inter_32={inter_32}, inter_16={inter_16}");
+
+    // Sequential ternary appends stay bounded instead of growing as 2^N.
+    let ternary_block = "Q.Text = ?(Флаг, Q.Text + \" AND 1=1\", Q.Text + \" AND 2=2\");\n";
+    let ternary_code = format!(
+        "Процедура Тест(Флаг)\nQ = Новый Запрос(\"SELECT 1 AS N WHERE 1=1\");\n{}КонецПроцедуры",
+        ternary_block.repeat(10)
+    );
+    let ternary_res = lower_method(&parse_method(&ternary_code), false);
+    let ternary_texts = crate::query_append::appended_query_texts(
+        &ternary_res.body,
+        crate::common_module_ref::EnvScope::all(),
+    );
+    assert!(ternary_texts.len() <= 10 * 2 * 8, "{}", ternary_texts.len());
+
+    // Nested `If` blocks preceded by ternary splits walk each branch once with all worlds
+    // together so an inner `Return` stays bounded by `MAX_WORLDS` rather than growing as 8^depth.
+    let level = "Текст = ?(Условие(), Текст + \" AND 1=1\", Текст + \" AND 2=2\");\n".repeat(3)
+        + "Если Условие() Тогда\n";
+    let nested_code = format!(
+        "Процедура Тест()\nТекст = \"SELECT 1 AS N WHERE 1=1\";\n{}Возврат;\n{}КонецПроцедуры",
+        level.repeat(4),
+        "КонецЕсли;\n".repeat(4)
+    );
+    let nested_res = lower_method(&parse_method(&nested_code), false);
+    let nested_texts = crate::query_append::appended_query_texts(
+        &nested_res.body,
+        crate::common_module_ref::EnvScope::all(),
+    );
+    let deep_count = nested_texts.iter().filter(|s| s.matches(" AND ").count() == 12).count();
+    assert!(deep_count <= 8, "nested branch return exploded: {deep_count}");
 }
 
 #[test]

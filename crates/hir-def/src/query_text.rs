@@ -86,3 +86,70 @@ pub(crate) fn static_text(body: &Body, idx: ExprIdx) -> Option<&str> {
         _ => None,
     }
 }
+
+/// Whether `idx` is a static string literal or `+`-chain of static string literals and
+/// `Символы` whitespace constants.
+pub(crate) fn is_static_string_expr(body: &Body, idx: ExprIdx) -> bool {
+    match body.expr_idx(idx) {
+        crate::hir::Expr::BinaryOp { lhs, rhs, op: crate::hir::BinaryOp::Add } => {
+            is_static_string_expr(body, *lhs) && is_static_string_expr(body, *rhs)
+        }
+        _ => static_text(body, idx).is_some(),
+    }
+}
+
+/// Incremental SDBL lexical tail state tracking whether a query prefix currently ends inside
+/// an unclosed `//` comment, unclosed string literal, or unclosed `{...}` query-extension
+/// block (including a trailing `/` that would start `//` if followed by `/`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LexTailState {
+    open_comment: bool,
+    in_string: bool,
+    pending_slash: bool,
+    brace_depth: u16,
+}
+
+impl LexTailState {
+    pub(crate) fn of(text: &str) -> Self {
+        let mut state = Self::default();
+        state.advance(text);
+        state
+    }
+
+    pub(crate) fn advance(&mut self, piece: &str) {
+        for byte in piece.bytes() {
+            if self.open_comment {
+                if byte == b'\n' {
+                    self.open_comment = false;
+                }
+                continue;
+            }
+            if self.in_string {
+                if byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            if byte == b'/' {
+                if self.pending_slash {
+                    self.open_comment = true;
+                    self.pending_slash = false;
+                } else {
+                    self.pending_slash = true;
+                }
+                continue;
+            }
+            self.pending_slash = false;
+            match byte {
+                b'"' => self.in_string = true,
+                b'{' => self.brace_depth = self.brace_depth.saturating_add(1),
+                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn is_open(self) -> bool {
+        self.open_comment || self.in_string || self.brace_depth > 0
+    }
+}

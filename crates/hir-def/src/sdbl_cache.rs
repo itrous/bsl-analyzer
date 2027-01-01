@@ -155,6 +155,56 @@ pub(crate) fn lower_body_queries(
     result
 }
 
+/// Guard wrapper for [`crate::query_append`] texts: refuses to resolve any name that still
+/// contains [`crate::query_append::UNKNOWN_OPERAND`], so a run-time placeholder can never
+/// match a declared metadata object or register.
+#[derive(Debug)]
+struct AppendedQueryResolver<'a>(&'a dyn QueryMetadataResolver);
+
+impl MetadataResolver for AppendedQueryResolver<'_> {
+    fn resolve_defined_type(&self, name: &str) -> Option<AttributeType> {
+        if name.contains(crate::query_append::UNKNOWN_OPERAND) {
+            return None;
+        }
+        self.0.resolve_defined_type(name)
+    }
+}
+
+impl QueryMetadataResolver for AppendedQueryResolver<'_> {
+    fn resolve_metadata_object(
+        &self,
+        mdo_type: MdoType,
+        name: &str,
+    ) -> Option<Arc<MetadataObject>> {
+        if name.contains(crate::query_append::UNKNOWN_OPERAND) {
+            return None;
+        }
+        self.0.resolve_metadata_object(mdo_type, name)
+    }
+
+    fn resolve_register(&self, mdo_type: MdoType, name: &str) -> Option<Arc<Register>> {
+        if name.contains(crate::query_append::UNKNOWN_OPERAND) {
+            return None;
+        }
+        self.0.resolve_register(mdo_type, name)
+    }
+
+    fn document_journal_exists(&self, name: &str) -> Option<bool> {
+        if name.contains(crate::query_append::UNKNOWN_OPERAND) {
+            return None;
+        }
+        self.0.document_journal_exists(name)
+    }
+
+    fn compatibility_mode(&self) -> Option<String> {
+        self.0.compatibility_mode()
+    }
+
+    fn data_lock_control_mode(&self) -> Option<bsl_metadata::DataLockControlMode> {
+        self.0.data_lock_control_mode()
+    }
+}
+
 /// Graph-only counterpart of [`lower_body_queries`]: skips IDE semantic tokens,
 /// metadata-column source maps, and SDBL diagnostics while keeping the lowered
 /// `SdblHir` tables, attributes, dereference chains, and referenced objects identical.
@@ -167,6 +217,7 @@ pub(crate) fn lower_body_queries_for_graph(
     db: &dyn ConfigsDatabase,
     file_id: FileId,
     body: &crate::Body,
+    method_env: crate::common_module_ref::EnvScope,
 ) -> Vec<sdbl_hir::SdblPackage> {
     let mut result = Vec::new();
     let mut resolver_ref: Option<Option<&dyn QueryMetadataResolver>> = None;
@@ -179,9 +230,10 @@ pub(crate) fn lower_body_queries_for_graph(
         result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(sdbl_ast, resolver_ref));
     }
     if let Some(Some(resolver)) = resolver_ref {
-        for text in crate::query_append::appended_query_texts(body) {
+        let guarded = AppendedQueryResolver(resolver);
+        for text in crate::query_append::appended_query_texts(body, method_env) {
             let sdbl_ast = parser::parse_sdbl_with_shared_cache(&text);
-            result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(&sdbl_ast, Some(resolver)));
+            result.push(sdbl_hir::lower_sdbl_to_hir_for_graph(&sdbl_ast, Some(&guarded)));
         }
     }
     result
