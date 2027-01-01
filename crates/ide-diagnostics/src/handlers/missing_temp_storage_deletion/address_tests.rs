@@ -1484,6 +1484,45 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Sources of already-completed reads via a reused variable do not outvote the upcoming read's
+    // owners at a later merge point.
+    let completed_reads: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nИст{i} = Настройки.А{i};\nИначе\nИст{i} = Настройки.Б{i};\nКонецЕсли;\n\
+                 ДляЧтения = Ист{i};\nД{i} = ПолучитьИзВременногоХранилища(ДляЧтения);\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Адрес, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Если Не ЭтоАдресВременногоХранилища(Адрес) Тогда\nВозврат 0;\nКонецЕсли;\n\
+                 {completed_reads}\
+                 Если Флаг Тогда\nАдресСхемы = Адрес;\nИначе\nКэш = Адрес;\nКонецЕсли;\n\
+                 ДляЧтения = Адрес;\nД = ПолучитьИзВременногоХранилища(ДляЧтения);"
+            )
+        ),
+        0
+    );
+
+    // A shared local copy of a kept address does not mask losing its backup kept partner during
+    // compaction against unrelated state chains.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг",
+            &format!(
+                "{return_choices}\
+                 Прежний = АдресСхемы;\nСообщить(Прежний);\n\
+                 Если Флаг Тогда\nКэш = АдресСхемы;\nИначе\nНастройки.Запас = АдресСхемы;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 АдресСхемы = Неопределено;"
+            )
+        ),
+        0
+    );
 }
 
 #[test]

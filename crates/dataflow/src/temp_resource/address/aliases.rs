@@ -38,7 +38,8 @@ impl AliasState {
     }
 
     /// Cost `(lost_call_owned, lost_kept_edges, lost_same_edges)` of folding `self` with `other`,
-    /// computed in linear time over the places present in `same`.
+    /// computed in linear time over the places present in `same`. A live call place that is itself
+    /// kept requires a distinct backup kept partner (`kept_count >= 2`) to count as protected.
     pub(super) fn merge_cost(
         &self,
         other: &Self,
@@ -54,26 +55,34 @@ impl AliasState {
         let mut merged_call_owned = 0usize;
         let mut merged_kept_edges = 0usize;
         let mut merged_edges = 0usize;
-        let mut overlaps: FxHashMap<usize, (usize, bool, usize)> = FxHashMap::default();
+        let mut overlaps: FxHashMap<usize, (usize, usize, usize, usize)> = FxHashMap::default();
         for left in &self.same {
             overlaps.clear();
             for &place in left {
                 let Some(&right_idx) = right_group_of.get(&place) else { continue };
-                let entry = overlaps.entry(right_idx).or_insert((0, false, 0));
+                let entry = overlaps.entry(right_idx).or_insert((0, 0, 0, 0));
                 entry.0 += 1;
-                if kept.contains(&place) {
-                    entry.1 = true;
+                let is_kept = kept.contains(&place);
+                if is_kept {
+                    entry.1 += 1;
                 }
                 if live_calls.contains(&place) {
-                    entry.2 += 1;
+                    if is_kept {
+                        entry.3 += 1;
+                    } else {
+                        entry.2 += 1;
+                    }
                 }
             }
-            for &(count, has_kept, call_count) in overlaps.values() {
+            for &(count, kept_count, non_kept_calls, kept_calls) in overlaps.values() {
                 if count > 1 {
                     merged_edges += count - 1;
-                    if has_kept {
+                    if kept_count >= 1 {
                         merged_kept_edges += count - 1;
-                        merged_call_owned += call_count;
+                        merged_call_owned += non_kept_calls;
+                    }
+                    if kept_count >= 2 {
+                        merged_call_owned += kept_calls;
                     }
                 }
             }
@@ -176,8 +185,17 @@ fn call_owned_count(
     live_calls: &BTreeSet<Place>,
 ) -> usize {
     same.iter()
-        .filter(|group| group.len() > 1 && group.iter().any(|p| kept.contains(p)))
-        .map(|group| group.iter().filter(|p| live_calls.contains(p)).count())
+        .filter(|group| group.len() > 1)
+        .map(|group| {
+            let kept_count = group.iter().filter(|p| kept.contains(p)).count();
+            if kept_count == 0 {
+                return 0;
+            }
+            group
+                .iter()
+                .filter(|p| live_calls.contains(p) && (!kept.contains(p) || kept_count >= 2))
+                .count()
+        })
         .sum()
 }
 

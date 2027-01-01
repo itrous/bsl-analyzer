@@ -13,6 +13,7 @@ use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Stmt, UnaryOp};
 use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use la_arena::RawIdx;
+use petgraph::graph::NodeIndex;
 use rustc_hash::FxHashMap;
 
 use self::aliases::{
@@ -86,10 +87,10 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
-    let live_calls = places.live_call_places(cfg, body, &calls);
+    let live_in = places.live_call_places(cfg, body, &calls);
     let named_through = places.named_through();
-    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone(), live_calls });
-    let transfer = AddressTransfer { calls, places, named_through, provider };
+    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone() });
+    let transfer = AddressTransfer { calls, places, named_through, live_in, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
     solver.set_header_widening_threshold(HEADER_WIDENING_THRESHOLD);
     solver.set_bottom_factory(|| Addresses(None));
@@ -116,7 +117,6 @@ struct Addresses(Option<AnalysisState>);
 struct CompactionSets {
     relevant: BTreeSet<Place>,
     kept: BTreeSet<Place>,
-    live_calls: BTreeSet<Place>,
 }
 
 /// Program-point analysis state: a bounded set of alias/ownership environments for starting new
@@ -474,7 +474,11 @@ fn overwrite_kept_set(
     next
 }
 
-fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
+fn compact_envs(
+    envs: &mut Vec<EnvState>,
+    compaction: &CompactionSets,
+    live_calls: &BTreeSet<Place>,
+) {
     normalize_vec(envs, EnvState::dominated_by);
     if envs.len() <= MAX_PATHS {
         return;
@@ -501,7 +505,7 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
         envs,
         |a, b| {
             let (lost_call_owned, lost_kept_edges, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.live_calls);
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
             (lost_call_owned, lost_kept_edges, lost_owned, lost_edges)
@@ -515,7 +519,11 @@ fn relevant_kept_key(kept: &BTreeSet<Place>, relevant: &BTreeSet<Place>) -> BTre
     kept.iter().copied().filter(|p| relevant.contains(p)).collect()
 }
 
-fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
+fn compact_reads(
+    states: &mut Vec<ReadState>,
+    compaction: &CompactionSets,
+    live_calls: &BTreeSet<Place>,
+) {
     normalize_vec(states, ReadState::dominated_by);
     if states.len() <= MAX_PATHS {
         return;
@@ -558,7 +566,7 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
             let lost_holders = (a.holders.len() + b.holders.len())
                 .saturating_sub(2 * a.holders.intersection(&b.holders).count());
             let (lost_call_owned, lost_kept_edges, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.live_calls);
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             (
                 loses_all_kept,
                 lost_kept_owners,
@@ -573,24 +581,18 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
     );
 }
 
-impl Lattice for Addresses {
-    fn join(&self, other: &Self) -> Self {
-        let mut joined = self.clone();
-        joined.join_in_place(other);
-        joined
-    }
-
-    fn join_in_place(&mut self, other: &Self) {
+impl Addresses {
+    fn join_with_live(&mut self, other: &Self, live_calls: &BTreeSet<Place>) {
         match (&mut self.0, &other.0) {
             (Some(ours), Some(theirs)) => {
                 ours.envs.extend(theirs.envs.iter().cloned());
-                compact_envs(&mut ours.envs, &ours.compaction);
+                compact_envs(&mut ours.envs, &ours.compaction, live_calls);
                 for (&read, theirs_states) in &theirs.open {
                     ours.open
                         .entry(read)
                         .and_modify(|ours_states| {
                             ours_states.extend(theirs_states.iter().cloned());
-                            compact_reads(ours_states, &ours.compaction);
+                            compact_reads(ours_states, &ours.compaction, live_calls);
                         })
                         .or_insert_with(|| theirs_states.clone());
                 }
@@ -599,6 +601,19 @@ impl Lattice for Addresses {
             (None, Some(theirs)) => self.0 = Some(theirs.clone()),
             (_, None) => {}
         }
+    }
+}
+
+impl Lattice for Addresses {
+    fn join(&self, other: &Self) -> Self {
+        let mut joined = self.clone();
+        joined.join_in_place(other);
+        joined
+    }
+
+    fn join_in_place(&mut self, other: &Self) {
+        let empty = BTreeSet::new();
+        self.join_with_live(other, &empty);
     }
 
     fn widen_in_place(&mut self, old: &Self) {
@@ -617,6 +632,8 @@ struct AddressTransfer<'a> {
     places: Places,
     /// For every place, the places that mention it, itself included.
     named_through: Vec<Vec<Place>>,
+    /// Per-block entry liveness of places flowing into upcoming temp-storage calls.
+    live_in: FxHashMap<NodeIndex, BTreeSet<Place>>,
     provider: &'a dyn AddressProvider,
 }
 
@@ -658,7 +675,7 @@ impl AddressTransfer<'_> {
                             read_state.known_addresses.extend(aliases);
                         }
                     }
-                    compact_reads(states, &analysis.compaction);
+                    compact_reads(states, &analysis.compaction, &BTreeSet::new());
                 }
                 let mut created = Vec::with_capacity(analysis.envs.len());
                 for env in &mut analysis.envs {
@@ -667,11 +684,11 @@ impl AddressTransfer<'_> {
                     env.known_addresses.extend(read_state.holders.iter().copied());
                     created.push(read_state);
                 }
-                compact_envs(&mut analysis.envs, &analysis.compaction);
+                compact_envs(&mut analysis.envs, &analysis.compaction, &BTreeSet::new());
                 // A read repeated by a loop before its release answers for the earlier address too.
                 let entry = analysis.open.entry(call).or_default();
                 entry.extend(created);
-                compact_reads(entry, &analysis.compaction);
+                compact_reads(entry, &analysis.compaction, &BTreeSet::new());
             }
             Some(AddressCall::Release(address)) => {
                 let direct = self.place(*address);
@@ -687,13 +704,13 @@ impl AddressTransfer<'_> {
                             let aliases = env.aliases.must_aliases(place, &self.places);
                             env.known_addresses.extend(aliases);
                         }
-                        compact_envs(&mut analysis.envs, &analysis.compaction);
+                        compact_envs(&mut analysis.envs, &analysis.compaction, &BTreeSet::new());
                         for states in analysis.open.values_mut() {
                             for read_state in states.iter_mut() {
                                 let aliases = read_state.aliases.must_aliases(place, &self.places);
                                 read_state.known_addresses.extend(aliases);
                             }
-                            compact_reads(states, &analysis.compaction);
+                            compact_reads(states, &analysis.compaction, &BTreeSet::new());
                         }
                     }
                 }
@@ -742,7 +759,7 @@ impl AddressTransfer<'_> {
                     &self.places,
                 ));
             }
-            compact_reads(&mut next, &analysis.compaction);
+            compact_reads(&mut next, &analysis.compaction, &BTreeSet::new());
             *states = next;
         }
 
@@ -757,7 +774,7 @@ impl AddressTransfer<'_> {
                 &self.places,
             );
         }
-        compact_envs(&mut analysis.envs, &analysis.compaction);
+        compact_envs(&mut analysis.envs, &analysis.compaction, &BTreeSet::new());
     }
 
     fn checked(&self, body: &Body, condition: ExprIdx) -> Checked {
@@ -860,7 +877,7 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
                         env.known_addresses.extend(aliases);
                     }
                 }
-                compact_envs(&mut analysis.envs, &analysis.compaction);
+                compact_envs(&mut analysis.envs, &analysis.compaction, &BTreeSet::new());
                 for states in analysis.open.values_mut() {
                     for read_state in states.iter_mut() {
                         for &place in &known_places {
@@ -868,7 +885,7 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
                             read_state.known_addresses.extend(aliases);
                         }
                     }
-                    compact_reads(states, &analysis.compaction);
+                    compact_reads(states, &analysis.compaction, &BTreeSet::new());
                 }
             }
             for place in nothing_to_release {
@@ -889,12 +906,20 @@ impl Transfer<Addresses> for AddressTransfer<'_> {
         for env in &mut analysis.envs {
             env.overwrite_direct(&targets, &self.places);
         }
-        compact_envs(&mut analysis.envs, &analysis.compaction);
+        compact_envs(&mut analysis.envs, &analysis.compaction, &BTreeSet::new());
         for states in analysis.open.values_mut() {
             for read_state in states.iter_mut() {
                 read_state.overwrite_direct(&targets, &self.places);
             }
-            compact_reads(states, &analysis.compaction);
+            compact_reads(states, &analysis.compaction, &BTreeSet::new());
+        }
+    }
+
+    fn join_at_block(&self, block: NodeIndex, target: &mut Addresses, incoming: &Addresses) {
+        if let Some(live) = self.live_in.get(&block) {
+            target.join_with_live(incoming, live);
+        } else {
+            target.join_in_place(incoming);
         }
     }
 }

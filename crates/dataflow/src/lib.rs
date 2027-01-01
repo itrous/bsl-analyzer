@@ -166,6 +166,13 @@ pub trait Transfer<L: Lattice> {
         _body: &Body,
     ) {
     }
+
+    /// Joins an incoming predecessor state into the accumulated entry state of `block`.
+    /// Defaults to [`Lattice::join_in_place`]; analyses that compact states using block-local
+    /// information (such as backward liveness) can override it.
+    fn join_at_block(&self, _block: NodeIndex, target: &mut L, incoming: &L) {
+        target.join_in_place(incoming);
+    }
 }
 
 pub struct DataflowSolver<L: Lattice, T: Transfer<L>> {
@@ -415,7 +422,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                                     converged = false;
                                     break 'solve;
                                 }
-                                s.join_in_place(&edge_state);
+                                self.transfer.join_at_block(block_idx, s, &edge_state);
                             }
                         }
                     }
@@ -602,7 +609,7 @@ impl<L: Lattice, T: Transfer<L>> DataflowSolver<L, T> {
                                     converged = false;
                                     break 'solve;
                                 }
-                                s.join_in_place(&edge_state);
+                                self.transfer.join_at_block(block_idx, s, &edge_state);
                             }
                         }
                     }
