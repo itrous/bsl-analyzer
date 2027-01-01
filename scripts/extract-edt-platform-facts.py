@@ -824,10 +824,19 @@ def element_key(
 ) -> tuple[Any, ...]:
     """What tells an element from others: `[:3]` by its Russian name, all of it by both."""
     owner = rec.get("type_name") or ""
-    en = (rec.get("english_name") or "").lower()
     if section == "constructors":
-        name: Any = tuple(p["name"].lower() for p in rec.get("parameters") or [])
+        params = rec.get("parameters") or []
+        name: Any = tuple(p["name"].lower() for p in params)
+        en: Any = tuple(
+            (
+                p["name"].lower(),
+                (p.get("param_type") or "").lower(),
+                bool(p.get("is_optional")),
+            )
+            for p in params
+        )
     else:
+        en = (rec.get("english_name") or "").lower()
         ru = rec["name"].lower()
         name = en if section == "types" and ru in shared_ru else ru
     return section, owner_type_identity(type_ru, shared_ru, owner), name, owner.lower(), en
@@ -853,21 +862,69 @@ def carry_older_dates(facts: dict[str, Any], prev: dict[str, Any], oldest: str) 
             for rec in corpus[section]
         ]
 
-    known: dict[tuple[Any, ...], str] = {}
-    for key, rec in keyed(prev):
-        version = leading_version(rec)
-        if version is None:
+    def keep_earlier(
+        table: dict[tuple[Any, ...], str | None], k: tuple[Any, ...], version: str | None
+    ) -> None:
+        if k not in table:
+            table[k] = version
+        elif version is not None and (
+            table[k] is None or version_tuple(version) < version_tuple(table[k])
+        ):
+            table[k] = version
+
+    prev_items = keyed(prev)
+    fact_items = keyed(facts)
+    fact_exact = {key[:1] + key[2:] for key, _ in fact_items}
+
+    exact_known: dict[tuple[Any, ...], str | None] = {}
+    for key, rec in prev_items:
+        keep_earlier(exact_known, key[:1] + key[2:], leading_version(rec))
+
+    fact_unmatched_owner_renamed = {
+        (key[0], key[1], key[2], key[4])
+        for key, _ in fact_items
+        if (key[:1] + key[2:]) not in exact_known
+    }
+    owner_renamed_known: dict[tuple[Any, ...], str | None] = {}
+    short_known: dict[tuple[Any, ...], str] = {}
+    unmatched_ctors: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    for key, rec in prev_items:
+        if (key[:1] + key[2:]) in fact_exact:
             continue
-        for name in (key[:1] + key[2:], key[:3]):
-            known[name] = min(known.get(name, version), version, key=version_tuple)
+        version = leading_version(rec)
+        ork = (key[0], key[1], key[2], key[4])
+        keep_earlier(owner_renamed_known, ork, version)
+        if version is None or ork in fact_unmatched_owner_renamed:
+            continue
+        short_known[key[:3]] = min(short_known.get(key[:3], version), version, key=version_tuple)
+        if key[0] == "constructors":
+            unmatched_ctors.setdefault(key[1], []).append((key[2], version))
 
     changed = 0
-    for key, rec in keyed(facts):
+    for key, rec in fact_items:
         now = rec["min_version"]
-        before = known.get(key[:1] + key[2:]) or known.get(key[:3])
+        ek = key[:1] + key[2:]
+        ork = (key[0], key[1], key[2], key[4])
+        if ek in exact_known:
+            before = exact_known[ek]
+        elif ork in owner_renamed_known:
+            before = owner_renamed_known[ork]
+        else:
+            before = short_known.get(key[:3])
+            if before is None and key[0] == "constructors":
+                new_params = key[2]
+                req = mandatory_count(rec.get("parameters") or [])
+                prefixes = [
+                    ver
+                    for old_params, ver in unmatched_ctors.get(key[1], ())
+                    if len(old_params) < len(new_params)
+                    and new_params[: len(old_params)] == old_params
+                    and req <= len(old_params)
+                ]
+                before = min(prefixes, key=version_tuple, default=None)
         if before is None:
             before = None if now == oldest else now
-        elif version_tuple(before) > version_tuple(now):
+        elif now is not None and version_tuple(before) > version_tuple(now):
             before = now
         changed += before != now
         rec["min_version"] = before
@@ -1019,13 +1076,15 @@ def verify_equivalence(
     for p in facts["properties"]:
         edt_p_by_t.setdefault(p["type_name"], set()).add(p["english_name"].lower())
     # The attested surface is that of the facts together with the members overlays add.
-    for rec in overlays.get("removed_members", []) + overlays.get("type_property_additions", []):
+    for rec in (overlays.get("removed_members") or []) + (
+        overlays.get("type_property_additions") or []
+    ):
         by_type = edt_m_by_t if rec.get("kind") == "method" else edt_p_by_t
         if "canonical_type" in rec:
             by_type.setdefault(rec["canonical_type"], set()).add(rec["english_name"].lower())
 
     failures: list[str] = []
-    for att in overlays.get("type_member_surface_attestations", []):
+    for att in overlays.get("type_member_surface_attestations") or []:
         tn = att["type"]
         cands = edt_types_by_any.get(tn.lower(), [])
         if not cands:
@@ -1064,55 +1123,88 @@ def verify_equivalence(
 
     def dates(
         corpus: dict[str, Any],
+        *,
+        accept_suffix: bool = False,
     ) -> tuple[
         dict[tuple[Any, ...], str],
         dict[tuple[Any, ...], str],
         dict[tuple[Any, ...], int],
         set[tuple[Any, ...]],
+        dict[tuple[Any, ...], int],
     ]:
         type_ru = {t["english_name"].lower(): t["name"] for t in corpus["types"]}
         out: dict[tuple[Any, ...], str] = {}
         titles: dict[tuple[Any, ...], str] = {}
         ctor_mandatory: dict[tuple[Any, ...], int] = {}
         undated: set[tuple[Any, ...]] = set()
+        undated_mandatory: dict[tuple[Any, ...], int] = {}
         for section in SECTIONS:
             for rec in corpus[section]:
-                key = element_key(section, rec, type_ru, shared_ru)
-                version = rec.get("min_version")
+                norm = bare_method_name(dict(rec)) if section == "methods" else rec
+                key = element_key(section, norm, type_ru, shared_ru)
+                raw_version = norm.get("min_version")
+                if accept_suffix:
+                    version = leading_version(norm)
+                else:
+                    version = (
+                        raw_version
+                        if raw_version and re.fullmatch(r"\d+(\.\d+)*", raw_version)
+                        else None
+                    )
                 if not version:
                     undated.add(key)
-                if not version or not re.fullmatch(r"\d+(\.\d+)*", version):
+                    if section == "constructors":
+                        req = mandatory_count(norm.get("parameters") or [])
+                        undated_mandatory[key] = min(undated_mandatory.get(key, req), req)
                     continue
-                owner = rec.get("type_name") or ""
+                owner = norm.get("type_name") or ""
                 owner_ru = type_ru.get(owner.lower(), owner)
                 if section == "constructors":
-                    params = rec.get("parameters") or []
+                    params = norm.get("parameters") or []
                     display = "(" + ", ".join(p["name"] for p in params) + ")"
                     title = f"{owner_ru}{display}" if owner_ru else display
                 else:
-                    title = f"{owner_ru}.{rec['name']}" if owner_ru else rec["name"]
+                    title = f"{owner_ru}.{norm['name']}" if owner_ru else norm["name"]
                 if key not in out or version_tuple(version) < version_tuple(out[key]):
                     out[key] = version
                     titles[key] = title
                 if section == "constructors":
                     req = mandatory_count(params)
                     ctor_mandatory[key] = min(ctor_mandatory.get(key, req), req)
-        return out, titles, ctor_mandatory, undated
+        return out, titles, ctor_mandatory, undated, undated_mandatory
 
-    now, _, now_mandatory, undated = dates(facts)
-    previous, prev_titles, _, _ = dates(prev)
+    now, _, now_mandatory, undated, undated_mandatory = dates(facts)
+    previous, prev_titles, _, _, _ = dates(prev, accept_suffix=True)
     # One that EDT renamed in English is looked for by the Russian name, among the
     # elements the previous facts do not have: a namesake they do have is another one.
-    renamed: dict[tuple[str, ...], str] = {}
+    prev_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in previous}
+    owner_renamed: dict[tuple[Any, ...], str] = {}
+    renamed: dict[tuple[Any, ...], str] = {}
     prev_ctor_sigs = {k[:3] for k in previous if k[0] == "constructors"}
     new_ctors: dict[str, list[tuple[tuple[str, ...], int, str]]] = {}
     for key, version in now.items():
         if key not in previous:
-            renamed[key[:3]] = max(renamed.get(key[:3], version), version, key=version_tuple)
+            ork = (key[0], key[1], key[2], key[4])
+            owner_renamed[ork] = max(owner_renamed.get(ork, version), version, key=version_tuple)
+            if ork not in prev_owner_renamed:
+                renamed[key[:3]] = max(
+                    renamed.get(key[:3], version), version, key=version_tuple
+                )
             if key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
                 new_ctors.setdefault(key[1], []).append((key[2], now_mandatory[key], version))
+    undated_owner_renamed = {(k[0], k[1], k[2], k[4]) for k in undated if k not in previous}
+    undated_renamed = {
+        k[:3]
+        for k in undated
+        if k not in previous and (k[0], k[1], k[2], k[4]) not in prev_owner_renamed
+    }
+    undated_new_ctors: dict[str, list[tuple[tuple[str, ...], int]]] = {}
+    for key in undated:
+        if key not in previous and key[0] == "constructors" and key[:3] not in prev_ctor_sigs:
+            undated_new_ctors.setdefault(key[1], []).append((key[2], undated_mandatory[key]))
     for key, before in sorted(previous.items()):
-        after = now.get(key) or renamed.get(key[:3])
+        ork = (key[0], key[1], key[2], key[4])
+        after = now.get(key) or owner_renamed.get(ork) or renamed.get(key[:3])
         if after is None and key[0] == "constructors":
             old_params = key[2]
             extended = [
@@ -1123,8 +1215,16 @@ def verify_equivalence(
             after = max(extended, key=version_tuple, default=None)
         if after and version_tuple(after) > version_tuple(before):
             failures.append(f"{key[0]}: {prev_titles[key]} moved from {before} to {after}")
-        elif after is None and key in undated:
-            failures.append(f"{key[0]}: {prev_titles[key]} lost its date {before}")
+        elif after is None:
+            lost = key in undated or ork in undated_owner_renamed or key[:3] in undated_renamed
+            if not lost and key[0] == "constructors":
+                old_params = key[2]
+                lost = any(
+                    new_params[: len(old_params)] == old_params and req <= len(old_params)
+                    for new_params, req in undated_new_ctors.get(key[1], ())
+                )
+            if lost:
+                failures.append(f"{key[0]}: {prev_titles[key]} lost its date {before}")
 
     # 4. Verify that a constructor of the same canonical signature has not come to demand
     # more arguments (case-insensitive parameter names, matching by exact English owner
@@ -1170,7 +1270,7 @@ def verify_equivalence(
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
     print(
-        f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations', []))} "
+        f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations') or [])} "
         f"attested surfaces, {len(prev_ctor_types)} <=8.5.1 constructor types and the dates of "
         f"{len(now)} elements verified (0 regressions)."
     )

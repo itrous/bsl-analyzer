@@ -460,7 +460,7 @@ class DatesOfRenamedElements(unittest.TestCase):
         namesakes = json.loads(json.dumps(facts))
         extractor.carry_older_dates(facts, previous, "8.3.8")
         self.assertEqual(self.date(facts, "types", name="Ключ"), "8.0")
-        self.assertEqual([m["min_version"] for m in facts["methods"]], ["8.0", "8.0"])
+        self.assertEqual([m["min_version"] for m in facts["methods"]], ["8.0", "8.1"])
 
         previous["types"][0]["english_name"] = "Key"
         for record in previous["methods"]:
@@ -468,13 +468,100 @@ class DatesOfRenamedElements(unittest.TestCase):
         extractor.carry_older_dates(namesakes, previous, "8.3.8")
         self.assertEqual([m["min_version"] for m in namesakes["methods"]], ["8.0", "8.1"])
 
+        # When one of two same-Russian methods stays and the other is renamed in English,
+        # the renamed member inherits only from the disappeared predecessor.
+        key_with = lambda en: [
+            platform_type("Key", "Ключ", member("methods", "Get", "Получить") + member("methods", en, "Получить"))
+        ]
+        prev_ren = self.facts(("8.3.8", key_with("Fetch")), ("8.3.27", key_with("Fetch")))
+        for record in prev_ren["methods"]:
+            record["min_version"] = {"Get": "8.0", "Fetch": "8.3.6"}[record["english_name"]]
+        renamed_facts = self.facts(("8.3.8", key_with("Fetch")), ("8.3.27", key_with("Obtain")))
+        extractor.carry_older_dates(renamed_facts, prev_ren, "8.3.8")
+        self.assertEqual(self.date(renamed_facts, "methods", english_name="Get"), "8.0")
+        self.assertEqual(self.date(renamed_facts, "methods", english_name="Obtain"), "8.3.6")
+        self.assertIsNone(self.refusal(renamed_facts, prev_ren))
+
+    def test_undated_exact_record_does_not_borrow_a_namesakes_date(self):
+        both = member("methods", "Get", "Получить") + member("methods", "Fetch", "Получить")
+        key = [platform_type("Key", "Ключ", both)]
+        facts = self.facts(("8.3.8", key), ("8.3.27", key))
+        previous = json.loads(json.dumps(facts))
+        for record in previous["methods"]:
+            record["min_version"] = None if record["english_name"] == "Get" else "8.5.1"
+        extractor.carry_older_dates(facts, previous, "8.3.8")
+        self.assertIsNone(self.date(facts, "methods", english_name="Get"))
+        self.assertEqual(self.date(facts, "methods", english_name="Fetch"), "8.3.8")
+
+    def test_constructor_overloads_of_same_parameter_names_keep_their_own_dates(self):
+        archive = self.facts(
+            ("8.5.1", [platform_type("Manager", "Менеджер", constructors=constructor("Режим", mandatory=1))])
+        )
+        archive["constructors"][0]["parameters"][0]["param_type"] = "Число"
+        previous = json.loads(json.dumps(archive))
+        previous["constructors"].append(
+            dict(
+                previous["constructors"][0],
+                id=1,
+                min_version="8.5.4",
+                parameters=[dict(previous["constructors"][0]["parameters"][0], param_type="Строка")],
+            )
+        )
+        rebuilt = json.loads(json.dumps(archive))
+        extractor.carry_newer_records(rebuilt, previous, "8.5.1")
+        extractor.carry_older_dates(rebuilt, previous, "8.5.1")
+        self.assertEqual([c["min_version"] for c in rebuilt["constructors"]], ["8.5.1", "8.5.4"])
+        self.assertEqual(extractor.carry_newer_records(json.loads(json.dumps(archive)), rebuilt, "8.5.1"), 1)
+        self.assertIsNone(self.refusal(archive, rebuilt))
+
+    def test_replaced_constructor_with_optional_tail_keeps_earlier_date(self):
+        short = [platform_type("Key", "Ключ", constructors=constructor("Имя", mandatory=1))]
+        previous = self.facts(("8.3.8", short), ("8.3.27", short))
+        previous["constructors"][0]["min_version"] = "8.0"
+        extended = [platform_type("Key", "Ключ", constructors=constructor("Имя", "Вид", mandatory=1))]
+        facts = self.facts(("8.3.8", short), ("8.3.27", extended))
+        extractor.carry_older_dates(facts, previous, "8.3.8")
+        self.assertEqual(facts["constructors"][0]["min_version"], "8.0")
+        self.assertIsNone(self.refusal(facts, previous))
+
+        undated = json.loads(json.dumps(facts))
+        undated["constructors"][0]["min_version"] = None
+        self.assertIn("constructors: Ключ(Имя) lost its date 8.0", self.refusal(undated, previous))
+
+        empty = [platform_type("Box", "Коробка", constructors=constructor())]
+        prev_empty = self.facts(("8.3.8", empty), ("8.3.27", empty))
+        prev_empty["constructors"][0]["min_version"] = "8.0"
+        opt_empty = self.facts(
+            ("8.3.8", empty),
+            ("8.3.27", [platform_type("Box", "Коробка", constructors=constructor("Вид", mandatory=0))]),
+        )
+        extractor.carry_older_dates(opt_empty, prev_empty, "8.3.8")
+        self.assertEqual(opt_empty["constructors"][0]["min_version"], "8.0")
+
     def test_the_gate_refuses_a_lost_date(self):
-        file = [platform_type("File", "Файл")]
+        file = [platform_type("File", "Файл", member("methods", "Exist", "Существует"))]
         facts = self.facts(("8.3.8", file), ("8.3.27", file))
         undated = json.loads(json.dumps(facts))
         undated["types"][0]["min_version"] = None
         self.assertIsNone(self.refusal(undated, undated))
         self.assertIn("types: Файл lost its date 8.3.8", self.refusal(undated, facts))
+
+        # Suffixed compatibility-mode dates in previous facts are still checked for drift and loss.
+        suffixed_prev = json.loads(json.dumps(facts))
+        suffixed_prev["types"][0]["min_version"] = "8.0 (в режиме совместимости с версией 8.0 и последующими)"
+        self.assertIn("types: Файл moved from 8.0 to 8.3.8", self.refusal(facts, suffixed_prev))
+        self.assertIn("types: Файл lost its date 8.0", self.refusal(undated, suffixed_prev))
+
+        # Losing a date across an English rename (type or member) is refused too.
+        renamed_type_prev = json.loads(json.dumps(facts))
+        renamed_type_prev["types"][0].update(english_name="FormerFile", min_version="8.0")
+        self.assertIn("types: Файл lost its date 8.0", self.refusal(undated, renamed_type_prev))
+
+        undated_method = json.loads(json.dumps(facts))
+        undated_method["methods"][0].update(english_name="Exists", min_version=None)
+        prev_method = json.loads(json.dumps(facts))
+        prev_method["methods"][0]["min_version"] = "8.0"
+        self.assertIn("methods: Файл.Существует lost its date 8.0", self.refusal(undated_method, prev_method))
 
     def test_the_attested_surface_includes_the_members_overlays_add(self):
         facts = self.facts(("8.3.27", [platform_type("Form", "Форма", member("properties", "Title", "Заголовок"))]))
@@ -488,6 +575,19 @@ class DatesOfRenamedElements(unittest.TestCase):
         self.assertIn("miss_m=[], miss_p=['Mode']", self.refusal(facts, facts, overlays))
         overlays["type_property_additions"] = [{"canonical_type": "Form", "english_name": "Mode"}]
         self.assertIsNone(self.refusal(facts, facts, overlays))
+        self.assertIsNone(
+            self.refusal(
+                facts,
+                facts,
+                {
+                    "schema_version": 1,
+                    "method_parameter_overrides": [],
+                    "removed_members": None,
+                    "type_property_additions": None,
+                    "type_member_surface_attestations": None,
+                },
+            )
+        )
 
     def test_records_newer_than_the_archives_are_carried_over(self):
         facts = self.facts(
