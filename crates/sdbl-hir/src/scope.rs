@@ -260,12 +260,20 @@ impl<'a> Scope<'a> {
     /// model. It is not attempted in the parameters of a virtual table, nor in `УПОРЯДОЧИТЬ ПО`
     /// and `ИТОГИ`: after a union the head may be an output that only the first part names.
     pub(crate) fn is_unknown_head(&self, head: &str) -> bool {
-        // An unaliased source of any other shape is registered under its full name only, and the
-        // short name the platform gives it is not modelled.
+        // An unaliased source of 3+ parts (tabular section, virtual table) gets a compound
+        // implicit name on the platform that is not modelled here; a 1-part temp table or
+        // 2-part physical table binds under its known `binding_name()`.
         let is_closed = |table: &TableRef| {
-            (table.alias.is_some() || table.parts.len() == 2)
+            (table.alias.is_some()
+                || (matches!(table.parts.len(), 1 | 2) && !table.is_virtual_table))
                 && table.metadata.as_ref().is_some_and(|m| m.field_model_complete())
         };
+        let head_matches_visible = self.alias_visible_frames().any(|frame| {
+            frame.tables.values().any(|table| {
+                stdx::case::eq_ignore_case(table.binding_name(), head)
+                    || table.metadata.as_ref().is_some_and(|m| m.find_field(head).is_some())
+            })
+        });
         self.current_tables().next().is_some()
             && self.alias_visible_frames().all(|frame| {
                 !frame.opaque
@@ -274,7 +282,7 @@ impl<'a> Scope<'a> {
                     && frame.tables.values().all(is_closed)
             })
             && self.find_table(head).is_none()
-            && self.find_field_def(None, head).is_none()
+            && !head_matches_visible
             && !self.is_inaccessible_alias(head)
     }
 

@@ -45,14 +45,28 @@ fn verbatim_joins(node: &syntax::SyntaxNode) -> usize {
             if block.children().next().is_some() {
                 return verbatim_joins(&block);
             }
-            let writes_join = block
+            let first_word = block
                 .children_with_tokens()
                 .filter_map(|element| element.into_token())
-                .any(|token| {
-                    ["СОЕДИНЕНИЕ", "JOIN"]
-                        .iter()
-                        .any(|keyword| stdx::case::eq_ignore_case(token.text(), keyword))
+                .find(|token| {
+                    !token.kind().is_trivia() && token.kind() != syntax::SyntaxKind::L_BRACE
                 });
+            let writes_join = first_word.is_some_and(|token| {
+                [
+                    "ЛЕВОЕ",
+                    "ПРАВОЕ",
+                    "ПОЛНОЕ",
+                    "ВНУТРЕННЕЕ",
+                    "СОЕДИНЕНИЕ",
+                    "LEFT",
+                    "RIGHT",
+                    "FULL",
+                    "INNER",
+                    "JOIN",
+                ]
+                .iter()
+                .any(|keyword| stdx::case::eq_ignore_case(token.text(), keyword))
+            });
             usize::from(writes_join)
         })
         .sum()

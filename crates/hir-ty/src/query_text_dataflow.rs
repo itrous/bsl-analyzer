@@ -63,6 +63,10 @@ pub struct QueryLiteralFlowFacts {
     /// executed or escapes (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a helper call
     /// reading the holder back into the same holder).
     pub rewritten_anywhere: bool,
+    /// Whether the literal is modified (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a
+    /// helper call) before reaching a `Запрос` / `Query` text, return value, or call, with no
+    /// unmodified copy executing or escaping.
+    pub modified_before_use: bool,
     /// Sorted `key_range` spans in this literal that reach a `Запрос` / `Query` constructor or
     /// `<q>.Текст` / `<q>.Text` assignment.
     pub attested_ranges: Box<[(u32, u32)]>,
@@ -359,6 +363,7 @@ pub fn query_literal_flow_facts(
     let mut compiled_any = BitSet::default();
     let mut all_rewritten = vec![true; tracked_items.len()];
     let mut self_rewritten_any = BitSet::default();
+    let mut modified_used_any = BitSet::default();
     let mut unrewritten_escaped_any = BitSet::default();
 
     for compilation in &compilations {
@@ -532,6 +537,7 @@ pub fn query_literal_flow_facts(
         }
         attested.union_in_place(&obs.attested);
         self_rewritten_any.union_in_place(&obs.self_rewritten_lits);
+        modified_used_any.union_in_place(&obs.modified_used_lits);
         unrewritten_escaped_any.union_in_place(&obs.unrewritten_escaped_lits);
         for (item_idx, item) in tracked_items.iter().enumerate() {
             let excluded = lit_enclosing[item.lit_idx]
@@ -564,6 +570,9 @@ pub fn query_literal_flow_facts(
             expr_id,
             QueryLiteralFlowFacts {
                 rewritten_anywhere: self_rewritten_any.contains(lit_idx)
+                    && !unrewritten_escaped_any.contains(lit_idx),
+                modified_before_use: (self_rewritten_any.contains(lit_idx)
+                    || modified_used_any.contains(lit_idx))
                     && !unrewritten_escaped_any.contains(lit_idx),
                 attested_ranges: attested_vec.into_boxed_slice(),
                 rewritten_ranges: rewritten_vec.into_boxed_slice(),
@@ -1021,6 +1030,7 @@ impl QueryFlowCtx<'_> {
         state.escaped_lits.union_in_place(&val.text.whole_lits);
         state.escaped_lits.union_in_place(&val.query_text.whole_lits);
         if let Some(obs) = obs {
+            obs.mark_modified_used(&val.text.modified_lits);
             obs.escape_val(&val);
             obs.escape_whole_val(&val);
         }
@@ -1049,6 +1059,7 @@ impl QueryFlowCtx<'_> {
             }
         }
         if let Some(obs) = obs {
+            obs.mark_modified_used(&val.text.modified_lits);
             obs.escape_val(&val);
             obs.escape_whole_origin(&val.query_text);
             for lit_idx in val.text.whole_lits.iter() {
@@ -1224,6 +1235,7 @@ impl QueryFlowCtx<'_> {
                         if is_query {
                             if let Some(obs) = obs.as_deref_mut() {
                                 obs.mark_attested(&rhs.text.spans);
+                                obs.mark_modified_used(&rhs.text.modified_lits);
                             }
                             if let Expr::Path(q_name) = body.expr_idx(*base) {
                                 let q_var = fold_lower_per_char(q_name.as_str());
@@ -1784,6 +1796,7 @@ impl QueryFlowCtx<'_> {
                     }
                     if let Some(obs) = obs {
                         obs.mark_attested(&src.text.spans);
+                        obs.mark_modified_used(&src.text.modified_lits);
                         if use_kind == EvalUse::Discard {
                             obs.escape_origin(&src.text);
                             obs.escape_whole_origin(&src.text);
@@ -2723,6 +2736,7 @@ mod tests {
 
         let facts = QueryLiteralFlowFacts {
             rewritten_anywhere: true,
+            modified_before_use: true,
             attested_ranges: Box::new([(10, 20), (30, 40)]),
             rewritten_ranges: Box::new([(30, 40)]),
         };

@@ -5128,10 +5128,9 @@ mod condition_index_coverage {
 /// part, which has to stay silent.
 mod unknown_source {
     use bsl_metadata::{
-        dimension::DimensionBuilder,
         tabular_section::{TabularSection, TabularSectionAttribute},
-        xml_parser::parse_catalog_xml,
-        Attribute, AttributeType, Configuration, MdoType, MetadataObject, Register,
+        xml_parser::{parse_catalog_xml, parse_information_register_xml},
+        Attribute, AttributeType, Configuration, MdoType, MetadataObject,
     };
 
     use crate::diagnostics::SdblDiagnostic;
@@ -5174,13 +5173,21 @@ mod unknown_source {
         config.add_metadata_object(currencies);
         config.add_metadata_object(catalog("Страны"));
         config.add_metadata_object(MetadataObject::new(MdoType::Enum, "Виды"));
-        config.add_register(
-            Register::builder()
-                .name("КурсыВалют")
-                .mdo_type(MdoType::InformationRegister)
-                .dimensions(vec![DimensionBuilder::default().name("Валюта").build()])
-                .build(),
-        );
+        let rates_register = parse_information_register_xml(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<InformationRegister uuid="59f8d329-f39c-4999-b470-ae9fc74511ac">
+<Properties>
+    <Name>КурсыВалют</Name>
+    <InformationRegisterPeriodicity>Day</InformationRegisterPeriodicity>
+    <WriteMode>Independent</WriteMode>
+</Properties>
+<ChildObjects>
+<Dimension uuid="532f2a7f-4c1e-4a49-8281-3c21232da2d7"><Properties><Name>Валюта</Name></Properties></Dimension>
+</ChildObjects>
+</InformationRegister></MetaDataObject>"#,
+        )
+        .unwrap();
+        config.add_register(rates_register);
         config
     }
 
@@ -5232,6 +5239,7 @@ mod unknown_source {
             "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Страны КАК Страны ГДЕ Страны.Ссылка В (ВЫБРАТЬ Валюта.Страна ИЗ Справочник.Валюты КАК Валюты)",
             "ВЫБРАТЬ П.К КАК К ИЗ (ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты) КАК П",
             "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Валюта.Код КАК К ИЗ ВТ КАК Валюты",
+            "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ Валюта.Место КАК К ИЗ ВТ",
         ] {
             assert!(!parser::parse_sdbl(query).has_errors(), "the fixture must parse: {query}");
             assert_eq!(unknown_sources(query), ["Валюта"], "{query}");
@@ -5244,9 +5252,28 @@ mod unknown_source {
             "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Страны ПО Валюты.Страна = Страны.Ссылка}",
             "ВЫБРАТЬ Страны.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Страны КАК Страны ПО Валюта.Страна = Страны.Ссылка}",
             "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ГДЕ Валюты.Код}",
+            "ВЫБРАТЬ Валюта.Код КАК К ИЗ Справочник.Валюты КАК Валюты {ГДЕ Соединение = 1}",
         ] {
             assert!(!parser::parse_sdbl(query).has_errors(), "the fixture must parse: {query}");
             assert_eq!(unknown_sources(query), ["Валюта"], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_two_part_mdo_kind_name_is_not_a_full_table_path() {
+        let q = "ВЫБРАТЬ Документ.Ссылка ИЗ Справочник.Валюты КАК Документы";
+        assert!(!parser::parse_sdbl(q).has_errors());
+        assert_eq!(unknown_sources(q), ["Документ"]);
+    }
+
+    #[test]
+    fn derived_table_does_not_see_fields_of_outer_sources_in_either_join_order() {
+        let derived = "(ВЫБРАТЬ Страна.Код КАК К ИЗ Справочник.Страны КАК С) КАК П";
+        let outer = "Справочник.Валюты КАК Т";
+        for (left, right) in [(derived, outer), (outer, derived)] {
+            let query = format!("ВЫБРАТЬ П.К ИЗ {left} ВНУТРЕННЕЕ СОЕДИНЕНИЕ {right} ПО ИСТИНА");
+            assert!(!parser::parse_sdbl(&query).has_errors());
+            assert_eq!(unknown_sources(&query), ["Страна"], "{query}");
         }
     }
 
@@ -5255,6 +5282,11 @@ mod unknown_source {
         assert_silent(&[
             ("alias", "ВЫБРАТЬ Валюты.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
             ("alias in another case", "ВЫБРАТЬ вАЛЮТЫ.Код КАК Код ИЗ Справочник.Валюты КАК Валюты"),
+            ("alias with contextual Unicode case", "SELECT οσ.Code FROM Catalog.Валюты AS ΟΣ"),
+            (
+                "unaliased temp table",
+                "ВЫБРАТЬ Т.Страна КАК Место ПОМЕСТИТЬ ВТ ИЗ Справочник.Валюты КАК Т; ВЫБРАТЬ ВТ.Место КАК К ИЗ ВТ",
+            ),
             ("name of an unaliased table", "ВЫБРАТЬ Валюты.Код КАК Код ИЗ Справочник.Валюты"),
             ("full name", "ВЫБРАТЬ Справочник.Валюты.Код КАК Код ИЗ Справочник.Валюты"),
             (
@@ -5331,6 +5363,10 @@ mod unknown_source {
             (
                 "parameters of a virtual table",
                 "ВЫБРАТЬ 1 КАК П ИЗ РегистрСведений.КурсыВалют.СрезПоследних(, Валюта.Код = \"1\" И Опечатка.Код = \"1\") КАК Т",
+            ),
+            (
+                "parameters of a joined virtual table",
+                "ВЫБРАТЬ 1 КАК П ИЗ Справочник.Валюты КАК Валюты ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.КурсыВалют.СрезПоследних(, Опечатка.Код = \"1\") КАК Т ПО ИСТИНА",
             ),
         ]);
     }

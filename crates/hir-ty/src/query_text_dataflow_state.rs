@@ -469,6 +469,7 @@ pub(crate) struct FlowObservations {
     pub(crate) substituted: BitSet,
     pub(crate) escaped: BitSet,
     pub(crate) self_rewritten_lits: BitSet,
+    pub(crate) modified_used_lits: BitSet,
     pub(crate) unrewritten_escaped_lits: BitSet,
 }
 
@@ -489,6 +490,10 @@ impl FlowObservations {
 
     pub(crate) fn mark_self_rewritten(&mut self, set: &BitSet) {
         self.self_rewritten_lits.union_in_place(set);
+    }
+
+    pub(crate) fn mark_modified_used(&mut self, set: &BitSet) {
+        self.modified_used_lits.union_in_place(set);
     }
 
     pub(crate) fn escape(&mut self, set: &BitSet) {

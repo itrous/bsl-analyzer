@@ -199,7 +199,7 @@ impl LoweringContext<'_> {
                                     });
                                 }
                             } else if self.syntax_clean
-                                && !crate::is_mdo_type(alias)
+                                && !(parts.len() >= 3 && crate::is_mdo_type(alias))
                                 && !is_in_index_by(node)
                                 && self.scope.is_unknown_head(alias)
                             {

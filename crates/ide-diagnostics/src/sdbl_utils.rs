@@ -652,6 +652,9 @@ pub(crate) fn suppressed_for_rule(
         ) => cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| {
             flow.is_range_rewritten(u32::from(range.start()), u32::from(range.end()))
         }),
+        (DiagnosticCode::UnknownFieldInQuery, sdbl_hir::SdblDiagnostic::UnknownSource { .. }) => {
+            cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| flow.modified_before_use)
+        }
         (
             DiagnosticCode::UnionFieldCountMismatch,
             sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. },
