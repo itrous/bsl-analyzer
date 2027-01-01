@@ -164,13 +164,15 @@ pub(crate) fn answer(
     cancel: &RequestCancel,
     params: &Params<'_>,
     max_output_tokens: usize,
-    external: &[&dyn ide::ExternalNameSource],
+    external: &[&dyn crate::tools::name_answer::FailingNameSource],
 ) -> Result<Answer, McpError> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let ide_external: Vec<&dyn ide::ExternalNameSource> =
+        external.iter().map(|&source| source as &dyn ide::ExternalNameSource).collect();
 
     let (request, area_selection, anchored) = resident
         .with_request_handle(cancel, |resident, analysis| {
-            anchor(resident, analysis.database(), params, external)
+            anchor(resident, analysis.database(), params, &ide_external)
         })?;
 
     let result = match anchored {

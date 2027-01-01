@@ -59,3 +59,24 @@ pub(crate) use types::{
     Freshness, FusedStartup, GraphPublishOutcome, GraphPublishSignal, GraphStatus,
     GraphStatusReport, SUPERSEDED_GRAPH_ERROR,
 };
+
+impl GraphState {
+    /// Why a graph with no usable snapshot is not building right now: ownership was lost,
+    /// the cache directory is refused or held by another live server, or the last build
+    /// failed with no automatic retry scheduled. Retrying failures and pending replacements
+    /// return `None` so callers keep reporting an active build.
+    pub(crate) fn non_building_failure(&self) -> Option<String> {
+        if self.superseded_latched() {
+            return Some(SUPERSEDED_GRAPH_ERROR.to_owned());
+        }
+        if let Some(reason) = self.ownership_refusal() {
+            return Some(reason);
+        }
+        match self.status() {
+            GraphStatus::Failed(error) if !debt::is_live(self.debt_standing(self.now()).failed) => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
+}

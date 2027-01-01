@@ -1090,6 +1090,9 @@ fn write_summary_block(
                      and waiting will not rebuild it)."
                         .to_owned()
                 }
+                OverlayWarmupState::Pending if index_missing.is_some() => {
+                    "waits for the local index named above.".to_owned()
+                }
                 OverlayWarmupState::Pending => {
                     "building (indexing local diffs against the baseline)...".to_owned()
                 }
@@ -1601,32 +1604,40 @@ mod tests {
     }
 
     /// An index that waits for somebody else's directory is not being built, and a refused one
-    /// never will be: the summary gives the reason, and only the refusal is terminal.
+    /// never will be: the summary gives the reason, and only the refusal is terminal — in both
+    /// local SQLite and PostgreSQL remote-overlay modes.
     #[test]
     fn a_missing_index_is_reported_with_its_reason() {
         let engine: crate::state::SharedSearchEngine = crate::state::shared_engine(None);
         let reason = "search index busy: held by pid 7".to_owned();
-        for (initialization, state, summary) in [
-            (EmptyIndex::Awaiting(reason.clone()), "loading", "not ready - "),
-            (EmptyIndex::Refused(reason.clone()), "failed", "unavailable - "),
-        ] {
-            let result = search_status(
-                crate::McpProfile::Workspace,
-                &engine,
-                &Arc::new(IndexProgress::default()),
-                &Arc::new(Mutex::new(SemanticRuntimeStatus::Indexing)),
-                WorkspaceSearchMode::SqliteLocal,
-                OverlayWarmupState::Pending,
-                None,
-                None,
-                false,
-                initialization,
-            )
-            .unwrap();
-            assert_eq!(result.structured_content.clone().unwrap()["state"], state);
-            let text = result.content[0].as_text().expect("text").text.clone();
-            assert!(text.contains(&format!("Lexical search: {summary}{reason}")), "{text}");
-            assert!(!text.contains("building"), "{text}");
+        for mode in [WorkspaceSearchMode::SqliteLocal, WorkspaceSearchMode::PostgresRemoteOverlay] {
+            for runtime in [SemanticRuntimeStatus::Indexing, SemanticRuntimeStatus::Disabled] {
+                for (initialization, state, summary) in [
+                    (EmptyIndex::Awaiting(reason.clone()), "loading", "not ready - "),
+                    (EmptyIndex::Refused(reason.clone()), "failed", "unavailable - "),
+                ] {
+                    let result = search_status(
+                        crate::McpProfile::Workspace,
+                        &engine,
+                        &Arc::new(IndexProgress::default()),
+                        &Arc::new(Mutex::new(runtime.clone())),
+                        mode.clone(),
+                        OverlayWarmupState::Pending,
+                        None,
+                        None,
+                        false,
+                        initialization,
+                    )
+                    .unwrap();
+                    assert_eq!(result.structured_content.clone().unwrap()["state"], state);
+                    let text = result.content[0].as_text().expect("text").text.clone();
+                    assert!(
+                        text.contains(&format!("Lexical search: {summary}{reason}")),
+                        "{mode:?}/{runtime:?}: {text}"
+                    );
+                    assert!(!text.contains("building"), "{mode:?}/{runtime:?}: {text}");
+                }
+            }
         }
     }
 

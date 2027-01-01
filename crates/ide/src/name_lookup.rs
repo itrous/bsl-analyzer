@@ -599,9 +599,6 @@ pub trait ExternalNameSource {
     /// Consulted only when this is [`ProviderState::Answered`].
     fn state(&self) -> ProviderState;
 
-    /// Why the source is [`ProviderState::Failed`], when its host knows.
-    fn failure(&self) -> Option<&str>;
-
     /// Which categories this source can supply, so a narrowed question can skip
     /// it without pretending it had nothing to say.
     fn categories(&self) -> &'static [NameCategory];
@@ -1433,9 +1430,6 @@ mod tests {
         }
         fn state(&self) -> ProviderState {
             self.state
-        }
-        fn failure(&self) -> Option<&str> {
-            None
         }
         fn categories(&self) -> &'static [NameCategory] {
             NameCategory::ALL

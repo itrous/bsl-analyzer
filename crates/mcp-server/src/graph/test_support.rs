@@ -13,6 +13,11 @@ pub(crate) fn mark_graph_unusable(graph: &GraphState, reason: &str) {
     graph.store.mark_unusable(reason.to_owned());
 }
 
+/// Set the graph's status to `Failed` with no retry debt scheduled.
+pub(crate) fn set_graph_failed(graph: &GraphState, reason: &str) {
+    graph.fail_without_retry(reason);
+}
+
 pub(super) fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

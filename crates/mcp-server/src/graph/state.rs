@@ -999,10 +999,8 @@ impl GraphState {
         self.wake_watcher();
     }
 
-    /// What every debt says about itself right now, for a test that must assert a debt has an
-    /// owner rather than merely that some alarm exists. A debt whose turn is NOW has no alarm
+    /// What every debt says about itself right now. A debt whose turn is NOW has no alarm
     /// — it is the executor's — so reading `wake_at` alone cannot tell "owned" from "lost".
-    #[cfg(test)]
     pub(super) fn debt_standing(&self, now: Instant) -> crate::graph::debt::Standing {
         let facts = self.facts();
         lock_recover(&self.debt).standing(now, facts)
@@ -2585,6 +2583,13 @@ impl GraphState {
     pub(crate) fn set_loading_for_test(&self) {
         let mut inner = lock_recover(&self.inner);
         inner.status = GraphStatus::Loading;
+        inner.build_ticker = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_without_retry(&self, reason: &str) {
+        let mut inner = lock_recover(&self.inner);
+        inner.status = GraphStatus::Failed(reason.to_owned());
         inner.build_ticker = None;
     }
 

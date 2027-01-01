@@ -11,15 +11,18 @@ use serde_json::{json, Map, Value};
 use crate::tools::location as loc;
 use crate::tools::platform::display_type_name;
 
-/// Why a graph with nothing published will not publish anything by being waited for.
-///
-/// A graph this process may not open stays `Idle`, exactly as one nobody has asked for yet, so
-/// the status alone would word a refusal as a build.
-pub(crate) fn graph_failure(graph: &crate::graph::GraphState) -> Option<String> {
-    graph.unavailable_reason().or_else(|| match graph.status() {
-        crate::graph::GraphStatus::Failed(error) => Some(error),
-        _ => None,
-    })
+/// Host-side extension of [`ide::ExternalNameSource`] carrying any failure reason
+/// known before lookup or captured while querying the source.
+pub trait FailingNameSource: ide::ExternalNameSource {
+    fn failure(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl FailingNameSource for crate::graph_query::GraphNameSource<'_> {
+    fn failure(&self) -> Option<&str> {
+        Self::failure(self)
+    }
 }
 
 /// Availability of the call graph when enriching a resolved `symbol_info` card.
@@ -40,7 +43,7 @@ impl<'a> GraphUsagesSource<'a> {
             crate::graph::OptionalGraphSnapshot::Ready(s) => Self::Ready(&s.graph),
             crate::graph::OptionalGraphSnapshot::Busy { .. } => Self::Busy,
             crate::graph::OptionalGraphSnapshot::Absent => {
-                graph_failure(graph).map_or(Self::Indexing, Self::Failed)
+                graph.non_building_failure().map_or(Self::Indexing, Self::Failed)
             }
         }
     }
@@ -57,10 +60,22 @@ pub(crate) struct NameAnswer {
 }
 
 impl NameAnswer {
+    /// Query the name dictionary against one external source and render the result together
+    /// with any failure captured by that source.
+    pub(crate) fn lookup_and_render(
+        db: &ide::RootDatabaseImpl,
+        roots: Option<&bsl_search::WorkspaceRoots>,
+        query: &ide::NameQuery<'_>,
+        source: &dyn FailingNameSource,
+    ) -> Self {
+        let found = ide::lookup_names(db, query, &[source as &dyn ide::ExternalNameSource]);
+        Self::render(db, roots, &found, source.failure())
+    }
+
     /// Render one lookup result. `db` and `roots` are needed to place a
     /// candidate: a place is held as a file id and byte ranges, and the contract
     /// publishes a `(root_id, path)` pair with UTF-16 columns. `graph_failure` is
-    /// [`ide::ExternalNameSource::failure`] of the graph that was asked.
+    /// [`FailingNameSource::failure`] of the graph that was asked.
     pub(crate) fn render(
         db: &ide::RootDatabaseImpl,
         roots: Option<&bsl_search::WorkspaceRoots>,

@@ -968,7 +968,16 @@ impl SharedState {
             Target::new(Kind::Lexical, State::Ready, None)
         } else if self.workspace_search_initializing.load(Ordering::Relaxed) {
             Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
-        } else if runtime_failed {
+        } else if self.workspace_lease.is_superseded() {
+            Target::new(Kind::Lexical, State::Superseded, Some(Reason::Superseded))
+        } else if runtime_failed
+            || self.search_boot_refusal.get().is_some()
+            || self.graph.cache_refusal("search index").is_some()
+            || self
+                .search_consumer
+                .try_lock()
+                .is_ok_and(|phase| matches!(*phase, ConsumerPhase::Abandoned))
+        {
             Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
         } else {
             Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))

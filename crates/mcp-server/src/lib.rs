@@ -3021,17 +3021,15 @@ impl McpServer {
                                 resident.warm_module_members(&warm_cancel)
                             });
                             let answer = session.read(|resident, analysis, _generation| {
-                                let db = analysis.database();
                                 let query = ide::NameQuery::new(
                                     symbol,
                                     tools::symbol_info::DEFAULT_CANDIDATE_LIMIT,
                                 );
-                                let found = ide::lookup_names(db, &query, &[&*source]);
-                                tools::name_answer::NameAnswer::render(
-                                    db,
+                                tools::name_answer::NameAnswer::lookup_and_render(
+                                    analysis.database(),
                                     Some(resident.workspace_roots()),
-                                    &found,
-                                    source.failure(),
+                                    &query,
+                                    &*source,
                                 )
                             });
                             match answer {
@@ -6814,6 +6812,29 @@ mod graph_supersession_contract {
             .await
             .expect("schema stays static");
         assert!(schema.structured_content.is_some());
+
+        let resolved = server
+            .graph(resolve_params("Считать"), tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("resolve still answers from non-graph providers");
+        let resolved_body = resolved.structured_content.expect("resolve is structured");
+        let graph_provider = resolved_body["result"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "graph")
+            .expect("graph provider entry");
+        assert_eq!(graph_provider["state"], "failed", "{resolved_body}");
+        let reasons = &resolved_body["freshness"]["completeness"]["reasons"];
+        assert!(
+            reasons.as_array().unwrap().iter().any(|r| {
+                r["code"] == "modality_degraded"
+                    && r["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains(crate::graph::SUPERSEDED_GRAPH_ERROR))
+            }),
+            "superseded resolve must report modality_degraded with owner_changed detail: {reasons}"
+        );
 
         for (action, id) in
             [("overview", None), ("node", Some("method/CommonModule.X.Y")), ("overview", None)]

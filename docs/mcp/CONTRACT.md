@@ -266,10 +266,11 @@ assert major == "3" and int(minor) >= 2
 `build_version` остаётся в документе, но для feature-detection он не нужен —
 именно ради этого и введена отдельная версия.
 
-В контракте `3.19` граф, который в этом процессе не появится (каталог кэша занят другим сервером
-или сборка провалилась), больше не называется строящимся. `graph(action="resolve")`, `symbol_info`
-и `references` сообщают `modality_degraded` вместо `index_building`, причина стоит в `detail`, а
-карточка `symbol_info` получает `usages_unavailable: "graph unavailable"`. Ту же причину для индекса
+В контракте `3.19` граф, для которого не идёт и не запланирована сборка (каталог кэша занят
+другим живым сервером, процесс утратил владение кэшем или сборка провалилась без повтора),
+больше не называется строящимся. `graph(action="resolve")`, `symbol_info` и `references`
+сообщают `modality_degraded` вместо `index_building`, причина стоит в `detail`, а карточка
+`symbol_info` получает `usages_unavailable: "graph unavailable"`. Ту же причину для индекса
 поиска показывает текст `search(action="status")`. Версии `outputSchema` не менялись.
 
 В контракте `3.18` аргумент `analyze --format` принимает значение `json` как синоним `jsonl`:

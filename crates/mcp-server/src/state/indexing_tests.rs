@@ -1171,5 +1171,18 @@ async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_i
     let server = McpServer::new(McpProfile::Workspace, abandoned);
     let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");
     assert_eq!(refused.data.unwrap()["reasonCode"], "native_failure", "{}", refused.message);
+    let status = server
+        .workspace_search(
+            Parameters(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_body = status.structured_content.expect("status is structured");
+    assert_eq!(status_body["state"], "failed", "{status_body}");
+    assert_eq!(
+        status_body["indexing"]["targets"][0]["state"], "failed",
+        "lexical target must agree with failed status: {status_body}"
+    );
     server.shutdown();
 }

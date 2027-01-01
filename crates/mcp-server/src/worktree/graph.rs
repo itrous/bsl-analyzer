@@ -17,7 +17,7 @@ use super::SessionFiles;
 use crate::{
     graph_query::GraphDb,
     tools::{
-        graph, location as loc, name_answer::graph_failure, redact::redact_secrets,
+        graph, location as loc, name_answer::FailingNameSource, redact::redact_secrets,
         response::structured,
     },
     GraphParams,
@@ -803,7 +803,7 @@ pub(crate) fn dictionary<'a>(
     index: Option<&'a super::SessionIndex>,
     graph: &crate::graph::GraphState,
     snapshot: crate::graph::OptionalGraphSnapshot<'a>,
-) -> Box<dyn ide::ExternalNameSource + 'a> {
+) -> Box<dyn FailingNameSource + 'a> {
     match index {
         Some(index) => Box::new(SessionNames { index, db: snapshot.snapshot().map(|s| &*s.graph) }),
         None => Box::new(graph_name_source(graph, snapshot)),
@@ -832,6 +832,13 @@ fn graph_name_source<'a>(
     graph: &crate::graph::GraphState,
     snapshot: crate::graph::OptionalGraphSnapshot<'a>,
 ) -> crate::graph_query::GraphNameSource<'a> {
+    if let Some(failure) = graph.non_building_failure() {
+        return crate::graph_query::GraphNameSource::failed(failure);
+    }
+    let absent_state = || match graph.status() {
+        crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
+        _ => ide::ProviderState::NotReady,
+    };
     match snapshot {
         crate::graph::OptionalGraphSnapshot::Ready(snapshot)
             if graph_provider_state(&graph.status(), true) == ide::ProviderState::Answered =>
@@ -843,22 +850,15 @@ fn graph_name_source<'a>(
         }
         crate::graph::OptionalGraphSnapshot::Busy { .. } => {
             let state = match graph.status() {
-                crate::graph::GraphStatus::Failed(_) => ide::ProviderState::Failed,
                 crate::graph::GraphStatus::Disabled => ide::ProviderState::Unavailable,
                 _ => ide::ProviderState::Busy,
             };
             crate::graph_query::GraphNameSource::absent(state)
         }
-        crate::graph::OptionalGraphSnapshot::Ready(_) => {
-            crate::graph_query::GraphNameSource::absent(graph_provider_state(&graph.status(), true))
+        crate::graph::OptionalGraphSnapshot::Ready(_)
+        | crate::graph::OptionalGraphSnapshot::Absent => {
+            crate::graph_query::GraphNameSource::absent(absent_state())
         }
-        crate::graph::OptionalGraphSnapshot::Absent => match graph_failure(graph) {
-            Some(failure) => crate::graph_query::GraphNameSource::failed(failure),
-            None => crate::graph_query::GraphNameSource::absent(graph_provider_state(
-                &graph.status(),
-                false,
-            )),
-        },
     }
 }
 
@@ -867,15 +867,14 @@ struct SessionNames<'a> {
     db: Option<&'a GraphDb>,
 }
 
+impl FailingNameSource for SessionNames<'_> {}
+
 impl ide::ExternalNameSource for SessionNames<'_> {
     fn provider(&self) -> ide::ProviderId {
         ide::ProviderId::Graph
     }
     fn state(&self) -> ide::ProviderState {
         ide::ProviderState::Answered
-    }
-    fn failure(&self) -> Option<&str> {
-        None
     }
     fn categories(&self) -> &'static [ide::NameCategory] {
         &[ide::NameCategory::ModuleMethod]
@@ -1347,5 +1346,50 @@ EndProcedure";
             )
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn graph_name_source_separates_retrying_builds_from_non_building_failures() {
+        use ide::ExternalNameSource as _;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        crate::graph::test_support::sample_workspace(root);
+
+        // Retrying failure stays `not_ready` so callers keep polling.
+        let retrying = crate::graph::GraphState::for_workspace(root.to_path_buf());
+        retrying.fail_with_retry_held_until(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let source = graph_name_source(&retrying, crate::graph::OptionalGraphSnapshot::Absent);
+        assert_eq!(source.state(), ide::ProviderState::NotReady);
+        assert_eq!(source.failure(), None);
+
+        // Unusable replacement awaiting rebuild also stays `not_ready`.
+        let rebuilding = crate::graph::GraphState::for_workspace(root.to_path_buf());
+        crate::graph::test_support::mark_graph_unusable(
+            &rebuilding,
+            "graph unavailable: a replaced graph file could not be installed; it is rebuilt",
+        );
+        let source = graph_name_source(&rebuilding, crate::graph::OptionalGraphSnapshot::Absent);
+        assert_eq!(source.state(), ide::ProviderState::NotReady);
+        assert_eq!(source.failure(), None);
+
+        // Non-retrying `Failed` keeps its reason across `Absent`, `Busy`, and `Ready`.
+        let failed = crate::graph::GraphState::for_workspace(root.to_path_buf());
+        failed.ensure_first_build();
+        crate::graph::test_support::wait_ready(&failed);
+        let snapshot = failed.snapshot().expect("ready snapshot");
+        crate::graph::test_support::set_graph_failed(&failed, "boom");
+
+        for variant in [
+            crate::graph::OptionalGraphSnapshot::Absent,
+            crate::graph::OptionalGraphSnapshot::Busy { handles_in_use: true },
+            crate::graph::OptionalGraphSnapshot::Ready(&snapshot),
+        ] {
+            let source = graph_name_source(&failed, variant);
+            assert_eq!(source.state(), ide::ProviderState::Failed);
+            assert_eq!(source.failure(), Some("boom"));
+        }
     }
 }
