@@ -1,12 +1,15 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 
+use cfg::{CfgVertex, ControlFlowGraph};
 use hir_def::body::Body;
 use hir_def::hir::{Expr, ExprIdx, Stmt};
 use hir_def::IdConversion;
+use petgraph::graph::NodeIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::CaseExt;
 
+use super::super::{walk_expr, walk_stmt_subexprs};
 use super::{AddressCall, AddressProvider};
 
 pub(super) type Place = u32;
@@ -599,6 +602,116 @@ impl Places {
             enqueue_synthesized_kept(&mut observed, &mut worklist);
         }
         observed
+    }
+
+    /// Flow-sensitive backward liveness over the CFG collecting all places that can hold an
+    /// address flowing into a temp-storage operation (`Read`, `Release`, `Put`, or
+    /// `Check { proves_address: true }`), respecting statement order so container or variable
+    /// reuses after the last temp-storage call are excluded.
+    pub(super) fn live_call_places(
+        &self,
+        cfg: &ControlFlowGraph,
+        body: &Body,
+        calls: &FxHashMap<ExprIdx, AddressCall>,
+    ) -> BTreeSet<Place> {
+        let mut all_live = BTreeSet::new();
+        let add_call_args_in_expr =
+            |root: ExprIdx, live: &mut BTreeSet<Place>, all: &mut BTreeSet<Place>| {
+                walk_expr(body, root, &mut |expr| {
+                    let arg = match calls.get(&expr).copied() {
+                        Some(
+                            AddressCall::Read(e)
+                            | AddressCall::Release(e)
+                            | AddressCall::Put(e)
+                            | AddressCall::Check { address: e, proves_address: true },
+                        ) => e,
+                        _ => return,
+                    };
+                    if let Some(Some(place)) = self.by_expr.get(&arg) {
+                        live.insert(*place);
+                        all.insert(*place);
+                    }
+                });
+            };
+
+        let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+        let mut worklist: VecDeque<NodeIndex> = cfg.postorder_from_exit().into_iter().collect();
+        let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+        let max_visits = cfg.vertices().count().max(1).saturating_mul(64);
+        let mut visits = 0usize;
+
+        while let Some(block_idx) = worklist.pop_front() {
+            in_worklist.remove(&block_idx);
+            visits += 1;
+            if visits > max_visits {
+                break;
+            }
+            let mut live = BTreeSet::new();
+            for (succ_idx, _) in cfg.outgoing_edges(block_idx) {
+                if let Some(succ_in) = block_in.get(&succ_idx) {
+                    live.extend(succ_in.iter().copied());
+                }
+            }
+            match cfg.vertex(block_idx) {
+                Some(CfgVertex::BasicBlock(block)) => {
+                    for &stmt_id in block.statements().iter().rev() {
+                        let stmt = body.stmt_idx(stmt_id.to_idx());
+                        if let Stmt::Assign { target, value } = stmt {
+                            if let Some(target_place) = self.by_expr.get(target).copied().flatten()
+                            {
+                                let copy_src = matches!(
+                                    body.expr_idx(*value),
+                                    Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. }
+                                )
+                                .then(|| self.by_expr.get(value).copied().flatten())
+                                .flatten();
+                                let affected: Vec<Place> = live
+                                    .iter()
+                                    .copied()
+                                    .filter(|&p| self.mentions(p, target_place))
+                                    .collect();
+                                for p in &affected {
+                                    live.remove(p);
+                                }
+                                if let Some(src) = copy_src {
+                                    for p in affected {
+                                        if let Some(renamed) = self.renamed(p, target_place, src) {
+                                            live.insert(renamed);
+                                            all_live.insert(renamed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        walk_stmt_subexprs(body, stmt_id, &mut |root| {
+                            add_call_args_in_expr(root, &mut live, &mut all_live);
+                        });
+                    }
+                }
+                Some(CfgVertex::Conditional(v)) => {
+                    add_call_args_in_expr(v.condition.to_idx(), &mut live, &mut all_live);
+                }
+                Some(CfgVertex::WhileHeader(v)) => {
+                    add_call_args_in_expr(v.condition.to_idx(), &mut live, &mut all_live);
+                }
+                Some(CfgVertex::LoopEntry(v)) => {
+                    for &root in v.roots().iter().rev() {
+                        add_call_args_in_expr(root.to_idx(), &mut live, &mut all_live);
+                    }
+                }
+                _ => {}
+            }
+            let prev = block_in.entry(block_idx).or_default();
+            if *prev != live {
+                *prev = live;
+                for (pred_idx, _) in cfg.incoming_edges(block_idx) {
+                    if in_worklist.insert(pred_idx) {
+                        worklist.push_back(pred_idx);
+                    }
+                }
+            }
+        }
+        all_live
     }
 
     pub(super) fn named_through(&self) -> Vec<Vec<Place>> {

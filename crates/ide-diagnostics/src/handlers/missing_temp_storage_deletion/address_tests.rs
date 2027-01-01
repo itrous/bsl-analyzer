@@ -1444,6 +1444,46 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         ),
         0
     );
+
+    // Reading via a local copy assigned after compaction preserves the source's owners even when
+    // unrelated return-value branches create more state-aliased pairs.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Номер",
+            &format!(
+                "{return_choices}\
+                 Если Флаг Тогда\nАдрес = АдресСхемы;\nИначе\nАдрес = Кэш;\nКонецЕсли;\n\
+                 ДляЧтения = Адрес;\n\
+                 Д = ПолучитьИзВременногоХранилища(ДляЧтения);\n\
+                 Если Номер = 1 Тогда\nИтог = Вариант1;\nИначеЕсли Номер = 2 Тогда\nИтог = Вариант2;\n\
+                 ИначеЕсли Номер = 3 Тогда\nИтог = Вариант3;\nИначе\nИтог = Вариант4;\nКонецЕсли;\n\
+                 Возврат Итог;"
+            )
+        ),
+        0
+    );
+
+    // Kept-to-kept backup copies (`Кэш = АдресСхемы` vs `Настройки.Запас = АдресСхемы`) are
+    // preserved across conditional logged copies before clearing the original state attribute.
+    let state_field_logged_copies: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nВариант{i} = Настройки.Поле{i};\nСообщить(Вариант{i});\nКонецЕсли;\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Если Флаг Тогда\nКэш = АдресСхемы;\nИначе\nНастройки.Запас = АдресСхемы;\nКонецЕсли;\n\
+                 {state_field_logged_copies}\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 АдресСхемы = Неопределено;"
+            )
+        ),
+        0
+    );
 }
 
 #[test]

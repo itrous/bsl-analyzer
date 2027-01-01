@@ -86,20 +86,9 @@ pub fn unreleased_reads(
     places.add_fields_of_copies(body, &calls);
     places.add_kept_wildcards();
     let relevant = places.relevant_places(body, syntactic_count);
-    let direct_calls: BTreeSet<Place> = calls
-        .values()
-        .filter_map(|call| match *call {
-            AddressCall::Read(e)
-            | AddressCall::Release(e)
-            | AddressCall::Put(e)
-            | AddressCall::Check { address: e, proves_address: true } => {
-                places.by_expr.get(&e).copied().flatten()
-            }
-            AddressCall::Allocate | AddressCall::Check { proves_address: false, .. } => None,
-        })
-        .collect();
+    let live_calls = places.live_call_places(cfg, body, &calls);
     let named_through = places.named_through();
-    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone(), direct_calls });
+    let compaction = Arc::new(CompactionSets { relevant, kept: places.kept.clone(), live_calls });
     let transfer = AddressTransfer { calls, places, named_through, provider };
     let mut solver = DataflowSolver::new(Arc::new(cfg.clone()), body.clone(), transfer);
     solver.set_header_widening_threshold(HEADER_WIDENING_THRESHOLD);
@@ -127,7 +116,7 @@ struct Addresses(Option<AnalysisState>);
 struct CompactionSets {
     relevant: BTreeSet<Place>,
     kept: BTreeSet<Place>,
-    direct_calls: BTreeSet<Place>,
+    live_calls: BTreeSet<Place>,
 }
 
 /// Program-point analysis state: a bounded set of alias/ownership environments for starting new
@@ -511,11 +500,11 @@ fn compact_envs(envs: &mut Vec<EnvState>, compaction: &CompactionSets) {
     greedy_fold_to_limit(
         envs,
         |a, b| {
-            let (lost_call_owned, lost_kept_owned, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.direct_calls);
+            let (lost_call_owned, lost_kept_edges, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.live_calls);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
-            (lost_call_owned, lost_kept_owned, lost_owned, lost_edges)
+            (lost_call_owned, lost_kept_edges, lost_owned, lost_edges)
         },
         EnvState::fold_in_place,
         EnvState::dominated_by,
@@ -568,14 +557,14 @@ fn compact_reads(states: &mut Vec<ReadState>, compaction: &CompactionSets) {
                 .saturating_sub(2 * a.kept.intersection(&b.kept).count());
             let lost_holders = (a.holders.len() + b.holders.len())
                 .saturating_sub(2 * a.holders.intersection(&b.holders).count());
-            let (lost_call_owned, lost_kept_owned, lost_edges) =
-                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.direct_calls);
+            let (lost_call_owned, lost_kept_edges, lost_edges) =
+                a.aliases.merge_cost(&b.aliases, &compaction.kept, &compaction.live_calls);
             (
                 loses_all_kept,
                 lost_kept_owners,
                 lost_holders,
                 lost_call_owned,
-                lost_kept_owned,
+                lost_kept_edges,
                 lost_edges,
             )
         },
