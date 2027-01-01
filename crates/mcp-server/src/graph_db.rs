@@ -149,7 +149,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // patching one form's module keeps the elements of namesake forms that share its node (base
 // and extension). Version-44 graphs can lack those elements or depend on first-reference
 // casing while every source fingerprint matches, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 45;
+// 46: a piece of a query text concatenated with a run-time value yields the `query_ref` edges of
+// every query in it, not only of a piece whose first word starts a query. Older graphs lack
+// those edges for unchanged sources, so they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 46;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
