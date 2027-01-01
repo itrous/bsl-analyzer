@@ -3995,7 +3995,7 @@
         {
           "name": "Отключить",
           "param_type": "Булево",
-          "is_optional": true
+          "is_optional": false
         }
       ],
       "min_version": "8.3.27",
@@ -4007,7 +4007,7 @@
         "mobile_client": false,
         "external_connection": true
       },
-      "evidence_source": "The help of 8.3.27.2214 (objects/Global context/methods/catalog8/SetUnsafeActionProtectionDisabled6705.html): «Available since version 8.3.27»; the 8.5.1.1529 help has it too. The parameter is optional there, its default is `Истина`.",
+      "evidence_source": "The help of 8.3.27.2214 (objects/Global context/methods/catalog8/SetUnsafeActionProtectionDisabled6705.html): «Available since version 8.3.27»; the 8.5.1.1529 help has it too. Although the help marks «Отключить» optional with default Истина, a live probe on 8.3.27.2214 rejects both `УстановитьОтключениеЗащитыОтОпасныхДействий()` and `SetUnsafeActionProtectionDisabled()` at compile time («Недостаточно фактических параметров») and rejects `Неопределено` at runtime («Несоответствие типов (параметр номер '1')»), while accepting a Boolean argument.",
       "rationale": "The two functions came with a later build of 8.3.27 than the one the EDT model describes, so neither the built-in facts nor the global catalog has them and UnresolvedBareCall reports every call."
     }
   ],

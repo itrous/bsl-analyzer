@@ -1690,7 +1690,7 @@ fn the_unsafe_action_protection_functions_are_known() {
         assert_eq!(data.get_global_function(english).map(|found| found.id), Some(function.id));
         assert_eq!(function.return_type.as_deref(), returns);
         assert_eq!(function.parameters.len(), parameters);
-        assert!(function.parameters.iter().all(|parameter| parameter.is_optional));
+        assert!(function.parameters.iter().all(|parameter| !parameter.is_optional));
         assert_eq!(function.min_version.as_deref(), Some("8.3.27"));
         let context = function.context.as_ref().unwrap();
         assert!(context.server && context.thick_client && context.external_connection);

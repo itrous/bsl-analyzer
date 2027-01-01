@@ -312,7 +312,6 @@ pub(crate) fn apply_removed_members(
     };
 
     let mut next_method_id = next_id(data, "methods");
-    let mut next_gf_id = next_id(data, "global_functions");
     let mut next_prop_id = next_id(data, "properties");
 
     for entry in removed {
@@ -361,8 +360,8 @@ pub(crate) fn apply_removed_members(
                     }
                 } else {
                     let mut map = Map::new();
-                    map.insert("id".to_owned(), Value::Number(next_gf_id.into()));
-                    next_gf_id += 1;
+                    let id = crate::global_function_additions::allocate_free_u32_id(gfs)?;
+                    map.insert("id".to_owned(), Value::from(id));
                     map.insert("name".to_owned(), Value::String(entry.russian_name));
                     map.insert("english_name".to_owned(), Value::String(entry.english_name));
                     if let Some(rt) = entry.return_type {
