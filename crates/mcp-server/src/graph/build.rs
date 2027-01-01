@@ -2897,7 +2897,7 @@ fn record_retry_busy(
 /// Finish a full projection that straddled ordinary body edits without publishing its mixed
 /// input. The initial full projection has its own lifecycle and deadline; this bounded window
 /// starts only after it completes. Existing graph/debt ownership remains the single scheduler.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the candidate, its base and the build deadline")]
 fn catch_up_straddled_candidate(
     workspace_root: &Path,
     graph: &GraphState,
@@ -3264,7 +3264,7 @@ fn catch_up_straddled_candidate(
 
 /// Apply one supported patch to an online backup, then use the existing candidate installer.
 /// Copying and SQL hold neither the published-read pause nor the workspace lease.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "handed through from the one caller")]
 fn apply_patch_candidate(
     graph: &GraphState,
     project: &crate::graph::ProjectSnapshot,
@@ -3324,7 +3324,7 @@ fn apply_patch_candidate(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the patch inputs, a deadline and a discard flag")]
 fn apply_patch_candidate_inner(
     graph: &GraphState,
     project: &crate::graph::ProjectSnapshot,
@@ -3784,7 +3784,10 @@ fn apply_patch_candidate_inner(
 /// commit, never for the SQL. A commit that fails is not taken for "nothing happened": the file
 /// is recovered and identified by its `publication_id`, and one that is neither the old
 /// publication nor the new one leaves the graph unavailable.
-#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct input of the write
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call site; each argument is a distinct input of the write"
+)]
 fn write_patch_in_place(
     graph: &GraphState,
     project: &crate::graph::ProjectSnapshot,

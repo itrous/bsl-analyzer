@@ -46,6 +46,11 @@ pub trait QueryMetadataResolver: MetadataResolver {
     fn compatibility_mode(&self) -> Option<String> {
         None
     }
+
+    /// How the configuration locks data. `None` when unknown.
+    fn data_lock_control_mode(&self) -> Option<crate::DataLockControlMode> {
+        None
+    }
 }
 
 impl QueryMetadataResolver for Configuration {
@@ -55,6 +60,10 @@ impl QueryMetadataResolver for Configuration {
 
     fn compatibility_mode(&self) -> Option<String> {
         self.compatibility_mode().map(str::to_owned)
+    }
+
+    fn data_lock_control_mode(&self) -> Option<crate::DataLockControlMode> {
+        (!self.is_extension()).then(|| self.data_lock_control_mode()).flatten()
     }
 
     fn resolve_metadata_object(

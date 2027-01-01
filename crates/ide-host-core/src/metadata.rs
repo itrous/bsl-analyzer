@@ -1403,7 +1403,7 @@ fn is_changed(changed: &HashSet<&Path>, path: &Path) -> bool {
 /// not read. A newly added file is recorded in `new_file_ids` so the caller maps
 /// its source root. Returns `None` only when a changed/new file cannot be read
 /// (vanished), so the caller drops that MDO.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the refresh inputs plus the revisions it updates")]
 fn enroll_refresh(
     db: &RootDatabaseImpl,
     vfs: &mut Vfs,

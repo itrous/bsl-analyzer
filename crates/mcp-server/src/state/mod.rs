@@ -490,7 +490,6 @@ pub struct SharedState {
     /// which have no workspace tree to watch. Held so additional sinks (diagnostics
     /// drain-on-read, graph invalidation) can subscribe once they land; the search
     /// sink already runs off a clone taken at construction.
-    #[allow(dead_code)]
     change_hub: Option<WorkspaceChangeHub>,
     /// This daemon's claim on the workspace's derived caches, held so the serve loop can retire
     /// a superseded backend early. Unmanaged for profiles with no workspace to coordinate over.
@@ -1267,9 +1266,7 @@ impl SharedState {
         &self.tasks
     }
 
-    // Consumed by the diagnostics/graph sinks once they subscribe; exposed now so
-    // the hub the daemon owns is reachable from the tool layer.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn change_hub(&self) -> Option<&WorkspaceChangeHub> {
         self.change_hub.as_ref()
     }

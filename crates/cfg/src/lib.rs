@@ -8,7 +8,7 @@ pub mod vertex;
 pub use builder::CfgBuilder;
 pub use cyclomatic::cyclomatic_complexity;
 pub use edge::CfgEdgeType;
-pub use graph::ControlFlowGraph;
+pub use graph::{ControlFlowGraph, PreprocDecisionKey};
 pub use vertex::{
     BasicBlockVertex, CfgVertex, ConditionalVertex, ForEachHeaderVertex, ForHeaderVertex,
     LoopEntryVertex, PreprocConditionVertex, WhileHeaderVertex,

@@ -5,19 +5,10 @@ use hir::platform_facts::{
 use hir::DeprecatedKind8312;
 use stdx::case::CaseExt;
 
-pub(crate) fn global_function_fact(
-    name: &str,
-    group: LifecycleGroup,
-) -> Option<&'static DeprecationEntry> {
-    let entry = hir::platform_facts::deprecated_entry(Lookup::global_method(name))?;
-    if entry.element_kind == ElementKind::GlobalMethod
+pub(crate) fn matches_global_function(entry: &DeprecationEntry, group: LifecycleGroup) -> bool {
+    entry.element_kind == ElementKind::GlobalMethod
         && entry.display == DisplayKind::Function
         && entry.group == group
-    {
-        Some(entry)
-    } else {
-        None
-    }
 }
 
 pub(crate) fn managed_form_type_fact(name: &str) -> Option<&'static DeprecationEntry> {
@@ -33,20 +24,18 @@ pub(crate) fn managed_form_type_fact(name: &str) -> Option<&'static DeprecationE
     }
 }
 
-pub(crate) fn deprecated_method_fact(name: &str) -> Option<&'static DeprecationEntry> {
-    let entry = hir::platform_facts::deprecated_entry(Lookup::global_method(name))?;
-    if entry.element_kind != ElementKind::GlobalMethod || entry.display != DisplayKind::Method {
-        return None;
-    }
+pub(crate) fn matches_deprecated_method(entry: &DeprecationEntry) -> bool {
+    entry.element_kind == ElementKind::GlobalMethod
+        && entry.display == DisplayKind::Method
+        && matches!(
+            entry.compatibility,
+            CompatibilityBucket::CompatibilityMode8_3_10
+                | CompatibilityBucket::CompatibilityMode8_3_17
+        )
+}
 
-    match entry.compatibility {
-        CompatibilityBucket::CompatibilityMode8_3_10
-        | CompatibilityBucket::CompatibilityMode8_3_17 => Some(entry),
-        CompatibilityBucket::Any
-        | CompatibilityBucket::CompatibilityMode8_3_6
-        | CompatibilityBucket::CompatibilityMode8_3_12
-        | CompatibilityBucket::CompatibilityMode8_3_14 => None,
-    }
+pub(crate) fn is_deprecated_8312(entry: &DeprecationEntry) -> bool {
+    entry.compatibility == CompatibilityBucket::CompatibilityMode8_3_12
 }
 
 pub(crate) fn canonical_name_for(

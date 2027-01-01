@@ -1229,3 +1229,69 @@ fn disjoint_preprocessor_compile_envs_do_not_cancel_cfg_narrowing() {
         "a write in #Если ТонкийКлиент must not cancel CFG narrowing in #Если ВебКлиент"
     );
 }
+
+#[test]
+fn ordinary_form_object_export_shadows_platform_type_ctor_call() {
+    let (db, id) = setup_at_with(
+        TYPED_ORDINARY_FORM_MODULE,
+        "Процедура Тест()\nА = Тип(\"УправляемаяФорма\");\nКонецПроцедуры",
+        &[(DATA_PROCESSOR_OBJECT_MODULE, "Функция Тип(Имя) Экспорт\nВозврат Имя;\nКонецФункции")],
+    );
+    let bodies = db.module_bodies(ModuleId::new(id));
+    let (key, body) = bodies.iter_bodies().next().expect("method body");
+    let r = hir::infer_owner(&db, id, DefWithBodyId::Method(key));
+    let call = body.exprs_iter().find(|(_, e)| matches!(e, Expr::Call { .. })).unwrap().0;
+    assert!(
+        !r.is_platform_type_ctor_call(call),
+        "ordinary form object export Тип must shadow platform Тип() fact"
+    );
+
+    for cond in ["ВнешнееСоединение", "ВебКлиент"] {
+        let (db2, id2) = setup_at_with(
+            TYPED_ORDINARY_FORM_MODULE,
+            "Процедура Тест()\nА = Тип(\"УправляемаяФорма\");\nКонецПроцедуры",
+            &[(
+                DATA_PROCESSOR_OBJECT_MODULE,
+                &format!(
+                    "#Если {cond} Тогда\nФункция Тип(Имя) Экспорт\nВозврат Имя;\nКонецФункции\n#КонецЕсли"
+                ),
+            )],
+        );
+        let bodies2 = db2.module_bodies(ModuleId::new(id2));
+        let (key2, body2) = bodies2.iter_bodies().next().expect("method body");
+        let r2 = hir::infer_owner(&db2, id2, DefWithBodyId::Method(key2));
+        let call2 = body2.exprs_iter().find(|(_, e)| matches!(e, Expr::Call { .. })).unwrap().0;
+        assert!(
+            r2.is_platform_type_ctor_call(call2),
+            "object export under #Если {cond} does not run in ordinary form and must not shadow Тип()"
+        );
+    }
+
+    for form_path in [form_module("ФормаСпискаСТипом"), UNTYPED_ORDINARY_FORM_MODULE.to_string()]
+    {
+        let (db3, id3) =
+            setup_at(&form_path, "Процедура Тест()\nП = Новый(Тип(\"Почта\"));\nКонецПроцедуры");
+        let bodies3 = db3.module_bodies(ModuleId::new(id3));
+        let (key3, body3) = bodies3.iter_bodies().next().expect("method body");
+        let r3 = hir::infer_owner(&db3, id3, DefWithBodyId::Method(key3));
+        let call3 = body3.exprs_iter().find(|(_, e)| matches!(e, Expr::Call { .. })).unwrap().0;
+        assert!(
+            r3.is_platform_type_ctor_call(call3),
+            "ordinary form {form_path} without shadowing export must still prove platform Тип()"
+        );
+    }
+
+    let (db4, id4) = setup_at_with(
+        &form_module("ФормаНабораРегистра"),
+        "Процедура Тест()\nА = Тип(\"УправляемаяФорма\");\nКонецПроцедуры",
+        &[(REGISTER_RECORD_SET_MODULE, "Функция Тип(Имя) Экспорт\nВозврат Имя;\nКонецФункции")],
+    );
+    let bodies4 = db4.module_bodies(ModuleId::new(id4));
+    let (key4, body4) = bodies4.iter_bodies().next().expect("method body");
+    let r4 = hir::infer_owner(&db4, id4, DefWithBodyId::Method(key4));
+    let call4 = body4.exprs_iter().find(|(_, e)| matches!(e, Expr::Call { .. })).unwrap().0;
+    assert!(
+        !r4.is_platform_type_ctor_call(call4),
+        "record-set export Тип on ordinary register form must shadow platform Тип()"
+    );
+}

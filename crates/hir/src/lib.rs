@@ -30,7 +30,8 @@ pub use hir_ty::{
 };
 pub use hir_ty::{
     catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
-    resolve_static_strings, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
+    owner_compilation_modes, owner_possible_env_modes, resolve_static_strings,
+    routed_owner_compilation_modes, unshadowed_platform_global_calls, BodyFlow, ProjectCatchLog,
     StaticStringValue, TyLoweringContext,
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
@@ -74,7 +75,9 @@ pub use hir_def::{
 };
 pub use hir_def::{ExecutionContext, QualifiedName, RedundantAccessKind, SdblExprId};
 
-pub use hir_def::body::events::{hir_suppressed, BodyEvents};
+pub use hir_def::body::events::{
+    for_each_expr_child, for_each_stmt_expr_root, hir_suppressed, BodyEvents,
+};
 pub use hir_def::body::SourceMapAt;
 pub use hir_def::body::{
     DeprecatedKind8312, ExistingBindingKind, ExternalRef, MagicNumberContext, ManagerType,

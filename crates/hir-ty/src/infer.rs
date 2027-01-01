@@ -164,6 +164,7 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
+            + map_table_bytes::<ExprId, ()>(r.platform_type_ctor_calls.len())
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
@@ -188,6 +189,7 @@ pub(crate) mod heap_estimate {
                 r.diagnostics.len(),
                 r.call_arg_bindings.len(),
             )
+            + map_table_bytes::<ExprId, ()>(r.platform_type_ctor_calls.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
             + r.open_arg_suppressions.heap_bytes()
@@ -384,11 +386,13 @@ enum BareNameVerdict {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileEnvScope {
     // This compact projection records which environments compile a statement, plus the
-    // consistent `(env, server_mode)` valuations that admit it.
+    // consistent `(env, server_mode)` and mobile valuations that admit it.
     definite: hir_def::execution_env::EnvFlags,
     possible: Option<hir_def::execution_env::EnvFlags>,
     server_true: hir_def::execution_env::EnvFlags,
     server_false: hir_def::execution_env::EnvFlags,
+    definite_mobile: u8,
+    mobile: u8,
     dead_mode: bool,
 }
 
@@ -397,7 +401,9 @@ impl CompileEnvScope {
         if self.dead_mode || other.dead_mode {
             return false;
         }
+        let mobile_overlaps = (self.mobile & other.mobile) != 0;
         let envs_overlap = self.definite.intersects(other.definite)
+            || mobile_overlaps
             || match (self.possible, other.possible) {
                 (Some(left), Some(right)) => left.intersects(right),
                 _ => true,
@@ -405,11 +411,14 @@ impl CompileEnvScope {
         if !envs_overlap {
             return false;
         }
-        let both_have_modes = !(self.server_true.is_empty() && self.server_false.is_empty())
-            && !(other.server_true.is_empty() && other.server_false.is_empty());
-        if both_have_modes {
+        let self_has_modes =
+            !(self.server_true.is_empty() && self.server_false.is_empty() && self.mobile == 0);
+        let other_has_modes =
+            !(other.server_true.is_empty() && other.server_false.is_empty() && other.mobile == 0);
+        if self_has_modes && other_has_modes {
             self.server_true.intersects(other.server_true)
                 || self.server_false.intersects(other.server_false)
+                || mobile_overlaps
         } else {
             true
         }
@@ -421,6 +430,8 @@ impl CompileEnvScope {
             possible: None,
             server_true: hir_def::execution_env::EnvFlags::EMPTY,
             server_false: hir_def::execution_env::EnvFlags::EMPTY,
+            definite_mobile: 0,
+            mobile: 0,
             dead_mode: false,
         }
     }
@@ -448,8 +459,11 @@ struct BodyCompileScopes {
 struct PreprocBranchState {
     definite: hir_def::execution_env::EnvFlags,
     possible: hir_def::execution_env::EnvFlags,
+    possible_known: bool,
     server_true: hir_def::execution_env::EnvFlags,
     server_false: hir_def::execution_env::EnvFlags,
+    definite_mobile: u8,
+    mobile: u8,
     in_dead_branch: bool,
     in_dead_mode: bool,
 }
@@ -457,7 +471,7 @@ struct PreprocBranchState {
 /// Steps one `#Если`/`#ИначеЕсли`/`#Иначе` chain with a single dead-branch rule
 /// shared by pre-pass scope collection and inference traversal.
 struct PreprocBranchCursor {
-    parent_possible: hir_def::execution_env::EnvFlags,
+    parent_possible_known: bool,
     parent_has_modes: bool,
     all_prior_modelled: bool,
     parent_dead: bool,
@@ -466,27 +480,26 @@ struct PreprocBranchCursor {
     remaining_possible: hir_def::execution_env::EnvFlags,
     remaining_server_true: hir_def::execution_env::EnvFlags,
     remaining_server_false: hir_def::execution_env::EnvFlags,
+    remaining_definite_mobile: u8,
+    remaining_mobile: u8,
 }
 
 impl PreprocBranchCursor {
-    fn new(
-        parent_definite: hir_def::execution_env::EnvFlags,
-        parent_possible: hir_def::execution_env::EnvFlags,
-        parent_server_true: hir_def::execution_env::EnvFlags,
-        parent_server_false: hir_def::execution_env::EnvFlags,
-        parent_dead: bool,
-        parent_dead_mode: bool,
-    ) -> Self {
+    fn from_state(state: PreprocBranchState) -> Self {
         Self {
-            parent_possible,
-            parent_has_modes: !(parent_server_true.is_empty() && parent_server_false.is_empty()),
+            parent_possible_known: state.possible_known,
+            parent_has_modes: !(state.server_true.is_empty()
+                && state.server_false.is_empty()
+                && state.mobile == 0),
             all_prior_modelled: true,
-            parent_dead,
-            parent_dead_mode,
-            remaining_definite: parent_definite,
-            remaining_possible: parent_possible,
-            remaining_server_true: parent_server_true,
-            remaining_server_false: parent_server_false,
+            parent_dead: state.in_dead_branch,
+            parent_dead_mode: state.in_dead_mode,
+            remaining_definite: state.definite,
+            remaining_possible: state.possible,
+            remaining_server_true: state.server_true,
+            remaining_server_false: state.server_false,
+            remaining_definite_mobile: state.definite_mobile,
+            remaining_mobile: state.mobile,
         }
     }
 
@@ -497,37 +510,56 @@ impl PreprocBranchCursor {
     ) -> PreprocBranchState {
         use hir_def::execution_env::EnvFlags;
 
-        let (definite, possible, server_true, server_false, contradiction, modelled) =
-            match condition {
-                Some(cond) => (
+        let (
+            definite,
+            possible,
+            server_true,
+            server_false,
+            definite_mobile,
+            mobile,
+            contradiction,
+            modelled,
+        ) = match condition {
+            Some(cond) => {
+                let (definite_mobile, mobile) = cond.narrow_mobile_branch(
+                    &mut self.remaining_definite_mobile,
+                    &mut self.remaining_mobile,
+                );
+                (
                     cond.narrow_in_mode(&mut self.remaining_definite, server),
                     cond.possible_in_mode(&mut self.remaining_possible, server),
                     cond.possible_branch_in_mode(&mut self.remaining_server_true, true),
                     cond.possible_branch_in_mode(&mut self.remaining_server_false, false),
+                    definite_mobile,
+                    mobile,
                     cond.is_contradiction(),
-                    cond.is_env_modelled(),
-                ),
-                // A branch without a lowered condition (broken alignment) poisons
-                // the rest of the chain, including `#Иначе`.
-                None => {
-                    self.remaining_definite = EnvFlags::EMPTY;
-                    (
-                        EnvFlags::EMPTY,
-                        self.remaining_possible,
-                        self.remaining_server_true,
-                        self.remaining_server_false,
-                        false,
-                        false,
-                    )
-                }
-            };
+                    cond.is_mode_modelled(),
+                )
+            }
+            // A branch without a lowered condition (broken alignment) poisons
+            // the rest of the chain, including `#Иначе`.
+            None => {
+                self.remaining_definite = EnvFlags::EMPTY;
+                self.remaining_definite_mobile = 0;
+                (
+                    EnvFlags::EMPTY,
+                    self.remaining_possible,
+                    self.remaining_server_true,
+                    self.remaining_server_false,
+                    0,
+                    self.remaining_mobile,
+                    false,
+                    false,
+                )
+            }
+        };
         self.all_prior_modelled &= modelled;
         // `contradiction` covers a body whose environment is unknown: a
         // condition false under every valuation of its symbols
         // (`Сервер И Не Сервер`) is dropped whatever the environment.
         let in_dead_branch = self.parent_dead
             || contradiction
-            || (!self.parent_possible.is_empty() && possible.is_empty());
+            || (self.parent_possible_known && possible.is_empty() && mobile == 0);
         // Track nested server-mode impossibility separately so pre-existing
         // arity diagnostics keep their contract while checked-receiver narrowing
         // skips branches unreachable under every consistent `(env, server)` mode.
@@ -536,12 +568,16 @@ impl PreprocBranchCursor {
             || (self.parent_has_modes
                 && modelled
                 && server_true.is_empty()
-                && server_false.is_empty());
+                && server_false.is_empty()
+                && mobile == 0);
         PreprocBranchState {
             definite,
             possible,
+            possible_known: self.parent_possible_known,
             server_true,
             server_false,
+            definite_mobile,
+            mobile,
             in_dead_branch,
             in_dead_mode,
         }
@@ -567,18 +603,24 @@ impl PreprocBranchCursor {
         // `#Иначе` of a dropped branch is live: nothing it follows was
         // compiled, so it takes whatever is left.
         let in_dead_branch = self.parent_dead
-            || (!self.parent_possible.is_empty() && self.remaining_possible.is_empty());
+            || (self.parent_possible_known
+                && self.remaining_possible.is_empty()
+                && self.remaining_mobile == 0);
         let in_dead_mode = self.parent_dead_mode
             || in_dead_branch
             || (self.parent_has_modes
                 && self.all_prior_modelled
                 && self.remaining_server_true.is_empty()
-                && self.remaining_server_false.is_empty());
+                && self.remaining_server_false.is_empty()
+                && self.remaining_mobile == 0);
         PreprocBranchState {
             definite: self.remaining_definite,
             possible: self.remaining_possible,
+            possible_known: self.parent_possible_known,
             server_true: self.remaining_server_true,
             server_false: self.remaining_server_false,
+            definite_mobile: self.remaining_definite_mobile,
+            mobile: self.remaining_mobile,
             in_dead_branch,
             in_dead_mode,
         }
@@ -598,9 +640,11 @@ fn collect_body_compile_scopes(
                 stmt_id,
                 CompileEnvScope {
                     definite: state.definite,
-                    possible: (!state.possible.is_empty()).then_some(state.possible),
+                    possible: state.possible_known.then_some(state.possible),
                     server_true: state.server_true,
                     server_false: state.server_false,
+                    definite_mobile: state.definite_mobile,
+                    mobile: state.mobile,
                     dead_mode: state.in_dead_mode,
                 },
             );
@@ -633,14 +677,7 @@ fn collect_body_compile_scopes(
                 }
             }
             Stmt::PreprocIf(preproc) => {
-                let mut cursor = PreprocBranchCursor::new(
-                    state.definite,
-                    state.possible,
-                    state.server_true,
-                    state.server_false,
-                    state.in_dead_branch,
-                    state.in_dead_mode,
-                );
+                let mut cursor = PreprocBranchCursor::from_state(state);
                 let branch_state =
                     cursor.enter_in_mode(Some(&preproc.condition), scopes.server_mode);
                 cursor.record_choice(preproc.condition_range, branch_state, scopes);
@@ -878,9 +915,9 @@ enum ImplicitSelfSurface {
     },
     /// The module of an ordinary form whose main attribute is a LIST, a register's
     /// record set / record manager, or gives only the sidecar's own surface (`OwnOnly`)
-    /// rather than an object. Only bare READS are judged against it: a bare call keeps
-    /// its earlier verdict (silent), exactly as for `Unreadable`, and no object module
-    /// is consulted.
+    /// rather than an object. Bare-call absence stays silent (as for `Unreadable`),
+    /// while bare reads and guard-call shadowing consult the form/list/register surface
+    /// (including a register's `RecordSetModule` when present).
     OrdinaryFormRead {
         types: Vec<&'static str>,
         main: crate::form_self::OrdinaryFormReadMain,
@@ -1353,6 +1390,8 @@ struct GlobalCallableVariant {
 #[derive(Debug, Clone)]
 struct GlobalCallableExport {
     variants: Vec<GlobalCallableVariant>,
+    /// Every distinct module exporting this name (global common + application), for shadowing checks.
+    all_modules: Vec<hir_def::ModuleId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1446,6 +1485,10 @@ pub struct InferenceContext<'db> {
     /// such a call is the declared one, or the union of the types the body returns; whether the
     /// call may yield a value outside it is asked of the methods when a verdict needs it.
     user_call_targets: FxHashMap<ExprId, Vec<hir_def::MethodId>>,
+
+    /// Unshadowed one-argument platform `Тип("...")` / `Type("...")` calls, recorded at each
+    /// expression's own compilation mode.
+    platform_type_ctor_calls: FxHashSet<ExprId>,
 
     var_types: FxHashMap<NormName, TypeId>,
 
@@ -1574,9 +1617,11 @@ pub struct InferenceContext<'db> {
     /// [`Self::body_env`], those an enclosing condition could not decide stay
     /// in. Empty = unknown, unless [`Self::in_dead_branch`] holds.
     possible_env: hir_def::execution_env::EnvFlags,
+    possible_env_known: bool,
     /// Environments compatible with `Сервер = true` / `Сервер = false` at the current statement.
     possible_server_true: hir_def::execution_env::EnvFlags,
     possible_server_false: hir_def::execution_env::EnvFlags,
+    possible_mobile: u8,
 
     /// The statement walk is inside a `#Если` branch, or a method under a
     /// module-level one, that every environment of a known body decidably
@@ -1692,6 +1737,7 @@ pub(crate) struct TextFlow {
     pub(crate) torn_exports: Box<[NormName]>,
     pub(crate) shadow_facts: crate::static_string::CallShadowFacts,
     pub(crate) environments: Option<ModeMasks>,
+    pub(crate) mobile: u8,
     context_file: Option<FileId>,
     paired_base: Option<hir_def::ModuleId>,
     proceed_base: Option<hir_def::MethodId>,
@@ -1700,6 +1746,7 @@ pub(crate) struct TextFlow {
 #[derive(Default)]
 pub(crate) struct TextCompilation {
     pub(crate) environments: ModeMasks,
+    pub(crate) mobile: u8,
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,
@@ -1787,7 +1834,8 @@ impl TextFlow {
         owner: DefWithBodyId,
         implicit_locals: &FxHashMap<String, ImplicitLocalInfo>,
     ) -> Vec<TextCompilation> {
-        if self.environments.is_some_and(|env| env.iter().all(|e| e.is_empty())) {
+        if self.environments.is_some_and(|env| env.iter().all(|e| e.is_empty())) && self.mobile == 0
+        {
             return Vec::new();
         }
         let non_val_params = non_val_param_names(body);
@@ -1798,20 +1846,26 @@ impl TextFlow {
         if !body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::PreprocIf(_))) {
             return vec![TextCompilation {
                 environments: self.environments.unwrap_or_default(),
+                mobile: if self.environments.is_some() { self.mobile } else { 0 },
                 base_local_names,
                 ..Default::default()
             }];
         }
         let mut result: Vec<TextCompilation> = Vec::new();
         let environments = self.environments.unwrap_or_default();
-        let unknown = self.environments.is_none().then_some((0, Default::default()));
-        let modes = environments
+        let desktop_modes = environments
             .into_iter()
             .enumerate()
-            .flat_map(|(mode, mask)| mask.iter().map(move |env| (mode, env)));
-        for (mode, env) in modes.chain(unknown) {
+            .flat_map(|(mode, mask)| mask.iter().map(move |env| (Some((mode, env)), 0u8)));
+        let mobile_modes = hir_def::execution_env::MOBILE_RUNTIMES
+            .into_iter()
+            .filter(|&(bit, _)| self.environments.is_some() && (self.mobile & bit) != 0)
+            .map(|(bit, _)| (None, bit));
+        let unknown = self.environments.is_none().then_some((None, 0u8));
+        for (desktop, mobile) in desktop_modes.chain(mobile_modes).chain(unknown) {
+            let (mode, env) = desktop.unwrap_or((0, Default::default()));
             let mut scopes = BodyCompileScopes {
-                server_mode: self.environments.map(|_| mode == 1),
+                server_mode: desktop.map(|(m, _)| m == 1),
                 preproc_choices: Some(FxHashMap::default()),
                 ..Default::default()
             };
@@ -1822,8 +1876,11 @@ impl TextFlow {
                 PreprocBranchState {
                     definite: env,
                     possible: env,
+                    possible_known: self.environments.is_some(),
                     server_true: st,
                     server_false: sf,
+                    definite_mobile: mobile,
+                    mobile,
                     in_dead_branch: false,
                     in_dead_mode: false,
                 },
@@ -1831,7 +1888,10 @@ impl TextFlow {
             );
             let choices = scopes.preproc_choices.unwrap_or_default();
             if let Some(compilation) = result.iter_mut().find(|c| c.choices == choices) {
-                compilation.environments[mode] = compilation.environments[mode] | env;
+                if desktop.is_some() {
+                    compilation.environments[mode] = compilation.environments[mode] | env;
+                }
+                compilation.mobile |= mobile;
                 continue;
             }
             let excluded = body
@@ -1841,14 +1901,17 @@ impl TextFlow {
             // A conditional declaration owns the name only where the
             // declaration itself is guaranteed, not wherever it may occur.
             let mut declared_writes = FxHashSet::default();
-            if matches!(owner, DefWithBodyId::Method(_)) && !env.is_empty() {
+            if matches!(owner, DefWithBodyId::Method(_)) && (!env.is_empty() || mobile != 0) {
                 for (key, bindings) in scopes.bindings {
                     if !bindings.iter().any(|&stmt| {
                         matches!(body.stmt(stmt), Stmt::VarDecl { .. })
-                            && scopes
-                                .statements
-                                .get(&stmt)
-                                .is_some_and(|scope| scope.definite.contains(env))
+                            && scopes.statements.get(&stmt).is_some_and(|scope| {
+                                if mobile != 0 {
+                                    (scope.definite_mobile & mobile) == mobile
+                                } else {
+                                    scope.definite.contains(env)
+                                }
+                            })
                     }) {
                         continue;
                     }
@@ -1867,6 +1930,7 @@ impl TextFlow {
             environments[mode] = env;
             result.push(TextCompilation {
                 environments,
+                mobile,
                 choices,
                 excluded,
                 declared_writes,
@@ -1927,6 +1991,8 @@ impl TextFlow {
         let mut definite_writers = ModeMasks::default();
         let mut possible_writers = ModeMasks::default();
         let mut missing_variants = ModeMasks::default();
+        let (mut copies_m, mut pos_copies_m, mut def_writers_m, mut pos_writers_m, mut missing_m) =
+            (0u8, 0u8, 0u8, 0u8, 0u8);
         // Namesakes have contiguous ordinals. Reading those keys through the
         // first miss also observes a newly added variant without depending
         // on the whole interface of the target module.
@@ -1950,21 +2016,32 @@ impl TextFlow {
                 )
                 .unwrap_or(possible)
             };
-            for mode in 0..2 {
-                match variant.params.get(position) {
-                    Some(param) if param.is_val => {
+            let (def_m, pos_m) = form_self_members::method_all_runtime_modes(&metadata, &variant);
+            match variant.params.get(position) {
+                Some(param) if param.is_val => {
+                    copies_m |= def_m.mobile;
+                    pos_copies_m |= pos_m.mobile;
+                    for mode in 0..2 {
                         copies[mode] =
                             copies[mode] | (variant.preproc_modes.definite[mode] & target);
                         possible_copies[mode] =
                             possible_copies[mode] | (variant.preproc_modes.possible[mode] & target);
                     }
-                    Some(_) => {
+                }
+                Some(_) => {
+                    def_writers_m |= def_m.mobile;
+                    pos_writers_m |= pos_m.mobile;
+                    for mode in 0..2 {
                         definite_writers[mode] = definite_writers[mode]
                             | (variant.preproc_modes.definite[mode] & target);
                         possible_writers[mode] = possible_writers[mode]
                             | (variant.preproc_modes.possible[mode] & target);
                     }
-                    None => {
+                }
+                None => {
+                    missing_m |= pos_m.mobile;
+                    pos_writers_m |= pos_m.mobile;
+                    for mode in 0..2 {
                         missing_variants[mode] = missing_variants[mode]
                             | (variant.preproc_modes.possible[mode] & target);
                         possible_writers[mode] = possible_writers[mode]
@@ -1974,15 +2051,21 @@ impl TextFlow {
             }
         }
         if self.environments.is_none() {
-            let writes = definite_writers.iter().any(|env| !env.is_empty());
-            let copies_possible = possible_copies.iter().any(|env| !env.is_empty());
-            let has_missing = missing_variants.iter().any(|env| !env.is_empty());
-            if writes && !copies_possible && !has_missing && copies.iter().all(|env| env.is_empty())
+            let writes = definite_writers.iter().any(|env| !env.is_empty()) || def_writers_m != 0;
+            let copies_possible =
+                possible_copies.iter().any(|env| !env.is_empty()) || pos_copies_m != 0;
+            let has_missing = missing_variants.iter().any(|env| !env.is_empty()) || missing_m != 0;
+            if writes
+                && !copies_possible
+                && !has_missing
+                && copies.iter().all(|env| env.is_empty())
+                && copies_m == 0
             {
                 return Rebinding::Certain;
             }
             return if possible_writers.iter().all(|env| env.is_empty())
-                && copies.iter().any(|env| !env.is_empty())
+                && pos_writers_m == 0
+                && (copies.iter().any(|env| !env.is_empty()) || copies_m != 0)
             {
                 Rebinding::Cannot
             } else {
@@ -2013,6 +2096,23 @@ impl TextFlow {
                 certain = false;
             }
         }
+        if compilation.mobile != 0 {
+            saw_caller = true;
+            if (compilation.mobile & (pos_copies_m | missing_m)) != 0 {
+                certain = false;
+            } else {
+                let missing = compilation.mobile & !def_writers_m;
+                let mob_srv = hir_def::execution_env::MOBILE_SERVER;
+                let remote_ok = missing == hir_def::execution_env::MOBILE_APP_CLIENT
+                    && remote_callers.contains(EnvFlags::MOBILE_CLIENT)
+                    && (def_writers_m & mob_srv) == mob_srv
+                    && (pos_copies_m & mob_srv) == 0
+                    && (missing_m & mob_srv) == 0;
+                if missing != 0 && !remote_ok {
+                    certain = false;
+                }
+            }
+        }
         if saw_caller && certain {
             return Rebinding::Certain;
         }
@@ -2032,6 +2132,23 @@ impl TextFlow {
             {
                 return Rebinding::Unattested;
             }
+        }
+        if compilation.mobile != 0 {
+            if (compilation.mobile & pos_writers_m) != 0 {
+                return Rebinding::Unattested;
+            }
+            let missing = compilation.mobile & !copies_m;
+            let mob_srv = hir_def::execution_env::MOBILE_SERVER;
+            let remote_ok = missing == hir_def::execution_env::MOBILE_APP_CLIENT
+                && remote_callers.contains(EnvFlags::MOBILE_CLIENT)
+                && (copies_m & mob_srv) == mob_srv
+                && (pos_writers_m & mob_srv) == 0;
+            if missing != 0 && !remote_ok {
+                return Rebinding::Unattested;
+            }
+        }
+        if !saw_caller {
+            return Rebinding::Unattested;
         }
         Rebinding::Cannot
     }
@@ -2102,6 +2219,8 @@ pub struct BodyInferenceResult {
     pub(crate) open_result: bool,
     /// Call sites and arguments read through open values that must not trigger argument diagnostics.
     pub(crate) open_arg_suppressions: OpenArgSuppressions,
+    /// Unshadowed one-argument platform `Тип("...")` / `Type("...")` calls in this body.
+    pub platform_type_ctor_calls: FxHashSet<ExprId>,
 }
 
 impl BodyInferenceResult {
@@ -2132,6 +2251,7 @@ impl BodyInferenceResult {
             spreadsheet_style_constructors: Box::default(),
             open_result: false,
             open_arg_suppressions: OpenArgSuppressions::default(),
+            platform_type_ctor_calls: FxHashSet::default(),
         }
     }
 }
@@ -2167,6 +2287,7 @@ pub struct ModuleCodeInferenceResult {
     pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
     pub(crate) open_arg_suppressions: OpenArgSuppressions,
+    pub platform_type_ctor_calls: FxHashSet<ExprId>,
 }
 
 impl Default for ModuleCodeInferenceResult {
@@ -2194,6 +2315,7 @@ impl Default for ModuleCodeInferenceResult {
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
             open_arg_suppressions: OpenArgSuppressions::default(),
+            platform_type_ctor_calls: FxHashSet::default(),
         }
     }
 }
@@ -2227,6 +2349,7 @@ impl ModuleCodeInferenceResult {
             form_data_metadata_calls: body.form_data_metadata_calls,
             spreadsheet_style_constructors: body.spreadsheet_style_constructors,
             open_arg_suppressions: body.open_arg_suppressions,
+            platform_type_ctor_calls: body.platform_type_ctor_calls,
         }
     }
 }
@@ -2402,6 +2525,13 @@ impl InferOwnerResult {
         match self {
             InferOwnerResult::Method(r) => &r.call_arg_bindings,
             InferOwnerResult::ModuleCode(r) => &r.call_arg_bindings,
+        }
+    }
+
+    pub fn is_platform_type_ctor_call(&self, expr: ExprId) -> bool {
+        match self {
+            InferOwnerResult::Method(r) => r.platform_type_ctor_calls.contains(&expr),
+            InferOwnerResult::ModuleCode(r) => r.platform_type_ctor_calls.contains(&expr),
         }
     }
 
@@ -2730,6 +2860,16 @@ pub fn owner_possible_env_modes(
     InferenceContext::owner_possible_env_modes_for(db, file_id, None, owner)
 }
 
+/// Possible desktop and mobile compilation modes of `owner` in `file_id`, narrowed
+/// by module metadata, compilation directives, and enclosing `#Если` conditions.
+pub fn owner_compilation_modes(
+    db: &dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+) -> hir_def::execution_env::CompilationModes {
+    InferenceContext::owner_compilation_modes_for(db, file_id, None, owner).1
+}
+
 /// Canonical folded (`NormName::as_str`) names of module-level `Перем` declarations and
 /// application-module exported variables actually referenced in `body` and not unconditionally
 /// shadowed by a parameter or a local binding outside `#Если` branches. Reads
@@ -2879,70 +3019,10 @@ pub fn platform_call_effects<'db>(
     context.proven_call_effects()
 }
 
-fn routed_inference_context<'db>(
-    db: &'db dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    effective: Option<EffectiveModuleId<'db>>,
-    weaving: Option<hir_def::weaving::WeavingModuleId<'db>>,
-) -> Option<InferenceContext<'db>> {
-    if effective.is_some_and(|route| route.ext_file(db) != file_id)
-        || weaving.is_some_and(|route| route.ext_file(db) != file_id)
-    {
-        return None;
-    }
-    // A physical method's proofs must not depend on other bodies or their offsets.
-    // Weaving changes the resolver but keeps the physical lowering.
-    let body = if let Some(eid) = effective {
-        let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
-        match owner {
-            DefWithBodyId::Method(key) => Arc::clone(&bodies.lower_result(key)?.result.body),
-            DefWithBodyId::ModuleCode => Arc::clone(bodies.module_code_arc()?),
-        }
-    } else {
-        match owner {
-            DefWithBodyId::Method(local_id) => {
-                let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
-                Arc::clone(&db.method_lower(MethodIdInput::new(db, method))?.body)
-            }
-            DefWithBodyId::ModuleCode => {
-                let lower =
-                    hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
-                Arc::clone(&lower.body)
-            }
-        }
-    };
-    let context = if let Some(eid) = effective {
-        let changed = matches!(owner, DefWithBodyId::Method(key)
-            if hir_def::effective_module::changed_method_keys(db, eid).contains(&key));
-        InferenceContext::new_effective(
-            db,
-            eid.base_file(db),
-            changed.then_some(eid.ext_file(db)),
-            hir_def::effective_module::module_interface_effective(db, eid),
-            owner,
-            &body,
-        )
-    } else if let Some(wid) = weaving {
-        InferenceContext::new_weaving(
-            db,
-            file_id,
-            hir_def::ModuleId::new(wid.base_file(db)),
-            owner,
-            &body,
-        )
-    } else {
-        InferenceContext::new_impl(
-            db,
-            file_id,
-            None,
-            owner,
-            InferenceContext::own_flow(owner, &body),
-            false,
-        )
-    };
-    Some(context)
-}
+pub use form_self_members::routed_owner_compilation_modes;
+use form_self_members::{
+    effective_body_env, routed_inference_context, weaving_body_env, RoutedEnv,
+};
 
 fn platform_global_is_callable(name: &Name) -> bool {
     builtin::builtin_functions().get(name.as_str()).is_some()
@@ -3046,14 +3126,21 @@ impl<'db> InferenceContext<'db> {
         let keep_possible_env = with_body_env
             || db.module_metadata(hir_def::ModuleId::new(file_id)).module_type
                 == bsl_metadata::ModuleType::CommonModule;
-        let (possible_env, initial_st, initial_sf) = if !keep_possible_env {
+        let (possible_env, initial_modes) = if !keep_possible_env {
             let (st, sf) = hir_def::execution_env::initial_server_mode_envs(
                 hir_def::execution_env::EnvFlags::ALL,
             );
-            (None, st, sf)
+            let mobile =
+                Self::owner_compilation_modes_for(db, file_id, local_symbols.as_deref(), owner)
+                    .1
+                    .mobile;
+            (None, hir_def::execution_env::CompilationModes { desktop: [sf, st], mobile })
         } else {
-            Self::owner_possible_env_modes_for(db, file_id, local_symbols.as_deref(), owner)
+            Self::owner_compilation_modes_for(db, file_id, local_symbols.as_deref(), owner)
         };
+        let initial_st = initial_modes.desktop[1];
+        let initial_sf = initial_modes.desktop[0];
+        let initial_mobile = initial_modes.mobile;
         let body_env = if !with_body_env {
             hir_def::execution_env::EnvFlags::EMPTY
         } else {
@@ -3072,9 +3159,13 @@ impl<'db> InferenceContext<'db> {
                 }
             }
         };
-        let initial_dead_branch = possible_env.is_some_and(|possible| possible.is_empty());
+        let initial_dead_branch =
+            possible_env.is_some_and(|possible| possible.is_empty()) && initial_mobile == 0;
         let initial_dead_mode = initial_dead_branch
-            || (with_body_env && initial_st.is_empty() && initial_sf.is_empty());
+            || (with_body_env
+                && initial_st.is_empty()
+                && initial_sf.is_empty()
+                && initial_mobile == 0);
         let mut scopes = BodyCompileScopes::default();
         collect_body_compile_scopes(
             body,
@@ -3082,8 +3173,11 @@ impl<'db> InferenceContext<'db> {
             PreprocBranchState {
                 definite: body_env,
                 possible: possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
+                possible_known: possible_env.is_some(),
                 server_true: initial_st,
                 server_false: initial_sf,
+                definite_mobile: initial_mobile,
+                mobile: initial_mobile,
                 in_dead_branch: initial_dead_branch,
                 in_dead_mode: initial_dead_mode,
             },
@@ -3197,12 +3291,15 @@ impl<'db> InferenceContext<'db> {
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
             user_call_targets: FxHashMap::default(),
+            platform_type_ctor_calls: FxHashSet::default(),
             body_env,
             checked_env: opts.checked_environments,
             in_uncompiled_branch: false,
             possible_env: possible_env.unwrap_or(hir_def::execution_env::EnvFlags::EMPTY),
+            possible_env_known: possible_env.is_some(),
             possible_server_true: initial_st,
             possible_server_false: initial_sf,
+            possible_mobile: initial_mobile,
             in_dead_branch: initial_dead_branch,
             in_dead_mode: initial_dead_mode,
             owner_is_dead: initial_dead_branch,
@@ -3421,10 +3518,17 @@ impl<'db> InferenceContext<'db> {
                     let variant = GlobalCallableVariant { method, host: entry.host };
                     match callables.entry(key) {
                         std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(GlobalCallableExport { variants: vec![variant] });
+                            slot.insert(GlobalCallableExport {
+                                variants: vec![variant],
+                                all_modules: vec![method.module],
+                            });
                         }
-                        std::collections::hash_map::Entry::Occupied(mut slot)
-                            if slot.get().variants.iter().all(|v| {
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let export = slot.get_mut();
+                            if !export.all_modules.contains(&method.module) {
+                                export.all_modules.push(method.module);
+                            }
+                            if export.variants.iter().all(|v| {
                                 matches!(
                                     v.host,
                                     hir_def::resolver::GlobalExportHost::ApplicationModule(_)
@@ -3432,11 +3536,10 @@ impl<'db> InferenceContext<'db> {
                             }) && matches!(
                                 entry.host,
                                 hir_def::resolver::GlobalExportHost::ApplicationModule(_)
-                            ) =>
-                        {
-                            slot.get_mut().variants.push(variant);
+                            ) {
+                                export.variants.push(variant);
+                            }
                         }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
                     }
                 }
             }
@@ -3455,6 +3558,15 @@ impl<'db> InferenceContext<'db> {
                         export.availability = export.availability.union(availability)
                     })
                     .or_insert(GlobalReadableExport { availability });
+            }
+        }
+        for (key, module) in
+            common.extra_callable_modules.into_iter().chain(application.extra_callable_modules)
+        {
+            if let Some(export) = callables.get_mut(&key) {
+                if !export.all_modules.contains(&module) {
+                    export.all_modules.push(module);
+                }
             }
         }
         let callables = Arc::new(callables);
@@ -3477,65 +3589,6 @@ impl<'db> InferenceContext<'db> {
             &metadata,
             &self.db.env_options_for_file(self.context_file_id),
         )
-    }
-
-    /// Whether `decl` is not dropped by a preprocessor contradiction and can compile in at least
-    /// one `(env, server)` mode reachable by the current statement.
-    fn is_method_reachable_here(&self, decl: &hir_def::module_interface::MethodDecl) -> bool {
-        !decl.preproc_contradiction
-            && (self.possible_env.is_empty()
-                || (decl.preproc_env | decl.preproc_undecided).intersects(self.possible_env))
-            && ((self.possible_server_true.is_empty() && self.possible_server_false.is_empty())
-                || decl.preproc_server_true.intersects(self.possible_server_true)
-                || decl.preproc_server_false.intersects(self.possible_server_false))
-    }
-
-    /// All declarations of `name` in this module (or its effective extension / weaving base)
-    /// that are reachable in the current compilation mode.
-    fn find_reachable_local_methods(
-        &self,
-        name: &Name,
-    ) -> Vec<Arc<hir_def::module_interface::MethodDecl>> {
-        let key = NormName::intern(name.as_str());
-        let mut out = Vec::new();
-        let collect_in_module =
-            |module: hir_def::ModuleId,
-             out: &mut Vec<Arc<hir_def::module_interface::MethodDecl>>| {
-                if self.db.interface_method_named(module, name).is_none() {
-                    return;
-                }
-                let mut ordinal = 0u32;
-                while let Some(decl) = self.db.interface_method(hir_def::MethodId {
-                    module,
-                    local_id: hir_def::MethodKey { name: key, ordinal },
-                }) {
-                    if self.is_method_reachable_here(&decl) {
-                        out.push(decl);
-                    }
-                    ordinal += 1;
-                }
-            };
-        match &self.local_symbols {
-            Some(symbols) => {
-                for m in symbols.find_methods(name) {
-                    if self.is_method_reachable_here(m) {
-                        out.push(Arc::new(m.clone()));
-                    }
-                }
-                if out.is_empty() {
-                    if let Some(ext) = self.effective_extension {
-                        collect_in_module(ext, &mut out);
-                    }
-                }
-            }
-            None => collect_in_module(hir_def::ModuleId::new(self.context_file_id), &mut out),
-        }
-        if out.is_empty() {
-            if let Some(base) = self.weaving_base {
-                collect_in_module(base, &mut out);
-            }
-        }
-        out
     }
 
     /// The first declaration of `name` in this module (or its effective extension / weaving base)
@@ -4082,14 +4135,9 @@ impl<'db> InferenceContext<'db> {
     /// name over, in the Local → Module → Global-CM → Platform order the call
     /// path itself applies.
     fn constructed_type_name<'b>(&mut self, body: &'b Body, arg: ExprIdx) -> Option<&'b str> {
-        if let Some(text) = crate::type_literal::bare_string_literal(body, arg) {
-            return Some(text.trim());
-        }
-        let (callee, text) = crate::type_literal::type_ctor_literal(body, arg)?;
-        if self.is_call_name_shadowed(callee) {
-            return None;
-        }
-        Some(text.trim())
+        crate::type_literal::constructed_type_name(body, arg, |callee| {
+            self.is_guard_call_shadowed(callee)
+        })
     }
 
     /// The one member of a platform method's return union that its `Тип`
@@ -4149,7 +4197,7 @@ impl<'db> InferenceContext<'db> {
     /// function and X lowers to a known type.
     fn literal_type_argument(&mut self, body: &Body, arg: ExprIdx) -> Option<TypeId> {
         let (callee, text) = crate::type_literal::type_ctor_literal(body, arg)?;
-        if self.is_call_name_shadowed(callee) {
+        if self.is_guard_call_shadowed(callee) {
             return None;
         }
         let named = crate::lower::type_string::lower_constructed_type_name_typeid(self.db, text);
@@ -4256,7 +4304,9 @@ impl<'db> InferenceContext<'db> {
 
     fn proven_platform_global_calls(&mut self) -> FxHashSet<ExprId> {
         self.global_export_map();
-        if !self.db.workspace_load_complete()
+        if self.in_dead_branch
+            || self.in_dead_mode
+            || !self.db.workspace_load_complete()
             || self.global_surface_incomplete
             || self.implicit_self_surface_blocks_global_call_proof()
         {
@@ -4449,13 +4499,6 @@ impl<'db> InferenceContext<'db> {
         names.iter().any(|name| self.is_guard_call_shadowed(name))
     }
 
-    fn is_guard_call_shadowed(&mut self, name: &Name) -> bool {
-        self.is_call_name_shadowed(name)
-            || self.global_surface_partly_unknown
-            || self.implicit_self_surface_partly_unknown()
-            || self.bare_receiver_shadows_global_call(name, 1)
-    }
-
     /// Whether an unread owner or form surface prevents ruling out an implicit-receiver shadow
     /// on this module, while preserving positive platform-call narrowing in config-less buffers
     /// whose `ModuleType` is `Unknown`.
@@ -4491,31 +4534,6 @@ impl<'db> InferenceContext<'db> {
             }
             _ => true,
         }
-    }
-
-    fn is_call_name_shadowed(&mut self, name: &Name) -> bool {
-        // Variables are NOT asked: BSL keeps names of variables and of methods
-        // apart, so `Имя(...)` is looked up among methods even where a local
-        // `Имя` exists. The BSP idiom `КаталогПрограммы = КаталогПрограммы();`
-        // is exactly that, 17 times over on a real configuration — treating the
-        // local as an owner would silence every one of them.
-        // A module-level `Перем` is a variable too and is not asked either: a module
-        // `Перем СтрДлина` leaves `СтрДлина("abcd")` calling the platform function
-        // (checked on 8.3.17 and 8.3.27).
-        let key = NormName::intern(name.as_str());
-        if self.bare_module_method_exists(name) {
-            return true;
-        }
-        let possible_env = self.possible_env;
-        self.global_export_map().get(&key).is_some_and(|export| {
-            export.variants.iter().any(|v| {
-                self.db.interface_method(v.method).is_none_or(|decl| {
-                    !decl.preproc_contradiction
-                        && (possible_env.is_empty()
-                            || (decl.preproc_env | decl.preproc_undecided).intersects(possible_env))
-                })
-            })
-        })
     }
 
     fn record_notify_constructor_environment(
@@ -4768,10 +4786,17 @@ impl<'db> InferenceContext<'db> {
         if let Some(env) = self.routed_env {
             return env.configured;
         }
-        let env = self.possible_env;
-        if env.is_empty() {
-            return None;
+        if !self.possible_env_known {
+            let (all_st, all_sf) = hir_def::execution_env::initial_server_mode_envs(
+                hir_def::execution_env::EnvFlags::ALL,
+            );
+            let unconstrained = self.possible_server_true == all_st
+                && self.possible_server_false == all_sf
+                && self.possible_mobile == hir_def::execution_env::MOBILE_ALL;
+            return (!unconstrained)
+                .then_some([self.possible_server_false, self.possible_server_true]);
         }
+        let env = self.possible_env;
         if let DefWithBodyId::Method(local_id) = self.owner {
             let module = hir_def::ModuleId::new(self.context_file_id);
             if let Some(decl) = self.db.interface_method(hir_def::MethodId { module, local_id }) {
@@ -4833,6 +4858,7 @@ impl<'db> InferenceContext<'db> {
                 local_writes,
                 visible_export_writes,
                 environments: self.text_environments(),
+                mobile: self.routed_env.map_or(self.possible_mobile, |env| env.mobile),
                 context_file: Some(self.context_file_id),
                 paired_base: self.paired_base(),
                 proceed_base: self.proceed_base,
@@ -4866,6 +4892,7 @@ impl<'db> InferenceContext<'db> {
             spreadsheet_style_constructors,
             open_result,
             open_arg_suppressions,
+            platform_type_ctor_calls: self.platform_type_ctor_calls,
         }
     }
 
@@ -7852,22 +7879,27 @@ impl<'db> InferenceContext<'db> {
                 let parent_possible = self.possible_env;
                 let parent_st = self.possible_server_true;
                 let parent_sf = self.possible_server_false;
+                let parent_mobile = self.possible_mobile;
                 let parent_uncompiled = self.in_uncompiled_branch;
                 let parent_dead = self.in_dead_branch;
                 let parent_dead_mode = self.in_dead_mode;
-                let mut cursor = PreprocBranchCursor::new(
-                    parent,
-                    parent_possible,
-                    parent_st,
-                    parent_sf,
-                    parent_dead,
-                    parent_dead_mode,
-                );
+                let mut cursor = PreprocBranchCursor::from_state(PreprocBranchState {
+                    definite: parent,
+                    possible: parent_possible,
+                    possible_known: self.possible_env_known,
+                    server_true: parent_st,
+                    server_false: parent_sf,
+                    definite_mobile: parent_mobile,
+                    mobile: parent_mobile,
+                    in_dead_branch: parent_dead,
+                    in_dead_mode: parent_dead_mode,
+                });
                 let enter = |this: &mut Self, state: PreprocBranchState| {
                     this.body_env = state.definite;
                     this.possible_env = state.possible;
                     this.possible_server_true = state.server_true;
                     this.possible_server_false = state.server_false;
+                    this.possible_mobile = state.mobile;
                     this.in_uncompiled_branch = parent_uncompiled || state.definite.is_empty();
                     this.in_dead_branch = state.in_dead_branch;
                     this.in_dead_mode = state.in_dead_mode;
@@ -7886,6 +7918,7 @@ impl<'db> InferenceContext<'db> {
                 self.possible_env = parent_possible;
                 self.possible_server_true = parent_st;
                 self.possible_server_false = parent_sf;
+                self.possible_mobile = parent_mobile;
                 self.in_uncompiled_branch = parent_uncompiled;
                 self.in_dead_branch = parent_dead;
                 self.in_dead_mode = parent_dead_mode;
@@ -8024,6 +8057,16 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Call { callee, args } => {
                 self.note_query_call_site(expr_id);
+                if !self.in_dead_branch && !self.in_dead_mode {
+                    let body = Arc::clone(&self.body);
+                    if let Some((callee_name, _)) =
+                        crate::type_literal::type_ctor_literal(&body, expr_id.to_idx())
+                    {
+                        if !self.is_guard_call_shadowed(callee_name) {
+                            self.platform_type_ctor_calls.insert(expr_id);
+                        }
+                    }
+                }
                 let converted_args: Vec<ExprId> =
                     args.iter().map(|&arg| ExprId::from_idx(arg)).collect();
                 self.infer_call(expr_id, ExprId::from_idx(*callee), &converted_args)
@@ -9778,7 +9821,8 @@ impl<'db> InferenceContext<'db> {
         if let Some(name) = &bare_callee_name {
             let name = name.clone();
             if let Some(category) = guarded_global_call(name.as_str()) {
-                if !self.is_call_name_shadowed(&name) {
+                if !self.in_dead_branch && !self.in_dead_mode && !self.is_call_name_shadowed(&name)
+                {
                     self.push_inference_diagnostic(InferenceDiagnostic::GuardedCall {
                         expr: callee,
                         category,
@@ -10255,8 +10299,10 @@ impl<'db> InferenceContext<'db> {
         if self.bare_receiver_global_method(name, argument_count).is_some() {
             return true;
         }
-        matches!(self.implicit_self_surface(), ImplicitSelfSurface::OrdinaryForm { .. })
-            && self.implicit_receiver_owns_method(name)
+        matches!(
+            self.implicit_self_surface(),
+            ImplicitSelfSurface::OrdinaryForm { .. } | ImplicitSelfSurface::OrdinaryFormRead { .. }
+        ) && self.implicit_receiver_owns_method(name)
     }
 
     /// Whether a variable answers `name` as a value: a parameter or `Перем` of the
@@ -10376,9 +10422,10 @@ impl<'db> InferenceContext<'db> {
                 types.iter().any(|ty| data.get_method(ty, name.as_str()).is_some())
                     || self.form_owner_owns_method(owner.0, &owner.1, name)
             }
-            ImplicitSelfSurface::None
-            | ImplicitSelfSurface::Unreadable
-            | ImplicitSelfSurface::OrdinaryFormRead { .. } => false,
+            ImplicitSelfSurface::OrdinaryFormRead { types, main } => {
+                self.ordinary_form_read_owns_method(&types, &main, name)
+            }
+            ImplicitSelfSurface::None | ImplicitSelfSurface::Unreadable => false,
         }
     }
 
@@ -10403,7 +10450,9 @@ impl<'db> InferenceContext<'db> {
         }
         match self.get_resolver().resolve_object_module_method(self.db, mdo_type, owner_name, name)
         {
-            Ok(method) => method.is_export,
+            Ok(method) => {
+                self.has_reachable_export(method.method_id.module, name).unwrap_or(method.is_export)
+            }
             Err(_) => false,
         }
     }
@@ -11595,6 +11644,7 @@ pub fn infer_effective<'db>(
             &Arc::new(body.clone()),
         );
         ctx.set_local_effective_returns(Arc::clone(&effective_returns));
+        ctx.apply_routed_env(effective_body_env(db, eid, DefWithBodyId::ModuleCode));
         ctx.infer_all();
         fold_body(&mut result, &ctx.finish());
     }
@@ -11611,6 +11661,7 @@ pub fn infer_effective<'db>(
             &Arc::new(body.clone()),
         );
         ctx.set_local_effective_returns(Arc::clone(&effective_returns));
+        ctx.apply_routed_env(effective_body_env(db, eid, owner));
         ctx.infer_all();
         let body_result = ctx.finish();
         if changed {
@@ -11758,7 +11809,7 @@ fn infer_effective_owner_with_query_facts(
         (effective_method_returns(db, eid), false, 0)
     };
     ctx.set_local_effective_returns(returns);
-    ctx.routed_env = Some(effective_body_env(db, eid, owner));
+    ctx.apply_routed_env(effective_body_env(db, eid, owner));
     if defer_query_facts {
         ctx.defer_query_facts();
         ctx.defer_reaching_definitions_with_limit(work_limit.saturating_sub(returns_spent));
@@ -11774,142 +11825,6 @@ fn finish_owner_inference(owner: DefWithBodyId, result: BodyInferenceResult) -> 
         DefWithBodyId::ModuleCode => {
             InferOwnerResult::ModuleCode(Arc::new(ModuleCodeInferenceResult::from_body(result)))
         }
-    }
-}
-
-/// Routed inference disables ordinary availability checks. Both projections
-/// still need the same source declaration, but notifications deliberately
-/// consider clients that the current compilation configuration may exclude.
-#[derive(Clone, Copy)]
-struct RoutedEnv {
-    without_form: bool,
-    notify_definite: hir_def::execution_env::EnvFlags,
-    notify_possible: hir_def::execution_env::EnvFlags,
-    configured: Option<ModeMasks>,
-}
-
-impl RoutedEnv {
-    const UNKNOWN: Self = Self {
-        without_form: false,
-        notify_definite: hir_def::execution_env::EnvFlags::EMPTY,
-        notify_possible: hir_def::execution_env::EnvFlags::ALL,
-        configured: None,
-    };
-
-    fn for_declaration(
-        db: &dyn HirDatabase,
-        module: hir_def::ModuleId,
-        declaration: Option<&hir_def::MethodDecl>,
-    ) -> Self {
-        use hir_def::execution_env::{self, EnvFlags};
-        let metadata = db.module_metadata(module);
-        let options = crate::method_environment::notify_env_options();
-        let configured = crate::method_environment::possible_declaration_env(
-            db,
-            module.file_id,
-            &metadata,
-            declaration,
-            &db.env_options_for_file(module.file_id),
-        );
-        let Some(decl) = declaration else {
-            return Self {
-                without_form: false,
-                notify_definite: execution_env::module_code_env(&metadata, &options),
-                notify_possible: execution_env::possible_module_code_env(&metadata, &options),
-                configured: configured.map(|env| [env; 2]),
-            };
-        };
-        if decl.preproc_contradiction {
-            return Self {
-                without_form: false,
-                notify_definite: EnvFlags::EMPTY,
-                notify_possible: EnvFlags::EMPTY,
-                configured: Some([EnvFlags::EMPTY; 2]),
-            };
-        }
-        let possible = decl.preproc_env | decl.preproc_undecided;
-        Self {
-            without_form: !crate::method_environment::method_has_form_context(Some(decl)),
-            notify_definite: execution_env::body_env(&metadata, &decl.directives, &options)
-                & decl.preproc_env,
-            notify_possible: execution_env::possible_body_env(
-                &metadata,
-                &decl.directives,
-                &options,
-            ) & possible,
-            configured: configured.map(|env| decl.preproc_modes.possible.map(|mask| env & mask)),
-        }
-    }
-}
-
-fn effective_body_env(
-    db: &dyn HirDatabase,
-    eid: EffectiveModuleId<'_>,
-    owner: DefWithBodyId,
-) -> RoutedEnv {
-    let module = hir_def::ModuleId::new(eid.base_file(db));
-    match owner {
-        DefWithBodyId::Method(local_id) => {
-            let method = hir_def::MethodId { module, local_id };
-            let interface = hir_def::effective_module::module_interface_effective(db, eid);
-            let Some(declaration) = interface.find_method_by_id(method) else {
-                return RoutedEnv::UNKNOWN;
-            };
-            RoutedEnv::for_declaration(db, module, Some(declaration))
-        }
-        DefWithBodyId::ModuleCode => RoutedEnv::for_declaration(db, module, None),
-    }
-}
-
-fn weaving_body_env(
-    db: &dyn HirDatabase,
-    wid: WeavingModuleId<'_>,
-    facts: &WeavingProceedFacts,
-    owner: DefWithBodyId,
-) -> RoutedEnv {
-    let ext_file = wid.ext_file(db);
-    let base_file = wid.base_file(db);
-    let base_module = hir_def::ModuleId::new(base_file);
-    let ext_module = hir_def::ModuleId::new(ext_file);
-    let DefWithBodyId::Method(local_id) = owner else {
-        return RoutedEnv::for_declaration(db, ext_module, None);
-    };
-
-    let ext_method = hir_def::MethodId { module: ext_module, local_id };
-    let Some(ext_declaration) = db.interface_method(ext_method) else {
-        return RoutedEnv::UNKNOWN;
-    };
-    let Some(interception) = facts.interceptions.get(&local_id) else {
-        return RoutedEnv::for_declaration(db, ext_module, Some(&ext_declaration));
-    };
-    let ext_possible = ext_declaration.preproc_env | ext_declaration.preproc_undecided;
-    let declarations =
-        db.module_interface_ref(base_module).find_methods(&Name::new(&interception.target));
-    let Some((first, rest)) = declarations.split_first() else {
-        return RoutedEnv::UNKNOWN;
-    };
-    let base = RoutedEnv::for_declaration(db, base_module, Some(first));
-    // Notification availability follows the selected declaration as before;
-    // a forwarded write can reach any compiled variant of the same target.
-    let mut configured = base.configured;
-    let ext_modes = ext_declaration.preproc_modes.possible;
-    let may_have_form = |env: RoutedEnv| {
-        !env.without_form
-            && env
-                .configured
-                .is_none_or(|masks| masks.into_iter().zip(ext_modes).any(|(a, b)| a.intersects(b)))
-    };
-    let mut without_form = !may_have_form(base);
-    for decl in rest {
-        let other = RoutedEnv::for_declaration(db, base_module, Some(decl));
-        configured = configured.zip(other.configured).map(|(a, b)| [a[0] | b[0], a[1] | b[1]]);
-        without_form &= !may_have_form(other);
-    }
-    RoutedEnv {
-        without_form,
-        notify_definite: base.notify_definite & ext_declaration.preproc_env,
-        notify_possible: base.notify_possible & ext_possible,
-        configured: configured.map(|env| [env[0] & ext_modes[0], env[1] & ext_modes[1]]),
     }
 }
 
@@ -12066,7 +11981,7 @@ fn infer_weaving_owner_with_query_facts(
 
     let mut ctx =
         InferenceContext::new_weaving(db, ext_file, base_module, owner, &Arc::new(body.clone()));
-    ctx.routed_env = Some(weaving_body_env(db, wid, &facts, owner));
+    ctx.apply_routed_env(weaving_body_env(db, wid, &facts, owner));
     if defer_query_facts {
         ctx.defer_query_facts();
         ctx.defer_reaching_definitions_with_limit(work_limit.saturating_sub(base_spent));
@@ -12141,18 +12056,21 @@ pub fn infer_weaving<'db>(
             DefWithBodyId::ModuleCode,
             &Arc::new(body.clone()),
         );
+        ctx.apply_routed_env(weaving_body_env(db, wid, &proceed, DefWithBodyId::ModuleCode));
         ctx.infer_all();
         fold_body(&mut result, &ctx.finish());
     }
 
     for (local_id, body) in module_bodies.iter_bodies() {
+        let owner = DefWithBodyId::Method(local_id);
         let mut ctx = InferenceContext::new_weaving(
             db,
             ext_file,
             base_module,
-            DefWithBodyId::Method(local_id),
+            owner,
             &Arc::new(body.clone()),
         );
+        ctx.apply_routed_env(weaving_body_env(db, wid, &proceed, owner));
         if let Some(ret) = proceed.returns.get(&local_id) {
             ctx.set_proceed_return(*ret);
         }
@@ -13085,5 +13003,18 @@ mod tests {
         );
         assert_eq!(argument_passing_in_binding(&binding, 2, |_, _| None), None);
         assert_eq!(argument_passing_in_binding(&binding, 0, |_, _| None), None);
+    }
+
+    #[test]
+    fn platform_type_ctor_calls_are_counted_in_heap_estimates() {
+        let mut r = ModuleCodeInferenceResult::default();
+        let before = heap_estimate::module_code_inference_result_heap(&Arc::new(
+            ModuleCodeInferenceResult::default(),
+        ));
+        for i in 0..256u32 {
+            r.platform_type_ctor_calls.insert(ExprId::from_raw(i.into()));
+        }
+        let after = heap_estimate::module_code_inference_result_heap(&Arc::new(r));
+        assert!(after > before);
     }
 }

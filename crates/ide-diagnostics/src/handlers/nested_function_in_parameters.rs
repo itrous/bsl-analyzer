@@ -88,7 +88,7 @@ pub fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the walk hands the body context to each call check")]
 fn check_body_calls(
     body: &Body,
     source_map: &BodySourceMap,
@@ -288,7 +288,7 @@ fn find_type_name_or_new_keyword(node: &SyntaxNode) -> Option<SyntaxToken> {
     new_keyword
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the walk hands the body context to each call check")]
 fn check_call_expr(
     expr_id: ExprId,
     callee: ExprId,
@@ -345,7 +345,7 @@ fn check_call_expr(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the walk hands the body context to each call check")]
 fn check_method_call_expr(
     expr_id: ExprId,
     method: &Name,
@@ -396,7 +396,7 @@ fn check_method_call_expr(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the walk hands the body context to each call check")]
 fn check_new_expr(
     expr_id: ExprId,
     type_name: &Option<Name>,

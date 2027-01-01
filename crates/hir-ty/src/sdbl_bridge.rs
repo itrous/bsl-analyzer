@@ -12,7 +12,6 @@ use bsl_types::kind::{
 use hir_def::ty::MetadataKind;
 use hir_def::Name;
 
-#[allow(dead_code, reason = "Phase 3 §4.C producer — projection callers migrate in 4.C.2")]
 pub fn sdbl_type_to_typeid(db: &dyn TypeKernelDb, t: &sdbl_hir::SdblType) -> TypeId {
     use sdbl_hir::SdblType as S;
     match t {

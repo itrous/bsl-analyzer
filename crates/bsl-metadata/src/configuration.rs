@@ -12,6 +12,8 @@ use crate::web_service::WebService;
 use intern::NormName;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+mod heap;
+
 use std::collections::{BTreeMap, HashMap};
 use stdx::case::CaseExt;
 use uuid::Uuid;
@@ -55,6 +57,9 @@ pub struct Configuration {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ordinary_forms_in_managed_app_declared: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_lock_control_mode: Option<crate::DataLockControlMode>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension_purpose: Option<String>,
@@ -188,6 +193,7 @@ impl PartialEq for Configuration {
             && self.default_run_mode == other.default_run_mode
             && self.ordinary_forms_in_managed_app_declared
                 == other.ordinary_forms_in_managed_app_declared
+            && self.data_lock_control_mode == other.data_lock_control_mode
             && self.extension_purpose == other.extension_purpose
             && self.name_prefix == other.name_prefix
             && self.extension_compatibility_mode == other.extension_compatibility_mode
@@ -228,6 +234,7 @@ impl Configuration {
             declared_child_objects: BTreeMap::new(),
             default_run_mode: None,
             ordinary_forms_in_managed_app_declared: None,
+            data_lock_control_mode: None,
             extension_purpose: None,
             name_prefix: None,
             extension_compatibility_mode: None,
@@ -286,7 +293,9 @@ impl Configuration {
             ));
         }
 
-        use crate::xml_parser::helpers::{child_text, find_child, trimmed_child_text};
+        use crate::xml_parser::helpers::{
+            child_text, find_child, same_ns_child_text, trimmed_child_text,
+        };
         let parse_bool = |v: Option<&str>| match v.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("true") => Some(true),
             Some(s) if s.eq_ignore_ascii_case("false") => Some(false),
@@ -309,6 +318,10 @@ impl Configuration {
                 config.ordinary_forms_in_managed_app_declared == Some(true);
             config.compatibility_mode = child_text(props, "CompatibilityMode").map(str::to_owned);
             config.default_run_mode = child_text(props, "DefaultRunMode").map(str::to_owned);
+            // `same_ns_child_text`: a `DataLockControlMode` from another namespace, such as one
+            // nested in an `xr:` property, is not the configuration's own.
+            config.data_lock_control_mode = same_ns_child_text(props, "DataLockControlMode")
+                .and_then(crate::DataLockControlMode::from_source);
             config.extension_purpose =
                 child_text(props, "ConfigurationExtensionPurpose").map(str::to_owned);
             config.name_prefix = trimmed_child_text(props, "NamePrefix");
@@ -352,6 +365,8 @@ impl Configuration {
             edt_child_text(config_node, "compatibilityMode").map(str::to_owned);
         config.ordinary_forms_in_managed_app_declared = ordinary_declared;
         config.default_run_mode = edt_child_text(config_node, "defaultRunMode").map(str::to_owned);
+        config.data_lock_control_mode = edt_child_text(config_node, "dataLockControlMode")
+            .and_then(crate::DataLockControlMode::from_source);
         // In `MdClass.xcore`, `ConfigurationExtensionPurpose` enum literal 0 is `Patch`,
         // so EDT omits `<configurationExtensionPurpose>` on patch extensions while still
         // emitting `<objectBelonging>Adopted</objectBelonging>` / `<extension>`.
@@ -468,6 +483,7 @@ impl Configuration {
         self.declared_child_objects.clone_from(&header.declared_child_objects);
         self.default_run_mode.clone_from(&header.default_run_mode);
         self.ordinary_forms_in_managed_app_declared = header.ordinary_forms_in_managed_app_declared;
+        self.data_lock_control_mode = header.data_lock_control_mode;
         self.extension_purpose.clone_from(&header.extension_purpose);
         self.name_prefix.clone_from(&header.name_prefix);
         self.extension_compatibility_mode.clone_from(&header.extension_compatibility_mode);
@@ -479,7 +495,6 @@ impl Configuration {
             header.use_ordinary_form_in_managed_application;
     }
 
-    #[allow(dead_code)]
     fn build_caches(&mut self) {
         // Preserve the effective same-name MDO choices made by overlay merging.
         // Raw configurations have first-wins entries here; an overlay may have
@@ -1150,122 +1165,6 @@ impl Configuration {
         self.metadata_objects.reserve_exact(objects.saturating_sub(self.metadata_objects.len()));
         self.registers.reserve_exact(registers.saturating_sub(self.registers.len()));
     }
-
-    /// Heap bytes owned by this configuration, memoised by `ide-db`'s
-    /// `load_configuration`/`merged_configuration` for Salsa's `heap_size` hook:
-    /// its name, every owned metadata-family vec (recursing into each entry's own
-    /// owned payload), and every `name -> index` lookup table `build_caches`
-    /// maintains alongside them. New heap-owning fields must be added here too.
-    pub fn estimated_heap_size(&self) -> usize {
-        let mut bytes = self.name.capacity() + self.common_attribute_set.estimated_heap_size();
-        bytes += self.default_run_mode.as_ref().map_or(0, String::capacity)
-            + self.extension_purpose.as_ref().map_or(0, String::capacity)
-            + self.name_prefix.as_ref().map_or(0, String::capacity)
-            + self.extension_compatibility_mode.as_ref().map_or(0, String::capacity)
-            + self.compatibility_mode.as_ref().map_or(0, String::capacity)
-            + self.modality_use_mode.as_ref().map_or(0, String::capacity)
-            + self.version.as_ref().map_or(0, String::capacity)
-            + self.vendor.as_ref().map_or(0, String::capacity)
-            + self.script_variant.as_ref().map_or(0, String::capacity)
-            + self
-                .declared_child_objects
-                .iter()
-                .map(|(k, v)| {
-                    k.capacity()
-                        + stdx::heap::vec_bytes::<String>(v.len())
-                        + v.iter().map(String::capacity).sum::<usize>()
-                })
-                .sum::<usize>()
-            + stdx::heap::vec_bytes::<crate::read_object::ReadObject>(self.read_objects.len())
-            + self
-                .read_objects
-                .iter()
-                .map(crate::read_object::ReadObject::estimated_heap_size)
-                .sum::<usize>();
-        bytes += self.document_journals.as_ref().map_or(0, |names| {
-            stdx::heap::vec_bytes::<String>(names.len())
-                + names.iter().map(String::capacity).sum::<usize>()
-        });
-
-        bytes += stdx::heap::vec_bytes::<CommonModule>(self.common_modules.len())
-            + self.common_modules.iter().map(CommonModule::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<MetadataObject>(self.metadata_objects.len())
-            + self.metadata_objects.iter().map(MetadataObject::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<Register>(self.registers.len())
-            + self.registers.iter().map(Register::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<EventSubscription>(self.event_subscriptions.len())
-            + self
-                .event_subscriptions
-                .iter()
-                .map(EventSubscription::estimated_heap_size)
-                .sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<DefinedType>(self.defined_types.len())
-            + self.defined_types.iter().map(DefinedType::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<ScheduledJob>(self.scheduled_jobs.len())
-            + self.scheduled_jobs.iter().map(ScheduledJob::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<Role>(self.roles.len())
-            + self.roles.iter().map(Role::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<crate::subsystem::Subsystem>(self.subsystems.len())
-            + self
-                .subsystems
-                .iter()
-                .map(crate::subsystem::Subsystem::estimated_heap_size)
-                .sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<HTTPService>(self.http_services.len())
-            + self.http_services.iter().map(HTTPService::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<WebService>(self.web_services.len())
-            + self.web_services.iter().map(WebService::estimated_heap_size).sum::<usize>();
-        bytes += stdx::heap::vec_bytes::<crate::integration_service::IntegrationService>(
-            self.integration_services.len(),
-        ) + self
-            .integration_services
-            .iter()
-            .map(crate::integration_service::IntegrationService::estimated_heap_size)
-            .sum::<usize>();
-
-        bytes += name_index_heap(&self.uri_to_module);
-        bytes += name_index_heap(&self.uri_lower_to_common_module);
-        bytes += norm_index_heap(&self.name_to_common_module);
-        bytes += norm_index_heap(&self.name_to_register);
-        bytes += norm_index_heap(&self.name_to_event_subscription);
-        bytes += norm_index_heap(&self.name_to_defined_type);
-        bytes += norm_index_heap(&self.name_to_scheduled_job);
-        bytes += norm_index_heap(&self.name_to_role);
-        bytes += norm_index_heap(&self.name_to_http_service);
-        bytes += norm_index_heap(&self.name_to_web_service);
-        bytes += norm_index_heap(&self.name_to_integration_service);
-
-        bytes += stdx::heap::map_table_bytes::<(MdoType, NormName), usize>(
-            self.metadata_objects_by_key.len(),
-        );
-
-        bytes += stdx::heap::map_table_bytes::<(MdoType, Name), Vec<Name>>(
-            self.recorders_by_register.len(),
-        ) + self
-            .recorders_by_register
-            .iter()
-            .map(|((_, key_name), recorders)| {
-                key_name.capacity()
-                    + stdx::heap::vec_bytes::<Name>(recorders.len())
-                    + recorders.iter().map(String::capacity).sum::<usize>()
-            })
-            .sum::<usize>();
-
-        bytes
-    }
-}
-
-/// Heap of a `name -> index` lookup table (every `Configuration` cache follows this
-/// shape): the table itself plus the owned lowercased-name keys.
-/// Heap of a `NormName -> index` lookup table: just the table itself — the
-/// interned key strings are owned by the global pool and counted once there.
-fn norm_index_heap(map: &FxHashMap<NormName, usize>) -> usize {
-    stdx::heap::map_table_bytes::<NormName, usize>(map.len())
-}
-
-fn name_index_heap(map: &HashMap<String, usize>) -> usize {
-    stdx::heap::map_table_bytes::<String, usize>(map.len())
-        + map.keys().map(String::capacity).sum::<usize>()
 }
 
 fn index_document_recorders(
@@ -1308,6 +1207,7 @@ mod tests {
   <usePurposes>PersonalComputer</usePurposes>
   <useManagedFormInOrdinaryApplication>true</useManagedFormInOrdinaryApplication>
   <useOrdinaryFormInManagedApplication>true</useOrdinaryFormInManagedApplication>
+  <dataLockControlMode>AutomaticAndManaged</dataLockControlMode>
   <compatibilityMode>8.3.27</compatibilityMode>
   <configurationExtensionPurpose>Customization</configurationExtensionPurpose>
   <namePrefix>Расш_</namePrefix>
@@ -1317,6 +1217,10 @@ mod tests {
         assert_eq!(config.uuid().to_string(), "12345678-1234-1234-1234-1234567890ab");
         assert_eq!(config.compatibility_mode(), Some("8.3.27"));
         assert_eq!(config.default_run_mode(), Some("ManagedApplication"));
+        assert_eq!(
+            config.data_lock_control_mode(),
+            Some(crate::DataLockControlMode::AutomaticAndManaged)
+        );
         assert!(config.use_managed_form_in_ordinary_application());
         assert!(config.use_ordinary_form_in_managed_application());
         assert!(config.is_extension());

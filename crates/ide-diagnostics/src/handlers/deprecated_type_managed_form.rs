@@ -5,11 +5,12 @@ use hir::LocalRange;
 
 use super::deprecated_platform_api;
 use super::deprecated_platform_facts::{
-    canonical_name_for, is_russian_alias, managed_form_type_fact, replacement_for_name,
+    canonical_name_for, is_russian_alias, replacement_for_name,
 };
 
 pub fn from_hir(
     type_name: &str,
+    fact: &DeprecationEntry,
     range: LocalRange,
     ctx: &AnalysisContext,
 ) -> Option<Diagnostic<LocalRange>> {
@@ -22,7 +23,6 @@ pub fn from_hir(
         return None;
     }
 
-    let fact = managed_form_type_fact(type_name)?;
     let message = get_message(type_name, fact)?;
 
     Some(Diagnostic {
@@ -74,6 +74,60 @@ mod tests {
 "#;
         let diagnostics = deprecated(code);
         expect![[r#""#]].assert_eq(&format_diags(code, &diagnostics));
+    }
+
+    #[test]
+    fn test_user_defined_type_function_is_not_flagged() {
+        let two_arg = "Функция Тип(Ключ, Значение)\nВозврат Значение;\nКонецФункции\nПроцедура Тест()\nА = Тип(\"УправляемаяФорма\", 1);\nКонецПроцедуры";
+        assert!(deprecated(two_arg).is_empty());
+
+        let one_arg = "Функция Тип(Ключ)\nВозврат Ключ;\nКонецФункции\nПроцедура Тест()\nА = Тип(\"УправляемаяФорма\");\nКонецПроцедуры";
+        assert!(deprecated(one_arg).is_empty());
+
+        let form_path = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let check_form_with_global = |global_src: &str| {
+            crate::test_utils::check_config_files(
+                &[
+                    (
+                        "Configuration.xml",
+                        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><Configuration uuid="00000000-0000-0000-0000-000000000000"><Properties><Name>Тест</Name></Properties><ChildObjects><CommonModule>Глобальный</CommonModule><CommonForm>Форма</CommonForm></ChildObjects></Configuration></MetaDataObject>"#,
+                    ),
+                    (
+                        "CommonModules/Глобальный.xml",
+                        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><CommonModule uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Глобальный</Name><Global>true</Global><Server>true</Server><ServerCall>true</ServerCall></Properties></CommonModule></MetaDataObject>"#,
+                    ),
+                    ("CommonModules/Глобальный/Ext/Module.bsl", global_src),
+                    (
+                        "CommonForms/Форма.xml",
+                        r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><CommonForm uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Форма</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#,
+                    ),
+                    (
+                        "CommonForms/Форма/Ext/Form.xml",
+                        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.10"/>"#,
+                    ),
+                    (
+                        form_path,
+                        "&НаКлиенте\nПроцедура Тест()\nА = Тип(\"УправляемаяФорма\");\nКонецПроцедуры",
+                    ),
+                ],
+                form_path,
+            )
+        };
+        let ds_control = check_form_with_global(
+            "&НаСервере\nФункция Другая(Знач ИмяТипа) Экспорт\nВозврат ИмяТипа;\nКонецФункции",
+        );
+        assert_eq!(
+            ds_control.iter().filter(|d| d.code == DiagnosticCode::DeprecatedPlatformApi).count(),
+            1,
+            "control: readable managed form without shadowing Тип must flag deprecated type: {ds_control:?}"
+        );
+        let ds_server_call = check_form_with_global(
+            "&НаСервере\nФункция Тип(Знач ИмяТипа) Экспорт\nВозврат ИмяТипа;\nКонецФункции",
+        );
+        assert!(
+            !ds_server_call.iter().any(|d| d.code == DiagnosticCode::DeprecatedPlatformApi),
+            "server-call global export Тип must shadow platform Тип() from client form: {ds_server_call:?}"
+        );
     }
 
     #[test]

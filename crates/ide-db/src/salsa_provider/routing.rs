@@ -93,4 +93,26 @@ impl<'db> SalsaProvider<'db> {
             }
         }
     }
+
+    /// Build the CFG for a spliced `&ИзменениеИКонтроль` method from its effective body
+    /// so `StmtId` indices match `module_bodies_effective` instead of the physical ext file.
+    pub(super) fn effective_method_cfg(
+        &self,
+        method_id: MethodId,
+    ) -> Option<Arc<hir::cfg::ControlFlowGraph>> {
+        let eid = self.effective_for(method_id.module.file_id)?;
+        let bodies = hir::module_bodies_effective(self.db, eid);
+        let body = bodies
+            .lower_result(method_id.local_id)
+            .map(|r| Arc::clone(&r.result.body))
+            .unwrap_or_else(|| Arc::new(hir::Body::default()));
+        Some(
+            self.body_flow_for(
+                method_id.module.file_id,
+                DefWithBodyId::Method(method_id.local_id),
+                &body,
+            )
+            .cfg(self.db),
+        )
+    }
 }

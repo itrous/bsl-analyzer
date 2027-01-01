@@ -315,9 +315,10 @@ impl SharedState {
     /// baseline it corrects and nothing falls between the two.
     ///
     /// Returns whether the thread started. Until it does, the cursor belongs to the caller.
-    // Every input is a handle the sink thread owns for its whole life; a one-use context
-    // struct would rename them without grouping anything that belongs together.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every input is a handle the sink thread owns for its whole life"
+    )]
     pub(super) fn spawn_search_sink(
         hub: WorkspaceChangeHub,
         cursor: crate::change_hub::SinkCursor,

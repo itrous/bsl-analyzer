@@ -96,6 +96,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MultilineStringInQuery,
     DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
     DiagnosticCode::QueryConditionWithoutIndex,
+    DiagnosticCode::QueryForUpdateUnderManagedLocks,
     DiagnosticCode::QueryNestedFieldsByDot,
     DiagnosticCode::QueryOrderByDocumentDate,
     DiagnosticCode::QueryParameterSourceForbiddenClause,
@@ -487,6 +488,10 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::query_complex_subquery_in_virtual_table_parameters::dispatch,
     ),
     (DiagnosticCode::QueryConditionWithoutIndex, handlers::query_condition_without_index::dispatch),
+    (
+        DiagnosticCode::QueryForUpdateUnderManagedLocks,
+        handlers::query_for_update_under_managed_locks::dispatch,
+    ),
     (DiagnosticCode::QueryNestedFieldsByDot, handlers::query_nested_fields_by_dot::dispatch),
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
     (
@@ -648,6 +653,7 @@ mod tests {
             ("SDBL_HIR_DIAGNOSTICS", SDBL_HIR_DIAGNOSTICS),
             ("DATAFLOW_DIAGNOSTICS", DATAFLOW_DIAGNOSTICS),
             ("BODY_DIAGNOSTICS", crate::body::BODY_DIAGNOSTICS),
+            ("PLATFORM_BODY_DIAGNOSTICS", crate::platform_body_checks::PLATFORM_BODY_DIAGNOSTICS),
             ("HIR_DIAGNOSTICS", crate::hir_dispatch::HIR_DIAGNOSTICS),
             ("METADATA_DIAGNOSTICS", crate::metadata_dispatch::METADATA_DIAGNOSTICS),
             ("INFERENCE_DIAGNOSTICS", crate::hir_inference_dispatch::INFERENCE_DIAGNOSTICS),
@@ -669,9 +675,9 @@ mod tests {
             DiagnosticCode::RedundantAccessToObject,
             DiagnosticCode::MissedRequiredParameter,
             DiagnosticCode::DeprecatedPlatformApi,
-            // Two emitters by design: the constructor is a syntactic fact and
-            // stays in lowering, the bare call needs the shadowing guard and is
-            // judged in inference.
+            // Two emitters by design: the constructor is checked per body in
+            // platform_body_checks, the bare call needs the shadowing guard and
+            // is judged in inference.
             DiagnosticCode::FileSystemAccess,
             // Область по умолчанию — метод, и её судит тело; свод по файлу
             // (`analyzeFile=true`) остаётся файловым. Оба входа читают один

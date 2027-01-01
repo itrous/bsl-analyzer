@@ -45,7 +45,7 @@ pub mod deprecated_message;
 pub mod deprecated_method;
 pub mod deprecated_method_call;
 pub mod deprecated_platform_api;
-mod deprecated_platform_facts;
+pub(crate) mod deprecated_platform_facts;
 pub mod deprecated_type_managed_form;
 pub mod disable_safe_mode;
 pub mod doc_comment_collection_item_type;
@@ -173,6 +173,7 @@ pub mod protected_module;
 pub mod public_methods_description;
 pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
+pub mod query_for_update_under_managed_locks;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
 pub mod query_parameter_not_set;
@@ -559,6 +560,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         }
         DiagnosticCode::QueryConditionWithoutIndex => {
             Some(&query_condition_without_index::METADATA)
+        }
+        DiagnosticCode::QueryForUpdateUnderManagedLocks => {
+            Some(&query_for_update_under_managed_locks::METADATA)
         }
         DiagnosticCode::QueryNestedFieldsByDot => Some(&query_nested_fields_by_dot::METADATA),
         DiagnosticCode::QueryOrderByDocumentDate => Some(&query_order_by_document_date::METADATA),

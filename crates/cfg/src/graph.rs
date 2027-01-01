@@ -1,10 +1,17 @@
 use crate::edge::CfgEdgeType;
 use crate::vertex::CfgVertex;
-use cfg_types::StmtId;
+use cfg_types::{IdConversion, LocalRange, StmtId};
+use hir_def::execution_env::{CompilationModes, MOBILE_RUNTIMES};
+use hir_def::hir::StmtIdx;
+use hir_def::preproc_condition::PreprocCondition;
+use hir_def::{Body, Stmt};
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::{DfsPostOrder, EdgeRef, Reversed};
 use petgraph::Direction;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Identifies one `#Если` / `#ИначеЕсли` directive vertex by its condition and directive ranges.
+pub type PreprocDecisionKey = (LocalRange, Option<LocalRange>);
 
 #[derive(Debug, Clone)]
 pub struct ControlFlowGraph {
@@ -305,6 +312,525 @@ impl ControlFlowGraph {
         }
 
         postorder
+    }
+
+    /// Computes the distinct preprocessor truth-vector classes for `body` under
+    /// the owning body's desktop and mobile [`CompilationModes`]. Returns an empty
+    /// vector when this CFG has no `PreprocCondition` vertices so callers run a single pass.
+    pub fn preproc_decision_classes(
+        &self,
+        body: &Body,
+        modes: CompilationModes,
+    ) -> Vec<FxHashMap<PreprocDecisionKey, Option<bool>>> {
+        enum PreprocTruth {
+            Always(bool),
+            Dynamic(PreprocCondition),
+        }
+
+        let has_preproc = self.vertices().any(|(_, v)| matches!(v, CfgVertex::PreprocCondition(_)));
+        if !has_preproc {
+            return Vec::new();
+        }
+        let mut conds: Vec<(PreprocDecisionKey, PreprocTruth)> = Vec::new();
+        let mut push_cond = |key: PreprocDecisionKey, cond: PreprocCondition| {
+            let truth = if cond.is_contradiction() {
+                PreprocTruth::Always(false)
+            } else if cond.is_tautology() {
+                PreprocTruth::Always(true)
+            } else {
+                PreprocTruth::Dynamic(cond)
+            };
+            conds.push((key, truth));
+        };
+        for (_, stmt) in body.stmts_iter() {
+            if let Stmt::PreprocIf(pre) = stmt {
+                push_cond((pre.condition_range, Some(pre.directive_range)), pre.condition.clone());
+                for (idx, (cond_range, dir_range, _)) in pre.elsif_branches.iter().enumerate() {
+                    let cond =
+                        pre.elsif_conditions.get(idx).cloned().unwrap_or(PreprocCondition::Unknown);
+                    push_cond((*cond_range, Some(*dir_range)), cond);
+                }
+            }
+        }
+        if conds.is_empty() {
+            return Vec::new();
+        }
+        let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
+        for env in modes.desktop[1].iter() {
+            let row: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, truth)| match truth {
+                    PreprocTruth::Always(val) => Some(*val),
+                    PreprocTruth::Dynamic(cond) => cond.eval_with(env, Some(true)),
+                })
+                .collect();
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
+        }
+        for env in modes.desktop[0].iter() {
+            let row: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, truth)| match truth {
+                    PreprocTruth::Always(val) => Some(*val),
+                    PreprocTruth::Dynamic(cond) => cond.eval_with(env, Some(false)),
+                })
+                .collect();
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
+        }
+        for (bit, runtime) in MOBILE_RUNTIMES {
+            if (modes.mobile & bit) == 0 {
+                continue;
+            }
+            let row: Vec<Option<bool>> = conds
+                .iter()
+                .map(|(_, truth)| match truth {
+                    PreprocTruth::Always(val) => Some(*val),
+                    PreprocTruth::Dynamic(cond) => cond.eval_mobile_app(runtime),
+                })
+                .collect();
+            if !seen.contains(&row) {
+                seen.push(row);
+            }
+        }
+        seen.into_iter()
+            .map(|row| conds.iter().zip(row).map(|((key, _), verdict)| (*key, verdict)).collect())
+            .collect()
+    }
+
+    /// The subset of `targets` that have executable code running after them along
+    /// at least one normal (non-exception), compilation-consistent path in `body`.
+    ///
+    /// `modes` carries the owning body's desktop and mobile [`CompilationModes`].
+    /// Continuing an enclosing loop along its back-edge (`exit_body -> header`
+    /// or `Продолжить -> header`) is treated as exiting to the code after the loop
+    /// rather than as code after the call; only statements following the loop
+    /// (reached through the header's `FalseBranch`) or remaining statements inside
+    /// the current iteration count.
+    pub fn stmts_with_following_code(
+        &self,
+        body: &Body,
+        targets: &[StmtId],
+        modes: CompilationModes,
+    ) -> FxHashSet<StmtId> {
+        let mut flagged = FxHashSet::default();
+        if targets.is_empty() || modes.is_empty() {
+            return flagged;
+        }
+
+        let target_set: FxHashSet<StmtId> = targets.iter().copied().collect();
+        let mut target_locations: FxHashMap<StmtId, (NodeIndex, usize)> = FxHashMap::default();
+        let mut block_last_exec: FxHashMap<NodeIndex, Option<usize>> = FxHashMap::default();
+        let mut loop_header_by_stmt: FxHashMap<StmtId, NodeIndex> = FxHashMap::default();
+        let mut label_blocks: FxHashMap<StmtId, (hir_def::Name, NodeIndex)> = FxHashMap::default();
+        let mut goto_blocks: Vec<(NodeIndex, hir_def::Name)> = Vec::new();
+        let mut has_preproc = false;
+
+        for (node, vertex) in self.vertices() {
+            match vertex {
+                CfgVertex::BasicBlock(bb) => {
+                    let mut last_exec = None;
+                    for (pos, &stmt_id) in bb.statements().iter().enumerate() {
+                        let stmt = body.stmt(stmt_id);
+                        if is_executable_block_stmt(stmt) {
+                            last_exec = Some(pos);
+                        }
+                        if let Stmt::Label(name) = stmt {
+                            label_blocks
+                                .insert(stmt_id, (hir_def::normalize_match_name(name), node));
+                        }
+                        if target_set.contains(&stmt_id) {
+                            target_locations.insert(stmt_id, (node, pos));
+                        }
+                    }
+                    if let Some(&last_id) = bb.statements().last() {
+                        if let Stmt::Goto(name) = body.stmt(last_id) {
+                            goto_blocks.push((node, hir_def::normalize_match_name(name)));
+                        }
+                    }
+                    block_last_exec.insert(node, last_exec);
+                }
+                CfgVertex::WhileHeader(_)
+                | CfgVertex::ForHeader(_)
+                | CfgVertex::ForEachHeader(_) => {
+                    if let Some(origin) = self.source_stmt_id(node) {
+                        loop_header_by_stmt.insert(origin, node);
+                    }
+                }
+                CfgVertex::PreprocCondition(_) => {
+                    has_preproc = true;
+                }
+                _ => {}
+            }
+        }
+
+        let mut enclosing_loops: FxHashMap<StmtId, Vec<NodeIndex>> = FxHashMap::default();
+        if !loop_header_by_stmt.is_empty() {
+            let mut loop_stack = Vec::new();
+            collect_enclosing_loops(
+                body,
+                body.body_stmts_typed(),
+                &target_set,
+                &loop_header_by_stmt,
+                &mut loop_stack,
+                &mut enclosing_loops,
+            );
+        }
+
+        let mut evaluate = |decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>| {
+            let mut goto_overrides: FxHashMap<NodeIndex, Vec<NodeIndex>> = FxHashMap::default();
+            if let Some(decisions) = decisions.filter(|_| !goto_blocks.is_empty()) {
+                let mut compiled_labels = FxHashSet::default();
+                collect_compiled_label_stmts(
+                    body,
+                    body.body_stmts_typed(),
+                    decisions,
+                    &mut compiled_labels,
+                );
+                let mut by_name: FxHashMap<&hir_def::Name, Vec<NodeIndex>> = FxHashMap::default();
+                for (stmt_id, (name, node)) in &label_blocks {
+                    if compiled_labels.contains(stmt_id) {
+                        by_name.entry(name).or_default().push(*node);
+                    }
+                }
+                for (goto_node, name) in &goto_blocks {
+                    goto_overrides
+                        .insert(*goto_node, by_name.get(name).cloned().unwrap_or_default());
+                }
+            }
+            let reachable = self.reachable_in_mode(decisions, &goto_overrides);
+            for &stmt_id in targets {
+                if flagged.contains(&stmt_id) {
+                    continue;
+                }
+                let Some(&(start_node, pos)) = target_locations.get(&stmt_id) else {
+                    continue;
+                };
+                if !reachable.contains(&start_node) {
+                    continue;
+                }
+                if block_last_exec
+                    .get(&start_node)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|last| last > pos)
+                {
+                    flagged.insert(stmt_id);
+                    continue;
+                }
+                let own_loops = enclosing_loops.get(&stmt_id).map(Vec::as_slice).unwrap_or(&[]);
+                if self.has_following_executable_vertex(
+                    start_node,
+                    own_loops,
+                    &block_last_exec,
+                    decisions,
+                    &goto_overrides,
+                ) {
+                    flagged.insert(stmt_id);
+                }
+            }
+        };
+
+        if !has_preproc {
+            evaluate(None);
+        } else {
+            let classes = self.preproc_decision_classes(body, modes);
+            for decisions in &classes {
+                evaluate(Some(decisions));
+            }
+        }
+
+        flagged
+    }
+
+    fn preproc_edge_allowed(
+        &self,
+        node: NodeIndex,
+        edge: &CfgEdgeType,
+        decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>,
+    ) -> bool {
+        let Some(decisions) = decisions else {
+            return true;
+        };
+        let Some(CfgVertex::PreprocCondition(pre)) = self.vertex(node) else {
+            return true;
+        };
+        let key = (pre.condition_range, pre.directive_range);
+        match decisions.get(&key).copied().flatten() {
+            Some(true) => !matches!(edge, CfgEdgeType::FalseBranch),
+            Some(false) => !matches!(edge, CfgEdgeType::TrueBranch),
+            None => true,
+        }
+    }
+
+    fn reachable_in_mode(
+        &self,
+        decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>,
+        goto_overrides: &FxHashMap<NodeIndex, Vec<NodeIndex>>,
+    ) -> FxHashSet<NodeIndex> {
+        let mut reached = FxHashSet::default();
+        let Some(start) = self.start else {
+            return reached;
+        };
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if !reached.insert(node) {
+                continue;
+            }
+            if let Some(targets) = goto_overrides.get(&node) {
+                stack.extend(targets.iter().copied());
+                for (target, kind) in self.outgoing_edges(node) {
+                    if matches!(kind, CfgEdgeType::Exception) {
+                        stack.push(target);
+                    }
+                }
+                continue;
+            }
+            for (target, kind) in self.outgoing_edges(node) {
+                if kind.is_executable() && self.preproc_edge_allowed(node, kind, decisions) {
+                    stack.push(target);
+                }
+            }
+        }
+        reached
+    }
+
+    fn has_following_executable_vertex(
+        &self,
+        start_node: NodeIndex,
+        enclosing_loops: &[NodeIndex],
+        block_last_exec: &FxHashMap<NodeIndex, Option<usize>>,
+        decisions: Option<&FxHashMap<PreprocDecisionKey, Option<bool>>>,
+        goto_overrides: &FxHashMap<NodeIndex, Vec<NodeIndex>>,
+    ) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut worklist: Vec<NodeIndex> = if let Some(targets) = goto_overrides.get(&start_node) {
+            targets.clone()
+        } else {
+            self.outgoing_edges(start_node)
+                .filter(|(_, kind)| {
+                    kind.is_executable()
+                        && !matches!(kind, CfgEdgeType::Exception)
+                        && self.preproc_edge_allowed(start_node, kind, decisions)
+                })
+                .map(|(target, _)| target)
+                .collect()
+        };
+
+        while let Some(node) = worklist.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            if enclosing_loops.contains(&node) {
+                // Continuing an enclosing loop back to its header is not code after
+                // the call; only exiting the loop (`FalseBranch`) reaches code after it.
+                for (target, kind) in self.outgoing_edges(node) {
+                    if matches!(kind, CfgEdgeType::FalseBranch) {
+                        worklist.push(target);
+                    }
+                }
+                continue;
+            }
+            match self.vertex(node) {
+                Some(CfgVertex::BasicBlock(_)) => {
+                    if block_last_exec.get(&node).copied().flatten().is_some() {
+                        return true;
+                    }
+                }
+                Some(
+                    CfgVertex::Conditional(_)
+                    | CfgVertex::LoopEntry(_)
+                    | CfgVertex::WhileHeader(_)
+                    | CfgVertex::ForHeader(_)
+                    | CfgVertex::ForEachHeader(_),
+                ) => return true,
+                Some(CfgVertex::Try | CfgVertex::PreprocCondition(_)) => {}
+                Some(CfgVertex::Exit) | None => continue,
+            }
+            if let Some(targets) = goto_overrides.get(&node) {
+                worklist.extend(targets.iter().copied());
+                continue;
+            }
+            for (target, kind) in self.outgoing_edges(node) {
+                if kind.is_executable()
+                    && !matches!(kind, CfgEdgeType::Exception)
+                    && self.preproc_edge_allowed(node, kind, decisions)
+                {
+                    worklist.push(target);
+                }
+            }
+        }
+        false
+    }
+}
+
+fn collect_compiled_label_stmts(
+    body: &Body,
+    stmts: &[StmtIdx],
+    decisions: &FxHashMap<PreprocDecisionKey, Option<bool>>,
+    out: &mut FxHashSet<StmtId>,
+) {
+    for &stmt_idx in stmts {
+        let stmt_id = StmtId::from_idx(stmt_idx);
+        match body.stmt_idx(stmt_idx) {
+            Stmt::Label(_) => {
+                out.insert(stmt_id);
+            }
+            Stmt::If(if_stmt) => {
+                collect_compiled_label_stmts(body, &if_stmt.then_branch, decisions, out);
+                for (_, branch) in &if_stmt.elsif_branches {
+                    collect_compiled_label_stmts(body, branch, decisions, out);
+                }
+                if let Some(else_branch) = &if_stmt.else_branch {
+                    collect_compiled_label_stmts(body, else_branch, decisions, out);
+                }
+            }
+            Stmt::PreprocIf(pre) => {
+                let mut taken_def = false;
+                let mut check =
+                    |key: PreprocDecisionKey, branch: &[StmtIdx], taken_def: &mut bool| {
+                        if *taken_def {
+                            return;
+                        }
+                        match decisions.get(&key).copied().flatten() {
+                            Some(true) => {
+                                *taken_def = true;
+                                collect_compiled_label_stmts(body, branch, decisions, out);
+                            }
+                            Some(false) => {}
+                            None => collect_compiled_label_stmts(body, branch, decisions, out),
+                        }
+                    };
+                check(
+                    (pre.condition_range, Some(pre.directive_range)),
+                    &pre.then_branch,
+                    &mut taken_def,
+                );
+                for (cond_range, dir_range, branch) in &pre.elsif_branches {
+                    check((*cond_range, Some(*dir_range)), branch, &mut taken_def);
+                }
+                if !taken_def {
+                    if let Some(else_branch) = &pre.else_branch {
+                        collect_compiled_label_stmts(body, else_branch, decisions, out);
+                    }
+                }
+            }
+            Stmt::While { body: inner, .. }
+            | Stmt::For { body: inner, .. }
+            | Stmt::ForEach { body: inner, .. } => {
+                collect_compiled_label_stmts(body, inner, decisions, out);
+            }
+            Stmt::Try { body: inner, except } => {
+                collect_compiled_label_stmts(body, inner, decisions, out);
+                collect_compiled_label_stmts(body, except, decisions, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_executable_block_stmt(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Assign { .. }
+            | Stmt::Expr(_)
+            | Stmt::Execute { .. }
+            | Stmt::Raise { .. }
+            | Stmt::AddHandler { .. }
+            | Stmt::RemoveHandler { .. }
+    )
+}
+
+fn collect_enclosing_loops(
+    body: &Body,
+    stmts: &[StmtIdx],
+    targets: &FxHashSet<StmtId>,
+    loop_header_by_stmt: &FxHashMap<StmtId, NodeIndex>,
+    loop_stack: &mut Vec<NodeIndex>,
+    out: &mut FxHashMap<StmtId, Vec<NodeIndex>>,
+) {
+    for &stmt_idx in stmts {
+        let stmt_id = StmtId::from_idx(stmt_idx);
+        if targets.contains(&stmt_id) && !loop_stack.is_empty() {
+            out.insert(stmt_id, loop_stack.clone());
+        }
+        match body.stmt_idx(stmt_idx) {
+            Stmt::If(if_stmt) => {
+                collect_enclosing_loops(
+                    body,
+                    &if_stmt.then_branch,
+                    targets,
+                    loop_header_by_stmt,
+                    loop_stack,
+                    out,
+                );
+                for (_, branch) in &if_stmt.elsif_branches {
+                    collect_enclosing_loops(
+                        body,
+                        branch,
+                        targets,
+                        loop_header_by_stmt,
+                        loop_stack,
+                        out,
+                    );
+                }
+                if let Some(else_branch) = &if_stmt.else_branch {
+                    collect_enclosing_loops(
+                        body,
+                        else_branch,
+                        targets,
+                        loop_header_by_stmt,
+                        loop_stack,
+                        out,
+                    );
+                }
+            }
+            Stmt::PreprocIf(pre) => {
+                for branch in pre.branches() {
+                    collect_enclosing_loops(
+                        body,
+                        branch.stmts,
+                        targets,
+                        loop_header_by_stmt,
+                        loop_stack,
+                        out,
+                    );
+                }
+            }
+            Stmt::While { body: inner, .. }
+            | Stmt::For { body: inner, .. }
+            | Stmt::ForEach { body: inner, .. } => {
+                let header = loop_header_by_stmt.get(&stmt_id).copied();
+                if let Some(h) = header {
+                    loop_stack.push(h);
+                }
+                collect_enclosing_loops(body, inner, targets, loop_header_by_stmt, loop_stack, out);
+                if header.is_some() {
+                    loop_stack.pop();
+                }
+            }
+            Stmt::Try { body: try_body, except } => {
+                collect_enclosing_loops(
+                    body,
+                    try_body,
+                    targets,
+                    loop_header_by_stmt,
+                    loop_stack,
+                    out,
+                );
+                collect_enclosing_loops(
+                    body,
+                    except,
+                    targets,
+                    loop_header_by_stmt,
+                    loop_stack,
+                    out,
+                );
+            }
+            _ => {}
+        }
     }
 }
 

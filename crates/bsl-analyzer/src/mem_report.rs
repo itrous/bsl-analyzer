@@ -69,10 +69,10 @@ fn proc_status_kb(key: &str) -> Option<u64> {
 fn task_basic_info() -> Option<libc::mach_task_basic_info> {
     let mut info = std::mem::MaybeUninit::<libc::mach_task_basic_info>::uninit();
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
-    // libc hands its mach bindings over to the `mach2` crate, but only the task
-    // port accessor carries the deprecation — `task_info` and the flavour
-    // constants below are current, so one allow beats a crate for one symbol.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "only the task port accessor is deprecated; `mach2` is a crate for one symbol"
+    )]
     // SAFETY: reading the port of the task we are already running in.
     let task = unsafe { libc::mach_task_self() };
     // SAFETY: `task_info` writes at most `count` words of the requested flavour,

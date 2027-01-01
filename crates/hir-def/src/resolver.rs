@@ -358,6 +358,7 @@ impl Resolver {
         let mut exports = Vec::new();
         let mut gaps = Vec::new();
         let mut torn_exports = Vec::new();
+        let mut extra_callable_modules = Vec::new();
         for module_name in self.global_common_module_names(db) {
             let effective_is_global = db
                 .resolve_common_module(self_module.file_id, module_name.as_str())
@@ -379,28 +380,18 @@ impl Resolver {
             if missing_body {
                 gaps.push(GlobalSurfaceGap::MissingBody { module: module_name.clone() });
             }
-            let mut seen_methods = rustc_hash::FxHashSet::default();
+            let mut seen_methods = rustc_hash::FxHashMap::default();
             let walk: crate::configs::BodySearch<()> = candidates.search(|module_id| {
                 let interface = db.module_interface_ref(module_id);
                 torn_exports.extend_from_slice(&interface.torn_exports);
-                for method in interface.exported_methods() {
-                    if method.preproc_contradiction {
-                        continue;
-                    }
-                    if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
-                        exports.push(GlobalExportEntry {
-                            module: module_name.clone(),
-                            host: GlobalExportHost::CommonModule,
-                            name: method.name.clone(),
-                            definition: GlobalExportDefinition::Method(method.id),
-                            capabilities: GlobalExportCapabilities {
-                                readable_as_value: Some(false),
-                                callable: Some(true),
-                                assignable: Some(false),
-                            },
-                        });
-                    }
-                }
+                record_exported_methods(
+                    interface.exported_methods(),
+                    &module_name,
+                    GlobalExportHost::CommonModule,
+                    &mut seen_methods,
+                    &mut exports,
+                    &mut extra_callable_modules,
+                );
                 // Common modules cannot legally contain module variables; EDT
                 // reports such a body as invalid. Parser-recovery variables must
                 // therefore not extend the user global surface.
@@ -410,7 +401,7 @@ impl Resolver {
                 gaps.push(GlobalSurfaceGap::UnreadBody { module: module_name });
             }
         }
-        GlobalExports { entries: exports, gaps, torn_exports }
+        GlobalExports { entries: exports, gaps, torn_exports, extra_callable_modules }
     }
 
     /// Exported methods and variables of application-context host modules visible
@@ -424,6 +415,7 @@ impl Resolver {
         let mut exports = Vec::new();
         let mut gaps = Vec::new();
         let mut torn_exports = Vec::new();
+        let mut extra_callable_modules = Vec::new();
         for kind in crate::ApplicationModuleKind::ALL {
             let Some(bodies) =
                 db.resolve_application_module_file_candidates(self_module.file_id, kind)
@@ -431,37 +423,28 @@ impl Resolver {
                 gaps.push(GlobalSurfaceGap::UnindexedApplicationModules { kind });
                 continue;
             };
-            let mut seen_methods = rustc_hash::FxHashSet::default();
+            let mut seen_methods = rustc_hash::FxHashMap::default();
             let mut seen_variables = rustc_hash::FxHashSet::default();
+            let app_name = application_module_name(kind);
             let walk: crate::BodySearch<()> = bodies.search_merged_surface(|module_id| {
                 let module_id = ModuleId::new(module_id);
                 let interface = db.module_interface_ref(module_id);
                 torn_exports.extend_from_slice(&interface.torn_exports);
-                for method in interface.exported_methods() {
-                    if method.preproc_contradiction {
-                        continue;
-                    }
-                    if seen_methods.insert(intern::NormName::intern(method.name.as_str())) {
-                        exports.push(GlobalExportEntry {
-                            module: application_module_name(kind),
-                            host: GlobalExportHost::ApplicationModule(kind),
-                            name: method.name.clone(),
-                            definition: GlobalExportDefinition::Method(method.id),
-                            capabilities: GlobalExportCapabilities {
-                                readable_as_value: Some(false),
-                                callable: Some(true),
-                                assignable: Some(false),
-                            },
-                        });
-                    }
-                }
+                record_exported_methods(
+                    interface.exported_methods(),
+                    &app_name,
+                    GlobalExportHost::ApplicationModule(kind),
+                    &mut seen_methods,
+                    &mut exports,
+                    &mut extra_callable_modules,
+                );
                 for variable in interface.exported_variables() {
                     if variable.preproc_contradiction {
                         continue;
                     }
                     if seen_variables.insert(intern::NormName::intern(variable.name.as_str())) {
                         exports.push(GlobalExportEntry {
-                            module: application_module_name(kind),
+                            module: app_name.clone(),
                             host: GlobalExportHost::ApplicationModule(kind),
                             name: variable.name.clone(),
                             definition: GlobalExportDefinition::Variable(variable.id),
@@ -479,7 +462,7 @@ impl Resolver {
                 gaps.push(GlobalSurfaceGap::UnreadApplicationModule { kind });
             }
         }
-        GlobalExports { entries: exports, gaps, torn_exports }
+        GlobalExports { entries: exports, gaps, torn_exports, extra_callable_modules }
     }
 
     pub fn resolve_assignment_target(
@@ -1148,11 +1131,46 @@ pub struct GlobalExports {
     pub gaps: Vec<GlobalSurfaceGap>,
     /// Opaque exported headers can shadow a name but cannot resolve a call.
     pub torn_exports: Vec<intern::NormName>,
+    /// Additional physical bodies (beyond the primary body recorded in `entries`)
+    /// that also export a callable method of the same name.
+    pub extra_callable_modules: Vec<(intern::NormName, ModuleId)>,
 }
 
 impl GlobalExports {
     pub fn is_complete(&self) -> bool {
         self.gaps.is_empty()
+    }
+}
+
+fn record_exported_methods<'a>(
+    methods: impl IntoIterator<Item = &'a crate::module_interface::MethodDecl>,
+    module_name: &Name,
+    host: GlobalExportHost,
+    seen: &mut rustc_hash::FxHashMap<intern::NormName, ModuleId>,
+    exports: &mut Vec<GlobalExportEntry>,
+    extra: &mut Vec<(intern::NormName, ModuleId)>,
+) {
+    const CALLABLE: GlobalExportCapabilities = GlobalExportCapabilities {
+        readable_as_value: Some(false),
+        callable: Some(true),
+        assignable: Some(false),
+    };
+    for method in methods.into_iter().filter(|m| !m.preproc_contradiction) {
+        let norm = intern::NormName::intern(method.name.as_str());
+        if let Some(&first) = seen.get(&norm) {
+            if first != method.id.module && !extra.contains(&(norm, method.id.module)) {
+                extra.push((norm, method.id.module));
+            }
+            continue;
+        }
+        seen.insert(norm, method.id.module);
+        exports.push(GlobalExportEntry {
+            module: module_name.clone(),
+            host,
+            name: method.name.clone(),
+            definition: GlobalExportDefinition::Method(method.id),
+            capabilities: CALLABLE,
+        });
     }
 }
 

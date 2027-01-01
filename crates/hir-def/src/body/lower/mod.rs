@@ -8,7 +8,6 @@ pub use expr::{
     parse_placeholder as parse_str_template_placeholder,
 };
 
-mod platform_helpers;
 pub(crate) mod preproc;
 mod query_fragment;
 mod stmt;
@@ -63,8 +62,6 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) client_only_until: Option<TextSize>,
 
-    pub(crate) has_no_context_annotation: bool,
-
     pub(crate) external_refs: Vec<crate::body::ExternalRef>,
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
@@ -84,8 +81,6 @@ pub(crate) struct LoweringCtx {
     pub(crate) return_statements: Vec<TextRange>,
 
     pub(crate) is_instead_method: bool,
-
-    pub(crate) in_platform_guard: bool,
 
     pub(crate) in_except_block: bool,
 
@@ -122,7 +117,6 @@ impl LoweringCtx {
             loop_depth: 0,
             foreach_collections: Vec::new(),
             client_only_until: None,
-            has_no_context_annotation: false,
             external_refs: Vec::new(),
             line_index: None,
             statements_by_line: FxHashMap::default(),
@@ -135,7 +129,6 @@ impl LoweringCtx {
             current_method_name: None,
             return_statements: Vec::new(),
             is_instead_method: false,
-            in_platform_guard: false,
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
@@ -420,25 +413,6 @@ fn is_global_context_collision_8312(name: &str) -> bool {
     COLLISION_METHODS.contains(&name.fold_lower().as_str())
 }
 
-fn has_no_context_annotation_method(method_node: &SyntaxNode) -> bool {
-    let annotations: Vec<_> = method_node
-        .children()
-        .filter(|child| {
-            matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
-        })
-        .collect();
-
-    annotations.iter().any(|ann| {
-        ann.descendants_with_tokens().filter_map(|el| el.into_token()).any(|token| {
-            matches!(
-                token.kind(),
-                SyntaxKind::ANN_AT_SERVER_NO_CONTEXT
-                    | SyntaxKind::ANN_AT_CLIENT_AT_SERVER_NO_CONTEXT
-            )
-        })
-    })
-}
-
 fn is_around_annotation_method(method_node: &SyntaxNode) -> bool {
     has_annotation(method_node, SyntaxKind::ANN_AROUND)
 }
@@ -538,7 +512,6 @@ pub fn lower_method_with_externals(
     record_omissions(&mut ctx, method_node);
 
     ctx.client_only_until = client_only_until(method_node, ctx.has_torn_conditionals);
-    ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
     ctx.is_instead_method = is_around_annotation_method(method_node);
 
     let name_token =
@@ -612,24 +585,21 @@ pub fn lower_method_with_externals(
         let stmts = stmt::lower_stmt_list(&mut ctx, &stmt_list);
         ctx.body.body_stmts = stmts.into_boxed_slice();
 
-        let cf_analysis = control_flow::analyze_control_flow(&stmt_list);
-
         if is_function {
+            let has_return = control_flow::has_return_stmt(&stmt_list);
             let name_range = name_token
                 .as_ref()
                 .map(|t| t.text_range())
                 .unwrap_or_else(|| method_node.text_range());
 
-            if !cf_analysis.has_return {
+            if !has_return {
                 ctx.emit(BodyDiagnostic::FunctionShouldHaveReturn { range: name_range });
             }
 
-            if cf_analysis.has_return {
+            if has_return {
                 ctx.emit(BodyDiagnostic::MissingReturn { range: name_range });
             }
         }
-
-        diagnostics::check_code_after_async_call(&mut ctx, &cf_analysis.call_stmts[..]);
     }
 
     if is_function {

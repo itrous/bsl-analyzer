@@ -145,7 +145,7 @@ pub enum DiagnosticScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DiagnosticCompatibilityMode(Option<hir::PlatformVersion>);
 
-#[allow(non_upper_case_globals)]
+#[allow(non_upper_case_globals, reason = "names follow the platform's compatibility modes")]
 impl DiagnosticCompatibilityMode {
     pub const Undefined: Self = Self(None);
     pub const CompatibilityMode8_3_1: Self = Self::since(8, 3, 1);

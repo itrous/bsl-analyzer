@@ -49,6 +49,7 @@ pub mod proc_signature_lookup;
 pub mod query_in_loop;
 pub mod query_param_flow;
 pub mod query_text_dataflow;
+mod query_text_dataflow_scan;
 mod query_text_dataflow_state;
 mod query_text_executed;
 pub mod query_unload_refinement;
@@ -60,7 +61,7 @@ pub mod subtype;
 pub mod temp_file_wrapper;
 pub mod this_object;
 pub mod this_object_attr;
-mod type_literal;
+pub mod type_literal;
 mod user_call_candidates;
 pub mod value_origin;
 
@@ -88,12 +89,13 @@ pub use hir_def::ty::{
 pub use hir_def::type_ref::{BuiltinTypeRef, TypeRef};
 pub use hir_def::ConfigsDatabase;
 pub use infer::{
-    owner_possible_env_modes, unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap,
-    BareNameOrigin, BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding,
-    CandidateCallBinding, EnvCalleeKind, EnvMemberKind, FormDataMetadataCall,
-    ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult,
-    InferenceContext, InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult,
-    RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
+    owner_compilation_modes, owner_possible_env_modes, routed_owner_compilation_modes,
+    unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap, BareNameOrigin,
+    BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding, CandidateCallBinding,
+    EnvCalleeKind, EnvMemberKind, FormDataMetadataCall, ImplicitDatabaseReadKind,
+    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
+    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
+    UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;

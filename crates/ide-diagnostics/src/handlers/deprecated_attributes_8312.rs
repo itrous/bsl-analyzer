@@ -269,6 +269,13 @@ EndProcedure
             DeprecatedPlatformApi @ 3:56..3:70
               message: Значение перечисления "Горизонтальная" устарело. Используйте: ГоризонтальнаяВсегда
               severity: Warning"#]].assert_eq(&format_diags(code, &diags));
+
+        let call_code = "Процедура Тест()\n    ChildFormItemsGroup.Horizontal();\nКонецПроцедуры\n";
+        let call_diags: Vec<_> = check_hir_diagnostic(call_code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::DeprecatedPlatformApi)
+            .collect();
+        assert!(call_diags.is_empty(), "call syntax must not match EnumValue: {call_diags:?}");
     }
 
     #[test]
@@ -588,10 +595,9 @@ EndProcedure"#;
 
     #[test]
     fn exclude_matches_enum_name_findings_by_enum() {
-        // The control: five findings, one on each of the three reads and two on
-        // the call (the member of a call is reported by two lowering paths).
+        // The control: four findings, one on each of the three reads and one on the call.
         let baseline = enum_fixture_findings(&[]);
-        assert_eq!(enum_fixture_lines(&[]), [2, 3, 4, 5, 5]);
+        assert_eq!(enum_fixture_lines(&[]), [2, 3, 4, 5]);
         let texts: Vec<_> = baseline.iter().map(|d| d.message.trim_end().to_owned()).collect();
         assert_eq!(
             texts,
@@ -599,7 +605,6 @@ EndProcedure"#;
                 r#"Имя перечисления "Вертикальная" устарело. Используйте:"#,
                 r#"Имя перечисления "Авто" устарело. Используйте:"#,
                 r#"Значение перечисления "Горизонтальная" устарело. Используйте: ГоризонтальнаяВсегда"#,
-                r#"Имя перечисления "Вертикальная" устарело. Используйте:"#,
                 r#"Имя перечисления "Вертикальная" устарело. Используйте:"#,
             ]
         );
@@ -611,14 +616,14 @@ EndProcedure"#;
 
         // A member that is a feature of the registry silences itself and no
         // neighbour.
-        assert_eq!(enum_fixture_lines(&["Авто"]), [2, 4, 5, 5]);
+        assert_eq!(enum_fixture_lines(&["Авто"]), [2, 4, 5]);
 
         // A member that is no feature silences nothing: the name of the enum is
         // the only way to silence it.
-        assert_eq!(enum_fixture_lines(&["Вертикальная"]), [2, 3, 4, 5, 5]);
+        assert_eq!(enum_fixture_lines(&["Вертикальная"]), [2, 3, 4, 5]);
 
         // The object in front of the dot is not compared for a value finding.
-        assert_eq!(enum_fixture_lines(&["ГруппировкаПодчиненныхЭлементовФормы"]), [2, 3, 4, 5, 5]);
+        assert_eq!(enum_fixture_lines(&["ГруппировкаПодчиненныхЭлементовФормы"]), [2, 3, 4, 5]);
     }
 
     #[test]
@@ -647,5 +652,28 @@ EndProcedure"#;
         assert!(flagged(DeprecatedKind8312::Attribute, &["ОриентацияМетокДиаграммы"]));
         assert!(flagged(DeprecatedKind8312::EnumValue, &["ОриентацияМетокДиаграммы"]));
         assert!(flagged(DeprecatedKind8312::Method, &["ОриентацияМетокДиаграммы"]));
+    }
+
+    #[test]
+    fn member_checks_handle_ternary_base_and_skip_non_method_calls() {
+        let code = r#"Процедура Тест(Диаграмма, Запасная)
+    Х = ?(Диаграмма.Показана, Диаграмма, Запасная).ОтображатьЛегенду;
+    ГруппировкаПодчиненныхЭлементовФормы.Горизонтальная();
+КонецПроцедуры"#;
+        let diags = check_hir_diagnostic(code)
+            .into_iter()
+            .filter(|d| d.code == DiagnosticCode::DeprecatedPlatformApi)
+            .collect::<Vec<_>>();
+        expect![[r#"
+            DeprecatedPlatformApi @ 2:52..2:69
+              message: Атрибут "ОтображатьЛегенду" устарел. Используйте: одно из свойств ОбластьЛегендыДиаграммы, ОбластьЛегендыДиаграммыГанта или ОбластьЛегендыСводнойДиаграммы
+              severity: Warning"#]]
+        .assert_eq(&format_diags(code, &diags));
+
+        let method_call_like_attr =
+            "Процедура Тест(Диаграмма)\n    Диаграмма.ОтображатьЗаголовок();\nКонецПроцедуры";
+        assert!(!check_hir_diagnostic(method_call_like_attr)
+            .iter()
+            .any(|d| d.code == DiagnosticCode::DeprecatedPlatformApi));
     }
 }

@@ -18,15 +18,12 @@ const DELIVERY_ATTEMPTS: u32 = 600;
 ///
 /// A poll budget, not a clock: [`Patience::allows`] spends one poll per call, so a wait that
 /// loops on it gives up after the same number of polls however fast the machine is.
-#[allow(dead_code)]
 pub const STATE_CEILING: Duration = test_utils::wait::ceiling(Duration::from_secs(60));
 
-#[allow(dead_code)]
 pub struct Patience {
     left: u64,
 }
 
-#[allow(dead_code)]
 impl Patience {
     pub fn new(ceiling: Duration, step: Duration) -> Self {
         let polls = ceiling.as_nanos() / step.as_nanos().max(1);
@@ -51,9 +48,6 @@ const ASK_AGAIN_EVERY: Duration = Duration::from_millis(200);
 /// removed. Declared after the stand in a test, it is dropped first, so the owners are gone
 /// by the time the stand is: a stand deleted under a backlog still draining is read as missing
 /// files.
-///
-/// Not every binary that declares this module uses it, hence the allowance.
-#[allow(dead_code)]
 pub struct Retired(pub McpServer);
 
 impl std::ops::Deref for Retired {
@@ -73,15 +67,12 @@ impl Drop for Retired {
     }
 }
 
-/// Bound on an owner leaving while a failed test unwinds, in every profile. Not every binary
-/// that declares this module uses it, hence the allowance.
-#[allow(dead_code)]
+/// Bound on an owner leaving while a failed test unwinds, in every profile.
 const UNWIND_RETIRE_BUDGET: Duration = Duration::from_secs(180);
 
 /// Bound on an owner leaving under `timing_contract`; none otherwise. An owner always leaves at
 /// its next wake, after at most the batch it has in hand, so this is reached only by an owner
 /// that never stops.
-#[allow(dead_code)]
 const RETIRE_BUDGET: Duration = test_utils::wait::ceiling(Duration::from_secs(180));
 
 /// Ask until the answer is the one the test asserts; under `timing_contract`, fail saying it

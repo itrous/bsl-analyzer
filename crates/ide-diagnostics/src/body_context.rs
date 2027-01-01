@@ -25,6 +25,7 @@ pub struct BodyContext<'a> {
     root: SyntaxNode,
     lower: &'a LowerResult,
     decl: OnceLock<Option<Arc<MethodDecl>>>,
+    cfg: OnceLock<Arc<hir::cfg::ControlFlowGraph>>,
     line_index: OnceLock<Arc<line_index::LineIndex>>,
     platform_global_calls: OnceLock<rustc_hash::FxHashSet<hir::ExprId>>,
     user_call_modules: OnceLock<rustc_hash::FxHashMap<LocalRange, ModuleId>>,
@@ -56,6 +57,7 @@ impl<'a> BodyContext<'a> {
             root,
             lower,
             decl: OnceLock::new(),
+            cfg: OnceLock::new(),
             line_index: OnceLock::new(),
             platform_global_calls: OnceLock::new(),
             user_call_modules: OnceLock::new(),
@@ -206,6 +208,11 @@ impl<'a> BodyContext<'a> {
         })
     }
 
+    /// Possible desktop and mobile compilation modes for this body.
+    pub fn owner_compilation_modes(&self) -> hir::execution_env::CompilationModes {
+        self.analysis.provider().owner_compilation_modes(self.file_id, self.owner)
+    }
+
     /// Callee ranges in this body resolved by inference to a user method, paired with that
     /// method's declaring module.
     pub fn user_call_modules(&self) -> &rustc_hash::FxHashMap<LocalRange, ModuleId> {
@@ -309,10 +316,10 @@ impl<'a> BodyContext<'a> {
     }
 
     pub fn cfg(&self) -> Arc<hir::cfg::ControlFlowGraph> {
-        match self.method_id() {
+        Arc::clone(self.cfg.get_or_init(|| match self.method_id() {
             Some(method_id) => self.analysis.method_cfg(method_id),
             None => self.analysis.module_level_cfg(),
-        }
+        }))
     }
 
     pub fn reaching_definitions(

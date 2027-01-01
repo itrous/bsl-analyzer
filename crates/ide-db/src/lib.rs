@@ -14,6 +14,7 @@ pub mod metadata;
 mod metadata_symbol;
 pub mod provider;
 pub mod queries;
+mod query_flow;
 pub mod query_resolver;
 pub mod root_db;
 pub mod salsa_events;

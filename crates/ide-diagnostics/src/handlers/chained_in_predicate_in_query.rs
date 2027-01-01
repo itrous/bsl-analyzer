@@ -266,6 +266,20 @@ EndProcedure"#;
             .len(),
             1
         );
+
+        let joined_unmodified = r#"Процедура Тест(Флаг)
+    Т = ?(Флаг, "ВЫБРАТЬ ПЕРВЫЕ 1 1 В (1, 2) В (ИСТИНА) КАК П", "ВЫБРАТЬ 0 КАК П");
+    З = Новый Запрос(СтрЗаменить(Т, " 1 ", " 2 "));
+    З.Выполнить();
+КонецПроцедуры"#;
+        assert_eq!(
+            crate::test_utils::check_diagnostics_for(
+                joined_unmodified,
+                DiagnosticCode::ChainedInPredicateInQuery
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]

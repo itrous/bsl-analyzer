@@ -14,7 +14,9 @@ use hir_def::body::Body;
 use hir_def::catch_class::{
     call_receiver_and_method, resolve_library_call_modules, statement_calls, CatchModuleContext,
 };
-use hir_def::execution_env::EnvFlags;
+use hir_def::execution_env::{
+    CompilationModes, EnvFlags, MOBILE_APP_CLIENT, MOBILE_RUNTIMES, MOBILE_SERVER,
+};
 use hir_def::hir::{ExprIdx, Stmt, StmtIdx};
 use hir_def::item_tree::AnnotationKind;
 use hir_def::preproc_condition::PreprocCondition;
@@ -116,19 +118,17 @@ pub fn catch_handlers_project_log(
     results
 }
 
-type ModeMasks = [EnvFlags; 2];
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveModes {
     /// Execution environment is unknown/unscoped (standalone file or routed fallback).
     Any,
-    /// Non-empty `[server_false, server_true]` environment mask.
-    Known(ModeMasks),
+    /// Non-empty desktop and mobile compilation modes.
+    Known(CompilationModes),
 }
 
 impl ActiveModes {
-    fn from_compilation(modes: ModeMasks) -> Self {
-        if modes[0].is_empty() && modes[1].is_empty() {
+    fn from_compilation(modes: CompilationModes) -> Self {
+        if modes.is_empty() {
             Self::Any
         } else {
             Self::Known(modes)
@@ -138,7 +138,7 @@ impl ActiveModes {
     fn union(self, other: Self) -> Self {
         match (self, other) {
             (Self::Any, _) | (_, Self::Any) => Self::Any,
-            (Self::Known(a), Self::Known(b)) => Self::Known([a[0] | b[0], a[1] | b[1]]),
+            (Self::Known(a), Self::Known(b)) => Self::Known(a.union(b)),
         }
     }
 
@@ -146,8 +146,8 @@ impl ActiveModes {
         match (self, other) {
             (Self::Any, x) | (x, Self::Any) => Some(x),
             (Self::Known(a), Self::Known(b)) => {
-                let m = [a[0].intersection(b[0]), a[1].intersection(b[1])];
-                (!m[0].is_empty() || !m[1].is_empty()).then_some(Self::Known(m))
+                let m = a.intersection(b);
+                (!m.is_empty()).then_some(Self::Known(m))
             }
         }
     }
@@ -352,25 +352,33 @@ impl Search<'_> {
         let ActiveModes::Known(mut allowed) = caller_modes else {
             return ActiveModes::Any;
         };
-        let caller_envs = allowed[0] | allowed[1];
-        let crosses_to_server = if callee.module == caller_module {
-            caller_envs.intersects(EnvFlags::ALL_CLIENTS)
-                && callee_decl.is_some_and(|decl| {
-                    decl.directives.iter().any(|dir| {
-                        matches!(dir, AnnotationKind::AtServer | AnnotationKind::AtServerNoContext)
-                    })
+        let caller_envs = allowed.desktop[0] | allowed.desktop[1];
+        let caller_mobile_client = (allowed.mobile & MOBILE_APP_CLIENT) != 0;
+        let can_cross = if callee.module == caller_module {
+            callee_decl.is_some_and(|decl| {
+                decl.directives.iter().any(|dir| {
+                    matches!(dir, AnnotationKind::AtServer | AnnotationKind::AtServerNoContext)
                 })
+            })
         } else {
-            caller_envs.intersects(EnvFlags::SERVER_CALL_CALLERS)
-                && self
-                    .db
-                    .module_metadata(callee.module)
-                    .common_module
-                    .as_deref()
-                    .is_some_and(|cm| cm.is_server_call())
+            self.db
+                .module_metadata(callee.module)
+                .common_module
+                .as_deref()
+                .is_some_and(|cm| cm.is_server_call())
         };
-        if crosses_to_server {
-            allowed[1] = allowed[1] | EnvFlags::SERVER;
+        if can_cross {
+            let desktop_crosses = if callee.module == caller_module {
+                caller_envs.intersects(EnvFlags::ALL_CLIENTS)
+            } else {
+                caller_envs.intersects(EnvFlags::SERVER_CALL_CALLERS)
+            };
+            if desktop_crosses {
+                allowed.desktop[1] = allowed.desktop[1] | EnvFlags::SERVER;
+            }
+            if caller_mobile_client {
+                allowed.mobile |= MOBILE_SERVER;
+            }
         }
         ActiveModes::Known(allowed)
     }
@@ -564,7 +572,7 @@ fn collect_preproc_conditions(body: &Body) -> FxHashMap<LocalRange, &PreprocCond
             conds.insert(preproc.condition_range, &preproc.condition);
             for (range, cond) in preproc.elsif_branches.iter().zip(preproc.elsif_conditions.iter())
             {
-                conds.insert(range.1, cond);
+                conds.insert(range.0, cond);
             }
         }
     }
@@ -590,15 +598,23 @@ fn reachable_statements(
     // false exits of tautologies (`#Если Сервер Или Не Сервер`) never prove reachability.
     if inference.text_flow().environments.is_none()
         && !preproc_conds.is_empty()
-        && preproc_conds.values().all(|cond| cond.is_env_modelled())
+        && preproc_conds.values().all(|cond| cond.is_mode_modelled())
     {
-        let mut grouped: Vec<(FxHashMap<LocalRange, bool>, ModeMasks)> = Vec::new();
+        let mut grouped: Vec<(FxHashMap<LocalRange, bool>, CompilationModes)> = Vec::new();
+        let mut push_mode = |modes: CompilationModes, choices: FxHashMap<LocalRange, bool>| {
+            if let Some((_, existing)) = grouped.iter_mut().find(|(c, _)| *c == choices) {
+                *existing = existing.union(modes);
+            } else {
+                grouped.push((choices, modes));
+            }
+        };
         for mode in 0..=1usize {
             let server = Some(mode == 1);
             for env in EnvFlags::ALL.iter() {
-                let mut mask = [EnvFlags::EMPTY; 2];
-                mask[mode] = env;
-                if ActiveModes::Known(mask).intersect(allowed_modes).is_none() {
+                let mut desktop = [EnvFlags::EMPTY; 2];
+                desktop[mode] = env;
+                let modes = CompilationModes { desktop, mobile: 0 };
+                if ActiveModes::Known(modes).intersect(allowed_modes).is_none() {
                     continue;
                 }
                 let mut choices = FxHashMap::default();
@@ -607,12 +623,21 @@ fn reachable_statements(
                         choices.insert(range, val);
                     }
                 }
-                if let Some((_, existing)) = grouped.iter_mut().find(|(c, _)| *c == choices) {
-                    existing[mode] = existing[mode] | env;
-                } else {
-                    grouped.push((choices, mask));
+                push_mode(modes, choices);
+            }
+        }
+        for (bit, runtime) in MOBILE_RUNTIMES {
+            let modes = CompilationModes { desktop: [EnvFlags::EMPTY; 2], mobile: bit };
+            if ActiveModes::Known(modes).intersect(allowed_modes).is_none() {
+                continue;
+            }
+            let mut choices = FxHashMap::default();
+            for (&range, &cond) in &preproc_conds {
+                if let Some(val) = cond.eval_mobile_app(runtime) {
+                    choices.insert(range, val);
                 }
             }
+            push_mode(modes, choices);
         }
         for (choices, modes) in &grouped {
             let Some(effective) = ActiveModes::Known(*modes).intersect(allowed_modes) else {
@@ -635,7 +660,10 @@ fn reachable_statements(
         compilations.push(crate::infer::TextCompilation::default());
     }
     for compilation in &compilations {
-        let comp_modes = ActiveModes::from_compilation(compilation.environments);
+        let comp_modes = ActiveModes::from_compilation(CompilationModes {
+            desktop: compilation.environments,
+            mobile: compilation.mobile,
+        });
         let Some(effective) = comp_modes.intersect(allowed_modes) else {
             continue;
         };

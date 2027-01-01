@@ -122,7 +122,7 @@ impl EnvScope {
     pub(crate) fn take_branch(&mut self, cond: &PreprocCondition) -> Self {
         let server_true = cond.possible_branch_in_mode(&mut self.server_true, true);
         let server_false = cond.possible_branch_in_mode(&mut self.server_false, false);
-        let mobile = narrow_mobile(cond, &mut self.mobile);
+        let mobile = cond.possible_branch_mobile(&mut self.mobile);
         Self { server_true, server_false, mobile }
     }
 
@@ -217,24 +217,6 @@ impl PreprocScope {
     fn unmodelled_gates_satisfied_by(&self, use_scope: &Self) -> bool {
         self.unmodelled_branches.iter().all(|b| use_scope.unmodelled_branches.contains(b))
     }
-}
-
-fn narrow_mobile(cond: &PreprocCondition, remaining: &mut u8) -> u8 {
-    let mut mask = 0;
-    for (bit, runtime) in MOBILE_RUNTIMES {
-        if (*remaining & bit) == 0 {
-            continue;
-        }
-        match cond.eval_mobile_app(runtime) {
-            Some(true) => {
-                mask |= bit;
-                *remaining &= !bit;
-            }
-            Some(false) => {}
-            None => mask |= bit,
-        }
-    }
-    mask
 }
 
 /// Base `Expr::Path` of an assignment target: either the target itself (`X = …`) or the

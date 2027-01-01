@@ -17,11 +17,15 @@ use crate::infer::{
     InferOwnerResult, SelfWriteTarget,
 };
 use crate::possible_writes::{argument_rebinding, Rebinding};
+use crate::query_text_dataflow_scan::{
+    bounded_str_replace, slice_has_str_template_placeholder, StrReplaceScanCache,
+};
+pub(crate) use crate::query_text_dataflow_state::{collect_exc_edges, ExcEdges};
 use crate::query_text_dataflow_state::{
-    bounded_str_replace, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
-    query_constructor_args, slice_has_str_template_placeholder, str_replace_touches_span,
-    transfer_flow_edge, transfer_flow_preproc_edge, AbsVal, BitSet, EvalUse, FlowObservations,
-    FlowState, LitOrigin, OriginState, Reach,
+    collect_shared_key_items, const_bool_expr, is_query_type_id, is_trivial_non_raising_stmt,
+    query_constructor_args, retire_rewritten_key_siblings, transfer_flow_edge,
+    transfer_flow_preproc_edge, AbsVal, BitSet, EvalUse, FlowObservations, FlowState, LitOrigin,
+    OriginState, Reach,
 };
 use crate::query_text_executed::{as_method_call, is_any_of};
 
@@ -134,6 +138,9 @@ pub fn query_literal_flow_facts(
         }
         lit_meta.insert(expr_id, (lit_idx, start..tracked_items.len()));
     }
+    let shared_key_items = collect_shared_key_items(tracked_items.len(), |i| {
+        (tracked_items[i].lit_idx, tracked_items[i].span.key_range)
+    });
 
     let torn_methods = infer.text_flow().torn_methods(db);
     let mut builtin_calls: FxHashSet<ExprId> = FxHashSet::default();
@@ -409,6 +416,7 @@ pub fn query_literal_flow_facts(
             for_each_vars: &for_each_vars,
             lit_meta: &lit_meta,
             tracked_items: &tracked_items,
+            shared_key_items: &shared_key_items,
             lit_query_texts: &lit_query_texts,
             dead_after_assign_stmts: &dead_after_assign_stmts,
             escaping_module_vars: &escaping_module_vars,
@@ -574,6 +582,7 @@ struct QueryFlowCtx<'a> {
     for_each_vars: &'a FxHashSet<BindingId>,
     lit_meta: &'a FxHashMap<ExprId, (usize, std::ops::Range<usize>)>,
     tracked_items: &'a [TrackedSpanItem],
+    shared_key_items: &'a BitSet,
     lit_query_texts: &'a [&'a str],
     dead_after_assign_stmts: &'a FxHashSet<StmtId>,
     escaping_module_vars: &'a FxHashSet<String>,
@@ -693,6 +702,18 @@ impl Transfer<FlowState> for QueryOriginTransfer<'_> {
 }
 
 impl QueryFlowCtx<'_> {
+    fn retire_siblings(
+        &self,
+        passthrough: &mut BitSet,
+        templated: &mut BitSet,
+        touched: &FxHashSet<(usize, (u32, u32))>,
+        obs: Option<&mut FlowObservations>,
+    ) {
+        let key_of =
+            |i: usize| (self.tracked_items[i].lit_idx, self.tracked_items[i].span.key_range);
+        retire_rewritten_key_siblings(passthrough, templated, touched, key_of, obs);
+    }
+
     fn charge_scan(&self, bytes: usize) -> bool {
         let left = self.remaining_scan_bytes.get();
         if bytes >= left {
@@ -1384,6 +1405,10 @@ impl QueryFlowCtx<'_> {
                 Expr::Literal(Literal::String(raw)) => raw.as_str(),
                 _ => self.lit_query_texts[lit_idx],
             };
+            let mut non_verbatim_lits = BitSet::default();
+            if raw_text != self.lit_query_texts[lit_idx] {
+                non_verbatim_lits.insert(lit_idx);
+            }
             let const_str = (raw_text.len() <= MAX_CONST_STR_BYTES).then(|| Arc::from(raw_text));
             return AbsVal {
                 text: LitOrigin {
@@ -1391,6 +1416,7 @@ impl QueryFlowCtx<'_> {
                     templated: BitSet::default(),
                     whole_lits: whole_lits.clone(),
                     modified_lits: BitSet::default(),
+                    non_verbatim_lits,
                     rewritten_branch_lits: BitSet::default(),
                     const_str,
                     must_string: true,
@@ -1619,6 +1645,7 @@ impl QueryFlowCtx<'_> {
                 let mut whole_lits = BitSet::default();
                 let mut non_target_whole_lits = BitSet::default();
                 let mut modified_lits = BitSet::default();
+                let mut non_verbatim_lits = BitSet::default();
                 let mut rewritten_branch_lits = BitSet::default();
                 let mut must_string = true;
                 let mut const_acc: Option<String> = Some(String::new());
@@ -1626,6 +1653,7 @@ impl QueryFlowCtx<'_> {
                     spans.union_in_place(&val.text.spans);
                     templated.union_in_place(&val.text.templated);
                     modified_lits.union_in_place(&val.text.modified_lits);
+                    non_verbatim_lits.union_in_place(&val.text.non_verbatim_lits);
                     rewritten_branch_lits.union_in_place(&val.text.rewritten_branch_lits);
                     let this_is_non_empty = val.text.const_str.as_deref() != Some("");
                     let has_other_non_empty = non_empty_count > usize::from(this_is_non_empty);
@@ -1633,6 +1661,9 @@ impl QueryFlowCtx<'_> {
                         body.expr_idx(term),
                         Expr::Literal(_) | Expr::BinaryOp { op: BinaryOp::Add, .. }
                     );
+                    if has_other_non_empty {
+                        non_verbatim_lits.union_in_place(&val.text.whole_lits);
+                    }
                     if has_other_non_empty && !is_initial_literal {
                         modified_lits.union_in_place(&val.text.whole_lits);
                     } else {
@@ -1656,6 +1687,7 @@ impl QueryFlowCtx<'_> {
                         templated,
                         whole_lits,
                         modified_lits,
+                        non_verbatim_lits,
                         rewritten_branch_lits,
                         const_str: const_acc.map(Arc::from),
                         must_string,
@@ -1883,12 +1915,15 @@ impl QueryFlowCtx<'_> {
                             };
                             Arc::from(folded)
                         });
+                        let mut non_verbatim_lits = src.text.non_verbatim_lits;
+                        non_verbatim_lits.union_in_place(&src.text.whole_lits);
                         return AbsVal {
                             text: LitOrigin {
                                 spans: src.text.spans,
                                 templated: src.text.templated,
                                 whole_lits: src.text.whole_lits,
                                 modified_lits: src.text.modified_lits,
+                                non_verbatim_lits,
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
                                 const_str,
                                 must_string: true,
@@ -1945,6 +1980,7 @@ impl QueryFlowCtx<'_> {
                                 templated: BitSet::default(),
                                 whole_lits,
                                 modified_lits,
+                                non_verbatim_lits: BitSet::default(),
                                 rewritten_branch_lits: src.text.rewritten_branch_lits,
                                 const_str: None,
                                 must_string: true,
@@ -2264,31 +2300,23 @@ impl QueryFlowCtx<'_> {
 
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
-        if let Some(needle_str) = needle {
+        let mut scan_cache = needle
+            .map(|needle_str| StrReplaceScanCache::new(src.text.const_str.as_deref(), needle_str));
+        if let Some(cache) = scan_cache.as_mut() {
+            let mut touched_keys: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
             for item_idx in src.text.spans.iter() {
                 let item = self.tracked_items[item_idx];
                 let query_text = self.lit_query_texts[item.lit_idx];
-                let scan_cost = match item.span.match_kind {
-                    SpanMatchKind::Overlap => query_text
-                        .len()
-                        .saturating_add(src.text.const_str.as_ref().map_or(0, |s| s.len())),
-                    SpanMatchKind::WholeSegment => match src.text.const_str.as_deref() {
-                        Some(before) if before != query_text => {
-                            (item.span.match_range.0 as usize).saturating_add(before.len()).max(1)
-                        }
-                        _ => (item.span.match_range.1.saturating_sub(item.span.match_range.0)
-                            as usize)
-                            .max(1),
-                    },
-                };
-                if self.charge_scan(scan_cost)
-                    && str_replace_touches_span(
-                        query_text,
-                        item.span,
-                        src.text.const_str.as_deref(),
-                        needle_str,
-                    )
-                {
+                if cache.touches_span(
+                    item.lit_idx,
+                    query_text,
+                    item.span,
+                    src.text.is_verbatim_lit(item.lit_idx),
+                    |bytes| self.charge_scan(bytes),
+                ) {
+                    if self.shared_key_items.contains(item_idx) {
+                        touched_keys.insert((item.lit_idx, item.span.key_range));
+                    }
                     if let Some(obs) = obs.as_deref_mut() {
                         obs.mark_substituted_one(item_idx);
                     }
@@ -2299,6 +2327,7 @@ impl QueryFlowCtx<'_> {
                     }
                 }
             }
+            self.retire_siblings(&mut passthrough_spans, &mut templated, &touched_keys, obs);
         } else {
             passthrough_spans = src.text.spans;
             templated = src.text.templated;
@@ -2307,13 +2336,14 @@ impl QueryFlowCtx<'_> {
         let mut out_whole_lits = BitSet::default();
         let mut non_target_whole_lits = BitSet::default();
         let mut out_modified_lits = src.text.modified_lits;
+        let mut out_non_verbatim_lits = src.text.non_verbatim_lits;
         let mut out_rewritten_branch = src.text.rewritten_branch_lits;
         for lit_idx in src.text.whole_lits.iter() {
-            let modified = match needle {
-                Some(needle_str) => {
-                    let hay =
-                        src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
-                    self.charge_scan(hay.len()) && hay.contains(needle_str)
+            let modified = match scan_cache.as_mut() {
+                Some(cache) => {
+                    cache.lit_contains_needle(lit_idx, self.lit_query_texts[lit_idx], |b| {
+                        self.charge_scan(b)
+                    })
                 }
                 None => true,
             };
@@ -2333,6 +2363,8 @@ impl QueryFlowCtx<'_> {
             out_whole_lits.union_in_place(&rep.text.whole_lits);
             non_target_whole_lits.union_in_place(&rep.non_target_whole_lits);
             out_modified_lits.union_in_place(&rep.text.modified_lits);
+            out_non_verbatim_lits.union_in_place(&rep.text.non_verbatim_lits);
+            out_non_verbatim_lits.union_in_place(&rep.text.whole_lits);
             out_rewritten_branch.union_in_place(&rep.text.rewritten_branch_lits);
         }
 
@@ -2342,6 +2374,7 @@ impl QueryFlowCtx<'_> {
                 templated,
                 whole_lits: out_whole_lits,
                 modified_lits: out_modified_lits,
+                non_verbatim_lits: out_non_verbatim_lits,
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: folded_const,
                 must_string: true,
@@ -2397,6 +2430,7 @@ impl QueryFlowCtx<'_> {
         let value_count = val_args.len();
         let mut passthrough_spans = BitSet::default();
         let mut templated = BitSet::default();
+        let mut touched_keys: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
         for item_idx in src.text.spans.iter() {
             let item = self.tracked_items[item_idx];
             let query_text = self.lit_query_texts[item.lit_idx];
@@ -2408,6 +2442,9 @@ impl QueryFlowCtx<'_> {
                     .get(m_s..m_e)
                     .is_some_and(|slice| slice_has_str_template_placeholder(slice, value_count));
             if substituted {
+                if self.shared_key_items.contains(item_idx) {
+                    touched_keys.insert((item.lit_idx, item.span.key_range));
+                }
                 if let Some(obs) = obs.as_deref_mut() {
                     obs.mark_substituted_one(item_idx);
                 }
@@ -2416,9 +2453,11 @@ impl QueryFlowCtx<'_> {
                 templated.insert(item_idx);
             }
         }
+        self.retire_siblings(&mut passthrough_spans, &mut templated, &touched_keys, obs);
         let mut out_whole_lits = BitSet::default();
         let mut non_target_whole_lits = BitSet::default();
         let mut out_modified_lits = src.text.modified_lits;
+        let mut out_non_verbatim_lits = src.text.non_verbatim_lits;
         let mut out_rewritten_branch = src.text.rewritten_branch_lits;
         for lit_idx in src.text.whole_lits.iter() {
             let hay = src.text.const_str.as_deref().unwrap_or(self.lit_query_texts[lit_idx]);
@@ -2437,6 +2476,8 @@ impl QueryFlowCtx<'_> {
             out_whole_lits.union_in_place(&v.whole_lits);
             non_target_whole_lits.union_in_place(&v_non_target);
             out_modified_lits.union_in_place(&v.modified_lits);
+            out_non_verbatim_lits.union_in_place(&v.non_verbatim_lits);
+            out_non_verbatim_lits.union_in_place(&v.whole_lits);
             out_rewritten_branch.union_in_place(&v.rewritten_branch_lits);
         }
 
@@ -2446,6 +2487,7 @@ impl QueryFlowCtx<'_> {
                 templated,
                 whole_lits: out_whole_lits,
                 modified_lits: out_modified_lits,
+                non_verbatim_lits: out_non_verbatim_lits,
                 rewritten_branch_lits: out_rewritten_branch,
                 const_str: None,
                 must_string: true,
@@ -2495,44 +2537,6 @@ impl AssignRewriteCtx<'_> {
     fn without_flow(self) -> Self {
         Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
     }
-}
-
-#[derive(Default)]
-pub(crate) struct ExcEdges {
-    pub(crate) stmts: FxHashSet<StmtId>,
-    pub(crate) exprs: FxHashSet<ExprId>,
-    pub(crate) loop_vars: FxHashSet<BindingId>,
-}
-
-pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
-    let mut out = ExcEdges::default();
-    for node_idx in cfg.reverse_postorder() {
-        let has_exc = cfg.outgoing_edges(node_idx).any(|(_, edge)| *edge == CfgEdgeType::Exception);
-        if has_exc {
-            match cfg.vertex(node_idx) {
-                Some(CfgVertex::BasicBlock(block)) => {
-                    out.stmts.extend(block.statements().iter().copied());
-                }
-                Some(CfgVertex::Conditional(cond)) => {
-                    out.exprs.insert(cond.condition);
-                }
-                Some(CfgVertex::WhileHeader(header)) => {
-                    out.exprs.insert(header.condition);
-                }
-                Some(CfgVertex::LoopEntry(entry)) => {
-                    out.exprs.extend(entry.roots().iter().copied());
-                }
-                Some(CfgVertex::ForHeader(header)) => {
-                    out.loop_vars.insert(header.loop_var);
-                }
-                Some(CfgVertex::ForEachHeader(header)) => {
-                    out.loop_vars.insert(header.loop_var);
-                }
-                _ => {}
-            }
-        }
-    }
-    out
 }
 
 fn collect_query_text_read_bases(body: &Body, base: ExprIdx, out: &mut FxHashSet<String>) {
@@ -2635,10 +2639,40 @@ fn collect_loop_stmts(body: &Body, stmts: &[StmtIdx], in_loop: bool, out: &mut F
 
 #[cfg(test)]
 mod tests {
+    use rustc_hash::FxHashSet;
+
     use super::{QueryLiteralFlowFacts, SpanMatchKind, TrackedQuerySpan};
-    use crate::query_text_dataflow_state::{
-        slice_has_str_template_placeholder, str_replace_touches_span, BitSet,
+    use crate::query_text_dataflow_scan::{
+        slice_has_str_template_placeholder, StrReplaceScanCache,
     };
+    use crate::query_text_dataflow_state::{
+        collect_shared_key_items, retire_rewritten_key_siblings, BitSet,
+    };
+
+    fn touches_span(
+        query_text: &str,
+        span: TrackedQuerySpan,
+        src_const: Option<&str>,
+        needle: &str,
+    ) -> bool {
+        touches_span_with_verbatim(query_text, span, src_const, needle, false)
+    }
+
+    fn touches_span_with_verbatim(
+        query_text: &str,
+        span: TrackedQuerySpan,
+        src_const: Option<&str>,
+        needle: &str,
+        lit_is_verbatim: bool,
+    ) -> bool {
+        StrReplaceScanCache::new(src_const, needle).touches_span(
+            0,
+            query_text,
+            span,
+            lit_is_verbatim,
+            |_| true,
+        )
+    }
 
     #[test]
     fn sparse_bitset_singletons_and_union_scale_linearly() {
@@ -2666,9 +2700,9 @@ mod tests {
             match_range: (kw_s, pat_e),
             match_kind: SpanMatchKind::Overlap,
         };
-        assert!(str_replace_touches_span(q, like_span, Some(q), "NULL"));
-        assert!(str_replace_touches_span(q, like_span, Some(q), "ПОДОБНО"));
-        assert!(!str_replace_touches_span(q, like_span, Some(q), "Книги"));
+        assert!(touches_span(q, like_span, Some(q), "NULL"));
+        assert!(touches_span(q, like_span, Some(q), "ПОДОБНО"));
+        assert!(!touches_span(q, like_span, Some(q), "Книги"));
 
         let tbl_s = q.find("Справочник.Книги").unwrap() as u32;
         let tbl_e = tbl_s + "Справочник.Книги".len() as u32;
@@ -2677,10 +2711,10 @@ mod tests {
             match_range: (tbl_s, tbl_e),
             match_kind: SpanMatchKind::WholeSegment,
         };
-        assert!(str_replace_touches_span(q, table_span, Some(q), "Книги"));
-        assert!(str_replace_touches_span(q, table_span, Some(q), "Справочник.Книги"));
-        assert!(!str_replace_touches_span(q, table_span, Some(q), "Книг"));
-        assert!(!str_replace_touches_span(q, table_span, Some(q), "книги"));
+        assert!(touches_span(q, table_span, Some(q), "Книги"));
+        assert!(touches_span(q, table_span, Some(q), "Справочник.Книги"));
+        assert!(!touches_span(q, table_span, Some(q), "Книг"));
+        assert!(!touches_span(q, table_span, Some(q), "книги"));
 
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%1", 1));
         assert!(slice_has_str_template_placeholder("ПОДОБНО &Маска%(1)", 1));
@@ -2697,5 +2731,102 @@ mod tests {
         assert!(!facts.is_range_attested(20, 30));
         assert!(facts.is_range_rewritten(30, 40));
         assert!(!facts.is_range_rewritten(10, 20));
+    }
+
+    #[test]
+    fn overlap_scan_cache_scans_once_and_matches_left_to_right_non_overlapping() {
+        let q = format!(
+            "ВЫБРАТЬ &П00 // {}\nИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ",
+            "a".repeat(32_768)
+        );
+        let tbl_s = q.find("Справочник.Товары").unwrap() as u32;
+        let tbl_e = tbl_s + "Справочник.Товары".len() as u32;
+        let span = TrackedQuerySpan {
+            key_range: (tbl_s, tbl_e),
+            match_range: (tbl_s, tbl_e),
+            match_kind: SpanMatchKind::Overlap,
+        };
+        let mut charged = 0usize;
+        let mut cache = StrReplaceScanCache::new(None, "&П00");
+        for _ in 0..25 {
+            assert!(!cache.touches_span(0, &q, span, true, |b| {
+                charged += b;
+                true
+            }));
+        }
+        assert!(charged < q.len() + 64, "expected single scan of query_text, charged={charged}");
+
+        // Adjacent Cyrillic needles must not falsely overlap while straddling needles must match.
+        assert!(!touches_span(&q, span, None, "ИЗ "));
+        assert!(!touches_span(&q, span, None, " КАК"));
+        assert!(touches_span(&q, span, None, "ИЗ Справочник"));
+        assert!(touches_span(&q, span, None, "Товары КАК"));
+
+        // Non-overlapping left-to-right semantics: `PDF F` consumes the alias `F`, so `F F`
+        // never crosses into `FOR UPDATE`, both directly, inside a concatenated string, and
+        // when joined with another unmodified literal (`const_str == None`, `lit_is_verbatim`).
+        let pdf_q = "SELECT * FROM Catalog.PDF F FOR UPDATE Catalog.PDF";
+        let for_range = (pdf_q.find("FOR UPDATE").unwrap() as u32, pdf_q.len() as u32);
+        let for_span = TrackedQuerySpan {
+            key_range: for_range,
+            match_range: for_range,
+            match_kind: SpanMatchKind::Overlap,
+        };
+        assert!(!touches_span(pdf_q, for_span, Some(pdf_q), "F F"));
+        let prefixed = format!("// header\n{pdf_q}");
+        assert!(!touches_span(pdf_q, for_span, Some(&prefixed), "F F"));
+        assert!(!touches_span_with_verbatim(pdf_q, for_span, None, "F F", true));
+        // When `src_const` is unknown and the literal was previously altered, prefix alignment
+        // is unknown so an overlapping `F F` straddling `FOR UPDATE` touches the span.
+        assert!(touches_span_with_verbatim(pdf_q, for_span, None, "F F", false));
+
+        // Sharing `StrReplaceScanCache` between Overlap spans and `lit_contains_needle` scans
+        // a large verbatim literal at most once per `СтрЗаменить`.
+        let mut combined_charged = 0usize;
+        let mut shared_cache = StrReplaceScanCache::new(None, "&П00");
+        assert!(!shared_cache.touches_span(0, &q, span, true, |b| {
+            combined_charged += b;
+            true
+        }));
+        assert!(shared_cache.lit_contains_needle(0, &q, |b| {
+            combined_charged += b;
+            true
+        }));
+        assert!(
+            combined_charged < q.len() + 256,
+            "expected single full scan across overlap + whole_lits, charged={combined_charged}"
+        );
+    }
+
+    #[test]
+    fn shared_key_items_and_sibling_retirement_scale_linearly() {
+        let keys = [(0, (10, 20)), (0, (30, 40)), (0, (10, 20)), (1, (10, 20))];
+        let shared = collect_shared_key_items(keys.len(), |i| keys[i]);
+        assert!(shared.contains(0));
+        assert!(shared.contains(2));
+        assert!(!shared.contains(1));
+        assert!(!shared.contains(3));
+
+        let mut passthrough = BitSet::default();
+        let mut templated = BitSet::default();
+        for i in 0..8192 {
+            passthrough.insert(i);
+            templated.insert(i);
+        }
+        let mut touched: FxHashSet<(usize, (u32, u32))> = FxHashSet::default();
+        for i in 0..4096 {
+            touched.insert((0, (i as u32, i as u32 + 1)));
+        }
+        retire_rewritten_key_siblings(
+            &mut passthrough,
+            &mut templated,
+            &touched,
+            |i| (0, (i as u32, i as u32 + 1)),
+            None,
+        );
+        assert_eq!(passthrough.iter().count(), 4096);
+        assert_eq!(templated.iter().count(), 4096);
+        assert!(!passthrough.contains(0) && !passthrough.contains(4095));
+        assert!(passthrough.contains(4096) && passthrough.contains(8191));
     }
 }

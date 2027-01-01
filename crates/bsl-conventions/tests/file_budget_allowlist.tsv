@@ -17,7 +17,7 @@ crates/bsl-analyzer/src/workspace.rs	2300
 crates/bsl-check-executor/src/native_check/compiler.rs	1250
 crates/bsl-check-executor/src/native_check/profile.rs	4000
 crates/bsl-debug/src/session.rs	1400
-crates/bsl-metadata/src/configuration.rs	1300
+crates/bsl-metadata/src/configuration.rs	1187
 crates/bsl-metadata/src/loader.rs	2600
 crates/bsl-metadata/src/metadata_object.rs	1750
 crates/bsl-metadata/src/rename_xml.rs	1500
@@ -34,8 +34,8 @@ crates/bsl-search/src/graph_baseline.rs	1650
 crates/bsl-search/src/store.rs	5700
 crates/bsl-search/src/workspace_overlay.rs	3350
 crates/dataflow/src/reaching_defs.rs	1330
-crates/hir-def/src/body.rs	1600
-crates/hir-def/src/body/lower/expr.rs	2000
+crates/hir-def/src/body.rs	1382
+crates/hir-def/src/body/lower/expr.rs	1591
 crates/hir-def/src/body/lower/stmt.rs	1250
 crates/hir-def/src/call_graph.rs	3200
 crates/hir-def/src/common_module_ref.rs	1700
@@ -44,8 +44,8 @@ crates/hir-def/src/graph_index.rs	2830
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
-crates/hir-ty/src/infer.rs	12242
-crates/hir-ty/src/narrow.rs	4250
+crates/hir-ty/src/infer.rs	12155
+crates/hir-ty/src/narrow.rs	4149
 crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300
 crates/hir-ty/src/query_text_dataflow.rs	2650

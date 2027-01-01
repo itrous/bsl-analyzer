@@ -474,4 +474,243 @@ EndProcedure
 КонецПроцедуры"#;
         assert_eq!(check_diagnostic(code_after_loop).len(), 1);
     }
+
+    #[test]
+    fn trailing_incomplete_recovered_expr_is_not_code_after_async() {
+        let code = r#"Процедура Тест(Оповещение, Сп)
+    ПоказатьВводЧисла(Оповещение, 1);
+    Сп.В
+КонецПроцедуры"#;
+        assert!(check_diagnostic(code).is_empty());
+    }
+
+    #[test]
+    fn disjoint_preproc_code_after_async_is_silent() {
+        let code = r#"Процедура Тест(Оповещение)
+#Если Клиент Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+#КонецЕсли
+#Если Не Клиент Тогда
+    Обновить();
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(check_diagnostic(code).is_empty());
+
+        let matching = r#"Процедура Тест(Оповещение)
+#Если Клиент Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+#КонецЕсли
+#Если Клиент Тогда
+    Обновить();
+#КонецЕсли
+КонецПроцедуры"#;
+        assert_eq!(check_diagnostic(matching).len(), 1);
+    }
+
+    #[test]
+    fn async_at_end_of_loop_without_following_code_is_silent() {
+        let for_each = r#"Процедура Тест(Оповещение, Коллекция)
+    Для Каждого Элемент Из Коллекция Цикл
+        ПоказатьВводЧисла(Оповещение, 1, "Текст", 10, 2);
+    КонецЦикла;
+КонецПроцедуры"#;
+        assert!(check_diagnostic(for_each).is_empty());
+
+        let with_continue = r#"Процедура Тест(Оповещение, Коллекция)
+    Для Каждого Элемент Из Коллекция Цикл
+        ПоказатьВводЧисла(Оповещение, 1, "Текст", 10, 2);
+        Продолжить;
+    КонецЦикла;
+КонецПроцедуры"#;
+        assert!(check_diagnostic(with_continue).is_empty());
+
+        let while_end_if = r#"Процедура Тест(Оповещение, Условие)
+    Пока Условие Цикл
+        Если Условие Тогда
+            ПоказатьВводЧисла(Оповещение, 1, "Текст", 10, 2);
+        КонецЕсли;
+    КонецЦикла;
+КонецПроцедуры"#;
+        assert!(check_diagnostic(while_end_if).is_empty());
+    }
+
+    #[test]
+    fn respects_method_compilation_env_and_unreachable_preproc_return() {
+        let server_only_method = r#"&НаСервере
+Процедура Тест(Оповещение)
+#Если Не Сервер Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+    Обновить();
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(check_diagnostic(server_only_method).is_empty());
+
+        let preproc_return_before_async = r#"Процедура Тест(НуженВвод, Оповещение)
+    Если НуженВвод Тогда
+#Если ВебКлиент Тогда
+        Возврат;
+#КонецЕсли
+        ПоказатьВводЧисла(Оповещение, 1);
+    КонецЕсли;
+#Если ВебКлиент Тогда
+    Обновить();
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(check_diagnostic(preproc_return_before_async).is_empty());
+
+        let path = "Ext/ManagedApplicationModule.bsl";
+        let src = "Процедура Тест(Оповещение)\nПоказатьВводЧисла(Оповещение, 1);\n#Если Не Клиент Тогда\nОбновить();\n#КонецЕсли\nКонецПроцедуры";
+        let ds = crate::test_utils::check_config_files(
+            &[
+                (
+                    "Configuration.xml",
+                    "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties><ChildObjects/></Configuration></MetaDataObject>",
+                ),
+                (path, src),
+            ],
+            path,
+        );
+        assert!(!ds.iter().any(|d| d.code == DiagnosticCode::CodeAfterAsyncCall));
+
+        let mobile_in_config = "Процедура Тест(Оповещение)\n#Если МобильноеПриложениеКлиент Тогда\nПоказатьВводЧисла(Оповещение, 1);\nОбновить();\n#КонецЕсли\nКонецПроцедуры";
+        let ds_mobile = crate::test_utils::check_config_files(
+            &[
+                (
+                    "Configuration.xml",
+                    "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties><ChildObjects/></Configuration></MetaDataObject>",
+                ),
+                (path, mobile_in_config),
+            ],
+            path,
+        );
+        assert_eq!(
+            ds_mobile.iter().filter(|d| d.code == DiagnosticCode::CodeAfterAsyncCall).count(),
+            1
+        );
+
+        let mobile_only_method = r#"#Если МобильноеПриложениеКлиент Тогда
+Процедура Тест(Оповещение)
+    ПоказатьВводЧисла(Оповещение, 1);
+#Если Клиент Тогда
+    Обновить();
+#КонецЕсли
+КонецПроцедуры
+#КонецЕсли"#;
+        assert_eq!(check_diagnostic(mobile_only_method).len(), 1);
+
+        let mixed_web_and_mobile = r#"#Если ВебКлиент Или МобильноеПриложениеКлиент Тогда
+Процедура Тест(Оповещение)
+#Если Не ВебКлиент Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+    Обновить();
+#КонецЕсли
+КонецПроцедуры
+#КонецЕсли"#;
+        assert_eq!(check_diagnostic(mixed_web_and_mobile).len(), 1);
+
+        let ord_path = "Ext/OrdinaryApplicationModule.bsl";
+        let ds_ord = crate::test_utils::check_config_files(
+            &[
+                (
+                    "Configuration.xml",
+                    "<MetaDataObject><Configuration><Properties><Name>Тест</Name></Properties><ChildObjects/></Configuration></MetaDataObject>",
+                ),
+                (ord_path, mobile_in_config),
+            ],
+            ord_path,
+        );
+        assert!(!ds_ord.iter().any(|d| d.code == DiagnosticCode::CodeAfterAsyncCall));
+
+        let standalone_at_client_mobile = r#"&НаКлиенте
+Процедура Тест(Оповещение)
+#Если МобильноеПриложениеКлиент Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+    Обновить();
+#КонецЕсли
+КонецПроцедуры"#;
+        assert_eq!(check_diagnostic(standalone_at_client_mobile).len(), 1);
+
+        let conditional_goto_label = r#"Процедура Тест(Оповещение)
+#Если ТонкийКлиент Тогда
+    ПоказатьВводЧисла(Оповещение, 1);
+    Перейти ~Финиш;
+#КонецЕсли
+#Если Не ТонкийКлиент Тогда
+~Финиш:
+    Обновить();
+#Иначе
+~Финиш:
+    Возврат;
+#КонецЕсли
+КонецПроцедуры"#;
+        assert!(check_diagnostic(conditional_goto_label).is_empty());
+
+        let s = "&После(\"Test\")\nПроцедура Changed()\n#Если ТонкийКлиент Тогда\nПоказатьВводЧисла(Оповещение, 1);\nЗапуститьПриложение(\"тест\");\n#КонецЕсли\nКонецПроцедуры";
+        let mut b = test_fixture::CfeFixtureBuilder::new("");
+        b.add_base_module(
+            "Caller",
+            "#Если ВебКлиент Тогда\nПроцедура Test() Экспорт\nКонецПроцедуры\n#КонецЕсли",
+        )
+        .add_extension("Own", "")
+        .add_extension_module("Own", "Caller", s);
+        let ds = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            s,
+            b.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |f| {
+                for (_, root) in f.config_paths() {
+                    let p = root.join("CommonModules/Caller.xml");
+                    let x = std::fs::read_to_string(&p).unwrap().replace(
+                        "<ClientManagedApplication>false",
+                        "<ClientManagedApplication>true",
+                    );
+                    std::fs::write(p, x).unwrap();
+                }
+            },
+            |db, ctx| {
+                assert!(ide_db::weaving_target(db, ctx.file_id).is_some());
+                crate::file_diagnostics(db, ctx.file_id, ctx.config)
+            },
+        );
+        assert_eq!(
+            ds.iter()
+                .filter(|d| matches!(
+                    d.code,
+                    DiagnosticCode::ExternalAppStarting | DiagnosticCode::CodeAfterAsyncCall
+                ))
+                .count(),
+            0,
+            "incompatible interceptor preproc branch must silence both CodeAfterAsyncCall and ExternalAppStarting: {ds:?}"
+        );
+
+        let cav = "&ИзменениеИКонтроль(\"База\")\nПроцедура Расш_База(Оповещение)\n#Вставка\n#Если Клиент Тогда\n    ПоказатьВводЧисла(Оповещение, 1);\n    Сообщить(1);\n#КонецЕсли\n#КонецВставки\nКонецПроцедуры\n";
+        let mut cav_b = test_fixture::CfeFixtureBuilder::new("");
+        cav_b
+            .add_base_module("Caller", "Процедура База(Оповещение) Экспорт\nКонецПроцедуры\n")
+            .add_extension("Расш", "")
+            .add_extension_module("Расш", "Caller", cav);
+        let cav_ds = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Caller/Ext/Module.bsl",
+            cav,
+            cav_b.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |fixture| {
+                let path = fixture.extensions()[0].root().join("CommonModules/Caller.xml");
+                let xml = std::fs::read_to_string(&path).unwrap().replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                );
+                std::fs::write(path, xml).unwrap();
+            },
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            cav_ds.iter().filter(|d| d.code == DiagnosticCode::CodeAfterAsyncCall).count(),
+            1,
+            "CodeAfterAsyncCall inside &ИзменениеИКонтроль #Вставка must use the spliced CFG: {cav_ds:?}"
+        );
+    }
 }

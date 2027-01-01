@@ -1324,7 +1324,10 @@ impl DiagnosticsState {
     }
 
     /// Returns `true` when a pause deferred the batch before any mutation.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per drift class of the drained batch"
+    )]
     fn apply_drained_resident(
         &self,
         xml_paths: &[PathBuf],

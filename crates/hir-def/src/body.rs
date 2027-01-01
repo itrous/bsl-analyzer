@@ -685,31 +685,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    DeprecatedMethod {
-        name: String,
-        range: R,
-    },
-
-    DeprecatedCurrentDate {
-        name: String,
-        range: R,
-    },
-
-    DeprecatedFind {
-        name: String,
-        range: R,
-    },
-
-    DeprecatedMessage {
-        name: String,
-        range: R,
-    },
-
-    DeprecatedTypeManagedForm {
-        type_name: String,
-        range: R,
-    },
-
     MagicNumber {
         value: String,
         range: R,
@@ -749,11 +724,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    CodeAfterAsyncCall {
-        method_name: String,
-        range: R,
-    },
-
     CommitTransactionOutsideTryCatch {
         method_name: String,
         callee_range: R,
@@ -782,27 +752,11 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    DeprecatedAttribute8312 {
-        name: String,
-        kind: DeprecatedKind8312,
-        /// The object before the dot; `None` for a global method.
-        owner: Option<String>,
-        range: R,
-    },
-
     ExecuteExternalCode {
         range: R,
     },
 
     ExtraCommas {
-        range: R,
-    },
-
-    FileSystemAccess {
-        range: R,
-    },
-
-    FormDataToValue {
         range: R,
     },
 
@@ -817,11 +771,6 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     FunctionReturnsSamePrimitive {
-        range: R,
-    },
-
-    GetFormMethod {
-        method_name: String,
         range: R,
     },
 
@@ -853,10 +802,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         overlap_envs: crate::common_module_ref::EnvScope,
     },
 
-    OSUsersMethod {
-        range: R,
-    },
-
     ProcedureReturnsValue {
         range: R,
     },
@@ -881,11 +826,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    TempFilesDir {
-        name: String,
-        range: R,
-    },
-
     TernaryOperatorUsage {
         range: R,
     },
@@ -897,10 +837,6 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     UnaryPlusInConcatenation {
-        range: R,
-    },
-
-    UseSystemInformation {
         range: R,
     },
 
@@ -919,18 +855,6 @@ pub enum BodyDiagnostic<R = TextRange> {
     /// A label no `Перейти` of the same body names.
     LabelWithoutGoto {
         name: String,
-        range: R,
-    },
-
-    UsingModalWindows {
-        method_name: String,
-        replacement: String,
-        range: R,
-    },
-
-    UsingSynchronousCalls {
-        method_name: String,
-        replacement: String,
         range: R,
     },
 
@@ -959,15 +883,6 @@ pub enum BodyDiagnostic<R = TextRange> {
     },
 
     TryNumber {
-        range: R,
-    },
-
-    UsingObjectNotAvailableUnix {
-        type_name: String,
-        range: R,
-    },
-
-    UnsafeSafeModeMethodCall {
         range: R,
     },
 
@@ -1011,21 +926,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::EmptyCodeBlock { range } => {
                 BodyDiagnostic::EmptyCodeBlock { range: f(range) }
             }
-            BodyDiagnostic::DeprecatedMethod { name, range } => {
-                BodyDiagnostic::DeprecatedMethod { name, range: f(range) }
-            }
-            BodyDiagnostic::DeprecatedCurrentDate { name, range } => {
-                BodyDiagnostic::DeprecatedCurrentDate { name, range: f(range) }
-            }
-            BodyDiagnostic::DeprecatedFind { name, range } => {
-                BodyDiagnostic::DeprecatedFind { name, range: f(range) }
-            }
-            BodyDiagnostic::DeprecatedMessage { name, range } => {
-                BodyDiagnostic::DeprecatedMessage { name, range: f(range) }
-            }
-            BodyDiagnostic::DeprecatedTypeManagedForm { type_name, range } => {
-                BodyDiagnostic::DeprecatedTypeManagedForm { type_name, range: f(range) }
-            }
             BodyDiagnostic::MagicNumber { value, range, context } => {
                 BodyDiagnostic::MagicNumber { value, range: f(range), context }
             }
@@ -1065,9 +965,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::IfElseDuplicatedCodeBlock { range } => {
                 BodyDiagnostic::IfElseDuplicatedCodeBlock { range: f(range) }
             }
-            BodyDiagnostic::CodeAfterAsyncCall { method_name, range } => {
-                BodyDiagnostic::CodeAfterAsyncCall { method_name, range: f(range) }
-            }
             BodyDiagnostic::CommitTransactionOutsideTryCatch {
                 method_name,
                 callee_range,
@@ -1101,20 +998,11 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::SelfInsertion { range } => {
                 BodyDiagnostic::SelfInsertion { range: f(range) }
             }
-            BodyDiagnostic::DeprecatedAttribute8312 { name, kind, owner, range } => {
-                BodyDiagnostic::DeprecatedAttribute8312 { name, kind, owner, range: f(range) }
-            }
             BodyDiagnostic::ExecuteExternalCode { range } => {
                 BodyDiagnostic::ExecuteExternalCode { range: f(range) }
             }
             BodyDiagnostic::ExtraCommas { range } => {
                 BodyDiagnostic::ExtraCommas { range: f(range) }
-            }
-            BodyDiagnostic::FileSystemAccess { range } => {
-                BodyDiagnostic::FileSystemAccess { range: f(range) }
-            }
-            BodyDiagnostic::FormDataToValue { range } => {
-                BodyDiagnostic::FormDataToValue { range: f(range) }
             }
             BodyDiagnostic::FunctionNameStartsWithGet { name, range } => {
                 BodyDiagnostic::FunctionNameStartsWithGet { name, range: f(range) }
@@ -1124,9 +1012,6 @@ impl<R> BodyDiagnostic<R> {
             }
             BodyDiagnostic::FunctionReturnsSamePrimitive { range } => {
                 BodyDiagnostic::FunctionReturnsSamePrimitive { range: f(range) }
-            }
-            BodyDiagnostic::GetFormMethod { method_name, range } => {
-                BodyDiagnostic::GetFormMethod { method_name, range: f(range) }
             }
             BodyDiagnostic::GlobalContextMethodCollision8312 { method_name, range } => {
                 BodyDiagnostic::GlobalContextMethodCollision8312 { method_name, range: f(range) }
@@ -1149,9 +1034,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::OneStatementPerLine { range, overlap_envs } => {
                 BodyDiagnostic::OneStatementPerLine { range: f(range), overlap_envs }
             }
-            BodyDiagnostic::OSUsersMethod { range } => {
-                BodyDiagnostic::OSUsersMethod { range: f(range) }
-            }
             BodyDiagnostic::ProcedureReturnsValue { range } => {
                 BodyDiagnostic::ProcedureReturnsValue { range: f(range) }
             }
@@ -1167,9 +1049,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::StyleElementConstructors { type_name, range } => {
                 BodyDiagnostic::StyleElementConstructors { type_name, range: f(range) }
             }
-            BodyDiagnostic::TempFilesDir { name, range } => {
-                BodyDiagnostic::TempFilesDir { name, range: f(range) }
-            }
             BodyDiagnostic::TernaryOperatorUsage { range } => {
                 BodyDiagnostic::TernaryOperatorUsage { range: f(range) }
             }
@@ -1183,9 +1062,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::UnaryPlusInConcatenation { range } => {
                 BodyDiagnostic::UnaryPlusInConcatenation { range: f(range) }
             }
-            BodyDiagnostic::UseSystemInformation { range } => {
-                BodyDiagnostic::UseSystemInformation { range: f(range) }
-            }
             BodyDiagnostic::UsingCancelParameter { range } => {
                 BodyDiagnostic::UsingCancelParameter { range: f(range) }
             }
@@ -1195,12 +1071,6 @@ impl<R> BodyDiagnostic<R> {
             BodyDiagnostic::UsingGoto { range } => BodyDiagnostic::UsingGoto { range: f(range) },
             BodyDiagnostic::LabelWithoutGoto { name, range } => {
                 BodyDiagnostic::LabelWithoutGoto { name, range: f(range) }
-            }
-            BodyDiagnostic::UsingModalWindows { method_name, replacement, range } => {
-                BodyDiagnostic::UsingModalWindows { method_name, replacement, range: f(range) }
-            }
-            BodyDiagnostic::UsingSynchronousCalls { method_name, replacement, range } => {
-                BodyDiagnostic::UsingSynchronousCalls { method_name, replacement, range: f(range) }
             }
             BodyDiagnostic::UsingThisForm { range } => {
                 BodyDiagnostic::UsingThisForm { range: f(range) }
@@ -1224,12 +1094,6 @@ impl<R> BodyDiagnostic<R> {
                 BodyDiagnostic::ThisObjectAssign { range: f(range) }
             }
             BodyDiagnostic::TryNumber { range } => BodyDiagnostic::TryNumber { range: f(range) },
-            BodyDiagnostic::UsingObjectNotAvailableUnix { type_name, range } => {
-                BodyDiagnostic::UsingObjectNotAvailableUnix { type_name, range: f(range) }
-            }
-            BodyDiagnostic::UnsafeSafeModeMethodCall { range } => {
-                BodyDiagnostic::UnsafeSafeModeMethodCall { range: f(range) }
-            }
             BodyDiagnostic::UselessForEach { iterator_name, range } => {
                 BodyDiagnostic::UselessForEach { iterator_name, range: f(range) }
             }
@@ -1434,11 +1298,6 @@ impl<R: Copy> BodyDiagnostic<R> {
         match self {
             BodyDiagnostic::MissingReturn { range } => *range,
             BodyDiagnostic::EmptyCodeBlock { range } => *range,
-            BodyDiagnostic::DeprecatedMethod { range, .. } => *range,
-            BodyDiagnostic::DeprecatedCurrentDate { range, .. } => *range,
-            BodyDiagnostic::DeprecatedFind { range, .. } => *range,
-            BodyDiagnostic::DeprecatedMessage { range, .. } => *range,
-            BodyDiagnostic::DeprecatedTypeManagedForm { range, .. } => *range,
             BodyDiagnostic::MagicNumber { range, .. } => *range,
             BodyDiagnostic::SelfAssign { range } => *range,
             BodyDiagnostic::FunctionShouldHaveReturn { range } => *range,
@@ -1446,52 +1305,40 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::MisplacedLoopControl { range, .. } => *range,
             BodyDiagnostic::MissedRequiredParameter { range, .. } => *range,
             BodyDiagnostic::IfElseDuplicatedCodeBlock { range } => *range,
-            BodyDiagnostic::CodeAfterAsyncCall { range, .. } => *range,
             BodyDiagnostic::CommitTransactionOutsideTryCatch { range, .. } => *range,
             BodyDiagnostic::CommonModuleAssign { range, .. } => *range,
             BodyDiagnostic::RewriteMethodParameter { ident_range, .. } => *ident_range,
             BodyDiagnostic::DeletingCollectionItem { range, .. } => *range,
             BodyDiagnostic::SelfInsertion { range } => *range,
-            BodyDiagnostic::DeprecatedAttribute8312 { range, .. } => *range,
             BodyDiagnostic::ExecuteExternalCode { range } => *range,
             BodyDiagnostic::ExtraCommas { range } => *range,
-            BodyDiagnostic::FileSystemAccess { range } => *range,
-            BodyDiagnostic::FormDataToValue { range } => *range,
             BodyDiagnostic::FunctionNameStartsWithGet { range, .. } => *range,
             BodyDiagnostic::FunctionOutParameter { range, .. } => *range,
             BodyDiagnostic::FunctionReturnsSamePrimitive { range } => *range,
-            BodyDiagnostic::GetFormMethod { range, .. } => *range,
             BodyDiagnostic::GlobalContextMethodCollision8312 { range, .. } => *range,
             BodyDiagnostic::EmptyStatement { range } => *range,
             BodyDiagnostic::MissingSemicolon { range, .. } => *range,
             BodyDiagnostic::IfElseDuplicatedCondition { range, .. } => *range,
             BodyDiagnostic::IfElseIfEndsWithElse { range } => *range,
             BodyDiagnostic::OneStatementPerLine { range, .. } => *range,
-            BodyDiagnostic::OSUsersMethod { range } => *range,
             BodyDiagnostic::ProcedureReturnsValue { range } => *range,
             BodyDiagnostic::ReservedWordAsMethodName { range, .. } => *range,
             BodyDiagnostic::BuiltinFunctionNameAsDeclaration { range, .. } => *range,
             BodyDiagnostic::RedundantAccessToObject { range, .. } => *range,
             BodyDiagnostic::StyleElementConstructors { range, .. } => *range,
-            BodyDiagnostic::TempFilesDir { range, .. } => *range,
             BodyDiagnostic::TernaryOperatorUsage { range } => *range,
             BodyDiagnostic::TooManyReturns { method_name_range, .. } => *method_name_range,
             BodyDiagnostic::UnaryPlusInConcatenation { range } => *range,
-            BodyDiagnostic::UseSystemInformation { range } => *range,
             BodyDiagnostic::UsingCancelParameter { range } => *range,
             BodyDiagnostic::UsingExternalCodeTools { range } => *range,
             BodyDiagnostic::UsingGoto { range } => *range,
             BodyDiagnostic::LabelWithoutGoto { range, .. } => *range,
-            BodyDiagnostic::UsingModalWindows { range, .. } => *range,
-            BodyDiagnostic::UsingSynchronousCalls { range, .. } => *range,
             BodyDiagnostic::UsingThisForm { range } => *range,
             BodyDiagnostic::WrongUseFunctionProceedWithCall { range } => *range,
             BodyDiagnostic::WrongUseOfRollbackTransactionMethod { range, .. } => *range,
             BodyDiagnostic::DeprecatedMethodCall { range, .. } => *range,
             BodyDiagnostic::ThisObjectAssign { range } => *range,
             BodyDiagnostic::TryNumber { range } => *range,
-            BodyDiagnostic::UsingObjectNotAvailableUnix { range, .. } => *range,
-            BodyDiagnostic::UnsafeSafeModeMethodCall { range } => *range,
             BodyDiagnostic::UselessForEach { range, .. } => *range,
             BodyDiagnostic::IteratorCollidesCollection { range, .. } => *range,
             BodyDiagnostic::UnsafeFindByCode { range, .. } => *range,
@@ -1708,7 +1555,6 @@ mod tests {
         let diagnostics = vec![
             BodyDiagnostic::MissingReturn { range },
             BodyDiagnostic::EmptyCodeBlock { range },
-            BodyDiagnostic::DeprecatedMethod { name: "Test".to_string(), range },
             BodyDiagnostic::MagicNumber {
                 value: "42".to_string(),
                 range,

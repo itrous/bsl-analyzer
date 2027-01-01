@@ -2588,3 +2588,21 @@ fn query_text_dataflow_handles_greek_final_sigma_variable_name() {
         "reaching_defs per-char folding must stay aligned with query_text_dataflow for ΟΣ"
     );
 }
+
+#[test]
+fn live_mobile_else_branch_is_not_killed_by_dead_stmts_in_narrowing() {
+    let src = "Процедура Тест() Экспорт\n\
+               \tХ = Неопределено;\n\
+               \t#Если Не МобильноеПриложениеСервер Тогда\n\
+               \tХ = 1;\n\
+               \t#Иначе\n\
+               \tФлаг = Истина;\n\
+               \t#КонецЕсли\n\
+               \tА = Х;\n\
+               КонецПроцедуры\n";
+    let k = kind_of_name_at(src, "А = Х;", "А = ".len());
+    assert!(
+        matches!(k, hir::TypeKind::Union(_)),
+        "mobile #Иначе branch keeps Х as Неопределено so join must stay Union, got {k:?}"
+    );
+}

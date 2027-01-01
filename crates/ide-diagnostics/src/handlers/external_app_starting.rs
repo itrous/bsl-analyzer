@@ -541,4 +541,19 @@ Procedure Test()
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::ExternalAppStarting, expect![[r#""#]]);
     }
+
+    #[test]
+    fn dead_branch_calling_local_shadow_is_not_flagged() {
+        let s = "Процедура ЗапуститьПриложение(Команда)\n\
+                 КонецПроцедуры\n\
+                 Процедура Тест() Экспорт\n\
+                 #Если ТонкийКлиент Тогда\n\
+                 ЗапуститьПриложение(\"тест\");\n\
+                 #КонецЕсли\n\
+                 КонецПроцедуры";
+        let mut b = test_fixture::CfeFixtureBuilder::new("");
+        b.add_base_module("Caller", s);
+        let ds = crate::test_utils::check_with_cfe(s, b.build());
+        assert_eq!(ds.iter().filter(|d| d.code == DiagnosticCode::ExternalAppStarting).count(), 0);
+    }
 }

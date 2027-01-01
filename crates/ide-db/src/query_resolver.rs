@@ -63,4 +63,33 @@ impl QueryMetadataResolver for AcrossRootsQueryResolver<'_> {
     fn compatibility_mode(&self) -> Option<String> {
         self.db.compatibility_mode().map(|mode| mode.to_string())
     }
+
+    fn data_lock_control_mode(&self) -> Option<bsl_metadata::DataLockControlMode> {
+        self.db.data_lock_control_mode_across_designer_roots()
+    }
+}
+
+impl RootDatabaseImpl {
+    /// [`Self::document_journal_exists_for_file`] over the designer's view alone, for a query
+    /// that belongs to no file. A root without a complete listing leaves the answer unknown
+    /// unless another root already holds the journal.
+    pub fn document_journal_exists_across_designer_roots(&self, name: &str) -> Option<bool> {
+        let roots = self.designer_config_roots();
+        if roots.is_empty() {
+            return None;
+        }
+        let mut incomplete = false;
+        for root in roots {
+            let Some(listing) = self.metadata_listing(&root) else {
+                incomplete = true;
+                continue;
+            };
+            match crate::metadata::listing_document_journal_exists(self, listing, name) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => incomplete = true,
+            }
+        }
+        (!incomplete).then_some(false)
+    }
 }

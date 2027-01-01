@@ -446,7 +446,7 @@ enum ArmSource {
     Bootstrap,
 }
 
-type PreprocKey = (cfg_types::LocalRange, Option<cfg_types::LocalRange>);
+type PreprocKey = cfg::PreprocDecisionKey;
 
 #[derive(Clone)]
 pub(crate) struct NarrowingTransfer<'db> {
@@ -1988,123 +1988,23 @@ impl std::ops::Deref for NarrowSolution {
     }
 }
 
-/// Computes the distinct preprocessor truth-vector classes for `body` under
-/// `(possible_env, server_true, server_false)`. Returns an empty vector when `cfg` has no
-/// `PreprocCondition` vertices so callers run a single solve.
-fn preproc_decision_classes(
-    cfg: &cfg::ControlFlowGraph,
-    body: &Body,
-    possible_env: Option<hir_def::execution_env::EnvFlags>,
-    server_true: hir_def::execution_env::EnvFlags,
-    server_false: hir_def::execution_env::EnvFlags,
-) -> Vec<FxHashMap<PreprocKey, Option<bool>>> {
-    use hir_def::execution_env::EnvFlags;
-    use hir_def::preproc_condition::PreprocCondition;
-
-    let has_preproc = cfg.vertices().any(|(_, v)| matches!(v, cfg::CfgVertex::PreprocCondition(_)));
-    if !has_preproc {
-        return Vec::new();
-    }
-    let mut conds: Vec<(PreprocKey, PreprocCondition)> = Vec::new();
-    for (_, stmt) in body.stmts_iter() {
-        if let Stmt::PreprocIf(pre) = stmt {
-            conds.push(((pre.condition_range, Some(pre.directive_range)), pre.condition.clone()));
-            for (idx, (cond_range, dir_range, _)) in pre.elsif_branches.iter().enumerate() {
-                let cond =
-                    pre.elsif_conditions.get(idx).cloned().unwrap_or(PreprocCondition::Unknown);
-                conds.push(((*cond_range, Some(*dir_range)), cond));
-            }
-        }
-    }
-    if conds.is_empty() {
-        return Vec::new();
-    }
-    let mut pairs: Vec<(EnvFlags, bool)> = Vec::new();
-    for env in server_true.iter() {
-        pairs.push((env, true));
-    }
-    for env in server_false.iter() {
-        pairs.push((env, false));
-    }
-    if pairs.is_empty() {
-        return Vec::new();
-    }
-    let mut seen: Vec<Vec<Option<bool>>> = Vec::new();
-    for (env, server) in pairs {
-        let vec: Vec<Option<bool>> = conds
-            .iter()
-            .map(|(_, cond)| {
-                if cond.is_contradiction() {
-                    Some(false)
-                } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
-                    Some(true)
-                } else {
-                    cond.eval_with(env, Some(server))
-                }
-            })
-            .collect();
-        if !seen.contains(&vec) {
-            seen.push(vec);
-        }
-    }
-    // In a config-less file (`possible_env == None`), also evaluate mobile-application runtimes
-    // outside `EnvFlags` whenever a condition mentions one of those symbols.
-    if possible_env.is_none() && conds.iter().any(|(_, c)| c.mentions_mobile_app()) {
-        use hir_def::preproc_condition::PreprocSymbol;
-
-        let mut mobile_runtimes = Vec::new();
-        if !server_false.is_empty() {
-            mobile_runtimes.push(PreprocSymbol::MobileAppClient);
-        }
-        if !server_true.is_empty() {
-            mobile_runtimes.push(PreprocSymbol::MobileAppServer);
-            mobile_runtimes.push(PreprocSymbol::MobileStandaloneServer);
-        }
-        for runtime in mobile_runtimes {
-            let row: Vec<Option<bool>> = conds
-                .iter()
-                .map(|(_, cond)| {
-                    if cond.is_contradiction() {
-                        Some(false)
-                    } else if PreprocCondition::Not(Box::new(cond.clone())).is_contradiction() {
-                        Some(true)
-                    } else {
-                        cond.eval_mobile_app(runtime)
-                    }
-                })
-                .collect();
-            if !seen.contains(&row) {
-                seen.push(row);
-            }
-        }
-    }
-    seen.into_iter()
-        .map(|row| conds.iter().zip(row).map(|((key, _), verdict)| (*key, verdict)).collect())
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the solver's own inputs, prepared by its callers")]
 fn solve_narrow_solution(
     cfg: Arc<cfg::ControlFlowGraph>,
     body: &Body,
     transfer: NarrowingTransfer<'_>,
-    env_modes: (
-        Option<hir_def::execution_env::EnvFlags>,
-        hir_def::execution_env::EnvFlags,
-        hir_def::execution_env::EnvFlags,
-    ),
+    modes: hir_def::execution_env::CompilationModes,
     arg_rebound_calls: &FxHashMap<ExprIdx, Vec<Name>>,
     module_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     not_undefined_mutating_calls: &FxHashMap<cfg::NodeIndex, Vec<ExprIdx>>,
     body_clone_ns: &mut u128,
 ) -> Option<NarrowSolution> {
-    let (possible_env, server_true, server_false) = env_modes;
-    let initial = if server_true.is_empty() && server_false.is_empty() {
+    let initial = if modes.is_empty() {
         NarrowState::unreachable_bottom()
     } else {
         NarrowState::from_base_types(transfer.db, &transfer.base_types)
     };
-    let classes = preproc_decision_classes(&cfg, body, possible_env, server_true, server_false);
+    let classes = cfg.preproc_decision_classes(body, modes);
     if classes.is_empty() {
         let fold_transfer = transfer.clone();
         let clone_start = Instant::now();
@@ -2176,12 +2076,16 @@ pub fn narrow_body(
     let transfer = NarrowingTransfer::new(db, base_types).with_cfg_metadata(&cfg, body);
     let (st, sf) =
         hir_def::execution_env::initial_server_mode_envs(hir_def::execution_env::EnvFlags::ALL);
+    let modes = hir_def::execution_env::CompilationModes {
+        desktop: [sf, st],
+        mobile: hir_def::execution_env::MOBILE_ALL,
+    };
     let mut body_clone_ns = 0u128;
     solve_narrow_solution(
         cfg,
         body,
         transfer,
-        (None, st, sf),
+        modes,
         &FxHashMap::default(),
         &FxHashMap::default(),
         &FxHashMap::default(),
@@ -2286,12 +2190,12 @@ pub(crate) fn narrow_query_inner(
         .with_shadowed_guard_callees(shadowed_guard_callees)
         .with_shared_module_vars(shared_vars)
         .with_dead_stmts(dead_stmts, body);
-    let env_modes = crate::infer::owner_possible_env_modes(db, file_id, owner);
+    let modes = crate::infer::owner_compilation_modes(db, file_id, owner);
     let solved = solve_narrow_solution(
         cfg,
         body,
         transfer,
-        env_modes,
+        modes,
         &arg_rebound_calls,
         &module_mutating_calls,
         &not_undefined_mutating_calls,
@@ -2582,7 +2486,7 @@ struct CallRebound {
 /// variables, any non-constructor, non-guard call can overwrite narrowed module state; for
 /// `not_undefined` facts on module variables and by-reference parameters, pure state-free
 /// platform globals are additionally exempted.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "each argument is a separate source of rebinding")]
 fn call_rebound_names(
     db: &dyn HirDatabase,
     flow: &crate::body_flow::BodyFlow,

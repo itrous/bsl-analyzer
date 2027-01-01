@@ -33,11 +33,6 @@ pub(crate) const DEFAULT_CANDIDATE_LIMIT: usize = 20;
 #[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(untagged)]
 #[schemars(transform = union_as_one_of)]
-#[allow(
-    dead_code,
-    clippy::large_enum_variant,
-    reason = "schema-only union published by tools/list is never instantiated"
-)]
 enum SymbolInfoOutput {
     Ok(SymbolInfoOk),
     NotFound(SymbolInfoCandidates<NotFoundStatus>),
@@ -103,7 +98,6 @@ struct SymbolInfoCandidates<S> {
 #[derive(Deserialize, JsonSchema, Serialize)]
 #[serde(untagged)]
 #[schemars(transform = overlapping_union)]
-#[allow(dead_code, reason = "schema-only member union published by tools/list")]
 enum SymbolMemberOutput {
     Typed(TypedMemberOutput),
     Callable(CallableMemberOutput),

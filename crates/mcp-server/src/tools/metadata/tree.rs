@@ -683,7 +683,10 @@ pub(super) fn build_summary_tree_response_refs(
 
 /// Shared filtered `metadata tree` orchestration (category pass → substring pass → error with
 /// available categories, plus wire-budget truncation and structured response framing).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the filter's inputs plus one accumulator per grouping"
+)]
 pub(super) fn assemble_filtered_tree_response<R>(
     raw_filter: &str,
     roots: &[R],
