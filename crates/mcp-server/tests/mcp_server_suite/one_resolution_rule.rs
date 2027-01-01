@@ -56,63 +56,37 @@ impl<'ast> Visit<'ast> for Resolutions {
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if is_test_only(&item.attrs) {
+        if crate::is_test_only_attrs(&item.attrs) {
             return;
         }
         syn::visit::visit_item_mod(self, item);
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if is_test_only(&item.attrs) {
+        if crate::is_test_only_attrs(&item.attrs) {
             return;
         }
         syn::visit::visit_item_impl(self, item);
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if is_test_only(&item.attrs) {
+        if crate::is_test_only_attrs(&item.attrs) {
             return;
         }
         syn::visit::visit_item_fn(self, item);
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if is_test_only(&item.attrs) {
+        if crate::is_test_only_attrs(&item.attrs) {
             return;
         }
         syn::visit::visit_impl_item_fn(self, item);
     }
 }
 
-/// `#[cfg(test)]`, and every `cfg` that reaches it through an `all`/`any`/`not`: the
-/// seams this module builds for its own tests are gated `#[cfg(all(test, unix))]`, and a
-/// gate that saw only the bare form would count them as daemon code.
-fn is_test_only(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr.parse_args::<syn::Meta>().is_ok_and(|meta| mentions_test(&meta))
-    })
-}
-
-fn mentions_test(meta: &syn::Meta) -> bool {
-    match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
-        syn::Meta::List(list) => list
-            .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            )
-            .is_ok_and(|nested| nested.iter().any(mentions_test)),
-        syn::Meta::NameValue(_) => false,
-    }
-}
-
 fn count_in(path: &Path) -> usize {
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("{} is not readable: {error}", path.display()));
-    let file = syn::parse_file(&source)
-        .unwrap_or_else(|error| panic!("{} does not parse: {error}", path.display()));
     let mut found = Resolutions::default();
-    found.visit_file(&file);
+    crate::visit_production_module_tree(path, &mut |file| found.visit_file(file));
     found.count
 }
 

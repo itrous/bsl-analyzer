@@ -322,20 +322,20 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("baseline.rs", "shutdown", ".recv_timeout(", Waiting::OwnProtocol),
     ("baseline.rs", "wait_ready", ".wait_timeout(", Waiting::OwnProtocol),
     // The hub's own threads, stopped by `change_hub.shutdown()` — step 4 of the order.
-    ("change_hub.rs", "poll_until_stopped", ".wait(", Waiting::OwnProtocol),
-    ("change_hub.rs", "run_hub_thread", ".recv_timeout(", Waiting::OwnProtocol),
-    ("change_hub.rs", "run_polling", ".recv_timeout(", Waiting::OwnProtocol),
-    ("change_hub.rs", "wait", ".wait_timeout_while(", Waiting::OwnProtocol),
+    ("change_hub/blind_poll.rs", "poll_until_stopped", ".wait(", Waiting::OwnProtocol),
+    ("change_hub/hub_thread.rs", "run_hub_thread", ".recv_timeout(", Waiting::OwnProtocol),
+    ("change_hub/blind_poll.rs", "run_polling", ".recv_timeout(", Waiting::OwnProtocol),
+    ("change_hub/blind_poll.rs", "wait", ".wait_timeout_while(", Waiting::OwnProtocol),
     // The re-arm handshake and the hub's stop poll: bounded in the source by
     // `REARM_ACK_TIMEOUT` and `STOP_BUDGET`.
-    ("change_hub.rs", "handshake", ".recv_timeout(", Waiting::Bounded),
-    ("change_hub.rs", "handshake", "thread::sleep", Waiting::Bounded),
+    ("change_hub/control.rs", "handshake", ".recv_timeout(", Waiting::Bounded),
+    ("change_hub/control.rs", "handshake", "thread::sleep", Waiting::Bounded),
     ("change_hub.rs", "stop", "thread::sleep", Waiting::Bounded),
     ("change_hub.rs", "stop", "thread::sleep", Waiting::Bounded),
     // What a consumer parks in: released by the hub's `closing`, which the stop raises, and
     // by the stop predicate the consumer hands in.
-    ("change_hub.rs", "wait_for_change_or", ".wait_timeout(", Waiting::Owner),
-    ("change_hub.rs", "watch_readiness_or", ".wait_timeout(", Waiting::Owner),
+    ("change_hub/control.rs", "wait_for_change_or", ".wait_timeout(", Waiting::Owner),
+    ("change_hub/control.rs", "watch_readiness_or", ".wait_timeout(", Waiting::Owner),
     // Diagnostics stops on its own `shutdown`, which wakes this park.
     (
         "diagnostics_state/lifecycle.rs",

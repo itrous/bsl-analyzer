@@ -66,7 +66,6 @@ crates/mcp-server/src/broker/daemon.rs	1300
 crates/mcp-server/src/broker/name.rs	1050
 crates/mcp-server/src/broker/traffic.rs	1350
 crates/mcp-server/src/cache.rs	1150
-crates/mcp-server/src/change_hub.rs	5800
 crates/mcp-server/src/diagnostics_state/drift.rs	2600
 crates/mcp-server/src/diagnostics_state/lifecycle.rs	1150
 crates/mcp-server/src/diagnostics_state/resident.rs	1950
