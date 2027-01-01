@@ -13555,7 +13555,7 @@ extensions = [
         // The build recorded Алиса's unresolved call to Ядро.Новый, and stored no edge.
         let (_, pre_edges, _, pre_unres) = dump_data(&db_pre);
         assert!(
-            pre_unres.iter().any(|u| u.contains("common/Ядро") && u.contains("новый")),
+            pre_unres.iter().any(|u| u.contains("common/ядро") && u.contains("новый")),
             "unresolved call recorded: {pre_unres:?}"
         );
         assert!(
@@ -14077,7 +14077,7 @@ extensions = [
         let (_, _, _, inc_unres) = dump_data(&db_inc);
         let (_, _, _, full_unres) = dump_data(&db_full);
         assert!(
-            inc_unres.iter().any(|u| u.contains("common/Ядро") && u.contains("завтра")),
+            inc_unres.iter().any(|u| u.contains("common/ядро") && u.contains("завтра")),
             "the newly-added unresolved call is indexed: {inc_unres:?}"
         );
         assert_eq!(inc_unres, full_unres, "unresolved_calls match a full rebuild");
