@@ -608,11 +608,6 @@ impl Places {
     ) -> BTreeSet<Place> {
         let mut roots = BTreeSet::new();
         let mut worklist = Vec::new();
-        let mut push = |place: Place| {
-            if roots.insert(place) {
-                worklist.push(place);
-            }
-        };
         for call in calls.values() {
             let expr = match *call {
                 AddressCall::Read(e)
@@ -624,13 +619,8 @@ impl Places {
                 }
             };
             if let Some(Some(place)) = self.by_expr.get(&expr) {
-                push(*place);
-            }
-        }
-        for (_, stmt) in body.stmts_iter() {
-            if let Stmt::Return { value: Some(value) } = stmt {
-                if let Some(Some(place)) = self.by_expr.get(value) {
-                    push(*place);
+                if roots.insert(*place) {
+                    worklist.push(*place);
                 }
             }
         }
@@ -638,11 +628,29 @@ impl Places {
         for (target, source) in self.copy_edges(body) {
             sources_of[target as usize].push(source);
         }
+        let mut proper_parts = Vec::new();
+        let mut seen_parts = FxHashSet::default();
         while let Some(place) = worklist.pop() {
             for &source in &sources_of[place as usize] {
                 if roots.insert(source) {
                     worklist.push(source);
                 }
+            }
+            proper_parts.clear();
+            seen_parts.clear();
+            proper_parts.extend(&self.shape(place).parts);
+            while let Some(part) = proper_parts.pop() {
+                if !seen_parts.insert(part) {
+                    continue;
+                }
+                for &source in &sources_of[part as usize] {
+                    if let Some(renamed) = self.renamed(place, part, source) {
+                        if roots.insert(renamed) {
+                            worklist.push(renamed);
+                        }
+                    }
+                }
+                proper_parts.extend(&self.shape(part).parts);
             }
         }
         roots

@@ -1324,9 +1324,56 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
-    // Compaction with many shared object fields and > MAX_PATHS distinct root-owner combinations
-    // exercises greedy folding without losing the shared container alias or scanning groups O(G^2).
-    let shared_fields: String = (1..=50).map(|i| format!("Копия.Поле{i} = 0;\n")).collect();
+    // Field copied via container alias before Read stays protected in root_owners_key even when
+    // another read root already has a constant owner and ValueIsFilled is excluded from roots.
+    let field_logs: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nВариант{i} = Пакет.Адрес;\nСообщить(Вариант{i});\nКонецЕсли;\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Пакет, Флаг, Ф1, Ф2, Ф3, Ф4",
+            &format!(
+                "Другой = Настройки.Второй;\n\
+                 Если Флаг Тогда\nПакет.Адрес = АдресСхемы;\nИначе\nПакет.Адрес = Кэш;\nКонецЕсли;\n\
+                 {field_logs}\
+                 Если ЗначениеЗаполнено(Пакет.Адрес) Тогда\nКопия = Пакет;\n\
+                 Д = ПолучитьИзВременногоХранилища(Копия.Адрес);\nКонецЕсли;\n\
+                 Д2 = ПолучитьИзВременногоХранилища(Другой);"
+            )
+        ),
+        0
+    );
+
+    // Unrelated return-value copy chains from state do not outvote the read address's owners.
+    let return_choices: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nИст{i} = Настройки.А{i};\nИначе\nИст{i} = Настройки.Б{i};\nКонецЕсли;\nВариант{i} = Ист{i};\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Номер",
+            &format!(
+                "{return_choices}\
+                 Если Флаг Тогда\nАдрес = АдресСхемы;\nИначе\nАдрес = Кэш;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 Если Номер = 1 Тогда\nИтог = Вариант1;\nИначеЕсли Номер = 2 Тогда\nИтог = Вариант2;\n\
+                 ИначеЕсли Номер = 3 Тогда\nИтог = Вариант3;\nИначе\nИтог = Вариант4;\nКонецЕсли;\n\
+                 Возврат Итог;"
+            )
+        ),
+        0
+    );
+
+    // Compaction with 50 live shared alias groups and > MAX_PATHS distinct root-owner combinations
+    // exercises greedy folding while preserving the container alias needed by the final read.
+    let shared_fields: String = (1..=50).map(|i| format!("Поле{i} = Копия.Поле{i};\n")).collect();
     let five_root_choices: String = (1..=5)
         .map(|i| {
             format!(
@@ -1335,15 +1382,20 @@ fn different_state_owners_on_each_branch_keep_the_address() {
             )
         })
         .collect();
+    let shared_tail = format!(
+        "{shared_fields}{five_root_choices}\
+         Копия.Адрес = Адрес;\nД = ПолучитьИзВременногоХранилища(Копия.Адрес);"
+    );
+    assert_eq!(
+        reported("Адрес, Ф1, Ф2, Ф3, Ф4, Ф5", &format!("Копия = Настройки;\n{shared_tail}")),
+        0
+    );
     assert_eq!(
         reported(
-            "Ф1, Ф2, Ф3, Ф4, Ф5",
-            &format!(
-                "Копия = Настройки;\n{shared_fields}{five_root_choices}\
-                 Копия.Адрес = АдресСхемы;\nД = ПолучитьИзВременногоХранилища(Копия.Адрес);"
-            )
+            "Адрес, Ф1, Ф2, Ф3, Ф4, Ф5",
+            &format!("Копия = Новый Структура(\"Адрес\");\n{shared_tail}")
         ),
-        0
+        1
     );
 }
 
