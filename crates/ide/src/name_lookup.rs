@@ -1131,24 +1131,17 @@ pub(crate) use metadata_listing::qualified_id_aliases;
 /// one `syntax_help` already performs.
 fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandidate> {
     let mut out = Vec::new();
-
-    let mut push = |canonical: &str,
-                    symbol: Option<String>,
-                    r: PlatformRef,
-                    tier: NameMatchTier| {
-        let mut candidate =
-            NameCandidate::new(canonical, NameCategory::PlatformMember, tier, ProviderId::Platform);
-        candidate.symbol = symbol;
-        candidate.platform_ref = Some(r);
-        out.push(candidate);
+    let tier_for = |name: &str| match bsl_platform::display_type_name(name) {
+        std::borrow::Cow::Borrowed(_) => merge.tier(name),
+        std::borrow::Cow::Owned(decoded) => merge.best_tier(&[name, &decoded]),
     };
 
     use hir::HirDatabase as _;
     for entry in hir::platform_name_entries(db.platform_data()) {
         db.unwind_if_revision_cancelled();
-        let Some(tier) = merge
-            .best_tier(&[entry.name, entry.english_name])
+        let Some(tier) = [entry.name, entry.english_name]
             .into_iter()
+            .filter_map(&tier_for)
             .chain(entry.english_aliases().filter_map(|alias| merge.tier(alias)))
             .min()
         else {
@@ -1156,7 +1149,9 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
         };
         let canonical = entry.name;
         let owner = entry.owner().map(str::to_owned);
-        let symbol = match entry.kind {
+        let mut candidate =
+            NameCandidate::new(canonical, NameCategory::PlatformMember, tier, ProviderId::Platform);
+        candidate.symbol = match entry.kind {
             hir::PlatformNameKind::GlobalFunction => Some(canonical.to_owned()),
             hir::PlatformNameKind::Method => owner
                 .as_deref()
@@ -1164,7 +1159,8 @@ fn from_platform(db: &RootDatabaseImpl, merge: &mut Merge<'_>) -> Vec<NameCandid
                 .map(|owner| format!("{owner}.{canonical}")),
             hir::PlatformNameKind::Type | hir::PlatformNameKind::Property => None,
         };
-        push(canonical, symbol, PlatformRef { name: canonical.to_owned(), type_name: owner }, tier);
+        candidate.platform_ref = Some(PlatformRef { name: canonical.to_owned(), type_name: owner });
+        out.push(candidate);
     }
 
     out

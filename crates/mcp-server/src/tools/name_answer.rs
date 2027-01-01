@@ -9,6 +9,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::tools::location as loc;
+use crate::tools::platform::display_type_name;
 
 /// Availability of the call graph when enriching a resolved `symbol_info` card.
 #[derive(Clone, Copy)]
@@ -140,9 +141,9 @@ fn candidate_value(
     }
     if let Some(platform) = &candidate.platform_ref {
         let mut reference = Map::new();
-        reference.insert("name".into(), json!(platform.name));
+        reference.insert("name".into(), json!(display_type_name(&platform.name)));
         if let Some(type_name) = &platform.type_name {
-            reference.insert("type_name".into(), json!(type_name));
+            reference.insert("type_name".into(), json!(display_type_name(type_name)));
         }
         address.insert("syntax_help".into(), Value::Object(reference));
     }
@@ -150,8 +151,15 @@ fn candidate_value(
         insert_location(db, roots, place, &mut address);
     }
 
+    // The catalog keeps the placeholder of a pattern type HTML-escaped; a name from anywhere else
+    // is published as it is written in the sources.
+    let display = if candidate.platform_ref.is_some() {
+        display_type_name(&candidate.display)
+    } else {
+        candidate.display.clone()
+    };
     let mut out = Map::new();
-    out.insert("display".into(), json!(candidate.display));
+    out.insert("display".into(), json!(display));
     out.insert("category".into(), json!(candidate.category.as_str()));
     out.insert("match".into(), json!(candidate.match_tier.as_str()));
     out.insert("provider".into(), json!(candidate.provider.as_str()));
@@ -290,6 +298,48 @@ mod tests {
             }),
             "syntax_help did not resolve the published address: {help}"
         );
+    }
+
+    /// A pattern type is published the way it is written in code, and `syntax_help` opens it by
+    /// the published name.
+    #[test]
+    #[cfg_attr(not(corpus_contract), ignore = "corpus contract: needs the platform help corpus")]
+    fn a_pattern_type_is_published_without_html_entities() {
+        let platform = bsl_platform::PlatformDataInner::instance();
+        let db = ide::RootDatabaseImpl::new();
+        let query = ide::NameQuery::new("РегистрБухгалтерииМенеджер", 50)
+            .with_categories(&[ide::NameCategory::PlatformMember]);
+        let found = ide::lookup_names(&db, &query, &[]);
+        let answer = NameAnswer::render(&db, None, &found);
+        let rendered = serde_json::to_string(&answer.candidates).unwrap();
+        assert!(rendered.contains(".<"), "a pattern type is among the candidates: {rendered}");
+        assert!(!rendered.contains("&lt;") && !rendered.contains("&gt;"), "{rendered}");
+
+        for candidate in &answer.candidates {
+            let address = &candidate["address"]["syntax_help"];
+            let help = crate::tools::platform::bsl_syntax_help(
+                platform,
+                address["name"].as_str().unwrap(),
+                address["type_name"].as_str(),
+                50_000,
+            )
+            .unwrap();
+            let help = help.structured_content.unwrap();
+            assert_ne!(help["status"], "not_found", "{address}");
+        }
+
+        let shown = answer
+            .candidates
+            .iter()
+            .find_map(|c| c["display"].as_str().filter(|s| s.contains(".<")))
+            .unwrap();
+        let again = ide::lookup_names(
+            &db,
+            &ide::NameQuery::new(shown, 50).with_categories(&[ide::NameCategory::PlatformMember]),
+            &[],
+        );
+        assert_eq!(again.total, 1, "published display {shown:?} must round-trip in lookup_names");
+        assert_eq!(again.candidates[0].match_tier, ide::NameMatchTier::Exact);
     }
 
     /// Four closed vocabularies leave this crate on the wire, and their only
