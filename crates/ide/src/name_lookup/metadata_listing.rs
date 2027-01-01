@@ -182,6 +182,18 @@ const COMMON_FORMS: &str = "CommonForms";
 const EXTERNAL_DATA_SOURCES: &str = "ExternalDataSources";
 const COMMON_FORM_ID: &str = "form/common/";
 
+/// Folded display key for deduplicating placed candidates: filesystem-derived metadata
+/// categories compare under NFC equivalence so graph paths and normalized listings meet,
+/// while BSL declarations keep HIR's case-folded spelling.
+pub(super) fn placed_identity_key(category: NameCategory, display: &str) -> String {
+    match category {
+        NameCategory::Form | NameCategory::MetadataObject | NameCategory::CommonModule => {
+            stdx::unicode::normalize_nfc(display).fold_lower()
+        }
+        _ => display.fold_lower(),
+    }
+}
+
 /// Lazily indexed `(xml_dir, folded NFC object name) -> FileId` for graph nodes
 /// that carry no file path (common forms, external data sources), built once per
 /// lookup in base-before-extensions order.

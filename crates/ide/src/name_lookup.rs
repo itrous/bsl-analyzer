@@ -543,7 +543,7 @@ impl NameCandidate {
         if let Some(place) = self.place {
             return (
                 self.category,
-                stdx::unicode::normalize_nfc(&self.display).fold_lower(),
+                metadata_listing::placed_identity_key(self.category, &self.display),
                 Some(place.file_id),
             );
         }
@@ -1726,6 +1726,20 @@ mod tests {
         assert_eq!(found.total, 1, "{:?}", found.candidates);
         assert_eq!(found.candidates[0].place, Some(NamePlace::whole_file(FileId(1))));
         assert_eq!(found.candidates[0].graph_id.as_deref(), Some("form/common/Настрои\u{306}ки"));
+    }
+
+    /// BSL declarations in one file follow HIR's byte-level case-folded equality rather than
+    /// filesystem NFC equivalence, so canonically equivalent method names stay distinct.
+    #[test]
+    fn bsl_declarations_with_nfc_equivalent_names_stay_distinct() {
+        let db = db_with_files(&[(
+            "/ws/CommonModules/М/Ext/Module.bsl",
+            "Процедура Test\u{ac00}() Экспорт\nКонецПроцедуры\n\
+             Процедура Test\u{1100}\u{1161}() Экспорт\nКонецПроцедуры\n",
+        )]);
+        let found =
+            look(&db, &NameQuery::new("Test", 20).with_categories(&[NameCategory::ModuleMethod]));
+        assert_eq!(found.total, 2, "{:?}", found.candidates);
     }
 
     /// Narrowing the question is not trimming the answer: the providers that
