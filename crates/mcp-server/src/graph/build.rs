@@ -14998,6 +14998,130 @@ mod form_twin_tests {
         assert_eq!(server_module_defined_by(root), xml_rel);
     }
 
+    /// Writes the module and the single input field `item` of the form at `rel`.
+    fn write_form_with_item(root: &Path, rel: &str, item: &str) {
+        write(root, &format!("{rel}/Ext/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+        write(
+            root,
+            &format!("{rel}/Ext/Form.xml"),
+            &format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='{item}' id='1'/></ChildItems></Form>"
+            ),
+        );
+    }
+
+    /// Reloads `graph` over the edited tree, requiring an incremental publish (not a fallback),
+    /// and asserts the published graph matches a cold build.
+    fn assert_incremental_publish_matches_cold_build(graph: &GraphState, root: &Path) {
+        assert!(
+            matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::Published),
+            "expected incremental reload to publish"
+        );
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
+    /// A base form and the extension form of the same name share one node, so a patch that
+    /// replaces it for one of them has to keep the elements of the other.
+    #[test]
+    fn form_module_edit_keeps_the_namesake_forms_elements() {
+        let edited = "Процедура П()\nА = 1;\nКонецПроцедуры";
+        for (base, extension) in [
+            ("CommonForms/Карточка", "CommonForms/Карточка"),
+            ("CommonForms/Карточка", "CommonForms/карточка"),
+            ("Catalogs/Товары/Forms/Карточка", "Catalogs/Товары/Forms/Карточка"),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            let extension = format!("ext/a/{extension}");
+            write_form_with_item(root, base, "Код");
+            write_form_with_item(root, &extension, "Цена");
+            write_form_with_item(root, "CommonForms/Список", "Отбор");
+            let graph = started_graph(root);
+
+            for form in [extension.as_str(), base] {
+                write(root, &format!("{form}/Ext/Form/Module.bsl"), edited);
+                assert_incremental_publish_matches_cold_build(&graph, root);
+                let items = full_projection(&crate::cache::graph_db_path(root))
+                    .0
+                    .iter()
+                    .filter(|row| row.contains("form_item/"))
+                    .count();
+                assert_eq!(items, 3, "an edit of {form} keeps the elements of every form");
+            }
+
+            let xml_path = root.join(format!("{base}/Ext/Form.xml"));
+            let xml_text = std::fs::read_to_string(&xml_path).unwrap();
+            std::fs::write(&xml_path, xml_text.replace("Код", "Артикул")).unwrap();
+            assert_incremental_publish_matches_cold_build(&graph, root);
+            let items = full_projection(&crate::cache::graph_db_path(root))
+                .0
+                .iter()
+                .filter(|row| row.contains("form_item/"))
+                .count();
+            assert_eq!(items, 3, "an edit of {base}/Ext/Form.xml keeps the elements of every form");
+
+            std::fs::remove_file(root.join(format!("{extension}/Ext/Form/Module.bsl"))).unwrap();
+            assert_incremental_publish_matches_cold_build(&graph, root);
+            let items = full_projection(&crate::cache::graph_db_path(root))
+                .0
+                .iter()
+                .filter(|row| row.contains("form_item/"))
+                .count();
+            assert_eq!(items, 2, "removing {extension} leaves only base and unrelated form items");
+        }
+    }
+
+    /// Adding or removing a symlink alias over an extension form changes its walked form key
+    /// without changing its canonical `.bsl` content hash. Editing a `Form.xml` must fall back
+    /// to a full rebuild in both directions rather than drop or leak rows under the old key.
+    #[cfg(unix)]
+    #[test]
+    fn form_xml_edit_falls_back_when_namesake_form_symlink_changes() {
+        // Case 1: symlink added after the initial build.
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_form_with_item(root, "CommonForms/Card", "Code");
+        write_form_with_item(root, "ext/a/CommonForms/Card", "Price");
+        let graph = started_graph(root);
+
+        std::os::unix::fs::symlink("Card", root.join("ext/a/CommonForms/Alias")).unwrap();
+        let xml = root.join("CommonForms/Card/Ext/Form.xml");
+        let text = std::fs::read_to_string(&xml).unwrap();
+        std::fs::write(&xml, text.replace("Code", "Number")).unwrap();
+        assert!(
+            matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
+            "adding a symlink over a namesake form must trigger a full rebuild on Form.xml edit"
+        );
+
+        // Case 2: symlink removed after the initial build (both base namesakes: Card and Alias).
+        for base_form in ["CommonForms/Card", "CommonForms/Alias"] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            write_extension_workspace(root, false);
+            write_form_with_item(root, base_form, "Code");
+            write_form_with_item(root, "ext/a/CommonForms/Card", "Price");
+            let link = root.join("ext/a/CommonForms/Alias");
+            std::os::unix::fs::symlink("Card", &link).unwrap();
+            let graph = started_graph(root);
+
+            std::fs::remove_file(&link).unwrap();
+            let xml = root.join(format!("{base_form}/Ext/Form.xml"));
+            let text = std::fs::read_to_string(&xml).unwrap();
+            std::fs::write(&xml, text.replace("Code", "Number")).unwrap();
+            assert!(
+                matches!(graph.try_incremental_reload(root, 2, 0), PublishAttemptOutcome::FallBack),
+                "removing a form symlink must trigger a full rebuild on {base_form}/Ext/Form.xml edit"
+            );
+        }
+    }
+
     #[test]
     fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
         let dir = stdx::test_temp::tempdir().unwrap();

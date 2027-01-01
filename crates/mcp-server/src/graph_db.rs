@@ -145,8 +145,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-// 45: object and dependent IDs use the declared spelling whenever it is unambiguous.
-// Older IDs can depend on the first BSL reference even with unchanged metadata.
+// 45: object and dependent IDs use the declared spelling whenever it is unambiguous, and
+// patching one form's module keeps the elements of namesake forms that share its node (base
+// and extension). Version-44 graphs can lack those elements or depend on first-reference
+// casing while every source fingerprint matches, so they must be rebuilt before serving.
 pub(crate) const SCHEMA_VERSION: u32 = 45;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
@@ -534,6 +536,19 @@ impl GraphDbWriter {
             }
         }
         tx.commit().context("commit files batch")?;
+        Ok(())
+    }
+
+    /// Persist whether any form module in this build was reached through a symlinked path.
+    /// Incremental `Form.xml` updates read this flag so deleting a form symlink still triggers
+    /// a full rebuild instead of leaving stale rows under the previous walked form key.
+    pub(crate) fn write_has_symlinked_forms(&mut self, has_symlinked: bool) -> anyhow::Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', ?1)",
+                params![if has_symlinked { "1" } else { "0" }],
+            )
+            .context("writing has_symlinked_forms flag")?;
         Ok(())
     }
 
@@ -1442,6 +1457,7 @@ pub(crate) fn build_graph_database_inner(
     let file_rows = file_rows?;
     writer.write_files(&file_rows)?;
     writer.write_casing_variants(&summary.casing_variant_objects)?;
+    writer.write_has_symlinked_forms(completeness::universe_has_symlinked_form(universe))?;
     writer.write_unresolved_calls(&summary.unresolved_calls)?;
     writer.write_dynamic_calls(&summary.dynamic_calls)?;
     writer.write_dynamic_queries(&summary.dynamic_queries)?;
@@ -1793,49 +1809,25 @@ pub(crate) fn local_metadata_delta(
             &mut owners,
             &mut forms,
         );
-        let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
             if !xml.eq_ignore_ascii_case(&xml_candidate) {
                 continue;
             }
-            let text = module_path.to_string_lossy().replace('\\', "/");
-            let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-            let scope = owner.as_ref().map_or_else(
-                || "common".to_owned(),
-                |(kind, object)| format!("{}/{}", kind.english_name(), object),
-            );
-            owners.push(format!("form/{scope}/{form_name}"));
-            matched_form_keys.push((owner, form_name));
-            found_owner = true;
-        }
-        if !matched_form_keys.is_empty() {
-            for (_file_id, module_path) in &universe.files {
-                let text = module_path.to_string_lossy().replace('\\', "/");
-                let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-                let same_key = matched_form_keys.iter().any(|(target_owner, target_form)| {
-                    stdx::case::eq_ignore_case(&form_name, target_form)
-                        && match (&owner, target_owner) {
-                            (None, None) => true,
-                            (Some((k1, o1)), Some((k2, o2))) => {
-                                k1 == k2 && stdx::case::eq_ignore_case(o1, o2)
-                            }
-                            _ => false,
-                        }
-                });
-                if same_key {
-                    let scope = owner.as_ref().map_or_else(
-                        || "common".to_owned(),
-                        |(kind, object)| format!("{}/{}", kind.english_name(), object),
-                    );
-                    owners.push(format!("form/{scope}/{form_name}"));
-                    forms.push(module_path.clone());
-                }
+            let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
+            if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path) {
+                return Ok(None);
             }
+            let Some(owner) = completeness::form_owner_id(module_path) else { continue };
+            owners.push(owner);
+            found_owner = true;
         }
         if !found_owner {
             return Ok(None);
         }
+    }
+    if !completeness::append_namesake_forms(&conn, universe, &mut owners, &mut forms)? {
+        return Ok(None);
     }
     owners.sort();
     owners.dedup();
@@ -2127,11 +2119,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             .into());
         }
         let Some((owner, form)) = walked_key else { continue };
-        let scope = owner.map_or_else(
-            || "common".to_owned(),
-            |(kind, name)| format!("{}/{}", kind.english_name(), name),
-        );
-        metadata_owner_ids.push(format!("form/{scope}/{form}"));
+        metadata_owner_ids.push(completeness::format_form_owner_id(owner, &form));
         if let Some(xml) = form_xml_for_module(path).map(PathBuf::from) {
             if !metadata_form_paths.contains(&xml) {
                 metadata_form_paths.push(xml);
@@ -2146,14 +2134,10 @@ pub(crate) fn compute_body_patch_with_metadata(
         // existing form→item/attribute and mdo→form rows.
         for (file_id, path) in files {
             let text = paths.get(file_id).map(String::as_str).unwrap_or("");
-            let Some((owner, form)) = ide::form_key_for_path(text) else {
+            let Some(owner) = completeness::form_owner_id_from_str(text) else {
                 continue;
             };
-            let scope = owner.map_or_else(
-                || "common".to_owned(),
-                |(kind, name)| format!("{}/{}", kind.english_name(), name),
-            );
-            metadata_owner_ids.push(format!("form/{scope}/{form}"));
+            metadata_owner_ids.push(owner);
             metadata_form_paths.push(path.clone());
         }
     }
@@ -2688,6 +2672,12 @@ fn write_body_patch(
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('casing_variants', ?1)",
                 params![set.into_iter().collect::<Vec<_>>().join("\n")],
+            )?;
+        }
+        if completeness::universe_has_symlinked_form(universe) {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', '1')",
+                [],
             )?;
         }
 
