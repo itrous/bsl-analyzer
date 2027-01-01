@@ -28,7 +28,6 @@ crates/bsl-platform/src/db.rs	1715
 crates/bsl-platform/src/overlay_schema.rs	1300
 crates/bsl-platform/src/overlays.rs	1300
 crates/bsl-search/src/embedder.rs	1250
-crates/bsl-search/src/engine.rs	7150
 crates/bsl-search/src/external_baseline/postgres.rs	5600
 crates/bsl-search/src/graph_baseline.rs	1650
 crates/bsl-search/src/store.rs	5700
