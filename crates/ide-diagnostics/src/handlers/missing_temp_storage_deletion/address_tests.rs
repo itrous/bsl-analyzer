@@ -1762,6 +1762,26 @@ fn different_state_owners_on_each_branch_keep_the_address() {
                              КонецФункции";
     assert_eq!(reported_in(&reused_buffer_source), 0);
 
+    // Call-defined containers (`Основной = ПолучитьОсновной()`) retain their nested address paths
+    // (`Основной.Адрес`) across compaction when saved into state after the read.
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг",
+            &format!(
+                "Основной = ПолучитьОсновной();\n\
+                 Резервный = ПолучитьРезервный();\n\
+                 {return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Основной.Адрес;\n\
+                 Иначе\nАдресСхемы = Резервный.Адрес;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 Кэш = Основной; Настройки.Запас = Резервный;\n\
+                 АдресСхемы = Неопределено;\n\
+                 Возврат СтрШаблон(\"%1 %2 %3 %4\", Вариант1, Вариант2, Вариант3, Вариант4);"
+            )
+        ),
+        0
+    );
+
     // Long straight-line series of independent slot writes after a closed read stay linear.
     let independent_slot_writes: String =
         (0..256).map(|i| format!("Строки[{i}].Готово = Ложь;\n")).collect();

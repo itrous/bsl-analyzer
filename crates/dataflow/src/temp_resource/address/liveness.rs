@@ -34,6 +34,11 @@ struct BlockForwardInfo {
     copied_addr_slots: FxHashMap<usize, Vec<Place>>,
 }
 
+struct AddressDefs {
+    opaque_stmts: FxHashMap<StmtId, BTreeSet<Place>>,
+    loop_headers: FxHashMap<NodeIndex, BTreeSet<Place>>,
+}
+
 struct LivenessCtx<'a> {
     places: &'a Places,
     cfg: &'a ControlFlowGraph,
@@ -305,81 +310,84 @@ fn push_live_mentioning(
     }
 }
 
-fn has_renamed_target(
-    places: &Places,
-    nested: Place,
-    src: Place,
-    target_place: Place,
-    slot_entry: Option<&SlotAliases>,
-) -> bool {
-    if places.renamed(nested, src, target_place).is_some() {
-        return true;
-    }
-    let Some(SlotAliases { must, extra_may }) = slot_entry else { return false };
-    must.iter()
-        .chain(extra_may.iter())
-        .any(|&alias| alias != target_place && places.renamed(nested, src, alias).is_some())
-}
-
-/// Applies a backward assignment update to `live`. Returns `true` when at least one element of
-/// `live` was strong-killed by `target_place` or its definite slot aliases.
-fn apply_backward_assign(
-    places: &Places,
-    named_through: &[Vec<Place>],
-    target_place: Place,
-    copy_src: Option<Place>,
-    slot_entry: Option<&SlotAliases>,
-    include_parts: bool,
-    live: &mut BTreeSet<Place>,
-) -> bool {
-    if live.is_empty() {
-        return false;
-    }
-    let insert_renamed = |place: Place, set: &mut BTreeSet<Place>| {
-        if include_parts {
-            insert_with_parts(places, place, set);
-        } else {
-            set.insert(place);
+impl LivenessCtx<'_> {
+    /// Applies a backward assignment update to `live`. When `killed_out` is `Some`, records every
+    /// place strong-killed by `target_place` or its definite slot aliases.
+    fn apply_backward_assign(
+        &self,
+        target_place: Place,
+        copy_src: Option<Place>,
+        slot_entry: Option<&SlotAliases>,
+        include_parts: bool,
+        mut killed_out: Option<&mut Vec<Place>>,
+        live: &mut BTreeSet<Place>,
+    ) {
+        if live.is_empty() {
+            return;
         }
-    };
-    let mut strong_affected = Vec::new();
-    match slot_entry {
-        Some(SlotAliases { must, .. }) => {
-            for &alias in must {
-                push_live_mentioning(places, named_through, alias, live, &mut strong_affected);
+        let insert_renamed = |place: Place, set: &mut BTreeSet<Place>| {
+            if include_parts {
+                insert_with_parts(self.places, place, set);
+            } else {
+                set.insert(place);
+            }
+        };
+        let mut strong_affected = Vec::new();
+        match slot_entry {
+            Some(SlotAliases { must, .. }) => {
+                for &alias in must {
+                    push_live_mentioning(
+                        self.places,
+                        self.named_through,
+                        alias,
+                        live,
+                        &mut strong_affected,
+                    );
+                }
+            }
+            None => {
+                push_live_mentioning(
+                    self.places,
+                    self.named_through,
+                    target_place,
+                    live,
+                    &mut strong_affected,
+                );
             }
         }
-        None => {
-            push_live_mentioning(places, named_through, target_place, live, &mut strong_affected);
-        }
-    }
-    let killed = !strong_affected.is_empty();
-    for &(p, _) in &strong_affected {
-        live.remove(&p);
-    }
-    let Some(src) = copy_src else { return killed };
-    for (p, alias) in strong_affected {
-        if let Some(renamed) = places.renamed(p, alias, src) {
-            insert_renamed(renamed, live);
-        }
-    }
-    if let Some(SlotAliases { extra_may, .. }) = slot_entry {
-        if !extra_may.is_empty() {
-            let mut weak_hits = Vec::new();
-            for &alias in extra_may {
-                push_live_mentioning(places, named_through, alias, live, &mut weak_hits);
+        for &(p, _) in &strong_affected {
+            if live.remove(&p) {
+                if let Some(out) = killed_out.as_deref_mut() {
+                    out.push(p);
+                }
             }
-            for (p, alias) in weak_hits {
-                if let Some(renamed) = places.renamed(p, alias, src) {
-                    insert_renamed(renamed, live);
+        }
+        let Some(src) = copy_src else { return };
+        for (p, alias) in strong_affected {
+            if let Some(renamed) = self.places.renamed(p, alias, src) {
+                insert_renamed(renamed, live);
+            }
+        }
+        if let Some(SlotAliases { extra_may, .. }) = slot_entry {
+            if !extra_may.is_empty() {
+                let mut weak_hits = Vec::new();
+                for &alias in extra_may {
+                    push_live_mentioning(
+                        self.places,
+                        self.named_through,
+                        alias,
+                        live,
+                        &mut weak_hits,
+                    );
+                }
+                for (p, alias) in weak_hits {
+                    if let Some(renamed) = self.places.renamed(p, alias, src) {
+                        insert_renamed(renamed, live);
+                    }
                 }
             }
         }
     }
-    killed
-}
-
-impl LivenessCtx<'_> {
     fn apply_alias_step(&self, stmt: &Stmt, cur: &mut AliasState) {
         if !self.tracked.is_empty() {
             apply_reaching_alias(
@@ -399,16 +407,28 @@ impl LivenessCtx<'_> {
         include_non_proving_check: bool,
         include_parts: bool,
         reverse_loop_roots: bool,
+        loop_killed: Option<&mut BTreeSet<Place>>,
         set: &mut BTreeSet<Place>,
     ) {
+        let retain_loop_var =
+            |loop_var, set: &mut BTreeSet<Place>, mut out: Option<&mut BTreeSet<Place>>| {
+                let targets = self.places.binding_places(self.body, loop_var);
+                set.retain(|&p| {
+                    let keep = !self.places.mentions_any(p, &targets);
+                    if !keep {
+                        if let Some(dst) = out.as_deref_mut() {
+                            dst.insert(p);
+                        }
+                    }
+                    keep
+                });
+            };
         match vertex {
             Some(CfgVertex::ForHeader(v)) => {
-                let targets = self.places.binding_places(self.body, v.loop_var);
-                set.retain(|&p| !self.places.mentions_any(p, &targets));
+                retain_loop_var(v.loop_var, set, loop_killed);
             }
             Some(CfgVertex::ForEachHeader(v)) => {
-                let targets = self.places.binding_places(self.body, v.loop_var);
-                set.retain(|&p| !self.places.mentions_any(p, &targets));
+                retain_loop_var(v.loop_var, set, loop_killed);
             }
             Some(CfgVertex::Conditional(v)) => {
                 walk_expr(self.body, v.condition.to_idx(), &mut |expr| {
@@ -466,6 +486,7 @@ impl LivenessCtx<'_> {
         &self,
         include_non_proving_check: bool,
         include_parts: bool,
+        mut loop_defs: Option<&mut FxHashMap<NodeIndex, BTreeSet<Place>>>,
         mut on_block: impl FnMut(NodeIndex, &[StmtId], &mut BTreeSet<Place>),
     ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
         let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
@@ -495,13 +516,20 @@ impl LivenessCtx<'_> {
                     on_block(block_idx, block.statements(), &mut live);
                 }
                 other => {
+                    let mut killed = BTreeSet::new();
                     self.apply_non_block_vertex(
                         other,
                         include_non_proving_check,
                         include_parts,
                         true,
+                        loop_defs.is_some().then_some(&mut killed),
                         &mut live,
                     );
+                    if !killed.is_empty() {
+                        if let Some(map) = loop_defs.as_deref_mut() {
+                            map.entry(block_idx).or_default().extend(killed);
+                        }
+                    }
                 }
             }
             let prev = block_in.entry(block_idx).or_default();
@@ -538,59 +566,71 @@ impl LivenessCtx<'_> {
         table
     }
 
-    /// Backward CFG pass computing per-block-entry `live_calls` plus the set of non-copy
-    /// assignments (`opaque_addr_defs`) that produce a value flowing into an upcoming temp-storage
-    /// call.
-    fn compute_live_calls(&self) -> (FxHashMap<NodeIndex, BTreeSet<Place>>, FxHashSet<StmtId>) {
-        let mut opaque_addr_defs: FxHashSet<StmtId> = FxHashSet::default();
-        let calls_in = self.solve_backward_set(false, false, |block_idx, stmts, live| {
-            let mut slot_table: Option<FxHashMap<usize, SlotAliases>> = None;
-            for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
-                if !live.is_empty() {
-                    if let Stmt::Assign { target, value } = self.body.stmt_idx(stmt_id.to_idx()) {
-                        if let Some(target_place) =
-                            self.places.by_expr.get(target).copied().flatten()
+    /// Backward CFG pass computing per-block-entry `live_calls` plus the exact address paths
+    /// produced by non-copy assignments (`opaque_stmts`) and loop bindings (`loop_headers`) that
+    /// flow into an upcoming temp-storage call.
+    fn compute_live_calls(&self) -> (FxHashMap<NodeIndex, BTreeSet<Place>>, AddressDefs) {
+        let mut opaque_stmts: FxHashMap<StmtId, BTreeSet<Place>> = FxHashMap::default();
+        let mut loop_headers: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
+        let calls_in = self.solve_backward_set(
+            false,
+            false,
+            Some(&mut loop_headers),
+            |block_idx, stmts, live| {
+                let mut slot_table: Option<FxHashMap<usize, SlotAliases>> = None;
+                let mut killed = Vec::new();
+                for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
+                    if !live.is_empty() {
+                        if let Stmt::Assign { target, value } = self.body.stmt_idx(stmt_id.to_idx())
                         {
-                            let copy_src = copy_source(self.places, self.body, *value);
-                            let slot_entry = if !self.tracked.is_empty()
-                                && self.places.shape(target_place).is_slot()
+                            if let Some(target_place) =
+                                self.places.by_expr.get(target).copied().flatten()
                             {
-                                slot_table
-                                    .get_or_insert_with(|| {
-                                        self.block_slot_aliases_table(block_idx, stmts)
-                                    })
-                                    .get(&stmt_pos)
-                            } else {
-                                None
-                            };
-                            let killed = apply_backward_assign(
-                                self.places,
-                                self.named_through,
-                                target_place,
-                                copy_src,
-                                slot_entry,
-                                false,
-                                live,
-                            );
-                            if killed && copy_src.is_none() {
-                                opaque_addr_defs.insert(stmt_id);
+                                let copy_src = copy_source(self.places, self.body, *value);
+                                let slot_entry = if !self.tracked.is_empty()
+                                    && self.places.shape(target_place).is_slot()
+                                {
+                                    slot_table
+                                        .get_or_insert_with(|| {
+                                            self.block_slot_aliases_table(block_idx, stmts)
+                                        })
+                                        .get(&stmt_pos)
+                                } else {
+                                    None
+                                };
+                                killed.clear();
+                                self.apply_backward_assign(
+                                    target_place,
+                                    copy_src,
+                                    slot_entry,
+                                    false,
+                                    copy_src.is_none().then_some(&mut killed),
+                                    live,
+                                );
+                                if !killed.is_empty() {
+                                    opaque_stmts
+                                        .entry(stmt_id)
+                                        .or_default()
+                                        .extend(killed.iter().copied());
+                                }
                             }
                         }
                     }
+                    walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
+                        add_call_arg_to_set(self.places, self.calls, expr, false, false, live);
+                    });
                 }
-                walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
-                    add_call_arg_to_set(self.places, self.calls, expr, false, false, live);
-                });
-            }
-        });
-        (calls_in, opaque_addr_defs)
+            },
+        );
+        (calls_in, AddressDefs { opaque_stmts, loop_headers })
     }
 
     fn apply_forward_addr_stmt(
         &self,
-        opaque_addr_defs: &FxHashSet<StmtId>,
+        addr_defs: &AddressDefs,
         stmt_id: StmtId,
         slot_entry: Option<&SlotAliases>,
+        mut copied_nested: Option<&mut Vec<Place>>,
         addrs: &mut BTreeSet<Place>,
     ) {
         walk_stmt_subexprs(self.body, stmt_id, &mut |expr| {
@@ -604,11 +644,12 @@ impl LivenessCtx<'_> {
             return;
         }
         let copy_src = copy_source(self.places, self.body, *value);
-        let is_addr_def = opaque_addr_defs.contains(&stmt_id)
-            || matches!(self.calls.get(value), Some(AddressCall::Put(_) | AddressCall::Allocate));
+        let is_alloc_or_put =
+            matches!(self.calls.get(value), Some(AddressCall::Put(_) | AddressCall::Allocate));
+        let opaque_places = addr_defs.opaque_stmts.get(&stmt_id);
 
         let mut src_hits = Vec::new();
-        if !is_addr_def && !addrs.is_empty() {
+        if !is_alloc_or_put && opaque_places.is_none() && !addrs.is_empty() {
             if let Some(src) = copy_src {
                 push_live_mentioning(self.places, self.named_through, src, addrs, &mut src_hits);
             }
@@ -643,25 +684,44 @@ impl LivenessCtx<'_> {
             }
         }
 
-        if is_addr_def {
+        if is_alloc_or_put {
             addrs.insert(target_place);
             if let Some(SlotAliases { must, extra_may }) = slot_entry {
                 for &alias in must.iter().chain(extra_may.iter()) {
                     addrs.insert(alias);
                 }
             }
-        } else if let Some(src) = copy_src {
-            for (p, _) in src_hits {
-                if let Some(renamed) = self.places.renamed(p, src, target_place) {
-                    addrs.insert(renamed);
-                }
-                if let Some(SlotAliases { must, extra_may }) = slot_entry {
-                    for &alias in must.iter().chain(extra_may.iter()) {
-                        if alias == target_place {
-                            continue;
+        }
+        if let Some(defined) = opaque_places {
+            for &place in defined {
+                addrs.insert(place);
+            }
+        }
+        if !is_alloc_or_put && opaque_places.is_none() {
+            if let Some(src) = copy_src {
+                let record_nested = copied_nested.is_some()
+                    && (self.places.kept.contains(&target_place)
+                        || self.places.shape(target_place).is_slot());
+                for (p, _) in src_hits {
+                    let mut any_renamed = false;
+                    if let Some(renamed) = self.places.renamed(p, src, target_place) {
+                        addrs.insert(renamed);
+                        any_renamed = true;
+                    }
+                    if let Some(SlotAliases { must, extra_may }) = slot_entry {
+                        for &alias in must.iter().chain(extra_may.iter()) {
+                            if alias == target_place {
+                                continue;
+                            }
+                            if let Some(renamed) = self.places.renamed(p, src, alias) {
+                                addrs.insert(renamed);
+                                any_renamed = true;
+                            }
                         }
-                        if let Some(renamed) = self.places.renamed(p, src, alias) {
-                            addrs.insert(renamed);
+                    }
+                    if any_renamed && record_nested && p != src && self.places.shape(p).is_slot() {
+                        if let Some(out) = copied_nested.as_deref_mut() {
+                            out.push(p);
                         }
                     }
                 }
@@ -670,12 +730,12 @@ impl LivenessCtx<'_> {
     }
 
     /// Forward flow-sensitive analysis computing, per CFG block entry, the places that can
-    /// currently hold a temp-storage address (seeded from `calls_in[entry]`, `opaque_addr_defs`,
+    /// currently hold a temp-storage address (seeded from `calls_in[entry]`, `addr_defs`,
     /// and temp-storage operations, with strong kills on overwrites).
     fn reaching_address_places(
         &self,
         calls_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
-        opaque_addr_defs: &FxHashSet<StmtId>,
+        addr_defs: &AddressDefs,
     ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
         let mut block_in: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
         let mut block_out: FxHashMap<NodeIndex, BTreeSet<Place>> = FxHashMap::default();
@@ -728,15 +788,21 @@ impl LivenessCtx<'_> {
                             None
                         };
                         self.apply_forward_addr_stmt(
-                            opaque_addr_defs,
+                            addr_defs,
                             stmt_id,
                             slot_entry.as_ref(),
+                            None,
                             &mut addrs,
                         );
                         self.apply_alias_step(s, &mut cur_aliases);
                     }
                 }
-                other => self.apply_non_block_vertex(other, false, false, false, &mut addrs),
+                other => {
+                    self.apply_non_block_vertex(other, false, false, false, None, &mut addrs);
+                    if let Some(defined) = addr_defs.loop_headers.get(&block_idx) {
+                        addrs.extend(defined.iter().copied());
+                    }
+                }
             }
             if block_out.get(&block_idx) != Some(&addrs) {
                 block_out.insert(block_idx, addrs);
@@ -755,7 +821,7 @@ impl LivenessCtx<'_> {
         block_idx: NodeIndex,
         stmts: &[StmtId],
         addrs_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
-        opaque_addr_defs: &FxHashSet<StmtId>,
+        addr_defs: &AddressDefs,
     ) -> BlockForwardInfo {
         let mut cur_aliases = if self.tracked.is_empty() {
             AliasState::default()
@@ -765,53 +831,32 @@ impl LivenessCtx<'_> {
         let mut cur_addrs = addrs_in.get(&block_idx).cloned().unwrap_or_default();
         let mut slot_aliases = FxHashMap::default();
         let mut copied_addr_slots = FxHashMap::default();
-        let mut src_hits = Vec::new();
+        let mut nested = Vec::new();
         for (pos, &sid) in stmts.iter().enumerate() {
             let s = self.body.stmt_idx(sid.to_idx());
-            let mut entry_opt = None;
-            if let Stmt::Assign { target: t, value: v } = s {
-                if let Some(tp) = self.places.by_expr.get(t).copied().flatten() {
-                    if !self.tracked.is_empty() {
-                        entry_opt = slot_aliases_at(self.places, tp, &cur_aliases);
-                    }
-                    let copy_src = (self.places.kept.contains(&tp)
-                        || self.places.shape(tp).is_slot())
-                    .then(|| {
-                        (!cur_addrs.is_empty()).then(|| copy_source(self.places, self.body, *v))
-                    })
+            let entry_opt = if self.tracked.is_empty() {
+                None
+            } else if let Stmt::Assign { target: t, .. } = s {
+                self.places
+                    .by_expr
+                    .get(t)
+                    .copied()
                     .flatten()
-                    .flatten();
-                    if let Some(src) = copy_src {
-                        src_hits.clear();
-                        push_live_mentioning(
-                            self.places,
-                            self.named_through,
-                            src,
-                            &cur_addrs,
-                            &mut src_hits,
-                        );
-                        let nested: Vec<Place> = src_hits
-                            .iter()
-                            .map(|&(p, _)| p)
-                            .filter(|&p| {
-                                p != src
-                                    && self.places.shape(p).is_slot()
-                                    && has_renamed_target(
-                                        self.places,
-                                        p,
-                                        src,
-                                        tp,
-                                        entry_opt.as_ref(),
-                                    )
-                            })
-                            .collect();
-                        if !nested.is_empty() {
-                            copied_addr_slots.insert(pos, nested);
-                        }
-                    }
-                }
+                    .and_then(|tp| slot_aliases_at(self.places, tp, &cur_aliases))
+            } else {
+                None
+            };
+            nested.clear();
+            self.apply_forward_addr_stmt(
+                addr_defs,
+                sid,
+                entry_opt.as_ref(),
+                Some(&mut nested),
+                &mut cur_addrs,
+            );
+            if !nested.is_empty() {
+                copied_addr_slots.insert(pos, std::mem::take(&mut nested));
             }
-            self.apply_forward_addr_stmt(opaque_addr_defs, sid, entry_opt.as_ref(), &mut cur_addrs);
             if let Some(entry) = entry_opt {
                 slot_aliases.insert(pos, entry);
             }
@@ -826,9 +871,9 @@ impl LivenessCtx<'_> {
     fn compute_live_semantic(
         &self,
         addrs_in: &FxHashMap<NodeIndex, BTreeSet<Place>>,
-        opaque_addr_defs: &FxHashSet<StmtId>,
+        addr_defs: &AddressDefs,
     ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
-        self.solve_backward_set(true, true, |block_idx, stmts, live| {
+        self.solve_backward_set(true, true, None, |block_idx, stmts, live| {
             let mut forward_info: Option<BlockForwardInfo> = None;
             for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
                 match self.body.stmt_idx(stmt_id.to_idx()) {
@@ -845,22 +890,18 @@ impl LivenessCtx<'_> {
                             let info = needs_forward.then(|| {
                                 forward_info.get_or_insert_with(|| {
                                     self.build_block_forward_info(
-                                        block_idx,
-                                        stmts,
-                                        addrs_in,
-                                        opaque_addr_defs,
+                                        block_idx, stmts, addrs_in, addr_defs,
                                     )
                                 })
                             });
                             let slot_entry =
                                 info.as_deref().and_then(|i| i.slot_aliases.get(&stmt_pos));
-                            apply_backward_assign(
-                                self.places,
-                                self.named_through,
+                            self.apply_backward_assign(
                                 target_place,
                                 copy_src,
                                 slot_entry,
                                 true,
+                                None,
                                 live,
                             );
                             if let Some(src) =
@@ -927,9 +968,9 @@ pub(super) fn block_liveness(
         tracked_named_through,
         aliases_in,
     };
-    let (calls_in, opaque_addr_defs) = ctx.compute_live_calls();
-    let addrs_in = ctx.reaching_address_places(&calls_in, &opaque_addr_defs);
-    let mut semantic_in = ctx.compute_live_semantic(&addrs_in, &opaque_addr_defs);
+    let (calls_in, addr_defs) = ctx.compute_live_calls();
+    let addrs_in = ctx.reaching_address_places(&calls_in, &addr_defs);
+    let mut semantic_in = ctx.compute_live_semantic(&addrs_in, &addr_defs);
     let mut result: FxHashMap<NodeIndex, BlockLiveness> = FxHashMap::default();
     for (block_idx, call_set) in calls_in {
         let semantic = semantic_in.remove(&block_idx).unwrap_or_default();
