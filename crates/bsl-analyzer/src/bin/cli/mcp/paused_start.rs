@@ -26,9 +26,12 @@ pub(super) fn admit(source: &Path, mode: McpServeMode) -> io::Result<()> {
         return Ok(());
     }
     let Some(until) = pause_outlasting(source, PAUSE_BUDGET) else { return Ok(()) };
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let refused = runtime
-        .block_on(mcp_server::refuse_stdio(mcp_server::InitializationFailure::Paused { until }));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let refused =
+        runtime.block_on(mcp_server::refuse_stdio(mcp_server::InitializationFailure::Paused {
+            until,
+            source: Some(source.to_path_buf()),
+        }));
     // The client may keep its end of stdin open, and a blocking read of it cannot be cancelled.
     runtime.shutdown_background();
     if let Err(error) = refused {
@@ -48,6 +51,10 @@ fn pause_outlasting(source: &Path, budget: Duration) -> Option<SystemTime> {
     let deadline = Instant::now() + budget;
     match stdx::read_gate::wait_until_open(source, &|| Instant::now() >= deadline) {
         stdx::read_gate::Wait::Open => None,
-        stdx::read_gate::Wait::Cancelled => stdx::read_gate::pause_deadline(source),
+        stdx::read_gate::Wait::Cancelled => stdx::read_gate::gates_for(source)
+            .into_iter()
+            .filter_map(|gate| gate.deadline_fresh())
+            .max()
+            .or_else(|| stdx::read_gate::PauseGate::new(source).deadline_fresh()),
     }
 }

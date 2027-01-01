@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{InitializeRequestParams, InitializeResult};
@@ -8,18 +9,21 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 
 /// The workspace preparation phase that prevented an MCP session from starting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitializationFailure {
     /// The owner did not become ready within its preparation budget.
     TimedOut,
     /// The owner failed before the MCP service could start.
     Failed,
     /// Nothing of the project may be read before `until`, its settings included.
-    Paused { until: SystemTime },
+    /// When `source` is provided, the active pause deadline is re-checked fresh at `initialize`
+    /// time so a pause lifted, shortened, or extended after the startup budget is reported
+    /// accurately.
+    Paused { until: SystemTime, source: Option<PathBuf> },
 }
 
 impl InitializationFailure {
-    fn error(self) -> ErrorData {
+    fn error(&self) -> ErrorData {
         let (message, state, code) = match self {
             Self::TimedOut => (
                 "MCP workspace preparation timed out before initialize; retry after preparation",
@@ -31,33 +35,70 @@ impl InitializationFailure {
                 "failed",
                 "owner_initialization_failed",
             ),
-            Self::Paused { until } => return paused(until),
+            Self::Paused { until, source } => return paused(*until, source.as_deref()),
         };
         ErrorData::internal_error(
             message,
             Some(serde_json::json!({
                 "phase": "owner_initialization", "state": state,
-                "reason_code": code, "retryable": self == Self::TimedOut,
+                "reason_code": code, "retryable": *self == Self::TimedOut,
             })),
         )
     }
 }
 
-fn paused(until: SystemTime) -> ErrorData {
-    let remaining = until.duration_since(SystemTime::now()).map_or(0, |left| left.as_secs());
+fn paused(fallback_until: SystemTime, source: Option<&std::path::Path>) -> ErrorData {
     let signal = format!("{}/{}", stdx::read_gate::SIGNAL_DIR, stdx::read_gate::SIGNAL_FILE);
-    ErrorData::internal_error(
-        format!(
-            "MCP workspace preparation is held back: reading of the project sources is paused \
-             by {signal} for another {remaining} s; connect again when the pause ends"
+    let code = "owner_initialization_paused";
+    let active_until = match source {
+        Some(path) => fresh_pause_deadline(path),
+        None => {
+            let now = SystemTime::now();
+            (fallback_until > now).then_some(fallback_until)
+        }
+    };
+    let (message, until_epoch_secs, remaining) = match active_until {
+        Some(until) => {
+            let remaining =
+                until.duration_since(SystemTime::now()).map_or(0, |left| left.as_secs());
+            let epoch = until.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            (
+                format!(
+                    "MCP workspace preparation is held back: reading of the project sources is \
+                     paused by {signal} for another {remaining} s; connect again when the pause \
+                     ends"
+                ),
+                Some(epoch),
+                remaining,
+            )
+        }
+        None => (
+            format!(
+                "MCP workspace preparation was held back while reading of the project sources was \
+                 paused by {signal}; the pause has ended, connect again"
+            ),
+            None,
+            0,
         ),
+    };
+    ErrorData::internal_error(
+        message,
         Some(serde_json::json!({
             "phase": "owner_initialization", "state": "paused",
-            "reason_code": "owner_initialization_paused", "retryable": true,
-            "until_epoch_secs": until.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()),
+            "reason_code": code, "retryable": true,
+            "until_epoch_secs": until_epoch_secs,
             "remaining_seconds": remaining,
         })),
     )
+}
+
+fn fresh_pause_deadline(path: &std::path::Path) -> Option<SystemTime> {
+    let gates = stdx::read_gate::gates_for(path);
+    if !gates.is_empty() {
+        gates.into_iter().filter_map(|gate| gate.deadline_fresh()).max()
+    } else {
+        stdx::read_gate::PauseGate::new(path).deadline_fresh()
+    }
 }
 
 struct RefusedInitialization(InitializationFailure);
@@ -115,7 +156,7 @@ mod tests {
         for failure in [
             InitializationFailure::TimedOut,
             InitializationFailure::Failed,
-            InitializationFailure::Paused { until },
+            InitializationFailure::Paused { until, source: None },
         ] {
             let (client, server) = tokio::io::duplex(4096);
             let refusal =

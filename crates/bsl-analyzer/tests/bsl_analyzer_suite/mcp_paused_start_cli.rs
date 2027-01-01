@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,6 +14,37 @@ use serde_json::{json, Value};
 /// Shorter than [`LONG_PAUSE`]: an answer within it did not wait for the pause to end.
 const HANG_WATCHDOG: Duration = test_utils::wait::hang_guard(Duration::from_secs(60));
 const LONG_PAUSE: Duration = Duration::from_secs(25 * 60);
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child still owned")
+    }
+
+    fn wait_bounded(&mut self) -> ExitStatus {
+        let child = self.as_mut();
+        let exited = test_utils::wait::poll_until(HANG_WATCHDOG, Duration::from_millis(50), || {
+            child.try_wait().unwrap().is_some()
+        });
+        assert!(exited, "child process did not exit within watchdog");
+        let mut child = self.0.take().unwrap();
+        child.wait().unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn project_paused_for(pause: Duration) -> (tempfile::TempDir, u64) {
     let temp = stdx::test_temp::tempdir().unwrap();
@@ -35,12 +66,11 @@ fn project_paused_for(pause: Duration) -> (tempfile::TempDir, u64) {
     (temp, until)
 }
 
-/// Starts a server and returns it with its answer to `initialize`; stdin stays open.
-fn initialize(root: &Path, mode: &[&str]) -> (Child, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+fn spawn_server(root: &Path, extra_args: &[&str], stderr: Stdio) -> ChildGuard {
+    let child = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
         .args(["mcp", "serve", "--profile", "workspace", "-s"])
         .arg(root.join("src"))
-        .args(mode)
+        .args(extra_args)
         .current_dir(root)
         .env("BSL_CACHE_DIR", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"))
@@ -48,18 +78,29 @@ fn initialize(root: &Path, mode: &[&str]) -> (Child, Value) {
         .env_remove("BSL_LOG")
         .env_remove("BSL_LOG_FILE")
         .env_remove("BSL_ONEC_CONNECTIONS_FILE")
+        .env_remove("BSL_SEARCH_BASELINE_CONFIG")
+        .env_remove("BSL_SEARCH_PG_POOL_MAX")
         .env_remove("EMBEDDING_URL")
         .env_remove("EMBEDDING_MODEL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap();
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    ChildGuard::new(child)
+}
+
+fn initialize_request(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "paused-fixture", "version": "1"}}});
-    writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
-    let stdout = child.stdout.take().unwrap();
+        "clientInfo": {"name": "paused-fixture", "version": "1"}}})
+}
+
+/// Starts a server and returns it with its answer to `initialize`; stdin stays open.
+fn initialize(root: &Path, extra_args: &[&str]) -> (ChildGuard, Value) {
+    let mut child = spawn_server(root, extra_args, Stdio::null());
+    writeln!(child.as_mut().stdin.as_mut().unwrap(), "{}", initialize_request(1)).unwrap();
+    let stdout = child.as_mut().stdout.take().unwrap();
     let (sender, answers) = mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -83,11 +124,7 @@ fn a_long_pause_is_named_to_the_client_instead_of_keeping_it_waiting() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(".bsl-analyzer/watch-paused"), "{message}");
 
-        let status = test_utils::wait::poll_until(HANG_WATCHDOG, Duration::from_millis(50), || {
-            child.try_wait().unwrap().is_some()
-        });
-        assert!(status, "a refused server must not stay while its client keeps stdin open");
-        assert!(!child.wait().unwrap().success());
+        assert!(!child.wait_bounded().success());
     }
 }
 
@@ -96,6 +133,80 @@ fn a_pause_that_ends_soon_only_delays_the_start() {
     let (project, _) = project_paused_for(Duration::from_secs(2));
     let (mut child, answer) = initialize(project.path(), &["--mode", "stdio"]);
     assert!(answer["result"]["serverInfo"].is_object(), "{answer}");
-    drop(child.stdin.take());
-    child.wait().unwrap();
+    drop(child.as_mut().stdin.take());
+    child.wait_bounded();
+}
+
+#[test]
+fn baseline_config_under_source_dir_and_invalid_cli_args_respect_pause_order() {
+    // A baseline config beneath `--source-dir` must not hang in `read_gate` ahead of the 5 s
+    // startup pause budget.
+    let (project, until) = project_paused_for(LONG_PAUSE);
+    fs::write(
+        project.path().join("src/baseline.toml"),
+        "[search.baseline]\nbackend = \"sqlite\"\n",
+    )
+    .unwrap();
+    let (mut child, answer) =
+        initialize(project.path(), &["--mode", "stdio", "--baseline-config", "src/baseline.toml"]);
+    assert_eq!(answer["error"]["data"]["reason_code"], "owner_initialization_paused", "{answer}");
+    assert_eq!(answer["error"]["data"]["until_epoch_secs"], until, "{answer}");
+    assert!(!child.wait_bounded().success());
+
+    // Static CLI syntax errors must fail immediately instead of being masked as a retryable pause.
+    let (project_bad, _) = project_paused_for(LONG_PAUSE);
+    let mut bad_child = spawn_server(
+        project_bad.path(),
+        &["--mode", "stdio", "--external", "broken"],
+        Stdio::piped(),
+    );
+    drop(bad_child.as_mut().stdin.take());
+    let output = bad_child.0.take().unwrap().wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "expected no JSON-RPC pause refusal on stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("NAME=PATH"), "expected CLI syntax error on stderr, got: {stderr}");
+}
+
+#[test]
+fn lifted_pause_before_delayed_initialize_reports_zero_remaining() {
+    let (project, _) = project_paused_for(LONG_PAUSE);
+    let mut child = spawn_server(project.path(), &["--mode", "stdio"], Stdio::null());
+    let stdout = child.as_mut().stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        for _ in 0..2 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for `refuse_stdio` to become active via `ping`, then lift the pause before `initialize`.
+    writeln!(
+        child.as_mut().stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 0, "method": "ping"})
+    )
+    .unwrap();
+    let pong: Value =
+        serde_json::from_str(&lines.recv_timeout(HANG_WATCHDOG).expect("pong before initialize"))
+            .unwrap();
+    assert_eq!(pong["id"], 0, "{pong}");
+
+    fs::remove_file(project.path().join("src/.bsl-analyzer/watch-paused")).unwrap();
+    writeln!(child.as_mut().stdin.as_mut().unwrap(), "{}", initialize_request(1)).unwrap();
+    let answer: Value =
+        serde_json::from_str(&lines.recv_timeout(HANG_WATCHDOG).expect("initialize refusal"))
+            .unwrap();
+    let error = &answer["error"];
+    assert_eq!(error["data"]["reason_code"], "owner_initialization_paused", "{answer}");
+    assert_eq!(error["data"]["remaining_seconds"], 0, "{answer}");
+    assert!(error["data"]["until_epoch_secs"].is_null(), "{answer}");
+    assert!(!child.wait_bounded().success());
 }
