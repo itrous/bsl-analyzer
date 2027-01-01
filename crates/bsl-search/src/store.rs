@@ -1,3 +1,4 @@
+mod bm25;
 mod native_dim;
 mod worktree;
 
@@ -4532,34 +4533,20 @@ impl Store {
         let Some(match_query) = crate::lexical::fts5_match_query(query) else {
             return Ok(Vec::new());
         };
-        let results = if let Some(coll) = collection {
-            let mut stmt = self.conn.prepare(
-                "SELECT chunks_fts.rowid, chunks_fts.rank
-                 FROM chunks_fts
-                 JOIN chunks c ON c.id = chunks_fts.rowid
-                 JOIN files f ON f.id = c.file_id
-                 WHERE chunks_fts MATCH ?1 AND f.collection = ?2
-                 ORDER BY chunks_fts.rank
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![match_query, coll, limit as i64], |row| {
-                Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT rowid, rank
-                 FROM chunks_fts
-                 WHERE chunks_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![match_query, limit as i64], |row| {
-                Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+        let ranked = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TextSearchResult> {
+            Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
         };
-        Ok(results)
+        let mut stmt = self.conn.prepare(
+            "SELECT chunks_fts.rowid, chunks_fts.rank
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1 AND (?2 IS NULL OR f.collection = ?2)
+             ORDER BY chunks_fts.rank, f.root_id, f.path, c.line_start, c.symbol_name
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![match_query, collection, limit as i64], ranked)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Indexed lookup of persisted `code` `(chunk_id, file_path)` rows whose `symbol_name`

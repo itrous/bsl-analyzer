@@ -82,7 +82,7 @@ impl Store {
             WorktreeQuery::Lexical(text) => self
                 .text_search(text, cap + 1, Some("code"))?
                 .into_iter()
-                .map(|r| (r.chunk_id, 1. - 1. / (1. - r.rank as f32)))
+                .map(|r| (r.chunk_id, crate::lexical::rank_score(r.rank)))
                 .collect(),
             WorktreeQuery::Semantic(vector) => {
                 let Some((embedder, index)) = semantic else {
