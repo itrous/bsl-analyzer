@@ -572,6 +572,7 @@ dependencies = [
  "tokenizers",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "ureq",
  "usearch",
  "walkdir",
