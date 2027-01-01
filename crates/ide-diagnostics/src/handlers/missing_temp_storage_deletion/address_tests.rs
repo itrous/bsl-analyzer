@@ -1672,6 +1672,47 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
+    // Copying a container into a slot (`Цель.Метки = Метки`) does not revive dead index
+    // variables from earlier logged-only lookups (`Сообщить(Метки[Ключ][Язык])`).
+    let logged_index_branches: String = (1..=4)
+        .map(|i| {
+            format!(
+                "Если Ф{i} Тогда\nКлюч{i} = Регламент.А{i}; Язык{i} = Регламент.Б{i};\n\
+                 Иначе\nКлюч{i} = Регламент.В{i}; Язык{i} = Регламент.Г{i};\nКонецЕсли;\n\
+                 Сообщить(Метки[Ключ{i}][Язык{i}]);\n"
+            )
+        })
+        .collect();
+    assert_eq!(
+        reported_in(&format!(
+            "Перем Регламент;\nПерем Кэш;\n&НаСервере\n\
+             Функция Прочитать(Метки, Ф1, Ф2, Ф3, Ф4, Флаг)\n\
+             {logged_index_branches}\
+             Если Флаг Тогда\nЦель = Кэш;\nИначе\nЦель = Настройки;\nКонецЕсли;\n\
+             Цель.Код = 1; Цель.Номер = 2; Цель.Метки = Метки;\n\
+             Цель.Запас = АдресСхемы;\n\
+             Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+             АдресСхемы = Неопределено;\n\
+             КонецФункции"
+        )),
+        0
+    );
+
+    // Long straight-line series of independent slot writes after a closed read stay linear.
+    let independent_slot_writes: String =
+        (0..256).map(|i| format!("Строки[{i}].Готово = Ложь;\n")).collect();
+    assert_eq!(
+        reported(
+            "Строки, Адрес",
+            &format!(
+                "Д = ПолучитьИзВременногоХранилища(Адрес);\n\
+                 УдалитьИзВременногоХранилища(Адрес);\n\
+                 {independent_slot_writes}"
+            )
+        ),
+        0
+    );
+
     // Long straight-line blocks of logged scalar copies complete without building alias snapshots.
     let many_scalar_copies: String =
         (1..=300).map(|i| format!("Вариант{i} = Адрес;\nСообщить(Вариант{i});\n")).collect();
