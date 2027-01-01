@@ -1004,13 +1004,6 @@ impl SharedState {
         };
         let semantic = if sample.is_none() {
             Target::unknown(Kind::Semantic)
-        } else if !runtime_known {
-            // Even when `semantic_runtime` is contended, an already-read non-ready pass snapshot
-            // still carries authoritative phase, counters, and terminal state.
-            match active_native_pass {
-                Some(sample) => Target::native(Kind::Semantic, sample),
-                None => Target::unknown(Kind::Semantic),
-            }
         } else if runtime_disabled {
             Target::new(Kind::Semantic, State::Disabled, Some(Reason::SemanticDisabled))
         } else if self.workspace_lease.is_superseded() {
@@ -1018,7 +1011,11 @@ impl SharedState {
         } else if self.workspace_lease.is_released() {
             Target::new(Kind::Semantic, State::Cancelled, Some(Reason::Cancelled))
         } else if let Some(sample) = active_native_pass {
+            // Even when `semantic_runtime` is contended, an already-read non-ready pass snapshot
+            // still carries authoritative phase, counters, and terminal state.
             Target::native(Kind::Semantic, sample)
+        } else if !runtime_known {
+            Target::unknown(Kind::Semantic)
         } else if runtime_failed {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
         } else if slot.is_none() {

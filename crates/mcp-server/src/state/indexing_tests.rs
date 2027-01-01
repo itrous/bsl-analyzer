@@ -137,6 +137,11 @@ fn running_semantic_pass_progress_survives_contended_engine_and_runtime() {
     assert_eq!(observed[0]["state"], "ready", "{observed}");
     assert_eq!(observed[1]["state"], "running", "{observed}");
     assert_eq!(observed[1]["progress"]["completed"], 3, "{observed}");
+
+    // Lease supersession must still override the active pass even while `semantic_runtime` is held.
+    state.workspace_lease.supersede_for_test();
+    let superseded = targets(&state);
+    assert_eq!(superseded[1]["state"], "superseded", "{superseded}");
 }
 
 #[tokio::test]
