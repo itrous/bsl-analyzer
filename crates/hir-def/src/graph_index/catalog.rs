@@ -33,8 +33,8 @@ struct CatalogObject {
 /// rebuild. Any metadata/`.xml` change already forces a full rebuild.
 ///
 /// Run ONCE on the driver thread after the call/query/form passes, sharing `state`
-/// so an object's `mdo` node inherits the canonical spelling code sites assigned (a
-/// metadata-only object is first-seen here). Objects are visited deterministically
+/// so code, forms and catalog edges share the same owner ID, even for names
+/// with no unambiguous definition. Objects are visited deterministically
 /// (`Own` before `Adopted`, and `Adopted` overlays in `configurations_inventory()`
 /// dependency order) so base / earlier-extension declarations supply the canonical
 /// member spelling matching `apply_extension_overlay`. The union across base +

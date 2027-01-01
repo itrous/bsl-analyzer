@@ -144,7 +144,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+// 45: object and dependent IDs use the declared spelling whenever it is unambiguous.
+// Older IDs can depend on the first BSL reference even with unchanged metadata.
+pub(crate) const SCHEMA_VERSION: u32 = 45;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -534,7 +536,7 @@ impl GraphDbWriter {
         Ok(())
     }
 
-    /// Persist the set of inconsistently-cased objects into a single `meta` row
+    /// Persist unresolved casing conflicts into a single `meta` row
     /// (`casing_variants`, newline-joined). The incremental fast path reads it to
     /// refuse a body-only update that touches such an object. Empty for the common,
     /// consistently-cased configuration.
@@ -1461,10 +1463,10 @@ pub(crate) fn build_graph_database_inner(
 }
 
 /// Canonicalise a freshly-projected aux (`mdo`/`attribute`) node/edge id against the
-/// object spellings already in the store. The durable id embeds the source-written
-/// object casing, but a full rebuild fixes it to the global first-seen owner; an
-/// incremental reprojection of a subset only knows the subset's casing, so for an
-/// object an unchanged module already owns we must reuse the stored spelling.
+/// object spellings already in the store. Unambiguous declarations already
+/// produce matching IDs. First-seen owners without such a definition still
+/// need the stored spelling after the incremental safety check.
+///
 ///
 /// `existing_mdo` maps each stored `mdo/<Type>/<obj>` id, lowercased (Unicode-aware,
 /// since SQLite's `lower()` folds ASCII only and object names are Cyrillic), to its
@@ -1517,6 +1519,18 @@ fn aux_object(id: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// The canonical spelling depends on cross-module order, which only a full scan preserves.
+#[derive(Debug)]
+pub(crate) struct UnsafeAuxCasing(String);
+
+impl std::fmt::Display for UnsafeAuxCasing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeAuxCasing {}
+
 /// Refuse the body-only fast path for the two aux-spelling cases its DB-pinned
 /// canonicalisation cannot reproduce byte-identically — both require cross-module
 /// casing inconsistency, so a normal (consistent-casing) edit is unaffected:
@@ -1540,7 +1554,7 @@ fn incremental_safety_check(
 
     install_changed_file_keys(conn, changed_files, roots)?;
 
-    // (C) Objects the full build saw with inconsistent casing across modules. Their
+    // (C) Objects without an unambiguous declaration and with inconsistent casing. Their
     // cross-module first-seen ordering is not reconstructable from the canonicalised
     // store, so the fast path must not touch them. Recorded as lowercased
     // `englishtype/object` keys in the `casing_variants` meta row.
@@ -1564,7 +1578,8 @@ fn incremental_safety_check(
     {
         let mut stmt = conn.prepare("SELECT id FROM nodes WHERE kind IN ('mdo', 'attribute')")?;
         let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for id in ids.flatten() {
+        for id in ids {
+            let id = id?;
             if let Some((etype, obj)) = aux_object(&id) {
                 stored_obj
                     .entry((etype.to_lowercase(), obj.to_lowercase()))
@@ -1577,17 +1592,18 @@ fn incremental_safety_check(
         .iter()
         .filter(|n| n.kind == "mdo" || n.kind == "attribute")
         .map(|n| n.id.as_str())
-        .chain(rows.edges.iter().map(|e| e.to_id.as_str()));
+        .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
     for id in reprojected_aux {
         if touches_variant(id) {
-            anyhow::bail!("incremental update: touches casing-variant object {id}; full rebuild");
+            return Err(UnsafeAuxCasing(format!(
+                "incremental update: touches casing-variant object {id}; full rebuild"
+            ))
+            .into());
         }
         if let Some((etype, obj)) = aux_object(id) {
             if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
                 if stored != obj {
-                    anyhow::bail!(
-                        "incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild"
-                    );
+                    return Err(UnsafeAuxCasing(format!("incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild")).into());
                 }
             }
         }
@@ -1602,13 +1618,14 @@ fn incremental_safety_check(
     let old_aux: HashSet<String> = {
         let mut stmt = conn.prepare(old_sql)?;
         let it = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        it.filter_map(|r| r.ok()).collect()
+        it.collect::<rusqlite::Result<_>>()?
     };
     for id in &old_aux {
         if touches_variant(id) {
-            anyhow::bail!(
+            return Err(UnsafeAuxCasing(format!(
                 "incremental update: drops/keeps a casing-variant object {id}; full rebuild"
-            );
+            ))
+            .into());
         }
     }
     let new_aux: HashSet<&str> = rows
@@ -1624,12 +1641,16 @@ fn incremental_safety_check(
            AND NOT EXISTS (SELECT 1 FROM changed_file_keys changed \
                            WHERE changed.root_id = n.file_root_id \
                              AND changed.path = n.file_path)";
+    // A surviving caller cannot change a declared owner's spelling. This also
+    // covers an owner absent from the new rows after its last local use disappeared.
+    let declared: HashSet<_> = rows.declared_names.owners().collect();
     for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
+        if aux_object(dropped).is_some_and(|key| declared.contains(&key)) {
+            continue;
+        }
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
-            anyhow::bail!(
-                "incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild"
-            );
+            return Err(UnsafeAuxCasing(format!("incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild")).into());
         }
     }
     Ok(())
@@ -1963,6 +1984,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     if changed_paths.is_empty() && metadata_paths.is_empty() && xml_observations.is_empty() {
         return Ok(BodyPatch {
             rows: ide::ReprojectedRows {
+                declared_names: Default::default(),
                 nodes: Vec::new(),
                 edges: Vec::new(),
                 sig_hashes: FxHashMap::default(),
@@ -2046,6 +2068,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             }
         })?;
         ide::ReprojectedRows {
+            declared_names: Default::default(),
             nodes: projected_nodes,
             edges: projected_edges,
             sig_hashes: summary.module_sig_hashes,
@@ -2056,6 +2079,7 @@ pub(crate) fn compute_body_patch_with_metadata(
         }
     } else if changed_modules.is_empty() {
         ide::ReprojectedRows {
+            declared_names: Default::default(),
             nodes: Vec::new(),
             edges: Vec::new(),
             sig_hashes: FxHashMap::default(),
@@ -2159,6 +2183,31 @@ pub(crate) fn compute_body_patch_with_metadata(
                 Some(&config_cache),
             );
             unread.extend(loaded.unread);
+            // Owner filters and deletion prefixes are exact IDs. A changed XML
+            // declaration may differ even when the path itself did not change.
+            if !metadata_paths.is_empty() && owner_ids.iter().any(|id| id.starts_with("mdo/")) {
+                let declarations = ide::graph_index::DeclaredNames::collect(&loaded.db);
+                let exact: std::collections::HashSet<_> = declarations.owners().collect();
+                for id in owner_ids {
+                    if let Some(key) = aux_object(id) {
+                        // These owners come from separate discovery passes, outside
+                        // the object/register catalog. Keep their existing path checks.
+                        use bsl_metadata::MdoType::{CommonModule, Role, Subsystem};
+                        if [CommonModule, Role, Subsystem]
+                            .iter()
+                            .any(|kind| kind.english_name() == key.0)
+                        {
+                            continue;
+                        }
+                        if !exact.contains(&key) {
+                            return Err(UnsafeAuxCasing(format!(
+                                "unconfirmed metadata owner {id}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+            }
             let (nodes, edges) = ide::reproject_metadata_owners(
                 &loaded.db,
                 representative.file_id,
@@ -2438,7 +2487,7 @@ fn write_body_patch(
         let existing_mdo: std::collections::HashMap<String, String> = {
             let mut stmt = tx.prepare("SELECT id FROM nodes WHERE kind = 'mdo'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).map(|id| (id.to_lowercase(), id)).collect()
+            rows.map(|id| id.map(|id| (id.to_lowercase(), id))).collect::<rusqlite::Result<_>>()?
         };
 
         // Keep the reverse index local to endpoints whose incoming edges this patch changes.

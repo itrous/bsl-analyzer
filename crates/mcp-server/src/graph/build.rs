@@ -1209,6 +1209,7 @@ impl GraphState {
         if let Some(hook) = lock_recover(&self.after_profile_hook).take() {
             hook(self);
         }
+        use std::ops::ControlFlow::{Break, Continue};
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let patch = match crate::graph_db::compute_body_patch_with_metadata(
                 &project,
@@ -1224,10 +1225,10 @@ impl GraphState {
             ) {
                 Ok(patch) => patch,
                 Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
-                    tracing::info!(
-                        "incremental reload: readability changed between profiling and patch; full rebuild"
-                    );
-                    return Ok(None);
+                    return Ok(Break("readability_changed_during_patch"));
+                }
+                Err(err) if err.is::<crate::graph_db::UnsafeAuxCasing>() => {
+                    return Ok(Break("unsafe_aux_casing"));
                 }
                 Err(err) => return Err(LoadFailure::operation(err)),
             };
@@ -1334,7 +1335,7 @@ impl GraphState {
                     crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                     project.search_roots.as_ref(),
                 );
-                return Ok::<_, LoadFailure>(Some((
+                return Ok::<_, LoadFailure>(Continue((
                     modules,
                     reprojected,
                     fingerprint,
@@ -1426,7 +1427,7 @@ impl GraphState {
                 crate::graph::snapshot::RecoveryCoverage::PatchedKeys { rewritten: &rewritten },
                 project.search_roots.as_ref(),
             );
-            Ok::<_, LoadFailure>(Some((
+            Ok::<_, LoadFailure>(Continue((
                 modules,
                 reprojected,
                 fingerprint,
@@ -1439,8 +1440,8 @@ impl GraphState {
         }));
 
         match outcome {
-            Ok(Ok(None)) => self.note_incremental("readability_changed_during_patch"),
-            Ok(Ok(Some((
+            Ok(Ok(Break(reason))) => self.note_incremental(reason),
+            Ok(Ok(Continue((
                 files,
                 reprojected,
                 fp,
@@ -3190,7 +3191,10 @@ fn catch_up_straddled_candidate(
             GRAPH_BUILD_BATCH,
         ) {
             Ok(patch) => patch,
-            Err(err) if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>() => {
+            Err(err)
+                if err.is::<crate::graph_db::ReadabilityChangedDuringPatch>()
+                    || err.is::<crate::graph_db::UnsafeAuxCasing>() =>
+            {
                 pending.resumable = false;
                 return Ok(None);
             }
@@ -12331,11 +12335,8 @@ extensions = [
         );
     }
 
-    /// A changed module referencing an existing object with a different casing must
-    /// bail to a full rebuild (it may be the object's first-seen owner, whose new
-    /// spelling a full rebuild would adopt but the DB-pinned fast path cannot).
     #[test]
-    fn incremental_update_bails_on_aux_casing_drift() {
+    fn incremental_update_accepts_declared_aux_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12375,14 +12376,14 @@ extensions = [
         let changed = vec![root.join("CommonModules/Бета/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "casing drift must bail to full rebuild, got {result:?}");
+        result.expect("declared spelling is independent of reference order");
+        let cold = root.join(".build/cold.db");
+        build_whole_graph(root, &cold, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&cold));
     }
 
-    /// A changed module dropping its last reference to an object that survives via an
-    /// unchanged module must bail (the surviving module could re-own the object with a
-    /// different canonical spelling on a full rebuild).
     #[test]
-    fn incremental_update_bails_on_dropped_shared_aux() {
+    fn incremental_update_drops_shared_declared_reference() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12412,15 +12413,109 @@ extensions = [
         let changed = vec![root.join("CommonModules/Бета/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "dropping a shared aux ref must bail, got {result:?}");
+        result.expect("declared spelling is independent of reference order");
+        let cold = root.join(".build/cold.db");
+        build_whole_graph(root, &cold, 1, &meta()).unwrap();
+        assert_eq!(graph_projection(&db_inc), graph_projection(&cold));
     }
 
-    /// When two modules reference one object with inconsistent casing, the full build
-    /// records it as a casing variant, and a body-only edit of a module touching that
-    /// object bails to a full rebuild — even though the edit itself keeps the casing
-    /// consistent (the fast path cannot reconstruct cross-module first-seen ordering).
     #[test]
-    fn incremental_update_bails_on_recorded_casing_variant() {
+    fn incremental_update_keeps_declared_id_across_first_reference_edits() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog(root, "Номенклатура", 1);
+        let body = |name: &str| {
+            let query = if name.is_empty() {
+                String::new()
+            } else {
+                format!("Запрос = \"ВЫБРАТЬ Код ИЗ Справочник.{name}\";")
+            };
+            format!("&НаСервере\nПроцедура Шаг() Экспорт\n{query}\nКонецПроцедуры")
+        };
+        for module in ["Альфа", "Бета"] {
+            write_common_module(root, module, true, &body("НОМЕНКЛАТУРА"));
+        }
+        let meta = crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let out = root.join(".build");
+        fs::create_dir_all(&out).unwrap();
+        let mut previous = out.join("initial.db");
+        build_whole_graph(root, &previous, 1, &meta).unwrap();
+        for (step, (module, spelling)) in [
+            ("Альфа", "Номенклатура"),
+            ("Альфа", "НОМЕНКЛАТУРА"),
+            ("Альфа", ""),
+            ("Бета", ""),
+            ("Бета", "номенклатура"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = "mdo/Catalog/Номенклатура";
+            let count: i64 = Connection::open(&previous)
+                .unwrap()
+                .query_row("SELECT count(*) FROM nodes WHERE id=?1", [id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, i64::from(step != 4), "before edit {step}");
+            let path = format!("CommonModules/{module}/Ext/Module.bsl");
+            write(root, &path, &body(spelling));
+            let changed = [root.join(path).canonicalize().unwrap()];
+            let next = out.join(format!("patch{step}.db"));
+            let cold = out.join(format!("cold{step}.db"));
+            update_bodies_for_test(root, &previous, &next, &changed, 1, &meta).unwrap();
+            build_whole_graph(root, &cold, 2, &meta).unwrap();
+            assert_eq!(graph_projection(&next), graph_projection(&cold), "edit {step}");
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn incremental_update_rebuilds_when_the_declaration_changes_under_the_same_path() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        write_catalog_with_attributes(root, "Товары", 1);
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            "&НаСервере\nПроцедура Шаг() Экспорт\n\
+             Запрос = \"ВЫБРАТЬ Т.ИНН ИЗ Справочник.товары КАК Т\";\nКонецПроцедуры",
+        );
+        let graph = GraphState::for_workspace(root.to_path_buf());
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let path = root.join("Catalogs/Товары.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(&path, xml.replacen("<Name>Товары", "<Name>ТОВАРЫ", 1)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
+        let cold = root.join("cold.db");
+        build_cold_graph(root, &cold);
+        let db = Connection::open(cold).unwrap();
+        for id in [
+            "mdo/Catalog/ТОВАРЫ",
+            "attribute/Catalog/ТОВАРЫ/ИНН",
+            "tabular_section/Catalog/ТОВАРЫ/Товары",
+            "ts_attr/Catalog/ТОВАРЫ/Товары/Цена",
+        ] {
+            let present: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1)", [id], |r| r.get(0))
+                .unwrap();
+            assert!(present, "{id}");
+        }
+    }
+
+    #[test]
+    fn incremental_update_publishes_with_mixed_declared_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12452,18 +12547,22 @@ extensions = [
         fs::create_dir_all(db_pre.parent().unwrap()).unwrap();
         build_whole_graph(root, &db_pre, 1, &meta()).expect("pre build");
 
-        // The build recorded the inconsistent casing.
         let variants: String = Connection::open(&db_pre)
             .unwrap()
             .query_row("SELECT value FROM meta WHERE key='casing_variants'", [], |r| r.get(0))
             .unwrap();
         assert!(
-            variants.lines().any(|k| k == "catalog/номенклатура"),
-            "build records the casing variant: {variants:?}"
+            !variants.lines().any(|k| k == "catalog/номенклатура"),
+            "declared names must not block patches: {variants:?}"
         );
 
-        // Body-only edit of Альфа keeping its consistent casing — still bails, because
-        // Альфа touches the variant object.
+        let mut graph = GraphState::for_workspace(root.to_path_buf());
+        graph.drift_interval = Duration::ZERO;
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let before = graph.snapshot().unwrap();
+
+        lock_recover(&graph.incremental_decisions).clear();
         write(
             root,
             "CommonModules/Альфа/Ext/Module.bsl",
@@ -12473,14 +12572,24 @@ extensions = [
         let changed = vec![root.join("CommonModules/Альфа/Ext/Module.bsl").canonicalize().unwrap()];
         let db_inc = root.join(".build/inc.db");
         let result = update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta());
-        assert!(result.is_err(), "touching a recorded casing variant must bail, got {result:?}");
+        result.expect("a known spelling permits body updates");
+        assert!(graph.freshness(&before).stale);
+        drop(before);
+        wait_until_within(
+            &graph,
+            test_utils::wait::hang_guard(Duration::from_secs(5)),
+            "an edit touching a mixed-case object to publish incrementally",
+            || graph.snapshot().is_some_and(|snap| snap.generation == 2),
+        );
+        assert_eq!(&*lock_recover(&graph.incremental_decisions), &["published"]);
+        assert!(!graph.freshness(&graph.snapshot().unwrap()).stale);
+        let cold = root.join("cold.db");
+        build_whole_graph(root, &cold, 2, &meta()).unwrap();
+        assert_eq!(graph_projection(&crate::cache::graph_db_path(root)), graph_projection(&cold));
     }
 
-    /// A multi-file body-only edit that introduces a NEW inconsistently-cased object
-    /// (one not referenced before) succeeds on the fast path AND records the variant,
-    /// so a later single-module reload refuses the fast path for it.
     #[test]
-    fn incremental_update_records_newly_introduced_casing_variant() {
+    fn incremental_update_introduces_mixed_declared_casing() {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
@@ -12531,14 +12640,13 @@ extensions = [
         update_bodies_for_test(root, &db_pre, &db_inc, &changed, 1, &meta())
             .expect("multi-file body-only update succeeds (current result is still correct)");
 
-        // The newly-introduced inconsistency is now persisted, so a later reload bails.
         let variants: String = Connection::open(&db_inc)
             .unwrap()
             .query_row("SELECT value FROM meta WHERE key='casing_variants'", [], |r| r.get(0))
             .unwrap();
         assert!(
-            variants.lines().any(|k| k == "catalog/товары"),
-            "incremental update records the introduced casing variant: {variants:?}"
+            !variants.lines().any(|k| k == "catalog/товары"),
+            "a known declaration remains stable: {variants:?}"
         );
 
         // And the incremental DB is still byte-identical to a full rebuild of this tree.

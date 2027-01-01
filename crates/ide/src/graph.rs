@@ -602,7 +602,7 @@ pub struct GraphBuildSummary {
     /// the resident index so a build can persist it for incremental drift checks. One
     /// entry per indexed module.
     pub module_sig_hashes: FxHashMap<ModuleId, u64>,
-    /// Objects seen with inconsistent casing across modules, as lowercased
+    /// Objects without a proven declaration seen with inconsistent casing, as lowercased
     /// `englishtype/object` keys. Persisted so an incremental rebuild refuses the
     /// body-only fast path for them (their cross-module first-seen ordering is not
     /// reconstructable from the canonicalised store). Empty for the common,
@@ -1242,10 +1242,14 @@ pub fn build_workspace_graph_rows(
     // Semantic notify projections the screen computed, kept for the call-edge phase of
     // this same build: it runs in a fresh database, and re-inferring every candidate
     // module there would count the same semantic pass twice.
+    let mut state = GraphBuildState::new();
     let mut notify_reuse = hir::graph_index::NotifyProjectionReuse::default();
     for (i, &batch) in batches.iter().enumerate() {
         note("index", i, batch);
         let db = open_batch(batch);
+        if i == 0 {
+            state = GraphBuildState::for_db(&db);
+        }
         // Screen before any sink write: a partial projection cannot establish that
         // absent notify edges are really absent. Reuse the index pass's database so
         // this safety check does not require another workspace-wide load, and run the
@@ -1313,10 +1317,8 @@ pub fn build_workspace_graph_rows(
     //
     // The two edge kinds run as two global passes — call/manager edges across all
     // batches, THEN query edges across all batches — sharing one `GraphBuildState`.
-    // This mirrors the fold's Pass-2-then-Pass-3 order, so an object's first-seen
-    // (canonical) Mdo/Attribute node spelling, and thus its durable id, is identical
-    // to the in-memory graph's. A per-batch call-then-query order would diverge.
-    let mut state = GraphBuildState::new();
+    // Preserve the in-memory traversal order for ambiguous and undeclared
+    // owners, whose spelling still depends on the first reference.
     let mut seen_aux: FxHashSet<String> = FxHashSet::default();
     let emit = |edges: &[WorkspaceCallEdge],
                 summary: &mut GraphBuildSummary,
@@ -1413,8 +1415,8 @@ pub fn build_workspace_graph_rows(
 
     // Phase C — `contains` edges from form metadata: `mdo → form` (object forms) and
     // `form → form_item` per element. Runs after the call/query passes (sharing the
-    // same `state`) so a form's owner object inherits the canonical spelling those
-    // passes assigned; a divergent form-directory casing is recorded as a variant for
+    // same `state`) so the form owner matches its declaration or the same
+    // first-seen fallback used for code. Only unresolved conflicts reach
     // the gate, exactly like any other. The Form/FormItem/Mdo endpoint nodes are
     // materialised by `emit`. Full-build only — the incremental reprojection never
     // runs it (form structure lives in form XML, so any form-structure change is a
@@ -1431,8 +1433,8 @@ pub fn build_workspace_graph_rows(
     // Phase D — `contains` edges from the metadata catalog: `mdo → attribute`,
     // `mdo → tabular_section`, `tabular_section → attribute`, for EVERY object in
     // every visible configuration (not just code-referenced ones). Runs once, last,
-    // sharing `state` so a code-referenced object keeps its code spelling and a
-    // metadata-only object is first-seen here. Sequential on the driver thread (Salsa
+    // sharing the owner spelling used for code references and forms.
+    // Sequential on the driver thread (Salsa
     // attaches one database per thread; the config loader fans out over its own
     // scope), reusing one batch database for its config access. Full-build only — the
     // catalog is stable under body edits, so the incremental path never re-derives it.
@@ -1506,18 +1508,7 @@ pub fn build_workspace_graph_rows(
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
     }
 
-    // After both passes the canonicalization state knows every object's spelling(s);
-    // record the inconsistently-cased ones for the incremental fast-path gate. Sorted
-    // so the persisted set is deterministic across builds (the raw `FxHashSet` order
-    // is not), keeping it byte-stable between full and incremental rebuilds.
-    let mut variants: Vec<String> = state
-        .casing_variant_keys()
-        .into_iter()
-        .map(|(ty, obj)| format!("{}/{}", ty.fold_lower(), obj))
-        .collect();
-    variants.sort();
-    variants.dedup();
-    summary.casing_variant_objects = variants;
+    summary.casing_variant_objects = unresolved_variants(&state);
 
     mark("done");
     dropper.finish()?;
@@ -1541,13 +1532,25 @@ pub fn folded_common_scope_for_path(path: &str) -> Option<String> {
     }
 }
 
+/// Stable order keeps the persisted safety keys comparable across builds.
+fn unresolved_variants(state: &GraphBuildState) -> Vec<String> {
+    let mut keys: Vec<_> = state
+        .casing_variant_keys()
+        .into_iter()
+        .map(|(ty, obj)| format!("{}/{}", ty.fold_lower(), obj))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// Rows for a body-only incremental update: only the `changed` modules' method nodes
 /// and outgoing edges (plus the aux endpoint nodes those edges introduce), resolved
 /// through a full resident [`GraphIndex`] over `all_modules` so cross-module targets
-/// land identically to a full build. Aux node/edge ids carry the changed modules'
-/// own object spelling; canonicalising them against the existing store (which alone
-/// knows the persisted first-seen casing) is the caller's job.
+/// land identically to a full build. Only unproven owners depend on reference order.
 pub struct ReprojectedRows {
+    /// Independent of which BSL references survived this edit.
+    pub declared_names: hir::graph_index::DeclaredNames,
     /// The changed modules' method nodes (kind `method`) plus the aux endpoint nodes
     /// (kind `module`/`mdo`/`attribute`) their edges reference. Distinguish by `kind`.
     pub nodes: Vec<NodeRow>,
@@ -1580,7 +1583,7 @@ pub struct ReprojectedRows {
 /// module's `sig_hash` unchanged, no file add/remove, no `.xml` drift).
 ///
 /// `changed` MUST be a subset of `all_modules` in the same (file-id) order, so a
-/// brand-new aux object introduced by an edit gets the same first-seen spelling a
+/// new unproven owner introduced by an edit gets the same first-seen spelling a
 /// full build would give it.
 #[allow(
     clippy::too_many_arguments,
@@ -1647,12 +1650,11 @@ pub fn reproject_changed_modules(
 
     // Phase B — project the changed modules' edges (call pass then query pass, the
     // fold's order) over one database holding just their texts, with a fresh state.
-    // The resulting aux spellings are first-seen WITHIN the changed set, which the
-    // caller overrides against the store for objects an unchanged module already owns;
-    // a genuinely new object is owned by the changed set in both paths.
+    // Definitions come from the same inventory as the full build. Only
+    // unresolved owners require the caller's cross-module casing checks.
     note("reproject_edges", 0, changed);
     let db = open_batch(changed);
-    let mut state = GraphBuildState::new();
+    let mut state = GraphBuildState::for_db(&db);
     let (call_proj, query_refs) = project_batch_call_edges_with_query_refs(
         &ide_db::RayonBatchExecutor(&pool),
         &db,
@@ -1691,13 +1693,7 @@ pub fn reproject_changed_modules(
 
     let sig_hashes: FxHashMap<ModuleId, u64> =
         changed.iter().filter_map(|&m| index.module_sig_hash(m).map(|h| (m, h))).collect();
-    let mut casing_variant_objects: Vec<String> = state
-        .casing_variant_keys()
-        .into_iter()
-        .map(|(ty, obj)| format!("{}/{}", ty.fold_lower(), obj))
-        .collect();
-    casing_variant_objects.sort();
-    casing_variant_objects.dedup();
+    let casing_variant_objects = unresolved_variants(&state);
 
     let mut unresolved_calls = Vec::new();
     completeness::encode_unresolved_calls(
@@ -1716,6 +1712,7 @@ pub fn reproject_changed_modules(
     );
 
     Ok(ReprojectedRows {
+        declared_names: state.into_declared_names(),
         nodes,
         edges,
         sig_hashes,
@@ -1738,7 +1735,7 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
     mdo_files: &hir::graph_index::MdoFiles,
     owner_ids: &FxHashSet<String>,
 ) -> (Vec<NodeRow>, Vec<EdgeRow>) {
-    let mut state = GraphBuildState::default();
+    let mut state = GraphBuildState::for_db(db);
     let mut projected = project_workspace_catalog_edges(db, representative, &mut state);
     if !form_modules.is_empty() {
         let pool = rayon::ThreadPoolBuilder::new().build().expect("metadata form projection pool");
