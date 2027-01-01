@@ -36,16 +36,30 @@ pub(super) fn is_query_opener(word: &str) -> bool {
 /// Whether any `;`-separated member of `text` is an SDBL query.
 ///
 /// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
-/// When `known_query_opening` is false (the concatenation begins with a run-time value),
-/// a bare `SELECT <word> FROM <word>` could still be Russian or English prose
-/// (`Имя + "; выбрать файл из каталога"`), so a `SELECT` member must carry additional
-/// SDBL structure (a qualified name, `*`, `&param`, a second clause keyword, or `FROM`
-/// paired with `AS`/`WHERE`), and `DROP` must name a single table identifier.
+/// Every `SELECT` member must carry at least one clause keyword (`AS`, `FROM`, `WHERE`, `JOIN`,
+/// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
+/// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
+/// false (the concatenation begins with a run-time value), a bare `SELECT <word> FROM <word>`
+/// could still be Russian or English prose (`Имя + "; выбрать файл из каталога"`), so `SELECT`
+/// must also carry an unambiguous SDBL marker (an adjacent metadata-root qualifier like
+/// `Catalog.Name` / `Справочник.Имя`, `*`, `&param`, a second query clause/modifier, or `FROM`
+/// paired with `AS`/`WHERE`), and `DROP` must name a single table target (identifier or SDBL
+/// vocabulary word, `&param`, parenthesized word/param, or string literal).
 pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> bool {
     let tokens = tokenize_sdbl(text);
     tokens
         .split(|tok| tok.kind == SdblTokenKind::Semicolon)
         .any(|member| is_sdbl_package_member(member, known_query_opening))
+}
+
+/// Whether the first `;`-delimited member of `text` is a strongly attested SDBL query
+/// (`known_query_opening = false`).
+pub(super) fn first_member_is_strict_sdbl(text: &str) -> bool {
+    let tokens = tokenize_sdbl(text);
+    tokens
+        .split(|tok| tok.kind == SdblTokenKind::Semicolon)
+        .next()
+        .is_some_and(|member| is_sdbl_package_member(member, false))
 }
 
 fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bool {
@@ -96,7 +110,14 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
                 match tok.kind {
                     SdblTokenKind::KwFrom => has_from = true,
                     SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
-                    SdblTokenKind::Dot if idx > 0 && rest[idx - 1].kind.is_mdo_root() => {
+                    SdblTokenKind::Dot
+                        if idx > 0
+                            && rest[idx - 1].kind.is_mdo_root()
+                            && rest[idx - 1].offset + rest[idx - 1].text.len() == tok.offset
+                            && rest.get(idx + 1).is_some_and(|next| {
+                                tok.offset + tok.text.len() == next.offset && is_word_or_param(next)
+                            }) =>
+                    {
                         has_strong_marker = true;
                     }
                     SdblTokenKind::Star

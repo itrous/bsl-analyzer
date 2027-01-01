@@ -3788,7 +3788,8 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
     let root = temp.path().join("src/cf");
     std::fs::create_dir_all(root.join("Catalogs")).unwrap();
     std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады")] {
+    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады"), (4, "ВидыЦенНоменклатуры")]
+    {
         std::fs::write(
             root.join(format!("Catalogs/{name}.xml")),
             format!(
@@ -3857,6 +3858,20 @@ fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
         objects_read(&format!("Дополнение() + \" КАК Т; \" + \"{price_kinds}\"")),
         ["ВидыЦен"]
     );
+    assert_eq!(
+        objects_read(&format!("Дополнение() + \"// цены\" + \"\n|{price_kinds}\"")),
+        ["ВидыЦен"]
+    );
+    assert_eq!(
+        objects_read(
+            r#"Дополнение() + "; ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен" + "Номенклатуры КАК Ц""#
+        ),
+        ["ВидыЦенНоменклатуры"]
+    );
+    assert!(objects_read(
+        r#""ВЫБРАТЬ 1 КАК Один ГДЕ Т.Код = " + Условие + "/" + "/; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т""#
+    )
+    .is_empty());
 }
 
 /// A query that dereferences past the first hop reads every object and declared
