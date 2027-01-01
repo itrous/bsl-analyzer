@@ -1,7 +1,7 @@
 use anyhow::Context;
 use rusqlite::{params, Connection};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stdx::case::CaseExt;
 use vfs::FileId;
 
@@ -55,6 +55,44 @@ pub(super) fn form_owner_object(id: &str) -> Option<(&str, &str)> {
     Some((etype, obj))
 }
 
+/// Formats a graph owner ID (`form/common/<form>` or `form/<Type>/<obj>/<form>`)
+/// from the `(owner, form_name)` key produced by [`ide::form_key_for_path`].
+pub(super) fn format_form_owner_id(
+    owner: Option<(bsl_metadata::MdoType, String)>,
+    form_name: &str,
+) -> String {
+    let scope = owner.map_or_else(
+        || "common".to_owned(),
+        |(kind, object)| format!("{}/{object}", kind.english_name()),
+    );
+    format!("form/{scope}/{form_name}")
+}
+
+/// The graph id of the form whose module is at the slash-normalized path `text`.
+pub(super) fn form_owner_id_from_str(text: &str) -> Option<String> {
+    let (owner, form) = ide::form_key_for_path(text)?;
+    Some(format_form_owner_id(owner, &form))
+}
+
+/// The graph id of the form whose module is `module_path`.
+pub(super) fn form_owner_id(module_path: &Path) -> Option<String> {
+    form_owner_id_from_str(&module_path.to_string_lossy().replace('\\', "/"))
+}
+
+fn collect_touched_form_keys(owners: &[String]) -> FxHashSet<FoldedFormKey> {
+    let mut touched = FxHashSet::default();
+    for id in owners {
+        if let Some(form_name) = id.strip_prefix("form/common/") {
+            touched.insert((None, form_name.fold_lower()));
+        } else if let Some((etype, obj, form_name)) = parse_form_owner_id(id) {
+            if let Ok(kind) = etype.parse::<bsl_metadata::MdoType>() {
+                touched.insert((Some((kind, obj.fold_lower())), form_name.fold_lower()));
+            }
+        }
+    }
+    touched
+}
+
 /// When any form module (or form owner prefix) is touched, deleting its durable prefix
 /// removes rows contributed by sibling roots too. Expand `form_modules` and
 /// `metadata_owner_ids` using the same walked `paths` map that `reproject_metadata_owners`
@@ -64,16 +102,7 @@ pub(super) fn include_sibling_form_modules(
     metadata_owner_ids: &mut Vec<String>,
     form_modules: &mut Vec<ide::ModuleId>,
 ) {
-    let mut touched: FxHashSet<FoldedFormKey> = FxHashSet::default();
-    for id in metadata_owner_ids.iter() {
-        if let Some(form_name) = id.strip_prefix("form/common/") {
-            touched.insert((None, form_name.fold_lower()));
-        } else if let Some((etype, obj, form_name)) = parse_form_owner_id(id) {
-            if let Ok(kind) = etype.parse::<bsl_metadata::MdoType>() {
-                touched.insert((Some((kind, obj.fold_lower())), form_name.fold_lower()));
-            }
-        }
-    }
+    let touched = collect_touched_form_keys(metadata_owner_ids);
     if touched.is_empty() {
         return;
     }
@@ -84,11 +113,7 @@ pub(super) fn include_sibling_form_modules(
         if !touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
             continue;
         }
-        let scope = owner.map_or_else(
-            || "common".to_owned(),
-            |(kind, name)| format!("{}/{}", kind.english_name(), name),
-        );
-        metadata_owner_ids.push(format!("form/{scope}/{form_name}"));
+        metadata_owner_ids.push(format_form_owner_id(owner, &form_name));
         form_modules.push(ide::ModuleId::new(file_id));
     }
     metadata_owner_ids.sort();
@@ -322,6 +347,29 @@ pub(super) fn is_full_rebuild_only_mdo_owner(owner: &str) -> bool {
         || owner.starts_with("mdo/ScheduledJob/")
         || owner.starts_with("mdo/ExternalDataProcessor/")
         || owner.starts_with("mdo/ExternalReport/")
+}
+
+/// Add every form sharing a graph node with a `form/` id already in `owners`, together with its
+/// module. A base form and the extension form of the same name are one node, so replacing the
+/// rows of one takes away the rows of the other unless both are projected again.
+pub(super) fn append_namesake_forms(
+    universe: &crate::graph::universe::ScannedUniverse,
+    owners: &mut Vec<String>,
+    forms: &mut Vec<PathBuf>,
+) {
+    let touched = collect_touched_form_keys(owners);
+    if touched.is_empty() {
+        return;
+    }
+    for (_, module_path) in &universe.files {
+        let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
+        let text = walked.to_string_lossy().replace('\\', "/");
+        let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
+        if touched.contains(&fold_form_key(owner.clone(), form_name.clone())) {
+            owners.push(format_form_owner_id(owner, &form_name));
+            forms.push(module_path.clone());
+        }
+    }
 }
 
 /// Collect form owners and BSL paths owned by the MDO owners of a single XML file.
