@@ -12,7 +12,7 @@ use bsl_metadata::metadata_object::MdoType;
 use bsl_metadata::source_layout::inspection_container_aliases;
 use project_model::ExcludedPaths;
 
-use super::{is_scheduled_job, parse_card_mdo_type, parse_service_kind, ServiceKind};
+use super::{is_scheduled_job, parse_card_mdo_type, parse_service_kind};
 
 /// Resolved target root for `metadata` actions (`form`, `template`, `role`, `object`).
 /// Keeps `exact_path` alongside `display_id` so two extensions sharing the same leaf name
@@ -117,6 +117,18 @@ pub(crate) fn resolve_inspection_roots(
     }
 }
 
+fn external_owner_kind(object_type: &str) -> Option<(MdoType, bsl_metadata::ExternalObjectKind)> {
+    match bsl_metadata::mdo_collections::by_singular_name(object_type)?.mdo_type? {
+        MdoType::ExternalDataProcessor => {
+            Some((MdoType::ExternalDataProcessor, bsl_metadata::ExternalObjectKind::DataProcessor))
+        }
+        MdoType::ExternalReport => {
+            Some((MdoType::ExternalReport, bsl_metadata::ExternalObjectKind::Report))
+        }
+        _ => None,
+    }
+}
+
 /// Resolve inspection roots for an object-owned `form`/`template` request. When no `root_id`
 /// was specified and the owner is an `ExternalDataProcessor` or `ExternalReport`, look across
 /// external roots so workspaces that have both a base configuration and `externals` still find
@@ -129,15 +141,7 @@ pub(crate) fn resolve_inspection_roots_for_owner(
     object_type: &str,
     object_name: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, rmcp::ErrorData> {
-    let ext_kind = match object_type.to_lowercase().as_str() {
-        "externaldataprocessor" | "внешняяобработка" => {
-            Some((MdoType::ExternalDataProcessor, bsl_metadata::ExternalObjectKind::DataProcessor))
-        }
-        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
-            Some((MdoType::ExternalReport, bsl_metadata::ExternalObjectKind::Report))
-        }
-        _ => None,
-    };
+    let ext_kind = external_owner_kind(object_type);
     if let (Some((mdo_type, expected_ext_kind)), Some(owner)) = (ext_kind, object_name) {
         let snapshot = db.workspace_configs_snapshot();
         if root_id.is_none() && exact_path.is_none() {
@@ -212,15 +216,7 @@ fn owner_descriptor_exists_in_root(
     let Some(dir) = super::mdo_type_to_dir(object_type) else {
         return false;
     };
-    let expected_ext_kind = match object_type.to_lowercase().as_str() {
-        "externaldataprocessor" | "внешняяобработка" => {
-            Some(bsl_metadata::ExternalObjectKind::DataProcessor)
-        }
-        "externalreport" | "внешнийотчет" | "внешнийотчёт" => {
-            Some(bsl_metadata::ExternalObjectKind::Report)
-        }
-        _ => None,
-    };
+    let expected_ext_kind = external_owner_kind(object_type).map(|(_, kind)| kind);
     let active_format = db.inspection_root_format(root);
     let allow_designer = active_format != Some(bsl_metadata::SourceFormat::Edt);
     let allow_edt = active_format != Some(bsl_metadata::SourceFormat::Designer);
@@ -457,27 +453,15 @@ fn object_type_disk_dirs(object_type: &str) -> Option<(Vec<String>, bool)> {
         return Some((vec![kind.collection().to_owned()], false));
     }
     if let Some(kind) = parse_service_kind(object_type) {
-        let dir = match kind {
-            ServiceKind::Http => "HTTPServices",
-            ServiceKind::Web => "WebServices",
-            ServiceKind::Integration => "IntegrationServices",
-        };
-        return Some((vec![dir.to_owned()], false));
+        return Some((vec![kind.xml_dir().to_owned()], false));
     }
     let mdo_type = parse_card_mdo_type(object_type).ok()?;
     let primary = mdo_type_disk_dir(mdo_type)?;
     let is_external = matches!(mdo_type, MdoType::ExternalDataProcessor | MdoType::ExternalReport);
     let dirs = match mdo_type {
-        MdoType::Role => inspection_container_aliases(primary),
-        MdoType::ExternalDataProcessor => {
-            vec!["ExternalDataProcessors".to_owned(), "ВнешниеОбработки".to_owned()]
+        MdoType::Role | MdoType::ExternalDataProcessor | MdoType::ExternalReport => {
+            bsl_metadata::mdo_collections::collection_dir_aliases(primary)
         }
-        MdoType::ExternalReport => vec![
-            "ExternalReports".to_owned(),
-            "ВнешниеОтчеты".to_owned(),
-            "ВнешниеОтчёты".to_owned(),
-            "ВнешниеОтче\u{0308}ты".to_owned(),
-        ],
         _ => vec![primary.to_owned()],
     };
     Some((dirs, is_external))

@@ -377,15 +377,20 @@ pub fn config_module_type(normalized_path: &str) -> Option<crate::ModuleType> {
     }
 }
 
-fn is_substrate_listed_dir(segment: &str) -> bool {
-    segment.eq_ignore_ascii_case("CommonModules")
-        || segment.eq_ignore_ascii_case("HTTPServices")
-        || segment.eq_ignore_ascii_case("WebServices")
-        || segment.eq_ignore_ascii_case("IntegrationServices")
-        || stdx::case::eq_ignore_case(segment, "ОбщиеМодули")
-        || stdx::case::eq_ignore_case(segment, "HTTPСервисы")
-        || stdx::case::eq_ignore_case(segment, "WebСервисы")
-        || stdx::case::eq_ignore_case(segment, "СервисыИнтеграции")
+/// Whether `segment` names a substrate-listed module collection directory
+/// (`CommonModules`, `HTTPServices`, `WebServices`, `IntegrationServices` or their Russian
+/// equivalents).
+pub fn is_substrate_listed_dir(segment: &str) -> bool {
+    use crate::mdo_collections::CollectionKind;
+    crate::mdo_collections::by_plural_name(segment).is_some_and(|info| {
+        matches!(
+            info.kind,
+            CollectionKind::Mdo(MdoType::CommonModule)
+                | CollectionKind::HttpService
+                | CollectionKind::WebService
+                | CollectionKind::IntegrationService
+        )
+    })
 }
 
 /// Return the collection directory name if `path` is a substrate-listed module body

@@ -320,7 +320,7 @@ pub fn listed_by_file_names(dir_name: &str) -> Option<&'static MdoCollectionInfo
 }
 
 /// Canonical vocabulary entry for an [`MdoType`].
-pub fn for_mdo_type(mdo_type: MdoType) -> &'static MdoCollectionInfo {
+pub const fn for_mdo_type(mdo_type: MdoType) -> &'static MdoCollectionInfo {
     let idx = match mdo_type {
         MdoType::Catalog => 0,
         MdoType::Document => 1,
@@ -352,9 +352,67 @@ pub fn for_mdo_type(mdo_type: MdoType) -> &'static MdoCollectionInfo {
     &ALL[idx]
 }
 
+/// Canonical vocabulary entry for any [`CollectionKind`].
+pub const fn for_kind(kind: CollectionKind) -> &'static MdoCollectionInfo {
+    match kind {
+        CollectionKind::Mdo(mdo) => for_mdo_type(mdo),
+        CollectionKind::DocumentJournal => &ALL[26],
+        CollectionKind::FilterCriterion => &ALL[27],
+        CollectionKind::Language => &ALL[28],
+        CollectionKind::StyleItem => &ALL[29],
+        CollectionKind::Style => &ALL[30],
+        CollectionKind::CommonPicture => &ALL[31],
+        CollectionKind::SessionParameter => &ALL[32],
+        CollectionKind::CommonTemplate => &ALL[33],
+        CollectionKind::CommonAttribute => &ALL[34],
+        CollectionKind::XdtoPackage => &ALL[35],
+        CollectionKind::WebService => &ALL[36],
+        CollectionKind::HttpService => &ALL[37],
+        CollectionKind::IntegrationService => &ALL[38],
+        CollectionKind::SettingsStorage => &ALL[39],
+        CollectionKind::FunctionalOption => &ALL[40],
+        CollectionKind::FunctionalOptionsParameter => &ALL[41],
+        CollectionKind::DefinedType => &ALL[42],
+        CollectionKind::Bot => &ALL[43],
+        CollectionKind::CommonCommand => &ALL[44],
+        CollectionKind::CommandGroup => &ALL[45],
+        CollectionKind::CommonForm => &ALL[46],
+        CollectionKind::DocumentNumerator => &ALL[47],
+        CollectionKind::Sequence => &ALL[48],
+        CollectionKind::WsReference => &ALL[49],
+        CollectionKind::Interface => &ALL[50],
+    }
+}
+
 /// Look up a collection by its English XML directory name (ASCII case-insensitive).
 pub fn by_xml_dir(dir_name: &str) -> Option<&'static MdoCollectionInfo> {
     ALL.iter().find(|info| info.xml_dir.eq_ignore_ascii_case(dir_name))
+}
+
+/// All directory names (canonical English plus Russian aliases, including `ё`/NFD variants)
+/// recognized on disk for `english` collection directory.
+pub fn collection_dir_aliases(english: &str) -> Vec<String> {
+    let mut out = vec![english.to_owned()];
+    let aliases = crate::source_layout::russian_collection_aliases(english);
+    if !aliases.is_empty() {
+        out.extend(aliases.iter().map(|&s| s.to_owned()));
+    } else if let Some(info) = by_xml_dir(english) {
+        out.push(info.ru_plural.to_owned());
+    }
+    let extra_nfd: Vec<String> = out
+        .iter()
+        .skip(1)
+        .filter_map(|alias| {
+            let nfd = alias
+                .replace('й', "и\u{0306}")
+                .replace('Й', "И\u{0306}")
+                .replace('ё', "е\u{0308}")
+                .replace('Ё', "Е\u{0308}");
+            (nfd != *alias && !out.contains(&nfd)).then_some(nfd)
+        })
+        .collect();
+    out.extend(extra_nfd);
+    out
 }
 
 /// All authoritative plural collection directory names and bilingual aliases owned by
@@ -414,6 +472,12 @@ pub fn by_plural_name(name: &str) -> Option<&'static MdoCollectionInfo> {
         info.xml_dir.eq_ignore_ascii_case(canonical)
             || stdx::case::eq_ignore_case(info.ru_plural, canonical)
     })
+}
+
+/// Look up a collection by any singular or plural English or Russian name
+/// (case-insensitive, accepting legitimate `ё` spellings).
+pub fn by_any_name(name: &str) -> Option<&'static MdoCollectionInfo> {
+    by_singular_name(name).or_else(|| by_plural_name(name))
 }
 
 /// Whether `name` matches any singular or plural spelling of a metadata collection
@@ -490,12 +554,34 @@ mod tests {
     }
 
     #[test]
+    fn for_kind_round_trips_every_entry_in_all() {
+        for info in ALL {
+            assert_eq!(for_kind(info.kind), info);
+        }
+    }
+
+    #[test]
     fn lookup_helpers_cover_yo_and_forbidden_names() {
         assert_eq!(by_singular_name("Отчёт").map(|e| e.xml_dir), Some("Reports"));
         assert_eq!(
             by_plural_name("РегистрыРасчёта").map(|e| e.xml_dir),
             Some("CalculationRegisters")
         );
+        assert_eq!(by_any_name("HTTPСервис").map(|e| e.kind), Some(CollectionKind::HttpService));
+        assert_eq!(by_any_name("HTTPServices").map(|e| e.kind), Some(CollectionKind::HttpService));
+        assert_eq!(by_any_name("Роли").map(|e| e.kind), Some(CollectionKind::Mdo(MdoType::Role)));
+        assert_eq!(collection_dir_aliases("Roles"), vec!["Roles", "Роли"]);
+        assert_eq!(
+            collection_dir_aliases("ExternalDataProcessors"),
+            vec!["ExternalDataProcessors", "ВнешниеОбработки"]
+        );
+        assert_eq!(
+            collection_dir_aliases("ExternalReports"),
+            vec!["ExternalReports", "ВнешниеОтчеты", "ВнешниеОтчёты", "ВнешниеОтче\u{0308}ты"]
+        );
+        let nfd_dir = "Интерфеи\u{0306}сы";
+        let info = listed_by_file_names(nfd_dir).unwrap();
+        assert!(collection_dir_aliases(info.xml_dir).iter().any(|a| a == nfd_dir));
         assert!(is_forbidden_metadata_name("Справочник"));
         assert!(is_forbidden_metadata_name("ЖурналыДокументов"));
         assert!(is_forbidden_metadata_name("FilterCriteria"));

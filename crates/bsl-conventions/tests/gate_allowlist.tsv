@@ -80,7 +80,6 @@ crates/bsl-metadata/src/metadata_object.rs	commonmodule	1	вне-класса: �
 crates/bsl-metadata/src/xml_parser/form.rs	form	2	вне-класса: метка контекста ошибки
 crates/hir-def/src/common_module_ref.rs	commonmodule	1	вне-класса: имя функции БСП «Общего назначения», не вид модуля
 crates/hir-def/src/graph_index.rs	form	1	вне-класса: вид узла графа
-crates/ide-db/src/metadata.rs	commands	1	вне-класса: свод коллекций фолдингом, уже регистронезависим
 crates/ide/src/graph.rs	form	2	вне-класса: вид узла графа
 crates/ide/src/symbol_info/form/card.rs	form	1	вне-класса: вид символа
 crates/mcp-server/src/contract.rs	form	1	вне-класса: вид узла графа
@@ -90,7 +89,6 @@ crates/bsl-search/src/graph_baseline.rs	form	1	вне-класса: вид уз�
 crates/mcp-server/src/lib.rs	form	5	вне-класса: имя source metadata action и его параметров
 crates/mcp-server/src/tools/graph.rs	form	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/diagnostics/snippet.rs	form	1	вне-класса: вид модуля-хоста в ответе snippet
-crates/mcp-server/src/tools/metadata.rs	commonmodule	1	вне-класса: двуязычное имя вида MDO
 crates/hir-def/src/graph_index.rs	module	1	вне-класса: вид узла графа
 crates/ide/src/graph.rs	module	2	вне-класса: вид узла графа
 crates/ide/src/graph/id.rs	ext	1	вне-класса: префикс расширения в id узла графа
