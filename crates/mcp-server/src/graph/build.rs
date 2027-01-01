@@ -82,20 +82,7 @@ impl std::fmt::Display for LoadFailure {
 
 impl std::error::Error for LoadFailure {}
 
-fn relative_event_path(
-    path: &Path,
-    workspace_root: &Path,
-    roots: Option<&bsl_search::WorkspaceRoots>,
-) -> String {
-    if let Ok(relative) = path.strip_prefix(workspace_root) {
-        return relative.to_string_lossy().replace('\\', "/");
-    }
-    let Some(key) = roots.and_then(|roots| roots.key_of_path(path)) else {
-        return "<unregistered>".to_owned();
-    };
-    let root_id = if key.root_id.is_empty() { "configuration" } else { &key.root_id };
-    format!("{root_id}/{}", key.path.replace('\\', "/"))
-}
+use super::scan::relative_event_path;
 
 fn install_failure(
     outcome: LeaseOperationOutcome<(), SnapshotInstallError>,
@@ -952,11 +939,13 @@ impl GraphState {
             tracing::info!("incremental reload: external symlink target needs a full rebuild");
             return self.note_incremental("external_symlink_target");
         }
-        let diff = super::scan::classify_changes_with_roots(
+        let Some(diff) = super::scan::classify_changes_with_roots(
             &stored_fp,
             &pre.stats,
             project.search_roots.as_ref(),
-        );
+        ) else {
+            return self.note_incremental("unresolved_removed_key");
+        };
         let bsl_added =
             diff.added.iter().filter(|p| project_model::is_bsl_source_path(Path::new(p))).count();
         let bsl_removed =
@@ -3011,15 +3000,15 @@ fn catch_up_straddled_candidate(
             pending.resumable = false;
             return Ok(None);
         }
-        let diff = super::scan::classify_changes_with_roots(
+        let Some(diff) = super::scan::classify_changes_with_roots(
             &db.stored_fingerprints(),
             &universe.stats,
             project.search_roots.as_ref(),
-        );
-        if !diff.added.is_empty() || !diff.removed.is_empty() {
+        )
+        .filter(|diff| diff.added.is_empty() && diff.removed.is_empty()) else {
             pending.resumable = false;
             return Ok(None);
-        }
+        };
         let mut paths: std::collections::HashSet<PathBuf> =
             diff.modified.iter().map(PathBuf::from).collect();
         let by_key: std::collections::HashMap<_, _> = universe
@@ -10422,7 +10411,8 @@ extensions = [
             &stored,
             &scan_file_stats(root),
             project.search_roots.as_ref(),
-        );
+        )
+        .unwrap();
         assert!(
             diff.is_empty(),
             "unchanged workspace ⇒ empty diff: {:?}",
@@ -14451,7 +14441,8 @@ extensions = [
             &stored,
             &scan_file_stats(root),
             project.search_roots.as_ref(),
-        );
+        )
+        .unwrap();
         assert!(!diff.is_empty());
 
         let ends = |v: &[String], suffix: &str| {
@@ -14499,10 +14490,30 @@ extensions = [
         let stored =
             std::collections::HashMap::from([(key.clone(), before.persisted_content_hash())]);
         let changed = FileStat::for_test(&external_path, 2, 1);
-        let modified = classify_changes_with_roots(&stored, &[changed], Some(&roots));
-        let removed = classify_changes_with_roots(&stored, &[], Some(&roots));
+        let modified = classify_changes_with_roots(&stored, &[changed], Some(&roots)).unwrap();
+        let removed = classify_changes_with_roots(&stored, &[], Some(&roots)).unwrap();
         assert_eq!(modified.modified.as_slice(), std::slice::from_ref(&external_path));
-        assert_eq!(removed.removed, [external_path]);
+        let expected_removed = roots.resolve_walked(&key).unwrap().to_string_lossy().into_owned();
+        assert_eq!(removed.removed, [expected_removed]);
+
+        let config_removed = classify_changes_with_roots(
+            &std::collections::HashMap::from([(
+                bsl_search::FileKey::configuration("M.bsl"),
+                [0; 32],
+            )]),
+            &[],
+            Some(&roots),
+        )
+        .unwrap();
+        assert_eq!(
+            relative_event_path(
+                Path::new(&config_removed.removed[0]),
+                workspace.path(),
+                Some(&roots),
+            ),
+            "src/cf/M.bsl",
+            "removed configuration files keep their workspace-relative event path"
+        );
 
         let expected = format!("{}/{}", key.root_id, key.path);
         assert_eq!(
@@ -15347,6 +15358,220 @@ mod form_twin_tests {
         let expected = full_projection(&cold);
         assert_eq!(served.0, expected.0, "nodes match a cold build");
         assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_rename_in_junction_extension_reloads_the_stored_root() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = &base.join("cf");
+        let ext = base.join("ext");
+        sample_workspace(root);
+        write(root, "Configuration.xml", "<Configuration/>");
+        write(&ext, "Configuration.xml", "<Configuration/>");
+        write(root, "bsl-analyzer.toml", "[source]\nroot = \".\"\nextensions = [{ name = \"Alias\", path = \"Alias\", scope = \"InfoBase\" }]\n");
+        write(
+            &ext,
+            "CommonModules/First/Ext/Module.bsl",
+            "Процедура Проба() Экспорт\nКонецПроцедуры",
+        );
+        let result = std::process::Command::new("cmd.exe")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", r"cf\Alias", "ext"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let graph = started_graph(root);
+        let db = crate::cache::graph_db_path(root);
+        let keys = || {
+            let conn = Connection::open(&db).unwrap();
+            let mut stmt = conn.prepare("SELECT file_root_id, file_path FROM nodes WHERE kind='method' AND name='Проба'").unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = keys();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].0.is_empty(), "{before:?}");
+        std::fs::rename(ext.join("CommonModules/First"), ext.join("CommonModules/FIRST")).unwrap();
+        assert_incremental_publish_matches_cold_build(&graph, root);
+        assert_eq!(
+            keys(),
+            vec![(before[0].0.clone(), "CommonModules/FIRST/Ext/Module.bsl".to_owned())]
+        );
+    }
+
+    #[test]
+    fn symlink_or_junction_alias_edit_triggers_incremental_safety_check() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Configuration.xml", "<Configuration/>");
+        crate::graph::test_support::write_common_module(
+            root,
+            "Alpha",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nСправочники.Товары.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root,
+            "Beta",
+            true,
+            "&НаСервере\nПроцедура П() Экспорт\nСправочники.ТОВАРЫ.НайтиПоКоду(\"1\");\nКонецПроцедуры",
+        );
+        let target = root.join("Z/CommonModules/Alpha");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(root.join("CommonModules/Alpha"), &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, root.join("CommonModules/Alpha")).unwrap();
+        #[cfg(windows)]
+        {
+            let result = std::process::Command::new("cmd.exe")
+                .current_dir(root)
+                .args([
+                    "/d",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    r"CommonModules\Alpha",
+                    r"Z\CommonModules\Alpha",
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+
+        let graph = started_graph(root);
+        let db_path = crate::cache::graph_db_path(root);
+        let conn = Connection::open(&db_path).unwrap();
+        let before_mdos: Vec<String> = conn
+            .prepare("SELECT id FROM nodes WHERE kind = 'mdo' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        drop(conn);
+        assert!(
+            before_mdos.iter().any(|id| id == "mdo/Catalog/Товары" || id == "mdo/Catalog/ТОВАРЫ"),
+            "control: initial graph must contain the undeclared catalog ref: {before_mdos:?}"
+        );
+        write(
+            root,
+            "CommonModules/Alpha/Ext/Module.bsl",
+            "&НаСервере\nПроцедура П() Экспорт\nКонецПроцедуры",
+        );
+        let outcome = graph.try_incremental_reload(root, 2, 0);
+        assert!(
+            matches!(outcome, PublishAttemptOutcome::FallBack),
+            "dropping a shared aux reference from a symlinked/junctioned module must fall back; decisions={:?}",
+            lock_recover(&graph.incremental_decisions)
+        );
+    }
+
+    #[test]
+    fn case_rename_of_form_dir_removes_old_form_xml_from_files() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_form_with_item(root, "CommonForms/Форма", "Поле1");
+
+        let graph = started_graph(root);
+        std::fs::rename(root.join("CommonForms/Форма/Ext"), root.join("CommonForms/Форма/EXT"))
+            .unwrap();
+        assert_incremental_publish_matches_cold_build(&graph, root);
+
+        let db = crate::cache::graph_db_path(root);
+        let conn = Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT root_id, path FROM files WHERE path LIKE '%Form.xml' ORDER BY path")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, vec![(String::new(), "CommonForms/Форма/EXT/Form.xml".to_owned())]);
+    }
+
+    /// Replacing a removed module file with a symlink to another live module either
+    /// steals the live target's walked spelling (when the symlink sorts earlier, changing
+    /// its logical module ID and requiring a full rebuild) or leaves its walked spelling
+    /// intact (allowing an incremental publish that deletes only the removed key and matches
+    /// a cold build).
+    #[cfg(unix)]
+    #[test]
+    fn removed_file_replaced_by_symlink_to_live_module_matches_cold_build() {
+        // Case 1: removed path sorts before the live target and wins its walked alias ->
+        // logical module ID changes from Jobs to A, so incremental reload must fall back.
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        crate::graph::test_support::write_common_module(
+            root,
+            "A",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляА() Экспорт\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root,
+            "Jobs",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляДжобс() Экспорт\nКонецПроцедуры",
+        );
+
+        let graph = started_graph(root);
+        let removed_bsl = root.join("CommonModules/A/Ext/Module.bsl");
+        let target_bsl = root.join("CommonModules/Jobs/Ext/Module.bsl");
+        std::fs::remove_file(&removed_bsl).unwrap();
+        std::os::unix::fs::symlink(&target_bsl, &removed_bsl).unwrap();
+
+        let scan = crate::graph::universe::ScannedUniverse::scan(&[root.to_path_buf()]);
+        let target_canonical = std::fs::canonicalize(&target_bsl).unwrap();
+        assert_eq!(
+            scan.walked_path_for(&target_canonical),
+            Some(
+                std::fs::canonicalize(root)
+                    .unwrap()
+                    .join("CommonModules/A/Ext/Module.bsl")
+                    .as_path()
+            ),
+            "control: removed path must win the walked alias for the live target"
+        );
+
+        let outcome = graph.try_incremental_reload(root, 2, 0);
+        assert!(
+            matches!(outcome, PublishAttemptOutcome::FallBack),
+            "winning the live target's walked alias must fall back to a full rebuild; decisions={:?}",
+            lock_recover(&graph.incremental_decisions)
+        );
+
+        // Case 2: removed path sorts after the live target so the target keeps its walked
+        // spelling -> incremental reload publishes cleanly and matches a cold build.
+        let dir2 = stdx::test_temp::tempdir().unwrap();
+        let root2 = dir2.path();
+        sample_workspace(root2);
+        crate::graph::test_support::write_common_module(
+            root2,
+            "Jobs",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляДжобс() Экспорт\nКонецПроцедуры",
+        );
+        crate::graph::test_support::write_common_module(
+            root2,
+            "Z",
+            true,
+            "&НаСервере\nПроцедура ИзМодуляЗ() Экспорт\nКонецПроцедуры",
+        );
+
+        let graph2 = started_graph(root2);
+        let removed_z = root2.join("CommonModules/Z/Ext/Module.bsl");
+        let target_jobs = root2.join("CommonModules/Jobs/Ext/Module.bsl");
+        std::fs::remove_file(&removed_z).unwrap();
+        std::os::unix::fs::symlink(&target_jobs, &removed_z).unwrap();
+
+        assert_incremental_publish_matches_cold_build(&graph2, root2);
     }
 
     /// A base form and the extension form of the same name share one node, so a patch that
