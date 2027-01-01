@@ -504,11 +504,11 @@ fn compact_envs(
     greedy_fold_to_limit(
         envs,
         |a, b| {
-            let (lost_call_owned, lost_kept_edges, lost_edges) =
+            let (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges) =
                 a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             let lost_owned = (a.owned_places.len() + b.owned_places.len())
                 .saturating_sub(2 * a.owned_places.intersection(&b.owned_places).count());
-            (lost_call_owned, lost_kept_edges, lost_owned, lost_edges)
+            (lost_call_backup, lost_call_edges, lost_kept_edges, lost_owned, lost_edges)
         },
         EnvState::fold_in_place,
         EnvState::dominated_by,
@@ -565,13 +565,14 @@ fn compact_reads(
                 .saturating_sub(2 * a.kept.intersection(&b.kept).count());
             let lost_holders = (a.holders.len() + b.holders.len())
                 .saturating_sub(2 * a.holders.intersection(&b.holders).count());
-            let (lost_call_owned, lost_kept_edges, lost_edges) =
+            let (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges) =
                 a.aliases.merge_cost(&b.aliases, &compaction.kept, live_calls);
             (
                 loses_all_kept,
                 lost_kept_owners,
                 lost_holders,
-                lost_call_owned,
+                lost_call_backup,
+                lost_call_edges,
                 lost_kept_edges,
                 lost_edges,
             )

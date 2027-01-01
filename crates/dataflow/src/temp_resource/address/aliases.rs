@@ -37,22 +37,26 @@ impl AliasState {
         other.same == self.same && self.may_alias.is_subset(&other.may_alias)
     }
 
-    /// Cost `(lost_call_owned, lost_kept_edges, lost_same_edges)` of folding `self` with `other`,
-    /// computed in linear time over the places present in `same`. A live call place that is itself
-    /// kept requires a distinct backup kept partner (`kept_count >= 2`) to count as protected.
+    /// Cost `(lost_call_backup, lost_call_edges, lost_kept_edges, lost_same_edges)` of folding
+    /// `self` with `other`, computed in linear time over the places present in `same`.
+    /// A live call place that is itself kept requires a distinct backup kept partner
+    /// (`kept_count >= 2`) for `lost_call_backup`; `lost_call_edges` also preserves local aliases
+    /// of a live call place (such as `АдресСхемы = Основной / Резервный`) before they are copied
+    /// into state.
     pub(super) fn merge_cost(
         &self,
         other: &Self,
         kept: &BTreeSet<Place>,
         live_calls: &BTreeSet<Place>,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize, usize, usize) {
         let mut right_group_of: FxHashMap<Place, usize> = FxHashMap::default();
         for (idx, group) in other.same.iter().enumerate() {
             for &place in group {
                 right_group_of.insert(place, idx);
             }
         }
-        let mut merged_call_owned = 0usize;
+        let mut merged_call_backup = 0usize;
+        let mut merged_call_edges = 0usize;
         let mut merged_kept_edges = 0usize;
         let mut merged_edges = 0usize;
         let mut overlaps: FxHashMap<usize, (usize, usize, usize, usize)> = FxHashMap::default();
@@ -77,24 +81,30 @@ impl AliasState {
             for &(count, kept_count, non_kept_calls, kept_calls) in overlaps.values() {
                 if count > 1 {
                     merged_edges += count - 1;
+                    if non_kept_calls > 0 || kept_calls > 0 {
+                        merged_call_edges += count - 1;
+                    }
                     if kept_count >= 1 {
                         merged_kept_edges += count - 1;
-                        merged_call_owned += non_kept_calls;
+                        merged_call_backup += non_kept_calls;
                     }
                     if kept_count >= 2 {
-                        merged_call_owned += kept_calls;
+                        merged_call_backup += kept_calls;
                     }
                 }
             }
         }
-        let lost_call_owned = (call_owned_count(&self.same, kept, live_calls)
-            + call_owned_count(&other.same, kept, live_calls))
-        .saturating_sub(2 * merged_call_owned);
+        let lost_call_backup = (call_backup_count(&self.same, kept, live_calls)
+            + call_backup_count(&other.same, kept, live_calls))
+        .saturating_sub(2 * merged_call_backup);
+        let lost_call_edges = (call_edges(&self.same, live_calls)
+            + call_edges(&other.same, live_calls))
+        .saturating_sub(2 * merged_call_edges);
         let lost_kept_edges = (kept_edges(&self.same, kept) + kept_edges(&other.same, kept))
             .saturating_sub(2 * merged_kept_edges);
         let lost_edges =
             (same_edges(&self.same) + same_edges(&other.same)).saturating_sub(2 * merged_edges);
-        (lost_call_owned, lost_kept_edges, lost_edges)
+        (lost_call_backup, lost_call_edges, lost_kept_edges, lost_edges)
     }
 
     pub(super) fn overwrite_direct(&mut self, targets: &[Place], places: &Places) {
@@ -179,7 +189,14 @@ fn kept_edges(same: &[BTreeSet<Place>], kept: &BTreeSet<Place>) -> usize {
         .sum()
 }
 
-fn call_owned_count(
+fn call_edges(same: &[BTreeSet<Place>], live_calls: &BTreeSet<Place>) -> usize {
+    same.iter()
+        .filter(|group| group.len() > 1 && group.iter().any(|p| live_calls.contains(p)))
+        .map(|group| group.len() - 1)
+        .sum()
+}
+
+fn call_backup_count(
     same: &[BTreeSet<Place>],
     kept: &BTreeSet<Place>,
     live_calls: &BTreeSet<Place>,

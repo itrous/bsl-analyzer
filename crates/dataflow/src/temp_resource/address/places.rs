@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::CaseExt;
 
 use super::super::{walk_expr, walk_stmt_subexprs};
+use super::aliases::{may_group_in, slot_aliases_with, AliasSet};
 use super::{AddressCall, AddressProvider};
 
 pub(super) type Place = u32;
@@ -604,16 +605,92 @@ impl Places {
         observed
     }
 
+    fn copy_source(&self, body: &Body, value: ExprIdx) -> Option<Place> {
+        matches!(body.expr_idx(value), Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. })
+            .then(|| self.by_expr.get(&value).copied().flatten())
+            .flatten()
+    }
+
+    fn apply_reaching_copy(&self, body: &Body, stmt: &Stmt, copies: &mut AliasSet) {
+        let Stmt::Assign { target, value } = stmt else { return };
+        let Some(target_place) = self.by_expr.get(target).copied().flatten() else { return };
+        let src_partners: Vec<Place> = self
+            .copy_source(body, *value)
+            .map(|src| may_group_in(copies, src).into_iter().collect())
+            .unwrap_or_default();
+        copies.retain(|&(a, b)| !self.mentions(a, target_place) && !self.mentions(b, target_place));
+        for partner in src_partners {
+            if partner != target_place
+                && !self.mentions(partner, target_place)
+                && !self.mentions(target_place, partner)
+            {
+                let pair = if target_place < partner {
+                    (target_place, partner)
+                } else {
+                    (partner, target_place)
+                };
+                copies.insert(pair);
+            }
+        }
+    }
+
+    /// Forward reaching copy pairs per CFG block entry, so backward liveness can resolve writes
+    /// made through a previously established container/index alias (`Копия = Пакет; Пакет.Адрес = Адрес`).
+    fn reaching_copies(
+        &self,
+        cfg: &ControlFlowGraph,
+        body: &Body,
+    ) -> FxHashMap<NodeIndex, AliasSet> {
+        let mut block_in: FxHashMap<NodeIndex, AliasSet> = FxHashMap::default();
+        let mut block_out: FxHashMap<NodeIndex, AliasSet> = FxHashMap::default();
+        let mut worklist: VecDeque<NodeIndex> = cfg.reverse_postorder().into_iter().collect();
+        let mut in_worklist: FxHashSet<NodeIndex> = worklist.iter().copied().collect();
+        let max_visits = cfg.vertices().count().max(1).saturating_mul(32);
+        let mut visits = 0usize;
+
+        while let Some(block_idx) = worklist.pop_front() {
+            in_worklist.remove(&block_idx);
+            visits += 1;
+            if visits > max_visits {
+                break;
+            }
+            let mut copies = AliasSet::new();
+            for (pred_idx, _) in cfg.incoming_edges(block_idx) {
+                if let Some(pred_out) = block_out.get(&pred_idx) {
+                    copies.extend(pred_out.iter().copied());
+                }
+            }
+            block_in.insert(block_idx, copies.clone());
+            if let Some(CfgVertex::BasicBlock(block)) = cfg.vertex(block_idx) {
+                for &stmt_id in block.statements() {
+                    self.apply_reaching_copy(body, body.stmt_idx(stmt_id.to_idx()), &mut copies);
+                }
+            }
+            let prev = block_out.entry(block_idx).or_default();
+            if *prev != copies {
+                *prev = copies;
+                for (succ_idx, _) in cfg.outgoing_edges(block_idx) {
+                    if in_worklist.insert(succ_idx) {
+                        worklist.push_back(succ_idx);
+                    }
+                }
+            }
+        }
+        block_in
+    }
+
     /// Flow-sensitive backward liveness over the CFG computing, per CFG vertex entry, the places
     /// that can hold an address flowing into an upcoming temp-storage operation (`Read`,
-    /// `Release`, `Put`, or `Check { proves_address: true }`). Sources of already-completed calls
-    /// and reuses after the last call are excluded from each block's entry set.
+    /// `Release`, `Put`, or `Check { proves_address: true }`). Uses forward `reaching_copies` so
+    /// writes through a previously established container alias (`Копия = Пакет; Пакет.Адрес = Адрес`)
+    /// propagate liveness to the assigned source without pulling in post-call reuses.
     pub(super) fn live_call_places(
         &self,
         cfg: &ControlFlowGraph,
         body: &Body,
         calls: &FxHashMap<ExprIdx, AddressCall>,
     ) -> FxHashMap<NodeIndex, BTreeSet<Place>> {
+        let copies_in = self.reaching_copies(cfg, body);
         let add_call_arg = |expr: ExprIdx, live: &mut BTreeSet<Place>| {
             let arg = match calls.get(&expr).copied() {
                 Some(
@@ -652,34 +729,67 @@ impl Places {
             }
             match cfg.vertex(block_idx) {
                 Some(CfgVertex::BasicBlock(block)) => {
-                    for &stmt_id in block.statements().iter().rev() {
+                    let stmts = block.statements();
+                    let mut stmt_copies: Option<Vec<AliasSet>> = None;
+                    for (stmt_pos, &stmt_id) in stmts.iter().enumerate().rev() {
                         let stmt = body.stmt_idx(stmt_id.to_idx());
                         if !live.is_empty() {
                             if let Stmt::Assign { target, value } = stmt {
                                 if let Some(target_place) =
                                     self.by_expr.get(target).copied().flatten()
                                 {
-                                    let copy_src = matches!(
-                                        body.expr_idx(*value),
-                                        Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. }
-                                    )
-                                    .then(|| self.by_expr.get(value).copied().flatten())
-                                    .flatten();
-                                    let affected: Vec<Place> = live
+                                    let copy_src = self.copy_source(body, *value);
+                                    let direct_affected: Vec<Place> = live
                                         .iter()
                                         .copied()
                                         .filter(|&p| self.mentions(p, target_place))
                                         .collect();
-                                    for p in &affected {
+                                    for p in &direct_affected {
                                         live.remove(p);
                                     }
                                     if let Some(src) = copy_src {
-                                        for p in affected {
+                                        for p in direct_affected {
                                             if let Some(renamed) =
                                                 self.renamed(p, target_place, src)
                                             {
                                                 live.insert(renamed);
                                             }
+                                        }
+                                        let copies_table = stmt_copies.get_or_insert_with(|| {
+                                            let mut cur = copies_in
+                                                .get(&block_idx)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let mut table = Vec::with_capacity(stmts.len());
+                                            for &sid in stmts {
+                                                table.push(cur.clone());
+                                                self.apply_reaching_copy(
+                                                    body,
+                                                    body.stmt_idx(sid.to_idx()),
+                                                    &mut cur,
+                                                );
+                                            }
+                                            table
+                                        });
+                                        let active_copies = &copies_table[stmt_pos];
+                                        if !active_copies.is_empty() {
+                                            let aliases =
+                                                slot_aliases_with(target_place, self, &|p| {
+                                                    may_group_in(active_copies, p)
+                                                });
+                                            let aliased_add: Vec<Place> = aliases
+                                                .into_iter()
+                                                .filter(|&alias| alias != target_place)
+                                                .flat_map(|alias| {
+                                                    live.iter()
+                                                        .copied()
+                                                        .filter(move |&p| self.mentions(p, alias))
+                                                        .filter_map(move |p| {
+                                                            self.renamed(p, alias, src)
+                                                        })
+                                                })
+                                                .collect();
+                                            live.extend(aliased_add);
                                         }
                                     }
                                 }
