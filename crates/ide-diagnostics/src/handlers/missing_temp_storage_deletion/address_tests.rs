@@ -1782,6 +1782,26 @@ fn different_state_owners_on_each_branch_keep_the_address() {
         0
     );
 
+    // Call-defined slot writes on aliased containers (`КопияОсн = Основной; Основной.Адрес = ...`)
+    // propagate the nested address path to the container alias saved into state (`Кэш = КопияОсн`).
+    assert_eq!(
+        reported(
+            "Ф1, Ф2, Ф3, Ф4, Флаг, Основной, Резервный",
+            &format!(
+                "КопияОсн = Основной; КопияРез = Резервный;\n\
+                 Основной.Адрес = ПолучитьПервыйАдрес(); Резервный.Адрес = ПолучитьВторойАдрес();\n\
+                 {return_choices}\
+                 Если Флаг Тогда\nАдресСхемы = Основной.Адрес;\n\
+                 Иначе\nАдресСхемы = Резервный.Адрес;\nКонецЕсли;\n\
+                 Д = ПолучитьИзВременногоХранилища(АдресСхемы);\n\
+                 Кэш = КопияОсн; Настройки.Запас = КопияРез;\n\
+                 АдресСхемы = Неопределено;\n\
+                 Возврат СтрШаблон(\"%1 %2 %3 %4\", Вариант1, Вариант2, Вариант3, Вариант4);"
+            )
+        ),
+        0
+    );
+
     // Long straight-line series of independent slot writes after a closed read stay linear.
     let independent_slot_writes: String =
         (0..256).map(|i| format!("Строки[{i}].Готово = Ложь;\n")).collect();

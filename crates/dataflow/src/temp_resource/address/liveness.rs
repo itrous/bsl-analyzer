@@ -695,6 +695,22 @@ impl LivenessCtx<'_> {
         if let Some(defined) = opaque_places {
             for &place in defined {
                 addrs.insert(place);
+                if let Some(SlotAliases { must, extra_may }) = slot_entry {
+                    for &src_alias in must {
+                        if !self.places.mentions(place, src_alias) {
+                            continue;
+                        }
+                        for &dst_alias in must.iter().chain(extra_may.iter()) {
+                            if dst_alias == src_alias {
+                                continue;
+                            }
+                            if let Some(renamed) = self.places.renamed(place, src_alias, dst_alias)
+                            {
+                                addrs.insert(renamed);
+                            }
+                        }
+                    }
+                }
             }
         }
         if !is_alloc_or_put && opaque_places.is_none() {
@@ -846,7 +862,6 @@ impl LivenessCtx<'_> {
             } else {
                 None
             };
-            nested.clear();
             self.apply_forward_addr_stmt(
                 addr_defs,
                 sid,
