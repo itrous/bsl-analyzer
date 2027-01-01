@@ -225,6 +225,9 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         r#"	Сообщить(Имя + "выбрать нужный файл из каталога");"#,
         r#"	Сообщить("Ошибка: " + Имя + "выбрать товар цена из списка");"#,
         r#"	Сообщить(Имя + " не найден; выбрать файл из каталога как шаблон");"#,
+        r#"	Сообщить(Имя + "; выбрать сумму > 0 из списка");"#,
+        r#"	Сообщить(Имя + "; выбрать значение из списка, выбрать период из календаря");"#,
+        r#"	Сообщить(?(Флаг, "Выбрать значение из списка", "Выбрать значение из справочника") + Имя);"#,
     ] {
         let source = method(prose);
         assert!(
@@ -260,6 +263,13 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&split_kak, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
         "{split_kak}"
     );
+    let split_like = method(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один\" + Условие + \"; ВЫБРАТЬ 1 КАК Номер, Т.Код ПОДОБ\" + \"НО &Маска КАК Совпало ИЗ Справочник.Валюты КАК Т\");",
+    );
+    assert!(
+        diagnostics_of(&split_like, DiagnosticCode::AssignAliasFieldsInQuery).is_empty(),
+        "{split_like}"
+    );
     let split_implicit_alias = method(
         "\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Номер, Т.Ссылка Валюта\" + ?(Флаг, \"Учета ИЗ Справочник.Валюты КАК Т\", \"Документа ИЗ Справочник.Валюты КАК Т\"));",
     );
@@ -268,7 +278,7 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         1,
         "{split_implicit_alias}"
     );
-    // Initial ternary branches that open a SELECT list before a shared FROM tail stay checked.
+    // Initial ternary branches and temp-table queries after a dynamic prefix stay checked.
     let initial_ternary_select = method(
         "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ Т.Ссылка, Т.Код КАК Код \", \"ВЫБРАТЬ 1 КАК Номер \") + \"ИЗ Справочник.Валюты КАК Т\");",
     );
@@ -276,6 +286,22 @@ fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
         diagnostics_of(&initial_ternary_select, DiagnosticCode::AssignAliasFieldsInQuery).len(),
         1,
         "{initial_ternary_select}"
+    );
+    let temp_table_after_ternary = method(
+        "\tВозврат Новый Запрос(?(Флаг, \"ВЫБРАТЬ 1 КАК Номер ПОМЕСТИТЬ ВТ;\", \"ВЫБРАТЬ 2 КАК Номер ПОМЕСТИТЬ ВТ;\") + \"ВЫБРАТЬ Т.Номер ИЗ ВТ КАК Т\");",
+    );
+    assert_eq!(
+        diagnostics_of(&temp_table_after_ternary, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{temp_table_after_ternary}"
+    );
+    let temp_table_after_semicolon = method(
+        "\tВозврат Новый Запрос(Имя + \"; ВЫБРАТЬ 1 Один, 2 КАК Два ИЗ ВременнаяТаблица\");",
+    );
+    assert_eq!(
+        diagnostics_of(&temp_table_after_semicolon, DiagnosticCode::AssignAliasFieldsInQuery).len(),
+        1,
+        "{temp_table_after_semicolon}"
     );
     // An implicit alias split across adjacent string literals in a constant concatenation
     // receives `КАК ` right before the first piece of the alias (never between `+` and the

@@ -18,7 +18,7 @@ use text_size::{TextRange, TextSize};
 
 use super::utils::{
     has_sdbl_package_member, has_sdbl_package_member_tokens, is_query_opener, looks_like_sdbl,
-    split_first_significant_word,
+    split_first_significant_word, MemberAttestation,
 };
 
 /// The place of a string literal in a concatenation.
@@ -45,29 +45,59 @@ pub(super) enum ConcatRole {
 }
 
 pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
+    // Walk up once through enclosing `+` chains and `?()` branches, collecting each distinct
+    // `+` chain's operand list at most once to compute `opening`, `preceding`, `at_start`,
+    // and `right_boundary_open` together.
     let mut current = literal.clone();
-    let mut inner_root = None;
-    let mut outer_root = None;
     let mut crossed_ternary = false;
+    let mut saw_concat = false;
+    let mut at_start = true;
+    let mut right_cont = Continuation::Empty;
+    let mut preceding = Vec::new();
+    let mut outer_operands = Vec::new();
     loop {
         let top = unwrap_up(&current);
         let Some(parent) = top.parent() else { break };
         if is_concatenation(&parent) {
-            if !crossed_ternary {
-                inner_root = Some(parent.clone());
+            let mut root = parent.clone();
+            loop {
+                let root_top = unwrap_up(&root);
+                match root_top.parent() {
+                    Some(p) if is_concatenation(&p) => root = p,
+                    _ => break,
+                }
             }
-            outer_root = Some(parent.clone());
+            let mut operands = Vec::new();
+            collect_operands(&root, &mut operands);
+            if let Some(pos) = operands.iter().position(|op| op == &current) {
+                if !crossed_ternary && !saw_concat {
+                    let mut start = pos;
+                    while start > 0 && constant_piece(&operands[start - 1]).is_some() {
+                        start -= 1;
+                    }
+                    preceding = operands[start..pos].iter().filter_map(constant_piece).collect();
+                }
+                if at_start && operands[..pos].iter().any(|op| !is_empty_literal(op)) {
+                    at_start = false;
+                }
+                if matches!(right_cont, Continuation::Empty) {
+                    right_cont = tail_continuation(&operands[pos + 1..]);
+                }
+            }
+            outer_operands = operands;
+            saw_concat = true;
+            current = root;
         } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
         {
             crossed_ternary = true;
+            current = parent;
         } else {
             break;
         }
-        current = parent;
     }
-    let Some(outer_root) = outer_root else { return ConcatRole::Alone };
-    let mut outer_operands = Vec::new();
-    collect_operands(&outer_root, &mut outer_operands);
+    if !saw_concat {
+        return ConcatRole::Alone;
+    }
     // A `?()` operand is no constant piece: its branch is chosen at run time.
     let opening: Vec<_> = outer_operands.iter().map_while(constant_piece).collect();
     if opening.len() == outer_operands.len() {
@@ -77,65 +107,11 @@ pub(super) fn concat_role(literal: &SyntaxNode) -> ConcatRole {
             ConcatRole::Tail
         };
     }
-    let preceding = match inner_root {
-        Some(run_root) => {
-            let mut run_operands = Vec::new();
-            let operands = if run_root == outer_root {
-                &outer_operands
-            } else {
-                collect_operands(&run_root, &mut run_operands);
-                &run_operands
-            };
-            if let Some(pos) = operands.iter().position(|op| op == literal) {
-                let mut start = pos;
-                while start > 0 && constant_piece(&operands[start - 1]).is_some() {
-                    start -= 1;
-                }
-                operands[start..pos].iter().filter_map(constant_piece).collect()
-            } else {
-                Vec::new()
-            }
-        }
-        None => Vec::new(),
-    };
     ConcatRole::Dynamic {
         opening,
         preceding,
-        at_start: literal_at_concat_start(literal),
-        right_boundary_open: next_operand_may_continue_ident(literal),
-    }
-}
-
-/// Whether `literal` can stand at byte 0 of the enclosing concatenation (no non-empty
-/// operand precedes it on the path up through `+` and `?()` branches).
-fn literal_at_concat_start(literal: &SyntaxNode) -> bool {
-    let mut current = literal.clone();
-    loop {
-        let top = unwrap_up(&current);
-        let Some(parent) = top.parent() else { return true };
-        if is_concatenation(&parent) {
-            let mut root = parent.clone();
-            loop {
-                let root_top = unwrap_up(&root);
-                match root_top.parent() {
-                    Some(p) if is_concatenation(&p) => root = p,
-                    _ => break,
-                }
-            }
-            let mut operands = Vec::new();
-            collect_operands(&root, &mut operands);
-            if let Some(pos) = operands.iter().position(|op| op == &current) {
-                if operands[..pos].iter().any(|op| !is_empty_literal(op)) {
-                    return false;
-                }
-            }
-            current = root;
-        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
-        {
-            current = parent;
-        } else {
-            return true;
-        }
+        at_start,
+        right_boundary_open: matches!(right_cont, Continuation::Continues),
     }
 }
 
@@ -145,42 +121,6 @@ fn is_empty_literal(expr: &SyntaxNode) -> bool {
         Some(ConcatPiece::Literal(ref lit))
             if extract_string_literal(lit).is_some_and(|s| s.is_empty())
     )
-}
-
-/// Whether the operand immediately following `literal` in an enclosing concatenation may
-/// continue an identifier standing at the very end of `literal` (either a dynamic operand or
-/// a constant string whose first character is an identifier character).
-fn next_operand_may_continue_ident(literal: &SyntaxNode) -> bool {
-    let mut current = literal.clone();
-    loop {
-        let top = unwrap_up(&current);
-        let Some(parent) = top.parent() else { return false };
-        if is_concatenation(&parent) {
-            let mut root = parent.clone();
-            loop {
-                let root_top = unwrap_up(&root);
-                match root_top.parent() {
-                    Some(p) if is_concatenation(&p) => root = p,
-                    _ => break,
-                }
-            }
-            let mut operands = Vec::new();
-            collect_operands(&root, &mut operands);
-            if let Some(pos) = operands.iter().position(|op| op == &current) {
-                match tail_continuation(&operands[pos + 1..]) {
-                    Continuation::Continues => return true,
-                    Continuation::Delimited => return false,
-                    Continuation::Empty => {}
-                }
-            }
-            current = root;
-        } else if parent.kind() == SyntaxKind::TERNARY_EXPR && !is_ternary_condition(&parent, &top)
-        {
-            current = parent;
-        } else {
-            return false;
-        }
-    }
 }
 
 enum Continuation {
@@ -278,9 +218,8 @@ pub(super) fn extract_query_source(
             looks_like_sdbl(value).then(|| single_literal_source(node, value, torn, false, false))
         }
         ConcatRole::Dynamic { opening, preceding, at_start, right_boundary_open } => {
-            let known_query_opening = classify_dynamic_query(&opening, value, at_start)?;
-            let swallowed_len =
-                active_prefix_after_preceding(&preceding, value, known_query_opening)?;
+            let attestation = classify_dynamic_query(&opening, value, at_start)?;
+            let swallowed_len = active_prefix_after_preceding(&preceding, value, attestation)?;
             let mut source = single_literal_source(node, value, torn, true, right_boundary_open);
             if swallowed_len > 0 {
                 // Ensure positions map via byte-indexed `LiteralTextMap` before replacing the
@@ -358,7 +297,7 @@ fn mask_swallowed_prefix(text: &mut String, swallowed_len: usize) {
 fn active_prefix_after_preceding(
     preceding: &[ConcatPiece],
     value: &str,
-    known_query_opening: bool,
+    attestation: MemberAttestation,
 ) -> Option<usize> {
     if preceding.is_empty() {
         return Some(0);
@@ -388,7 +327,7 @@ fn active_prefix_after_preceding(
         }
     }
     let remaining = &tokens[start_idx..];
-    if !has_sdbl_package_member_tokens(remaining, known_query_opening) {
+    if !has_sdbl_package_member_tokens(remaining, attestation) {
         return None;
     }
     let active_offset = remaining.first().map_or(combined.len(), |tok| tok.offset);
@@ -440,23 +379,25 @@ fn classify_opening(pieces: &[ConcatPiece]) -> OpeningKind {
     }
 }
 
-/// Returns `Some(known_query_opening)` when a literal concatenated with a run-time value
-/// holds a query, or `None` otherwise; `opening` is what the assembled text is known to open with.
+/// Returns `Some(attestation)` when a literal concatenated with a run-time value holds a
+/// query, or `None` otherwise; `opening` is what the assembled text is known to open with.
 ///
 /// The first word of the literal does not settle the question: a piece of a package may open
 /// with a separator or with the end of an earlier query. Ordinary text can also hold words of
-/// the query language (`Имя + "выбрать нужный файл из каталога"` or `"; выбрать файл из каталога"`),
-/// so when the opening is not known to be a query, candidate members must carry unambiguous SDBL
-/// structure; a concatenation known to open with non-query text (`"SET NOCOUNT ON"`, `"Файл "`)
-/// is never treated as a `;`-package unless the literal itself opens with a query keyword.
-fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str, at_start: bool) -> Option<bool> {
-    if at_start && looks_like_sdbl(piece) {
-        return Some(true);
-    }
+/// the query language (`Имя + "выбрать нужный файл из каталога"`, `?(Флаг, "Выбрать значение
+/// из списка", ...) + Имя`, or `Имя + " не найден; выбрать файл из каталога как шаблон"`), so
+/// pieces whose enclosing concatenation does not open with a known query must satisfy the
+/// corresponding [`MemberAttestation`] level.
+fn classify_dynamic_query(
+    opening: &[ConcatPiece],
+    piece: &str,
+    at_start: bool,
+) -> Option<MemberAttestation> {
     match classify_opening(opening) {
         OpeningKind::Query(opening_text) => {
+            let att = MemberAttestation::KnownQueryOpening;
             if looks_like_sdbl(piece) {
-                return Some(true);
+                return Some(att);
             }
             if !piece.contains(';') {
                 return None;
@@ -464,14 +405,28 @@ fn classify_dynamic_query(opening: &[ConcatPiece], piece: &str, at_start: bool) 
             let in_package = looks_like_sdbl(&opening_text)
                 || skip_sdbl_trivia(piece).starts_with(';')
                 || looks_like_sdbl(&format!("{opening_text}\n{piece}"));
-            (in_package && has_sdbl_package_member(piece, true)).then_some(true)
+            (in_package && has_sdbl_package_member(piece, att)).then_some(att)
         }
         OpeningKind::NonQuery => {
-            (looks_like_sdbl(piece) && has_sdbl_package_member(piece, false)).then_some(false)
+            let att = MemberAttestation::StrongMarkerOnly;
+            (looks_like_sdbl(piece) && has_sdbl_package_member(piece, att)).then_some(att)
         }
-        OpeningKind::Unknown => ((looks_like_sdbl(piece) || piece.contains(';'))
-            && has_sdbl_package_member(piece, false))
-        .then_some(false),
+        OpeningKind::Unknown => {
+            let att = if looks_like_sdbl(piece) {
+                if at_start {
+                    MemberAttestation::OpeningBranch
+                } else {
+                    MemberAttestation::DelimitedOrQueryPiece
+                }
+            } else if !piece.contains(';') {
+                return None;
+            } else if skip_sdbl_trivia(piece).starts_with(';') {
+                MemberAttestation::DelimitedOrQueryPiece
+            } else {
+                MemberAttestation::StrongMarkerOnly
+            };
+            has_sdbl_package_member(piece, att).then_some(att)
+        }
     }
 }
 

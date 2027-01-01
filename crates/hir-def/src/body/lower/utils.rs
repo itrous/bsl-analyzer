@@ -33,36 +33,46 @@ pub(super) fn is_query_opener(word: &str) -> bool {
         || stdx::case::eq_ignore_case(word, "уничтожить")
 }
 
-/// Whether any `;`-separated member of `text` is an SDBL query.
+/// How strongly a candidate `;`-separated member must attest itself as SDBL.
+#[derive(Clone, Copy)]
+pub(super) enum MemberAttestation {
+    /// The enclosing concatenation opens with a known query (`SELECT`/`DROP`): any `SELECT`
+    /// with a clause keyword or any non-empty `DROP` suffices.
+    KnownQueryOpening,
+    /// The literal stands at position 0 of a dynamic concatenation (e.g. an opening `?()`
+    /// branch) and begins with `SELECT`/`DROP`: requires a non-prose SDBL marker or `AS`/`WHERE`
+    /// (or a single-target `DROP`), rejecting bare `"Выбрать значение из списка"` while keeping
+    /// select lists like `"ВЫБРАТЬ Т.Ссылка, Т.Код КАК Код "`.
+    OpeningBranch,
+    /// The piece opens with `;` or with `SELECT`/`DROP` after a dynamic prefix: requires a
+    /// non-prose SDBL marker, `FROM` paired with `AS`/`WHERE`, or a single-target `DROP`.
+    DelimitedOrQueryPiece,
+    /// The piece follows a non-query prefix or carries arbitrary text before `;` after an
+    /// unknown prefix (e.g. `" КАК Т; ВЫБРАТЬ ..."` vs `" не найден; выбрать файл из каталога
+    /// как шаблон"`): requires an unambiguous non-prose SDBL marker (`MdoRoot.Ident`, `*`,
+    /// `&param`, or a structural query clause/modifier).
+    StrongMarkerOnly,
+}
+
+/// Whether any `;`-separated member of `text` is an SDBL query at the given attestation level.
 ///
 /// The lexer tells a real `;` separator from one inside a string literal or `//` comment.
-/// Every `SELECT` member must carry at least one clause keyword (`AS`, `FROM`, `WHERE`, `JOIN`,
-/// `UNION`, `GROUP`, `ORDER`, `HAVING`, or `INTO`). When `known_query_opening` is true, that
-/// suffices for `SELECT`, and `DROP` accepts any non-empty tail. When `known_query_opening` is
-/// false (the concatenation does not open with a known query), Russian or English prose can
-/// contain `выбрать ... из ... как ...` (`Имя + " не найден; выбрать файл из каталога как
-/// шаблон"`), so `SELECT` must also carry a non-prose SDBL marker (an adjacent metadata-root
-/// qualifier like `Catalog.Name` / `Справочник.Имя`, `*`, `&param`, a nested `SELECT`, a
-/// comparison operator `=`/`<>`/`<`/`>`/`<=`/`>=`, or a structural query clause/modifier such
-/// as `INTO`/`JOIN`/`GROUP`/`ORDER`/`HAVING`/`UNION`/`TOTALS`/`DISTINCT`/`TOP`/`ALLOWED`/
-/// `INDEX`), and `DROP` must name a single table target (identifier or SDBL vocabulary word,
-/// `&param`, parenthesized word/param, or string literal).
-pub(super) fn has_sdbl_package_member(text: &str, known_query_opening: bool) -> bool {
-    has_sdbl_package_member_tokens(&tokenize_sdbl(text), known_query_opening)
+pub(super) fn has_sdbl_package_member(text: &str, attestation: MemberAttestation) -> bool {
+    has_sdbl_package_member_tokens(&tokenize_sdbl(text), attestation)
 }
 
 /// Token-slice variant of [`has_sdbl_package_member`] so callers that already tokenized a
 /// wider SDBL prefix can inspect the remaining tokens without re-lexing.
 pub(super) fn has_sdbl_package_member_tokens(
     tokens: &[SdblToken],
-    known_query_opening: bool,
+    attestation: MemberAttestation,
 ) -> bool {
     tokens
         .split(|tok| tok.kind == SdblTokenKind::Semicolon)
-        .any(|member| is_sdbl_package_member(member, known_query_opening))
+        .any(|member| is_sdbl_package_member(member, attestation))
 }
 
-fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bool {
+fn is_sdbl_package_member(tokens: &[SdblToken], attestation: MemberAttestation) -> bool {
     let sig: Vec<&SdblToken> = tokens
         .iter()
         .filter(|t| {
@@ -77,13 +87,13 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
     };
     let rest = &sig[1..];
     match first.kind {
-        SdblTokenKind::KwDrop => {
-            if known_query_opening {
-                !rest.is_empty()
-            } else {
+        SdblTokenKind::KwDrop => match attestation {
+            MemberAttestation::KnownQueryOpening => !rest.is_empty(),
+            MemberAttestation::OpeningBranch | MemberAttestation::DelimitedOrQueryPiece => {
                 is_drop_table_target(rest)
             }
-        }
+            MemberAttestation::StrongMarkerOnly => false,
+        },
         SdblTokenKind::KwSelect => {
             let has_clause_kw = rest.iter().any(|t| {
                 matches!(
@@ -102,11 +112,14 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
             if !has_clause_kw {
                 return false;
             }
-            if known_query_opening {
+            if matches!(attestation, MemberAttestation::KnownQueryOpening) {
                 return true;
             }
+            let (mut has_from, mut has_as_or_where) = (false, false);
             for (idx, tok) in rest.iter().enumerate() {
                 match tok.kind {
+                    SdblTokenKind::KwFrom => has_from = true,
+                    SdblTokenKind::KwAs | SdblTokenKind::KwWhere => has_as_or_where = true,
                     SdblTokenKind::Dot
                         if idx > 0
                             && rest[idx - 1].kind.is_mdo_root()
@@ -119,7 +132,6 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
                     }
                     SdblTokenKind::Star
                     | SdblTokenKind::Parameter
-                    | SdblTokenKind::KwSelect
                     | SdblTokenKind::KwInto
                     | SdblTokenKind::KwJoin
                     | SdblTokenKind::KwGroup
@@ -130,17 +142,16 @@ fn is_sdbl_package_member(tokens: &[SdblToken], known_query_opening: bool) -> bo
                     | SdblTokenKind::KwDistinct
                     | SdblTokenKind::KwTop
                     | SdblTokenKind::KwAllowed
-                    | SdblTokenKind::KwIndex
-                    | SdblTokenKind::Eq
-                    | SdblTokenKind::Neq
-                    | SdblTokenKind::Lt
-                    | SdblTokenKind::Gt
-                    | SdblTokenKind::Le
-                    | SdblTokenKind::Ge => return true,
+                    | SdblTokenKind::KwIndex => return true,
                     _ => {}
                 }
             }
-            false
+            match attestation {
+                MemberAttestation::KnownQueryOpening => true,
+                MemberAttestation::OpeningBranch => has_as_or_where,
+                MemberAttestation::DelimitedOrQueryPiece => has_from && has_as_or_where,
+                MemberAttestation::StrongMarkerOnly => false,
+            }
         }
         _ => false,
     }

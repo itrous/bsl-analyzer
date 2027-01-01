@@ -512,19 +512,15 @@ pub(crate) fn suppressed_by_incomplete_fragment(
                 }
                 Some(alias) => {
                     // Only suppress at an open right seam when the apparent implicit alias could
-                    // be a prefix of `КАК` or `AS` split across `+` (e.g. `Т.Ссылка КА` + `К`).
+                    // be a split SDBL continuation keyword (`Т.Ссылка КА` + `К`, `Т.Код ПОДОБ` + `НО`).
                     query_info.right_boundary_open
                         && usize::from(range.end()) >= query_info.query_text.len()
-                        && is_as_keyword_prefix(alias)
+                        && syntax::sdbl_query::is_sdbl_continuation_keyword_prefix(alias)
                 }
             }
         }
         _ => false,
     }
-}
-
-fn is_as_keyword_prefix(alias: &str) -> bool {
-    matches!(stdx::case::fold_lower_per_char(alias).as_str(), "к" | "ка" | "a")
 }
 
 /// Per-file lazy cache shared across SDBL packages of one module: memoizes

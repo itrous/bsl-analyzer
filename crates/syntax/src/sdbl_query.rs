@@ -114,6 +114,59 @@ impl SdblQueryInfo {
     }
 }
 
+/// Whether `word` is a strict case-insensitive prefix of an SDBL keyword that can legally
+/// follow a selected-field expression (an alias/clause keyword such as `КАК`/`AS`/`ИЗ`/`FROM`
+/// or a word-spelled expression operator such as `ПОДОБНО`/`МЕЖДУ`/`LIKE`/`BETWEEN`).
+///
+/// Used at an open concatenation seam to distinguish a split keyword (`Т.Код ПОДОБ` + `НО`,
+/// `Т.Ссылка КА` + `К`) from a real implicit alias (`Т.Ссылка Валюта` + `Учета`).
+pub fn is_sdbl_continuation_keyword_prefix(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "как",
+        "as",
+        "из",
+        "from",
+        "поместить",
+        "into",
+        "где",
+        "where",
+        "сгруппировать",
+        "group",
+        "имеющие",
+        "having",
+        "упорядочить",
+        "order",
+        "объединить",
+        "union",
+        "итоги",
+        "totals",
+        "для",
+        "for",
+        "автоупорядочивание",
+        "autoorder",
+        "индексировать",
+        "index",
+        "и",
+        "and",
+        "или",
+        "or",
+        "не",
+        "not",
+        "в",
+        "in",
+        "между",
+        "between",
+        "подобно",
+        "like",
+        "есть",
+        "is",
+        "ссылка",
+        "refs",
+    ];
+    let lower = stdx::case::fold_lower_per_char(word);
+    !lower.is_empty() && KEYWORDS.iter().any(|kw| kw.len() > lower.len() && kw.starts_with(&lower))
+}
+
 /// Every parse error of an SDBL query, in the coordinates of the query text itself.
 ///
 /// The parser's own [`ParseError`]s, plus synthetic ones for shapes the tree accepts and the
