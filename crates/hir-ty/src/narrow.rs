@@ -3,10 +3,9 @@ use dataflow::{Lattice, Transfer};
 use hir_def::body::events::{for_each_expr_child, for_each_stmt_expr_root};
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, Literal, Stmt};
-use hir_def::{DefWithBodyId, ExprId, IdConversion, MethodIdInput, ModuleId, Name};
+use hir_def::{DefWithBodyId, ExprId, IdConversion, Name};
 
 use bsl_types::builders::Builders;
-use bsl_types::facet::DateComponent;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{TypeId, TypeKind};
 
@@ -338,7 +337,10 @@ fn merge_narrow_maps(
     narrowed
 }
 
-fn join_narrow_values(a: Option<&NarrowValue>, b: Option<&NarrowValue>) -> Option<NarrowValue> {
+pub(crate) fn join_narrow_values(
+    a: Option<&NarrowValue>,
+    b: Option<&NarrowValue>,
+) -> Option<NarrowValue> {
     match (a, b) {
         (None, None) => None,
         (Some(NarrowValue::Opaque(_) | NarrowValue::Base(_)), None)
@@ -454,6 +456,8 @@ pub(crate) struct NarrowingTransfer<'db> {
     base_types: FxHashMap<Name, TypeId>,
     /// Expression types from inference for RHS of opaque assignments (`Новый`, calls, etc.).
     expr_types: Option<&'db FxHashMap<ExprId, TypeId>>,
+    /// Callee `ExprId`s of unshadowed platform `Макс`/`Мин` calls in this body.
+    builtin_first_arg_callees: FxHashSet<ExprId>,
     /// Assignment targets the platform refuses to rebind (unwritable global-context properties
     /// and read-only form-self properties).
     rejected_targets: FxHashSet<ExprIdx>,
@@ -517,6 +521,7 @@ impl<'db> NarrowingTransfer<'db> {
             db,
             base_types,
             expr_types: None,
+            builtin_first_arg_callees: FxHashSet::default(),
             rejected_targets: FxHashSet::default(),
             form_member_targets: FxHashSet::default(),
             call_rebound: FxHashMap::default(),
@@ -590,6 +595,11 @@ impl<'db> NarrowingTransfer<'db> {
 
     fn with_expr_types(mut self, expr_types: &'db FxHashMap<ExprId, TypeId>) -> Self {
         self.expr_types = Some(expr_types);
+        self
+    }
+
+    fn with_builtin_first_arg_callees(mut self, callees: FxHashSet<ExprId>) -> Self {
+        self.builtin_first_arg_callees = callees;
         self
     }
 
@@ -846,19 +856,13 @@ impl<'db> NarrowingTransfer<'db> {
     }
 
     fn infer_rhs_value(&self, value: ExprIdx, state: &NarrowState, body: &Body) -> NarrowValue {
-        match body.expr_idx(value) {
-            Expr::Literal(lit) => {
-                let id = match lit {
-                    Literal::Number(_) => self.db.number(None, None),
-                    Literal::String(_) => self.db.string(None, false),
-                    Literal::Date(_) => self.db.date(DateComponent::DateTime),
-                    Literal::Bool(_) => self.db.boolean(),
-                    Literal::Undefined => self.db.undefined(),
-                    Literal::Null => self.db.null(),
-                };
-                NarrowValue::Narrowed(arm_set_from_type_id(self.db, id))
-            }
-            Expr::Path(name) => {
+        crate::infer::eval_narrow_rhs(
+            self.db,
+            body,
+            value,
+            self.expr_types,
+            &self.builtin_first_arg_callees,
+            &|name| {
                 let folded = fold_name(name);
                 let val = if let Some(val) = state.narrowed.get(&folded) {
                     match val {
@@ -880,16 +884,18 @@ impl<'db> NarrowingTransfer<'db> {
                 } else {
                     val
                 }
-            }
-            _ => {
-                let arms = self
-                    .expr_types
-                    .and_then(|map| map.get(&ExprId::from_idx(value)).copied())
-                    .map(|tid| arm_set_from_type_id(self.db, tid))
-                    .unwrap_or_default();
-                NarrowValue::Opaque(arms)
-            }
-        }
+            },
+            &|g, on_true, prev| {
+                let folded = fold_name(guard_var(g));
+                let mut one = NarrowState::default();
+                if let Some(v) = prev.or_else(|| state.narrowed.get(&folded)) {
+                    one.narrowed.insert(folded.clone(), v.clone());
+                }
+                self.apply_guard(&mut one, g, on_true);
+                one.narrowed.remove(&folded)
+            },
+            &|cs| cs.iter().any(|c| self.shadowed_guard_callees.contains(&fold_name(c))),
+        )
     }
     fn unwrap_awaited_narrow_value(&self, val: NarrowValue) -> NarrowValue {
         let has_promise = |arms: &[TypeId]| {
@@ -1343,7 +1349,10 @@ fn insert_if_informative(state: &mut NarrowState, var: &Name, arms: Box<[TypeId]
     }
 }
 
-fn arm_set_from_type_id<DB: TypeKernelDb + ?Sized>(db: &DB, id: TypeId) -> Box<[TypeId]> {
+pub(crate) fn arm_set_from_type_id<DB: TypeKernelDb + ?Sized>(
+    db: &DB,
+    id: TypeId,
+) -> Box<[TypeId]> {
     let arms: Vec<TypeId> = match db.lookup_type(id) {
         TypeKind::Union(members) => members.iter().copied().collect(),
         TypeKind::Unknown | TypeKind::Never | TypeKind::Any => Vec::new(),
@@ -1378,7 +1387,7 @@ fn merge_arm_sets(a: &[TypeId], b: &[TypeId]) -> Box<[TypeId]> {
     merged.into_boxed_slice()
 }
 
-fn fold_name(n: &Name) -> Name {
+pub(crate) fn fold_name(n: &Name) -> Name {
     Name::new(intern::NormName::intern(n.as_str()).as_str())
 }
 
@@ -1872,7 +1881,7 @@ impl NarrowSolution {
 
     /// The flow value for `name` on entry to `stmt` (in a basic block) or `root` (in a
     /// multi-root loop entry) of `vertex`.
-    fn get_value_at(
+    pub(crate) fn get_value_at(
         &self,
         vertex: cfg::NodeIndex,
         stmt: Option<StmtIdx>,
@@ -2097,40 +2106,34 @@ pub use crate::narrow_queries::{
     method_narrow_query, module_code_narrow_query, narrow_query, set_narrow_lru_capacity,
 };
 
-pub(crate) fn narrow_query_inner(
+#[allow(clippy::too_many_arguments, reason = "routed narrowing inputs passed directly")]
+pub(crate) fn narrow_from_infer(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
+    infer_routed: &crate::infer::InferOwnerResult,
+    flow: &crate::body_flow::BodyFlow,
+    extra_bases: Option<&FxHashMap<Name, TypeId>>,
 ) -> Option<Arc<NarrowSolution>> {
     let _span = tracing::info_span!("narrow_query", ?file_id, ?owner).entered();
     let total_start = Instant::now();
-
-    let resolve_start = Instant::now();
-    let module_id = ModuleId { file_id };
-    // A method's body and graph come from its own memos: reading the file
-    // fold here would tie every caller keyed by the method to the whole file.
-    let (body_arc, cfg): (&Arc<Body>, _) = match owner {
-        DefWithBodyId::ModuleCode => {
-            (db.module_bodies_ref(module_id).module_code_arc()?, db.module_code_cfg(file_id))
-        }
-        DefWithBodyId::Method(local_id) => {
-            let method = hir_def::MethodId { module: module_id, local_id };
-            db.interface_method(method)?;
-            let input = MethodIdInput::new(db, method);
-            (db.method_body_ref(input), db.method_cfg(input))
-        }
-    };
-    let body: &Body = body_arc;
-    let resolve_ns = resolve_start.elapsed().as_nanos();
-
-    let infer_start = Instant::now();
-    let infer_routed = crate::infer::infer_owner(db, file_id, owner);
-    let per_body_types = Some(infer_routed.expr_types());
-    let infer_ns = infer_start.elapsed().as_nanos();
+    let body: &Body = flow.body();
+    let cfg = flow.cfg(db);
+    let resolve_ns = 0u128;
+    let infer_ns = 0u128;
 
     let base_types_start = Instant::now();
-    let base_types =
-        build_base_types_for_body(db, body, per_body_types, Some(infer_routed.binding_types()));
+    let mut base_types = build_base_types_for_body(
+        db,
+        body,
+        Some(infer_routed.expr_types()),
+        Some(infer_routed.binding_types()),
+    );
+    if let Some(extra) = extra_bases {
+        for (name, &ty) in extra {
+            base_types.entry(fold_name(name)).or_insert(ty);
+        }
+    }
     let base_types_ns = base_types_start.elapsed().as_nanos();
 
     let mut body_clone_ns = 0u128;
@@ -2151,28 +2154,22 @@ pub(crate) fn narrow_query_inner(
         .collect();
     let dead_stmts: FxHashSet<StmtIdx> =
         infer_routed.dead_stmts().iter().map(|s| s.to_idx()).collect();
-    let shadowed_guard_callees = shadowed_guard_callees(db, file_id, owner, body);
-    let shared_vars = crate::infer::module_variable_names(db, file_id, body, &dead_stmts);
+    let paired_base = infer_routed.paired_base();
+    let shadowed_guard_callees =
+        shadowed_guard_callees_with_base(db, file_id, owner, body, paired_base);
+    let shared_vars =
+        crate::infer::module_variable_names(db, file_id, paired_base, body, &dead_stmts);
     let shadowed_pure_globals =
         if !shared_vars.call_mutable.is_empty() || body.params().any(|p| !body.binding(p).is_val) {
-            shadowed_pure_global_callees(db, file_id, owner, body)
+            shadowed_pure_global_callees_with_base(db, file_id, owner, body, paired_base)
         } else {
             FxHashSet::default()
         };
-    let flow = match owner {
-        DefWithBodyId::ModuleCode => {
-            crate::body_flow::BodyFlow::for_module_code(db, file_id, body_arc)
-        }
-        DefWithBodyId::Method(local_id) => {
-            let method = hir_def::MethodId { module: module_id, local_id };
-            crate::body_flow::BodyFlow::for_method(db, MethodIdInput::new(db, method), body_arc)
-        }
-    };
     let call_rebound = call_rebound_names(
         db,
-        &flow,
+        flow,
         &cfg,
-        &infer_routed,
+        infer_routed,
         &shared_vars.call_mutable,
         &shadowed_guard_callees,
         &shadowed_pure_globals,
@@ -2184,6 +2181,10 @@ pub(crate) fn narrow_query_inner(
     let transfer = NarrowingTransfer::new(db, base_types)
         .with_cfg_metadata(&cfg, body)
         .with_expr_types(infer_routed.expr_types())
+        .with_builtin_first_arg_callees(crate::infer::builtin_first_arg_callees(
+            body,
+            infer_routed.call_arg_bindings(),
+        ))
         .with_rejected_targets(rejected_targets)
         .with_form_member_targets(form_member_targets)
         .with_call_rebound(call_rebound)
@@ -2243,22 +2244,8 @@ fn log_narrow_query_stages(owner: DefWithBodyId, stages: &NarrowQueryStages) {
     );
 }
 
-/// The guard callees of `body`, folded, that a declaration takes over from the platform.
-///
-/// The question is the inference's own, so the answer is the one it gives for every other call
-/// of the same name; a body calling none of the guard names does not start it.
-pub(crate) fn shadowed_guard_callees(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    body: &Body,
-) -> FxHashSet<Name> {
-    let used = guard_callee_names_used(body);
-    if used.is_empty() {
-        return FxHashSet::default();
-    }
-    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
-}
+pub(crate) use crate::narrow_queries::shadowed_guard_callees_with_base;
+use crate::narrow_queries::shadowed_pure_global_callees_with_base;
 
 /// Whether `name` is one of the pure guard built-ins (`ТипЗнч`, `Тип`, `ЗначениеЗаполнено`
 /// or their English equivalents).
@@ -2286,7 +2273,7 @@ pub(crate) fn is_unshadowed_guard_call(
 
 /// Pure state-free platform global functions (canonical Russian names in `bsl-platform`) that
 /// cannot execute arbitrary BSL callbacks or mutate caller-owned module variables.
-fn is_pure_state_free_platform_global(canonical_name: &str) -> bool {
+pub(crate) fn is_pure_state_free_platform_global(canonical_name: &str) -> bool {
     matches!(
         canonical_name,
         // String operations
@@ -2389,29 +2376,6 @@ fn is_pure_state_free_platform_global(canonical_name: &str) -> bool {
             | "Base64Строка"
             | "Base64Значение"
     )
-}
-
-fn shadowed_pure_global_callees(
-    db: &dyn HirDatabase,
-    file_id: FileId,
-    owner: DefWithBodyId,
-    body: &Body,
-) -> FxHashSet<Name> {
-    let platform = bsl_platform::PlatformData::instance();
-    let mut seen: FxHashSet<Name> = FxHashSet::default();
-    let mut used: Vec<Name> = Vec::new();
-    for (_, expr) in body.exprs_iter() {
-        let Expr::Call { callee, .. } = expr else { continue };
-        let Expr::Path(name) = body.expr_idx(*callee) else { continue };
-        let Some(func) = platform.get_global_function(name.as_str()) else { continue };
-        if is_pure_state_free_platform_global(&func.name) && seen.insert(fold_name(name)) {
-            used.push(name.clone());
-        }
-    }
-    if used.is_empty() {
-        return FxHashSet::default();
-    }
-    crate::infer::shadowed_call_names(db, file_id, owner, &used).iter().map(fold_name).collect()
 }
 
 fn is_pure_platform_global_call(
@@ -2566,6 +2530,7 @@ fn call_rebound_names(
                 }
             }
         }
+        crate::infer::expand_aliased_rebound_names(body, module_vars, &mut names);
         let mut has_module_mutating = false;
         let mut has_not_undefined_mutating = false;
         if track_mutating_calls {
@@ -2742,7 +2707,7 @@ fn narrowed_expr_type<DB: TypeKernelDb + ?Sized>(
 }
 
 /// The type an arm set stands for; the empty set is the unknown type (see [`unknown_arms`]).
-fn narrowed_arms_type<DB: TypeKernelDb + ?Sized>(db: &DB, arms: &[TypeId]) -> TypeId {
+pub(crate) fn narrowed_arms_type<DB: TypeKernelDb + ?Sized>(db: &DB, arms: &[TypeId]) -> TypeId {
     if is_unknown_arms(arms) {
         db.unknown()
     } else {
@@ -2777,7 +2742,7 @@ pub(crate) fn expr_has_mutating_call_before_read(
     })
 }
 
-fn expr_has_matching_call_before_read(
+pub(crate) fn expr_has_matching_call_before_read(
     body: &Body,
     within: ExprIdx,
     node: ExprIdx,
@@ -2871,7 +2836,7 @@ fn expr_hazard_before_read(
 /// Whether a call that may rebind `name` (`Свойство`, by-ref argument, or module-state call)
 /// may run before `expr_idx` inside the expression tree `root` or in a sibling expression root
 /// of the same statement (whose evaluation order relative to `root` is unspecified).
-fn expr_rebound_before_read(
+pub(crate) fn expr_rebound_before_read(
     body: &Body,
     stmt: Option<StmtIdx>,
     root: ExprIdx,
@@ -3976,7 +3941,7 @@ impl NarrowExprIndex {
         self.expr_to_vertex.get(&expr).map(|(node, _, _)| *node)
     }
 
-    fn site_of(&self, expr: ExprIdx) -> Option<VertexSite> {
+    pub(crate) fn site_of(&self, expr: ExprIdx) -> Option<VertexSite> {
         self.expr_to_vertex.get(&expr).copied()
     }
 
@@ -4149,6 +4114,7 @@ fn collect_expr_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bsl_types::facet::DateComponent;
     use bsl_types::testing::InMemoryDb;
     use hir_def::hir::UnaryOp;
 

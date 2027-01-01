@@ -674,6 +674,29 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Bare call callee IDs owned by the platform global surface for policy checks.
+    fn policy_platform_global_calls(
+        &self,
+        _f: FileId,
+        _o: DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        Default::default()
+    }
+
+    /// Member accesses on union receivers present in some closed variants and absent in others.
+    fn union_member_issues(&self, _f: FileId, _o: DefWithBodyId) -> Vec<hir::UnionMemberIssue> {
+        Vec::new()
+    }
+
+    /// Index accesses `base[index]` on receivers whose type is proven not to support indexing.
+    fn non_indexable_accesses(
+        &self,
+        _f: FileId,
+        _o: DefWithBodyId,
+    ) -> Vec<hir::NonIndexableAccess> {
+        Vec::new()
+    }
+
     /// Possible desktop and mobile compilation modes for `owner`.
     fn owner_compilation_modes(
         &self,
@@ -682,7 +705,6 @@ pub trait AnalysisProvider {
     ) -> hir::execution_env::CompilationModes {
         hir::execution_env::ModeEnvs::ALL.possible_modes()
     }
-
     /// Call effects proved for expression IDs in the active body.
     fn platform_call_effects(
         &self,

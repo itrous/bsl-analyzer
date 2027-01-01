@@ -272,9 +272,7 @@ impl<'db> InferenceContext<'db> {
                         && assignment_target_base(&self.body, target_id).is_some()
                     {
                         if visited_index_stmts.insert(stmt) {
-                            let read_index = self.executable_stmt_reads.get_or_init(|| {
-                                dataflow::reaching_defs::StatementReadIndex::new(Arc::clone(defs))
-                            });
+                            let read_index = self.cached_executable_stmt_reads(defs);
                             let mut prev_raw = read_index.before(var_name, stmt)?;
                             if !walk.require_known_on_every_path {
                                 prev_raw.retain(|d| {

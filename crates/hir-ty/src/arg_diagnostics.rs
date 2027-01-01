@@ -27,6 +27,9 @@ use crate::infer::{
 };
 use crate::narrow::{containing_expr_root, refine_by_expr_guards, NarrowSolution};
 
+mod wrong_type_fn;
+pub(crate) use wrong_type_fn::proven_expr_type;
+
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +54,8 @@ pub fn method_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
+        &infer.open_result_calls,
+        None,
         &infer.open_arg_suppressions,
     ))
 }
@@ -91,8 +96,99 @@ pub fn module_code_arg_diagnostics_query<'db>(
         &infer.expr_types,
         &infer.binding_types,
         &infer.dead_stmts,
+        &infer.open_result_calls,
+        None,
         &infer.open_arg_suppressions,
     ))
+}
+
+/// Argument diagnostics for one body, routed through an extension's effective
+/// (`&ИзменениеИКонтроль`) or weaving (`&Перед`/`&После`/`&Вместо`) context when present.
+pub fn routed_body_arg_diagnostics<'db>(
+    db: &'db dyn HirDatabase,
+    file_id: FileId,
+    owner: DefWithBodyId,
+    effective: Option<hir_def::effective_module::EffectiveModuleId<'db>>,
+    weaving: Option<hir_def::weaving::WeavingModuleId<'db>>,
+) -> Vec<InferenceDiagnostic> {
+    let module_id = ModuleId { file_id };
+    if effective.is_none() && weaving.is_none() {
+        return match owner {
+            DefWithBodyId::Method(local_id) => {
+                let method = MethodId { module: module_id, local_id };
+                db.method_arg_diagnostics(MethodIdInput::new(db, method)).as_ref().clone()
+            }
+            DefWithBodyId::ModuleCode => db.module_code_arg_diagnostics(file_id).as_ref().clone(),
+        };
+    }
+    if let Some(eid) = effective {
+        if eid.ext_file(db) != file_id {
+            return Vec::new();
+        }
+        let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
+        let body = match owner {
+            DefWithBodyId::Method(local_id) => {
+                bodies.lower_result(local_id).map(|l| &l.result.body)
+            }
+            DefWithBodyId::ModuleCode => bodies.module_code_arc(),
+        };
+        let Some(body) = body else {
+            return Vec::new();
+        };
+        let infer = crate::infer::infer_effective_owner(db, eid, owner, body);
+        let flow = BodyFlow::detached(Arc::clone(body), matches!(owner, DefWithBodyId::Method(_)));
+        return body_arg_diagnostics(
+            db,
+            file_id,
+            owner,
+            &flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.binding_types(),
+            infer.dead_stmts(),
+            infer.open_result_calls(),
+            Some(&infer),
+            infer.open_arg_suppressions(),
+        );
+    }
+    if let Some(wid) = weaving {
+        if wid.ext_file(db) != file_id {
+            return Vec::new();
+        }
+        let bodies = db.module_bodies_ref(module_id);
+        let body = match owner {
+            DefWithBodyId::Method(local_id) => {
+                bodies.lower_result(local_id).map(|l| &l.result.body)
+            }
+            DefWithBodyId::ModuleCode => bodies.module_code_arc(),
+        };
+        let Some(body) = body else {
+            return Vec::new();
+        };
+        let infer = crate::infer::infer_weaving_owner(db, wid, owner, body);
+        let flow = match owner {
+            DefWithBodyId::Method(local_id) => BodyFlow::for_method(
+                db,
+                MethodIdInput::new(db, MethodId { module: module_id, local_id }),
+                body,
+            ),
+            DefWithBodyId::ModuleCode => BodyFlow::for_module_code(db, file_id, body),
+        };
+        return body_arg_diagnostics(
+            db,
+            file_id,
+            owner,
+            &flow,
+            infer.call_arg_bindings(),
+            infer.expr_types(),
+            infer.binding_types(),
+            infer.dead_stmts(),
+            infer.open_result_calls(),
+            Some(&infer),
+            infer.open_arg_suppressions(),
+        );
+    }
+    Vec::new()
 }
 
 /// Every body's argument diagnostics of a file, paired with their owners —
@@ -132,6 +228,8 @@ fn body_arg_diagnostics(
     expr_types: &FxHashMap<ExprId, TypeId>,
     binding_types: &FxHashMap<BindingId, TypeId>,
     dead_stmts: &[StmtId],
+    open_result_calls: &[ExprId],
+    routed_infer: Option<&crate::infer::InferOwnerResult>,
     open_arg_suppressions: &OpenArgSuppressions,
 ) -> Vec<InferenceDiagnostic> {
     if bindings.is_empty() {
@@ -142,13 +240,15 @@ fn body_arg_diagnostics(
     let start = Instant::now();
 
     // Narrowing is asked for once per body, and only once a call passes a
-    // bare name as an argument — the only shape narrowing can refine.
+    // bare name as an argument (or a `Тип(...)` call inspects expressions).
     let mut narrow: Option<Option<Arc<NarrowSolution>>> = None;
     let mut values = DocumentedValues::new(db, flow, bindings, binding_types);
     // The guard callees a declaration takes over from the platform, and visible module-level
     // `Перем` names, asked once per body.
     let mut shadowed_guards: Option<FxHashSet<Name>> = None;
     let mut module_vars: Option<FxHashSet<Name>> = None;
+    let mut expr_memo: FxHashMap<ExprId, Option<TypeId>> = FxHashMap::default();
+    let paired_base = routed_infer.and_then(|inf| inf.paired_base());
     let mut out = Vec::new();
     for binding in bindings {
         // A branch no environment of this body compiles never reaches the
@@ -157,20 +257,50 @@ fn body_arg_diagnostics(
         if binding.in_dead_branch || open_arg_suppressions.calls.contains(&binding.call_expr) {
             continue;
         }
+        let is_type_call =
+            binding.args.len() == 1 && wrong_type_fn::is_platform_type_global_call(binding);
         if narrowing_enabled && narrow.is_none() {
-            let any_path_arg =
-                binding.args.iter().any(|arg_id| matches!(body.expr(*arg_id), Expr::Path(_)));
-            if any_path_arg {
+            let needs_narrow = is_type_call
+                || binding.args.iter().any(|arg_id| matches!(body.expr(*arg_id), Expr::Path(_)));
+            if needs_narrow {
                 shadowed_guards.get_or_insert_with(|| {
-                    crate::narrow::shadowed_guard_callees(db, file_id, owner, body)
+                    crate::narrow::shadowed_guard_callees_with_base(
+                        db,
+                        file_id,
+                        owner,
+                        body,
+                        paired_base,
+                    )
                 });
                 module_vars.get_or_insert_with(|| {
                     let dead_set: FxHashSet<hir_def::hir::StmtIdx> =
                         dead_stmts.iter().map(|s| s.to_idx()).collect();
-                    crate::infer::module_variable_names(db, file_id, body, &dead_set).call_mutable
+                    crate::infer::module_variable_names(db, file_id, paired_base, body, &dead_set)
+                        .call_mutable
                 });
-                narrow = Some(db.narrow(file_id, owner));
+                narrow = Some(match routed_infer {
+                    Some(infer) => {
+                        crate::narrow::narrow_from_infer(db, file_id, owner, infer, flow, None)
+                    }
+                    None => db.narrow(file_id, owner),
+                });
             }
+        } else if is_type_call {
+            shadowed_guards.get_or_insert_with(|| {
+                crate::narrow::shadowed_guard_callees_with_base(
+                    db,
+                    file_id,
+                    owner,
+                    body,
+                    paired_base,
+                )
+            });
+            module_vars.get_or_insert_with(|| {
+                let dead_set: FxHashSet<hir_def::hir::StmtIdx> =
+                    dead_stmts.iter().map(|s| s.to_idx()).collect();
+                crate::infer::module_variable_names(db, file_id, paired_base, body, &dead_set)
+                    .call_mutable
+            });
         }
         let narrow_solution = narrow.as_ref().and_then(|n| n.as_deref());
         let empty_set = FxHashSet::default();
@@ -198,6 +328,24 @@ fn body_arg_diagnostics(
                 )
             })
             .collect();
+
+        if is_type_call && post_types.len() == 1 {
+            if let Some(diag) = wrong_type_fn::check_wrong_type_function_usage(
+                db,
+                flow,
+                open_result_calls,
+                binding,
+                expr_types,
+                narrow_solution,
+                &mut values,
+                shadowed_ref,
+                module_vars_ref,
+                &mut expr_memo,
+            ) {
+                out.push(diag);
+                continue;
+            }
+        }
 
         let mut documented = |index: usize| {
             binding.args.get(index).is_some_and(|arg| values.is_documented(*arg, binding.call_expr))
@@ -303,20 +451,25 @@ fn narrow_arg(
 /// the return of a function documented with a type, a parameter the body was
 /// given its documented type for, or a local every reaching assignment of which
 /// is such a value. Answered lazily, and only for arguments a call was rejected on.
-struct DocumentedValues<'a> {
+pub(crate) struct DocumentedValues<'a> {
     db: &'a dyn HirDatabase,
     flow: &'a BodyFlow,
     body: &'a Body,
     bindings: &'a [CallArgBinding],
     bindings_by_call: std::cell::OnceCell<FxHashMap<ExprId, usize>>,
-    enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
+    pub(crate) enclosing_stmt: std::cell::OnceCell<Box<[Option<StmtId>]>>,
+    hir_suppressed: std::cell::OnceCell<bool>,
+    exec_defs: std::cell::OnceCell<Option<Arc<ReachingDefsResult>>>,
+    stmt_reads: std::cell::OnceCell<Option<Arc<dataflow::reaching_defs::StatementReadIndex>>>,
+    local_written_names: std::cell::OnceCell<FxHashSet<intern::NormName>>,
+    for_loop_vars: std::cell::OnceCell<FxHashSet<intern::NormName>>,
     binding_types: &'a FxHashMap<BindingId, TypeId>,
     reaching: Option<Option<Arc<ReachingDefsResult>>>,
     memo: FxHashMap<(ExprId, ExprId), bool>,
 }
 
 impl<'a> DocumentedValues<'a> {
-    fn new(
+    pub(crate) fn new(
         db: &'a dyn HirDatabase,
         flow: &'a BodyFlow,
         bindings: &'a [CallArgBinding],
@@ -329,10 +482,86 @@ impl<'a> DocumentedValues<'a> {
             bindings,
             bindings_by_call: std::cell::OnceCell::new(),
             enclosing_stmt: std::cell::OnceCell::new(),
+            hir_suppressed: std::cell::OnceCell::new(),
+            exec_defs: std::cell::OnceCell::new(),
+            stmt_reads: std::cell::OnceCell::new(),
+            local_written_names: std::cell::OnceCell::new(),
+            for_loop_vars: std::cell::OnceCell::new(),
             binding_types,
             reaching: None,
             memo: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn is_local_written(&self, name: &Name) -> bool {
+        let written = self.local_written_names.get_or_init(|| {
+            self.body
+                .stmts_iter()
+                .filter_map(|(_, s)| match s {
+                    Stmt::Assign { target, .. } => match self.body.expr_idx(*target) {
+                        Expr::Path(lhs) => Some(intern::NormName::intern(lhs.as_str())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        });
+        written.contains(&intern::NormName::intern(name.as_str()))
+    }
+
+    pub(crate) fn is_for_loop_var(&self, name: &Name) -> bool {
+        let vars = self.for_loop_vars.get_or_init(|| {
+            self.body
+                .stmts_iter()
+                .filter_map(|(_, s)| match s {
+                    Stmt::For { var, .. } => {
+                        Some(intern::NormName::intern(self.body.binding_idx(*var).name.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        vars.contains(&intern::NormName::intern(name.as_str()))
+    }
+
+    fn binding_for_call(&self, call_expr: ExprId) -> Option<&CallArgBinding> {
+        let index = self.bindings_by_call.get_or_init(|| {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.bindings.len(), Default::default());
+            for (idx, binding) in self.bindings.iter().enumerate() {
+                map.entry(binding.call_expr).or_insert(idx);
+            }
+            map
+        });
+        index.get(&call_expr).map(|&idx| &self.bindings[idx])
+    }
+
+    pub(crate) fn is_builtin_call(&self, callee_id: ExprId) -> bool {
+        self.binding_for_call(callee_id).is_some_and(|binding| {
+            let cands = binding.candidate.candidates.as_slice();
+            !cands.is_empty()
+                && cands
+                    .iter()
+                    .all(|c| matches!(c.id, crate::call_resolution::CandidateId::Builtin { .. }))
+        })
+    }
+
+    pub(crate) fn is_hir_suppressed(&self) -> bool {
+        *self.hir_suppressed.get_or_init(|| hir_def::body::events::hir_suppressed(self.body))
+    }
+
+    pub(crate) fn exec_defs(&self) -> Option<&Arc<ReachingDefsResult>> {
+        self.exec_defs.get_or_init(|| self.flow.executable_reaching_defs(self.db)).as_ref()
+    }
+
+    pub(crate) fn stmt_reads(&self) -> Option<&dataflow::reaching_defs::StatementReadIndex> {
+        self.stmt_reads
+            .get_or_init(|| {
+                self.exec_defs().map(|defs| {
+                    Arc::new(dataflow::reaching_defs::StatementReadIndex::new(Arc::clone(defs)))
+                })
+            })
+            .as_deref()
     }
 
     /// `call_expr` is the call `expr` is an argument of, as its binding names it.
@@ -356,18 +585,9 @@ impl<'a> DocumentedValues<'a> {
     /// the return a type: without one the signature takes the body's inferred
     /// return, which is computed.
     fn is_documented_call(&self, call_expr: ExprId) -> bool {
-        let index = self.bindings_by_call.get_or_init(|| {
-            let mut map =
-                FxHashMap::with_capacity_and_hasher(self.bindings.len(), Default::default());
-            for (idx, binding) in self.bindings.iter().enumerate() {
-                map.entry(binding.call_expr).or_insert(idx);
-            }
-            map
-        });
-        let Some(&binding_idx) = index.get(&call_expr) else {
+        let Some(binding) = self.binding_for_call(call_expr) else {
             return false;
         };
-        let binding = &self.bindings[binding_idx];
         let candidates = binding.candidate.candidates.as_slice();
         !candidates.is_empty()
             && candidates.iter().all(|candidate| match candidate.provenance {
@@ -420,21 +640,22 @@ impl<'a> DocumentedValues<'a> {
             })
     }
 
-    fn rebinding_write_may_reach(&self, read: ExprId, name: &str, stmt: StmtId) -> bool {
-        if hir_def::body::events::hir_suppressed(self.body) {
+    pub(crate) fn rebinding_write_may_reach(&self, read: ExprId, name: &str, stmt: StmtId) -> bool {
+        if self.is_hir_suppressed() {
             return true;
         }
-        let Some(defs) = self.flow.executable_reaching_defs(self.db) else {
+        let Some(defs) = self.exec_defs() else {
             return true;
         };
-        crate::possible_writes::rebinding_write_reaches(
+        crate::possible_writes::rebinding_write_reaches_with_index(
             self.db,
             self.body,
             self.bindings,
-            &defs,
+            defs,
             name,
             read,
             stmt,
+            self.stmt_reads(),
         )
     }
 
@@ -444,7 +665,7 @@ impl<'a> DocumentedValues<'a> {
     /// may run before `read`. The call holding the read writes only after its arguments are read,
     /// so it never counts. Without a reaching-definitions solution the absence of such a call is
     /// unproven.
-    fn rebound_within(
+    pub(crate) fn rebound_within(
         &mut self,
         read: ExprId,
         name: &Name,
@@ -455,19 +676,57 @@ impl<'a> DocumentedValues<'a> {
     ) -> bool {
         use dataflow::reaching_defs::WriteEventKind;
 
-        if hir_def::body::events::hir_suppressed(self.body) {
+        if self.is_hir_suppressed() {
             return true;
         }
-        let Some(defs) = self.flow.executable_reaching_defs(self.db) else {
+        // When narrowing already solved this body, reuse its pre-classified per-call
+        // `rebound_calls`, `not_undefined_mutating_calls`, and by-ref/module alias sets
+        // in a single pass instead of re-evaluating reaching `MayWrite` history per read.
+        if let Some(sol) = narrow_solution {
+            let folded = Name::new(intern::NormName::intern(name.as_str()).as_str());
+            let is_by_ref = sol.by_ref_params.contains(&folded);
+            let is_own_module = sol.own_module_vars.contains(&folded);
+            let is_call_mutable_module = sol.call_mutable_module_vars.contains(&folded);
+            let check_mutating_calls = (is_by_ref || is_call_mutable_module)
+                && !sol.not_undefined_mutating_calls.is_empty();
+            let check_rebound_calls = !sol.rebound_calls.is_empty();
+            if !check_mutating_calls && !check_rebound_calls {
+                return false;
+            }
+            return crate::narrow::expr_has_matching_call_before_read(
+                self.body,
+                within,
+                within,
+                read,
+                &|expr| {
+                    if check_mutating_calls && sol.not_undefined_mutating_calls.contains(&expr) {
+                        return true;
+                    }
+                    sol.rebound_calls.get(&expr).is_some_and(|names| {
+                        names.iter().any(|n| {
+                            n == &folded
+                                || ((is_by_ref || is_own_module) && sol.by_ref_params.contains(n))
+                                || (is_by_ref && sol.own_module_vars.contains(n))
+                        })
+                    })
+                },
+            );
+        }
+        let Some(defs) = self.exec_defs().cloned() else {
             return true;
         };
         let index = self.enclosing_stmt.get_or_init(|| self.body.build_enclosing_stmt_index());
         let Some(stmt) = index.get(read.into_raw().into_u32() as usize).copied().flatten() else {
             return true;
         };
-        let Some(reaching) =
-            crate::possible_writes::defs_reaching_read(self.body, &defs, name.as_str(), read, stmt)
-        else {
+        let Some(reaching) = crate::possible_writes::defs_reaching_read_with_index(
+            self.body,
+            &defs,
+            name.as_str(),
+            read,
+            stmt,
+            self.stmt_reads(),
+        ) else {
             return true;
         };
         let rebound_by_arg = reaching.iter().any(|def| {
@@ -494,21 +753,13 @@ impl<'a> DocumentedValues<'a> {
             return true;
         }
         let target_norm = intern::NormName::intern(name.as_str());
-        if module_vars.contains(&Name::new(target_norm.as_str())) {
-            let mutates = match narrow_solution {
-                Some(sol) => sol.expr_has_rebound_call_before_read(self.body, within, read, name),
-                None => crate::narrow::expr_has_mutating_call_before_read(
-                    self.body,
-                    within,
-                    read,
-                    shadowed_guards,
-                ),
-            };
-            if mutates {
-                return true;
-            }
-        }
-        false
+        module_vars.contains(&Name::new(target_norm.as_str()))
+            && crate::narrow::expr_has_mutating_call_before_read(
+                self.body,
+                within,
+                read,
+                shadowed_guards,
+            )
     }
 
     fn reaching(&mut self) -> Option<Arc<ReachingDefsResult>> {
@@ -662,8 +913,9 @@ fn diagnostic_for_binding(
             let ArgumentParameter::Declared { ty: expected, .. } = argument.parameter else {
                 return None;
             };
+            let expr = *binding.args.get(argument.index)?;
             Some(InferenceDiagnostic::TypeMismatch {
-                expr: *binding.args.get(argument.index)?,
+                expr,
                 expected,
                 actual: argument.argument_ty,
                 from_doc_comment,

@@ -16,6 +16,7 @@ pub use bsl_platform::deprecation::{
 };
 pub use bsl_platform::security::Category as SecurityCategory;
 pub use bsl_platform::PlatformVersion;
+pub use hir_ty::platform_global_lookup::global_function_names;
 pub use hir_ty::this_object::conflicts_with_own_type_method;
 pub use hir_ty::type_literal::{bare_string_literal, constructed_type_name, type_ctor_literal};
 

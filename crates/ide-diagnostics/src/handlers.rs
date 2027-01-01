@@ -148,6 +148,8 @@ pub mod nested_function_in_parameters;
 pub mod nested_statements;
 pub mod nested_ternary_operator;
 pub mod non_export_methods_in_api_region;
+pub mod non_indexable_type_access;
+pub mod non_recommended_platform_method;
 pub mod non_standard_region;
 pub mod number_of_keys_in_structure_constructor;
 pub mod number_of_optional_params;
@@ -223,6 +225,7 @@ pub mod unbound_form_event_handler;
 pub mod uninitialized_local_variable;
 pub mod union_all;
 pub mod union_field_count_mismatch;
+pub mod union_member_partially_available;
 pub mod unknown_field_in_query;
 pub mod unknown_predefined_value_in_query;
 pub mod unknown_preprocessor_symbol;
@@ -264,6 +267,7 @@ pub mod weaving_annotation_not_applicable;
 pub mod weaving_signature_mismatch;
 pub mod wrong_data_path_for_form_elements;
 pub mod wrong_http_service_handler;
+pub mod wrong_type_function_usage;
 pub mod wrong_use_function_proceed_with_call;
 pub mod wrong_use_of_rollback_transaction_method;
 pub mod wrong_web_service_handler;
@@ -684,6 +688,14 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::MismatchedArgCount => Some(&mismatched_arg_count::METADATA),
         DiagnosticCode::TypeMismatch => Some(&type_mismatch::METADATA),
         DiagnosticCode::TypeMismatchByDocComment => Some(&type_mismatch_by_doc_comment::METADATA),
+        DiagnosticCode::WrongTypeFunctionUsage => Some(&wrong_type_function_usage::METADATA),
+        DiagnosticCode::NonIndexableTypeAccess => Some(&non_indexable_type_access::METADATA),
+        DiagnosticCode::UnionMemberPartiallyAvailable => {
+            Some(&union_member_partially_available::METADATA)
+        }
+        DiagnosticCode::NonRecommendedPlatformMethod => {
+            Some(&non_recommended_platform_method::METADATA)
+        }
         DiagnosticCode::PossiblyUndefinedValue => Some(&possibly_undefined_value::METADATA),
         DiagnosticCode::UnresolvedField => Some(&unresolved_field::METADATA),
         DiagnosticCode::UnresolvedMetadataPath => Some(&unresolved_metadata_path::METADATA),

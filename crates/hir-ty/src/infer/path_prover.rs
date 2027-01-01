@@ -200,23 +200,7 @@ impl<'db> InferenceContext<'db> {
     /// to carry its columns, by the platform type it is. The columns live on the rows, so the
     /// table's own members are the platform's whatever the columns.
     pub(super) fn closed_platform_type_candidate(&self, ty: TypeId) -> Option<String> {
-        match self.db.lookup_type(ty) {
-            TypeKind::PlatformObject(facet) => Some(facet.name.clone()),
-            TypeKind::FormControl { kind, .. } => {
-                let chain = hir_def::ty::form_control_platform_type_chain(*kind);
-                (chain.len() == 1).then(|| chain[0].to_string())
-            }
-            TypeKind::ValueTable(_) => Some("ТаблицаЗначений".to_string()),
-            // These kinds each denote exactly one platform type. The name is what the
-            // attestation list is keyed by; a kind with no attestation simply stays open.
-            TypeKind::Array(_) => Some("Массив".to_string()),
-            TypeKind::Map(_) => Some("Соответствие".to_string()),
-            TypeKind::Structure(_) => Some("Структура".to_string()),
-            TypeKind::ValueList(_) => Some("СписокЗначений".to_string()),
-            TypeKind::Query { .. } => Some("Запрос".to_string()),
-            TypeKind::QueryResultSelection(_) => Some("ВыборкаИзРезультатаЗапроса".to_string()),
-            _ => None,
-        }
+        indexability::closed_platform_type_candidate(self.db, ty)
     }
 
     /// True when every type `receiver_expr` can hold on the paths reaching it is a closed
@@ -368,18 +352,24 @@ impl<'db> InferenceContext<'db> {
                 Some(vec![self.expr_types.get(&expr).copied()?])
             }
             Expr::BinaryOp { lhs, op: hir_def::hir::BinaryOp::Add, .. } if walk.inferred_leaves => {
-                let mut root = ExprId::from_idx(*lhs);
-                while let Expr::BinaryOp { lhs: next, op: hir_def::hir::BinaryOp::Add, .. } =
-                    self.body.expr(root)
-                {
-                    root = ExprId::from_idx(*next);
-                }
-                let types = self.types_on_every_path(root, walk)?;
-                (!types.is_empty()
-                    && types
-                        .iter()
-                        .all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_))))
-                .then(|| vec![self.db.string(None, false)])
+                self.op_types_on_every_path(expr, walk).or_else(|| {
+                    let mut root = ExprId::from_idx(*lhs);
+                    while let Expr::BinaryOp {
+                        lhs: next, op: hir_def::hir::BinaryOp::Add, ..
+                    } = self.body.expr(root)
+                    {
+                        root = ExprId::from_idx(*next);
+                    }
+                    let types = self.types_on_every_path(root, walk)?;
+                    (!types.is_empty()
+                        && types
+                            .iter()
+                            .all(|ty| matches!(self.db.lookup_type(*ty), TypeKind::String(_))))
+                    .then(|| vec![self.db.string(None, false)])
+                })
+            }
+            Expr::BinaryOp { .. } | Expr::UnaryOp { .. } if walk.inferred_leaves => {
+                self.op_types_on_every_path(expr, walk)
             }
             Expr::Path(name) => {
                 let cache_key = (expr, walk.follow_in_place_writes);

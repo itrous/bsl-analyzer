@@ -95,6 +95,7 @@ pub(crate) mod heap_estimate {
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
+            + vec_bytes::<ExprId>(r.open_result_calls.len())
             + r.open_arg_suppressions.heap_bytes()
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
@@ -119,6 +120,7 @@ pub(crate) mod heap_estimate {
             + map_table_bytes::<ExprId, ()>(r.platform_type_ctor_calls.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
+            + vec_bytes::<ExprId>(r.open_result_calls.len())
             + r.open_arg_suppressions.heap_bytes()
             + crate::static_string::result_extras_heap(
                 &r.text_flow,
@@ -275,6 +277,7 @@ pub struct BodyInferenceResult {
     pub(crate) form_data_metadata_calls: Vec<FormDataMetadataCall>,
     /// Sorted `ExprId`s of style constructors proven to decorate only spreadsheet documents.
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
+    pub(crate) open_result_calls: Box<[ExprId]>,
     /// Some value the method returns may have no known type. The return type cannot say so: an
     /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
     /// reference may still hold whatever that arm produced.
@@ -311,6 +314,7 @@ impl BodyInferenceResult {
             return_expr_ids: Vec::new(),
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
+            open_result_calls: Box::default(),
             open_result: false,
             open_arg_suppressions: OpenArgSuppressions::default(),
             platform_type_ctor_calls: FxHashSet::default(),
@@ -348,6 +352,7 @@ pub struct ModuleCodeInferenceResult {
     pub reaching_defs_work_spent: usize,
     pub form_data_metadata_calls: Vec<FormDataMetadataCall>,
     pub(crate) spreadsheet_style_constructors: Box<[ExprId]>,
+    pub(crate) open_result_calls: Box<[ExprId]>,
     pub(crate) open_arg_suppressions: OpenArgSuppressions,
     pub platform_type_ctor_calls: FxHashSet<ExprId>,
 }
@@ -376,6 +381,7 @@ impl Default for ModuleCodeInferenceResult {
             reaching_defs_work_spent: 0,
             form_data_metadata_calls: Vec::new(),
             spreadsheet_style_constructors: Box::default(),
+            open_result_calls: Box::default(),
             open_arg_suppressions: OpenArgSuppressions::default(),
             platform_type_ctor_calls: FxHashSet::default(),
         }
@@ -410,6 +416,7 @@ impl ModuleCodeInferenceResult {
             reaching_defs_work_spent: body.reaching_defs_work_spent,
             form_data_metadata_calls: body.form_data_metadata_calls,
             spreadsheet_style_constructors: body.spreadsheet_style_constructors,
+            open_result_calls: body.open_result_calls,
             open_arg_suppressions: body.open_arg_suppressions,
             platform_type_ctor_calls: body.platform_type_ctor_calls,
         }
@@ -588,6 +595,24 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => &r.call_arg_bindings,
             InferOwnerResult::ModuleCode(r) => &r.call_arg_bindings,
         }
+    }
+
+    pub(crate) fn open_result_calls(&self) -> &[ExprId] {
+        match self {
+            InferOwnerResult::Method(r) => &r.open_result_calls,
+            InferOwnerResult::ModuleCode(r) => &r.open_result_calls,
+        }
+    }
+
+    pub(crate) fn open_arg_suppressions(&self) -> &OpenArgSuppressions {
+        match self {
+            InferOwnerResult::Method(r) => &r.open_arg_suppressions,
+            InferOwnerResult::ModuleCode(r) => &r.open_arg_suppressions,
+        }
+    }
+
+    pub(crate) fn paired_base(&self) -> Option<hir_def::ModuleId> {
+        self.text_flow().paired_base
     }
 
     pub fn is_platform_type_ctor_call(&self, expr: ExprId) -> bool {

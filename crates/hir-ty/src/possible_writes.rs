@@ -257,7 +257,24 @@ pub(crate) fn rebinding_write_reaches(
     read: ExprId,
     stmt: StmtId,
 ) -> bool {
-    let Some(reaching) = defs_reaching_read(body, defs, key, read, stmt) else {
+    rebinding_write_reaches_with_index(db, body, bindings, defs, key, read, stmt, None)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "indexed reaching-defs parameters passed directly without a single-use wrapper"
+)]
+pub(crate) fn rebinding_write_reaches_with_index(
+    db: &dyn HirDatabase,
+    body: &Body,
+    bindings: &[CallArgBinding],
+    defs: &ReachingDefsResult,
+    key: &str,
+    read: ExprId,
+    stmt: StmtId,
+    index: Option<&dataflow::reaching_defs::StatementReadIndex>,
+) -> bool {
+    let Some(reaching) = defs_reaching_read_with_index(body, defs, key, read, stmt, index) else {
         return true;
     };
     reaching.iter().any(|def| {

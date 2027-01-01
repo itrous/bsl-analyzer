@@ -208,11 +208,26 @@ impl<'a> BodyContext<'a> {
         })
     }
 
+    /// Bare callee IDs owned by the platform global surface for policy checks.
+    pub fn policy_platform_global_calls(&self) -> rustc_hash::FxHashSet<hir::ExprId> {
+        self.analysis.provider().policy_platform_global_calls(self.file_id, self.owner)
+    }
+
+    /// Member accesses on union receivers where the member exists only in some
+    /// closed variants and is proven absent in others.
+    pub fn union_member_issues(&self) -> Vec<hir::UnionMemberIssue> {
+        self.analysis.provider().union_member_issues(self.file_id, self.owner)
+    }
+
+    /// Index accesses `base[index]` on receivers whose type is proven not to support indexing.
+    pub fn non_indexable_accesses(&self) -> Vec<hir::NonIndexableAccess> {
+        self.analysis.provider().non_indexable_accesses(self.file_id, self.owner)
+    }
+
     /// Possible desktop and mobile compilation modes for this body.
     pub fn owner_compilation_modes(&self) -> hir::execution_env::CompilationModes {
         self.analysis.provider().owner_compilation_modes(self.file_id, self.owner)
     }
-
     /// Callee ranges in this body resolved by inference to a user method, paired with that
     /// method's declaring module.
     pub fn user_call_modules(&self) -> &rustc_hash::FxHashMap<LocalRange, ModuleId> {

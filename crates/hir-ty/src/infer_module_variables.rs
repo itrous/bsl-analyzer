@@ -738,13 +738,21 @@ impl InferenceContext<'_> {
     ) -> bool {
         let mut root_lhs = ExprId::from_idx(lhs);
         let mut rhs_chain = vec![ExprId::from_idx(rhs)];
-        let mut any_unknown = untyped && self.is_expr_unknown(expr);
+        let mut any_unknown = untyped
+            && !self.is_expr_unknown(root_lhs)
+            && !self.is_expr_unknown(ExprId::from_idx(rhs))
+            && self.is_expr_unknown(expr);
         while let Expr::BinaryOp { lhs: next_lhs, rhs: next_rhs, op: hir_def::hir::BinaryOp::Add } =
             self.body.expr(root_lhs)
         {
-            any_unknown |= untyped && self.is_expr_unknown(root_lhs);
-            rhs_chain.push(ExprId::from_idx(*next_rhs));
-            root_lhs = ExprId::from_idx(*next_lhs);
+            let next_lhs_id = ExprId::from_idx(*next_lhs);
+            let next_rhs_id = ExprId::from_idx(*next_rhs);
+            any_unknown |= untyped
+                && !self.is_expr_unknown(next_lhs_id)
+                && !self.is_expr_unknown(next_rhs_id)
+                && self.is_expr_unknown(root_lhs);
+            rhs_chain.push(next_rhs_id);
+            root_lhs = next_lhs_id;
         }
         if self.is_string_on_every_path(root_lhs) {
             return false;

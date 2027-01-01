@@ -16,6 +16,7 @@ pub mod field_lookup;
 pub mod form_attr;
 pub mod form_items;
 pub mod form_self;
+pub mod indexability;
 pub mod infer;
 pub mod iteration_lookup;
 pub mod lower;
@@ -62,6 +63,7 @@ pub mod temp_file_wrapper;
 pub mod this_object;
 pub mod this_object_attr;
 pub mod type_literal;
+pub mod union_member;
 mod user_call_candidates;
 pub mod value_origin;
 
@@ -88,14 +90,15 @@ pub use hir_def::ty::{
 };
 pub use hir_def::type_ref::{BuiltinTypeRef, TypeRef};
 pub use hir_def::ConfigsDatabase;
+pub use indexability::{non_indexable_accesses, NonIndexableAccess};
 pub use infer::{
     owner_compilation_modes, owner_possible_env_modes, routed_owner_compilation_modes,
-    unshadowed_platform_global_calls, ArgCountVersionLimit, BareNameGap, BareNameOrigin,
-    BareNameResolution, BareNameUse, BodyInferenceResult, CallArgBinding, CandidateCallBinding,
-    EnvCalleeKind, EnvMemberKind, FormDataMetadataCall, ImplicitDatabaseReadKind,
-    ImplicitLocalAssignment, ImplicitLocalInfo, InferOwnerResult, InferenceContext,
-    InferenceDiagnostic, InferenceResult, ModuleCodeInferenceResult, RefPresentationCause,
-    UninitializedPath, UnresolvedMethodKind,
+    unshadowed_platform_global_calls, unshadowed_platform_global_calls_for_policy,
+    ArgCountVersionLimit, BareNameGap, BareNameOrigin, BareNameResolution, BareNameUse,
+    BodyInferenceResult, CallArgBinding, CandidateCallBinding, EnvCalleeKind, EnvMemberKind,
+    FormDataMetadataCall, ImplicitDatabaseReadKind, ImplicitLocalAssignment, ImplicitLocalInfo,
+    InferOwnerResult, InferenceContext, InferenceDiagnostic, InferenceResult,
+    ModuleCodeInferenceResult, RefPresentationCause, UninitializedPath, UnresolvedMethodKind,
 };
 pub use lower::type_string::comment_declares_a_type;
 pub use lower::TyLoweringContext;
@@ -138,3 +141,4 @@ pub use platform_resolution::{
 pub use static_string::{extract_language_entries, resolve_static_strings, StaticStringValue};
 pub use subtype::{is_assignable, is_coercible_to, is_ref_ty};
 pub use temp_file_wrapper::deleted_by_wrapper_calls;
+pub use union_member::{union_member_issues, UnionMemberIssue};

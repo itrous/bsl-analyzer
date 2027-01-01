@@ -404,6 +404,22 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "known bug: message embeds argument counts from resolved callee",
     ),
     (DiagnosticCode::TypeMismatch, "known bug: message embeds localized type names"),
+    (
+        DiagnosticCode::WrongTypeFunctionUsage,
+        "message embeds localized type name and RU/EN function spelling, by design",
+    ),
+    (
+        DiagnosticCode::NonIndexableTypeAccess,
+        "message embeds localized receiver type name, by design",
+    ),
+    (
+        DiagnosticCode::UnionMemberPartiallyAvailable,
+        "message embeds member name and localized missing type names, by design",
+    ),
+    (
+        DiagnosticCode::NonRecommendedPlatformMethod,
+        "message names the global platform method exactly as the source spells it, by design",
+    ),
     (DiagnosticCode::PossiblyUndefinedValue, "known bug: message embeds localized type names"),
     (DiagnosticCode::TypeMismatchByDocComment, "known bug: message embeds localized type names"),
     (DiagnosticCode::UnresolvedField, "known bug: message embeds field/type names"),
@@ -1055,7 +1071,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 262, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 266, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

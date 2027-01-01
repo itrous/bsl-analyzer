@@ -179,35 +179,7 @@ impl<'db> InferenceContext<'db> {
     }
 
     pub(super) fn proven_platform_global_calls(&mut self) -> FxHashSet<ExprId> {
-        self.global_export_map();
-        if self.in_dead_branch
-            || self.in_dead_mode
-            || !self.db.workspace_load_complete()
-            || self.global_surface_incomplete
-            || self.implicit_self_surface_blocks_global_call_proof()
-        {
-            return FxHashSet::default();
-        }
-        let calls: Vec<_> = self
-            .body
-            .exprs_iter()
-            .filter_map(|(call, expression)| {
-                let Expr::Call { callee, args } = expression else { return None };
-                let callee = ExprId::from_idx(*callee);
-                let Expr::Path(name) = self.body.expr(callee) else { return None };
-                (!self.body.is_recovered(call) && !self.body.is_recovered(callee))
-                    .then(|| (callee, name.clone(), args.len()))
-            })
-            .collect();
-        calls
-            .into_iter()
-            .filter_map(|(callee, name, argument_count)| {
-                (platform_global_is_callable(&name)
-                    && !self.is_call_name_shadowed(&name)
-                    && !self.bare_receiver_shadows_global_call(&name, argument_count))
-                .then_some(callee)
-            })
-            .collect()
+        self.platform_global_calls_matching(false)
     }
 
     pub(super) fn proven_call_effects(&mut self) -> FxHashMap<ExprId, CallEffect> {

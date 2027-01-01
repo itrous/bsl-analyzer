@@ -15,6 +15,7 @@ pub(crate) const INFERENCE_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MismatchedArgCount,
     DiagnosticCode::TypeMismatch,
     DiagnosticCode::TypeMismatchByDocComment,
+    DiagnosticCode::WrongTypeFunctionUsage,
     DiagnosticCode::PossiblyUndefinedValue,
     DiagnosticCode::UnresolvedField,
     DiagnosticCode::UnresolvedMetadataPath,
@@ -93,6 +94,7 @@ const ARG_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MismatchedArgCount,
     DiagnosticCode::TypeMismatch,
     DiagnosticCode::TypeMismatchByDocComment,
+    DiagnosticCode::WrongTypeFunctionUsage,
     DiagnosticCode::PossiblyUndefinedValue,
 ];
 
@@ -136,6 +138,20 @@ fn dispatch_local(
     acc: &mut Vec<Diagnostic<LocalRange>>,
 ) {
     for diag in diags {
+        if let InferenceDiagnostic::WrongTypeFunctionUsage { callee, actual, is_english, .. } = diag
+        {
+            if let Some(callee_range) = source_map.expr_range(*callee) {
+                if let Some(d) = handlers::wrong_type_function_usage::from_hir(
+                    *actual,
+                    *is_english,
+                    callee_range,
+                    ctx,
+                ) {
+                    acc.push(d);
+                }
+            }
+            continue;
+        }
         let Some(range) = diagnostic_range(source_map, diag) else {
             tracing::debug!(?diag, "dropping inference diagnostic: ExprId has no range");
             continue;
@@ -153,6 +169,7 @@ fn diagnostic_expr(diag: &InferenceDiagnostic) -> ExprId {
         InferenceDiagnostic::UnresolvedBareCall { expr, .. } => *expr,
         InferenceDiagnostic::MismatchedArgCount { call_expr, .. } => *call_expr,
         InferenceDiagnostic::TypeMismatch { expr, .. }
+        | InferenceDiagnostic::WrongTypeFunctionUsage { expr, .. }
         | InferenceDiagnostic::PropertyAssignmentTypeMismatch { expr, .. } => *expr,
         InferenceDiagnostic::UnresolvedField { expr, .. } => *expr,
         InferenceDiagnostic::UnresolvedMetadataPath { expr, .. } => *expr,
@@ -246,6 +263,7 @@ fn dispatch_inference_diagnostic(
                 })
             }
         }
+        InferenceDiagnostic::WrongTypeFunctionUsage { .. } => None,
         InferenceDiagnostic::PropertyAssignmentTypeMismatch { expected, actual, .. } => {
             handlers::type_mismatch::from_property_assignment_hir(*expected, *actual, range, ctx)
         }

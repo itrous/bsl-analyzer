@@ -100,29 +100,51 @@ pub fn unshadowed_platform_global_calls<'db>(
         .unwrap_or_default()
 }
 
-/// The names among `names` that a declaration of the module, of the global context, or of the
-/// implicit receiver (such as an ordinary form's main-attribute object) takes over from the
-/// platform, or cannot be proven platform-owned due to unread surfaces. Reads only the owner's
-/// own body so per-method Salsa queries keep their isolation.
+/// The names among `names` that a declaration of the module (or its paired base module in an
+/// extension), of the global context, or of the implicit receiver takes over from the platform,
+/// or cannot be proven platform-owned due to unread surfaces or torn preprocessor headers.
 pub(crate) fn shadowed_call_names(
     db: &dyn HirDatabase,
     file_id: FileId,
     owner: DefWithBodyId,
+    paired_base: Option<hir_def::ModuleId>,
     names: &[Name],
 ) -> Vec<Name> {
-    let mut context = match owner {
-        DefWithBodyId::Method(local_id) => {
-            let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
-            if db.interface_method(method).is_none() {
-                return Vec::new();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut context = if let Some(base) = paired_base {
+        let ext_method = match owner {
+            DefWithBodyId::Method(local_id) => {
+                let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
+                db.interface_method(method).map(|_| MethodIdInput::new(db, method))
             }
-            let input = MethodIdInput::new(db, method);
-            InferenceContext::new_for_method(db, input, db.method_body_ref(input))
-        }
-        DefWithBodyId::ModuleCode => {
+            DefWithBodyId::ModuleCode => None,
+        };
+        let body = if let Some(input) = ext_method {
+            Arc::clone(db.method_body_ref(input))
+        } else {
             let lower =
                 hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
-            InferenceContext::new_for_module_code(db, file_id, &lower.body)
+            Arc::clone(&lower.body)
+        };
+        let ctx_owner = if ext_method.is_some() { owner } else { DefWithBodyId::ModuleCode };
+        InferenceContext::new_weaving(db, file_id, base, ctx_owner, &body)
+    } else {
+        match owner {
+            DefWithBodyId::Method(local_id) => {
+                let method = hir_def::MethodId { module: hir_def::ModuleId { file_id }, local_id };
+                if db.interface_method(method).is_none() {
+                    return Vec::new();
+                }
+                let input = MethodIdInput::new(db, method);
+                InferenceContext::new_for_method(db, input, db.method_body_ref(input))
+            }
+            DefWithBodyId::ModuleCode => {
+                let lower =
+                    hir_def::queries::module_code_lower_query(db, FileIdInput::new(db, file_id));
+                InferenceContext::new_for_module_code(db, file_id, &lower.body)
+            }
         }
     };
     names.iter().filter(|name| context.is_guard_call_shadowed(name)).cloned().collect()
@@ -704,6 +726,7 @@ pub fn infer_weaving<'db>(
             &Arc::new(body.clone()),
         );
         ctx.apply_routed_env(weaving_body_env(db, wid, &proceed, owner));
+        ctx.proceed_base = proceed.base_methods.get(&local_id).copied();
         if let Some(ret) = proceed.returns.get(&local_id) {
             ctx.set_proceed_return(*ret);
         }

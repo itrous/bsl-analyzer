@@ -532,6 +532,9 @@ impl<'db> InferenceContext<'db> {
                     // and the base-method arity is enforced here instead. Both apply only inside a
                     // `&Вместо` interceptor (`proceed_*` are `None` everywhere else → no change).
                     if is_proceed_with_call_name(&name) {
+                        if let Some(base_method) = self.proceed_base {
+                            self.user_call_targets.entry(callee).or_default().push(base_method);
+                        }
                         if let Some(proceed_ty) = self.proceed_return {
                             for candidate in candidates.signatures_mut() {
                                 candidate.return_ty = proceed_ty;

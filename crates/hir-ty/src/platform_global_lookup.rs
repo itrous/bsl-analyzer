@@ -11,6 +11,13 @@ use syntax::TextSize;
 
 use crate::db::HirDatabase;
 
+/// Canonical `(russian, english)` names of a platform global function matching `name`
+/// (case-insensitive in either language), or `None` if unknown to the platform snapshot.
+pub fn global_function_names(name: &str) -> Option<(&'static str, &'static str)> {
+    let function = bsl_platform::PlatformDataInner::instance().get_global_function(name)?;
+    Some((function.name.as_str(), function.english_name.as_str()))
+}
+
 pub(crate) enum PlatformGlobalLookup {
     Resolved { ty: TypeId, env: EnvFlags },
     KnownContainerMissingMember,
