@@ -24,6 +24,7 @@ mod id;
 mod read_label;
 mod resolve;
 
+pub use completeness::folded_scope_for_path;
 pub use resolve::{
     rank_resolve_candidates, resolve_name_segment, split_resolve_prefix, ResolveCandidate,
     ResolveRanker, ResolveResult,
@@ -1379,7 +1380,7 @@ pub fn build_workspace_graph_rows(
         emit(&proj.edges, &mut summary, &mut seen_aux, sink)?;
         completeness::encode_unresolved_calls(
             proj.unresolved,
-            proj.unresolved_declared_common,
+            proj.unresolved_without_body,
             paths,
             &mut unresolved_calls,
         );
@@ -1520,16 +1521,6 @@ pub fn build_workspace_graph_rows(
 /// reverse-index lookup key by the same scope the build recorded.
 pub fn scope_for_path(path: &str) -> Option<String> {
     module_key_for_path(path).map(|k| encode_scope(&k))
-}
-
-/// Folded durable scope for a common module path. Used for reverse references
-/// captured from semantic qualified calls when the declared module has no body
-/// path yet; Unicode case folding must happen in Rust rather than SQLite `lower()`.
-pub fn folded_common_scope_for_path(path: &str) -> Option<String> {
-    match module_key_for_path(path)? {
-        hir::ModuleKey::Common { name } => Some(format!("common/{}", name.fold_lower())),
-        _ => None,
-    }
 }
 
 /// Stable order keeps the persisted safety keys comparable across builds.
@@ -1698,7 +1689,7 @@ pub fn reproject_changed_modules(
     let mut unresolved_calls = Vec::new();
     completeness::encode_unresolved_calls(
         call_proj.unresolved,
-        call_proj.unresolved_declared_common,
+        call_proj.unresolved_without_body,
         paths,
         &mut unresolved_calls,
     );
