@@ -156,7 +156,8 @@ pub fn resolve(
     let mut body = serde_json::Map::new();
     body.insert("query".into(), json!(query));
     let completeness =
-        crate::tools::name_answer::NameAnswer::render(db, roots, &found).insert_into(&mut body);
+        crate::tools::name_answer::NameAnswer::render(db, roots, &found, graph.failure())
+            .insert_into(&mut body);
     (Value::Object(body), completeness)
 }
 

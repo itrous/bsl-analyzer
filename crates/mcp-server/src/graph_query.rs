@@ -243,11 +243,12 @@ pub struct GraphNameSource<'a> {
     graph: Option<&'a GraphDb>,
     roots: Option<&'a bsl_search::WorkspaceRoots>,
     state: ide::ProviderState,
+    failure: Option<String>,
 }
 
 impl<'a> GraphNameSource<'a> {
     pub fn answering(graph: &'a GraphDb, roots: Option<&'a bsl_search::WorkspaceRoots>) -> Self {
-        Self { graph: Some(graph), roots, state: ide::ProviderState::Answered }
+        Self { graph: Some(graph), roots, state: ide::ProviderState::Answered, failure: None }
     }
 
     /// The graph cannot answer, and the reason travels into the report.
@@ -257,7 +258,12 @@ impl<'a> GraphNameSource<'a> {
             ide::ProviderState::Answered,
             "an absent graph cannot be reported as having answered",
         );
-        Self { graph: None, roots: None, state }
+        Self { graph: None, roots: None, state, failure: None }
+    }
+
+    /// No graph will appear in this process however long the caller waits; `failure` says why.
+    pub fn failed(failure: String) -> Self {
+        Self { failure: Some(failure), ..Self::absent(ide::ProviderState::Failed) }
     }
 }
 
@@ -304,6 +310,10 @@ impl ide::ExternalNameSource for GraphNameSource<'_> {
 
     fn state(&self) -> ide::ProviderState {
         self.state
+    }
+
+    fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn categories(&self) -> &'static [ide::NameCategory] {

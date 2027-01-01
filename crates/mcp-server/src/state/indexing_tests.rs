@@ -982,6 +982,14 @@ async fn search_code_names_the_failure_of_an_index_that_did_not_open() {
     assert_eq!(data["reasonCode"], targets(&state)[0]["reason_code"], "one reason, two places");
     assert!(data.get("retry_after_ms").is_none(), "{data}");
     assert!(refused.message.contains("not a database"), "the cause is named: {}", refused.message);
+    // The cache directory is named after a hash, so the file is not one to be found by guessing.
+    let file = layout.search_db_path().display().to_string();
+    assert!(refused.message.contains(&file), "the file is named: {}", refused.message);
+    assert_eq!(
+        crate::tools::search::index_initialization(&state, McpProfile::Workspace),
+        crate::tools::search::EmptyIndex::Refused(refused.message.to_string()),
+        "`status` gives the same reason"
+    );
 
     // A newer generation took the workspace meanwhile: reconnecting helps, whatever failed here.
     std::fs::write(layout.lease_path(), foreign_lease(99)).unwrap();
