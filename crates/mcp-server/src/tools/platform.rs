@@ -93,7 +93,7 @@ pub(crate) fn list_platform(
     name: Option<&str>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let needle = name.map(str::to_lowercase);
+    let needle = name.map(|q| display_type_name(q).to_lowercase());
     let entries: Vec<&CatalogEntry> = platform_catalog(platform)
         .entries
         .iter()
@@ -1531,7 +1531,9 @@ fn search_member_of_type(
     }
     if let Some(owner) = platform.get_type(type_name) {
         if is_name_pattern(&owner.name) {
-            if let Some(card) = lookup_template_member(platform, owner, member_name) {
+            if let Some(card) = lookup_direct_member(platform, &owner.english_name, member_name)
+                .or_else(|| lookup_template_member(platform, owner, member_name))
+            {
                 return Ok(card);
             }
         } else if !platform.is_ambiguous_type_name(type_name) {
@@ -3351,6 +3353,66 @@ mod tests {
             bsl_syntax_help_by_reference_id(pattern["reference_id"].as_str().unwrap(), 50_000)
                 .unwrap();
         assert_eq!(structured(&by_id)["name"], pattern["name"]);
+
+        let escaped = list_platform(
+            Some(PlatformReferenceKind::Type),
+            Some("AccountingRegisterManager.&lt;Accounting register name&gt;"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&escaped)["total"], 1, "escaped query must keep matching");
+        let decoded = list_platform(
+            Some(PlatformReferenceKind::Type),
+            Some("AccountingRegisterManager.<Accounting register name>"),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(structured(&decoded)["total"], 1, "decoded query must match");
+    }
+
+    #[test]
+    fn syntax_help_preserves_exact_property_owner_for_decoded_template_type() {
+        let corpus = serde_json::json!({
+            "types": [
+                {
+                    "name": "ДокументОбъект.&lt;Имя документа&gt;",
+                    "english_name": "DocumentObject.&lt;Document name&gt;"
+                },
+                {
+                    "name": "ДокументОбъект.&lt;Другой документ&gt;",
+                    "english_name": "DocumentObject.&lt;Other document&gt;"
+                }
+            ],
+            "properties": [
+                {
+                    "id": 1,
+                    "type_name": "DocumentObject.&lt;Document name&gt;",
+                    "name": "Код",
+                    "english_name": "Code"
+                },
+                {
+                    "id": 2,
+                    "type_name": "DocumentObject.&lt;Other document&gt;",
+                    "name": "Код",
+                    "english_name": "Code"
+                }
+            ]
+        });
+        let snapshot = bsl_platform::PlatformSnapshot::from_corpus_json_with_overlays(
+            corpus.to_string().as_bytes(),
+            r#"{"schema_version":1,"method_parameter_overrides":[]}"#,
+        )
+        .unwrap();
+        let mut help = bsl_platform::PlatformHelp::missing(
+            bsl_platform::PlatformHelpRequest::Unselected,
+            "fixture",
+        );
+        help.snapshot = snapshot;
+        let platform = PlatformDataInner::from_help(help);
+        let second = reference_for_property(&platform, &platform.all_properties()[1]);
+        let opened =
+            super::bsl_syntax_help(&platform, &second.name, Some(&second.owner), 6_000).unwrap();
+        assert_eq!(structured(&opened)["owner_type"], "DocumentObject.<Other document>");
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not
@@ -3579,7 +3641,7 @@ mod catalog_equivalence {
         name: Option<&str>,
         max_output_tokens: usize,
     ) -> Result<CallToolResult, McpError> {
-        let needle = name.map(str::to_lowercase);
+        let needle = name.map(|q| display_type_name(q).to_lowercase());
         let mut items: Vec<_> = references
             .iter()
             .filter(|item| kind.is_none_or(|kind| item.kind == kind))

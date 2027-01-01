@@ -327,6 +327,19 @@ mod tests {
             let help = help.structured_content.unwrap();
             assert_ne!(help["status"], "not_found", "{address}");
         }
+
+        let shown = answer
+            .candidates
+            .iter()
+            .find_map(|c| c["display"].as_str().filter(|s| s.contains(".<")))
+            .unwrap();
+        let again = ide::lookup_names(
+            &db,
+            &ide::NameQuery::new(shown, 50).with_categories(&[ide::NameCategory::PlatformMember]),
+            &[],
+        );
+        assert_eq!(again.total, 1, "published display {shown:?} must round-trip in lookup_names");
+        assert_eq!(again.candidates[0].match_tier, ide::NameMatchTier::Exact);
     }
 
     /// Four closed vocabularies leave this crate on the wire, and their only
