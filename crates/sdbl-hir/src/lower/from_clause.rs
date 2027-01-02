@@ -89,7 +89,12 @@ impl LoweringContext<'_> {
             for (query_index, query) in queries.into_iter().enumerate() {
                 self.scope.push_derived_table_frame();
 
-                let prior: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
+                let prior: Vec<&SdblHir> =
+                    if query_index > 0 && super::has_trailing_output_clause(&query) {
+                        all_hirs.iter().map(|hir| hir.as_ref()).collect()
+                    } else {
+                        Vec::new()
+                    };
                 let union_outputs =
                     if query_index == 0 { None } else { Some(all_fields.as_slice()) };
                 let nested_hir = self.lower_query(
@@ -135,6 +140,7 @@ impl LoweringContext<'_> {
                     name: alias_name.map(|a| a.to_string()).unwrap_or_default(),
                     fields: all_fields.into_iter().map(|(_, f)| f).collect(),
                     field_model_complete: self.resolver.is_some() && names_known,
+                    schema_complete: names_known,
                 }),
                 is_virtual_table: false,
                 virtual_table_params: Vec::new(),
@@ -439,6 +445,7 @@ impl LoweringContext<'_> {
                         name: temp_table.name.clone(),
                         fields: temp_table.fields.clone(),
                         field_model_complete: temp_table.field_model_complete,
+                        schema_complete: temp_table.schema_complete,
                     }),
                 );
             }

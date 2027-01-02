@@ -749,6 +749,7 @@ pub enum ResolvedTable {
         name: String,
         fields: Vec<FieldDef>,
         field_model_complete: bool,
+        schema_complete: bool,
     },
 }
 

@@ -29,35 +29,17 @@ pub(crate) fn table_matches_full_path_prefix(table: &TableRef, parts: &[Name]) -
 
 impl Scope<'_> {
     /// True when `table`'s listed fields are exhaustive enough to prove that an unlisted bare
-    /// column cannot come from `table`:
-    /// - a derived table whose first `SELECT` projection has no `*`, parse error, or inline table
-    ///   (later `UNION` branches inherit column names exclusively from the first projection);
-    /// - a temporary table registered with `schema_complete`;
-    /// - any resolved table with `field_model_complete()`.
+    /// column cannot come from `table`.
     pub(crate) fn table_has_closed_fields(&self, table: &TableRef) -> bool {
-        if let Some(first) = table.subquery.first() {
-            let Some(resolved) = table.metadata.as_ref() else {
-                return false;
-            };
-            if resolved.field_model_complete() {
-                return true;
-            }
-            return self.metadata.is_none()
-                && !first.select.fields.is_empty()
-                && resolved.fields().len() == first.select.fields.len()
-                && resolved.fields().iter().all(|f| !f.provisional);
+        match table.metadata.as_ref() {
+            Some(crate::hir::ResolvedTable::TempTable {
+                field_model_complete,
+                schema_complete,
+                ..
+            }) => *field_model_complete || *schema_complete,
+            Some(resolved) => resolved.field_model_complete(),
+            None => false,
         }
-        if let Some(resolved) = table.metadata.as_ref() {
-            if resolved.field_model_complete() {
-                return true;
-            }
-            if matches!(resolved, crate::hir::ResolvedTable::TempTable { .. }) {
-                return self
-                    .find_temp_table(table.full_name.as_str())
-                    .is_some_and(|tt| tt.schema_complete);
-            }
-        }
-        false
     }
 
     /// True when `parts` resolves to a source or column belonging to an enclosing query frame

@@ -232,8 +232,11 @@ fn lower_sdbl_to_hir_impl(
             if let Some(union_query) = union_clause.query() {
                 ctx.scope.push_frame();
 
-                let prior: Vec<&crate::hir::SdblHir> =
-                    sdbl_queries[first_member..].iter().map(|q| &q.hir).collect();
+                let prior: Vec<&crate::hir::SdblHir> = if has_trailing_output_clause(&union_query) {
+                    sdbl_queries[first_member..].iter().map(|q| &q.hir).collect()
+                } else {
+                    Vec::new()
+                };
                 let query_hir = ctx.lower_query(
                     &union_query,
                     true,
@@ -542,6 +545,11 @@ fn collect_parameter_sources(
             }
         }
     }
+}
+
+pub(super) fn has_trailing_output_clause(query: &syntax::ast::SdblQuery) -> bool {
+    query.order_by_clause().is_some()
+        || query.syntax().children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY)
 }
 
 impl LoweringContext<'_> {

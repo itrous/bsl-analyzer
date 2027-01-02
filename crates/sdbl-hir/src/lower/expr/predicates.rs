@@ -99,9 +99,14 @@ impl LoweringContext<'_> {
                     for union_clause in subquery.union_clauses() {
                         if let Some(union_query) = union_clause.query() {
                             self.scope.push_frame();
-                            let prior: Vec<&SdblHir> = std::iter::once(&main_hir)
-                                .chain(union_entries.iter().map(|(_, _, hir)| hir))
-                                .collect();
+                            let prior: Vec<&SdblHir> =
+                                if super::super::has_trailing_output_clause(&union_query) {
+                                    std::iter::once(&main_hir)
+                                        .chain(union_entries.iter().map(|(_, _, hir)| hir))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
                             let union_hir = self.lower_query(
                                 &union_query,
                                 true,

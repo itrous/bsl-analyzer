@@ -660,4 +660,29 @@ fn union_derived_and_temp_tables_keep_platform_column_names_and_merged_types() {
         "provisional subquery column must not trigger GroupingError under Д.*: {:?}",
         pkg.all_diagnostics().collect::<Vec<_>>()
     );
+
+    // An aliased inline table or SKD query extension leaves the derived table's schema open even
+    // without metadata, so an unqualified column in an inner subquery must not resolve through it
+    // to an outer frame's column of another type.
+    let open_inline_table_subquery = r#"
+        SELECT 1 AS Code INTO TT;
+        SELECT A.Code
+        FROM TT AS A
+        WHERE A.Code IN (
+            SELECT 1
+            FROM (
+                SELECT З.Товары.(НомерСтроки КАК НомерСтроки) КАК Товары
+                FROM Документ.Задание AS З
+            ) AS B
+            WHERE Code LIKE "A%"
+        )
+    "#;
+    let parsed = parser::parse_sdbl(open_inline_table_subquery);
+    assert!(!parsed.has_errors());
+    let pkg = lower_sdbl_to_hir(&parsed, None);
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::TypeMismatch { .. })),
+        "aliased InlineTable subquery must remain open without metadata: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
 }

@@ -189,6 +189,7 @@ impl ScopeProvider for DbScopeProvider<'_> {
                         name: temp_name.to_string(),
                         fields: temp_fields,
                         field_model_complete: false,
+                        schema_complete: false,
                     }),
                     is_virtual_table: false,
                     virtual_table_params: Vec::new(),

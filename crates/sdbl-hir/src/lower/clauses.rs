@@ -240,6 +240,7 @@ impl LoweringContext<'_> {
                 name: String::new(),
                 fields,
                 field_model_complete: false,
+                schema_complete: false,
             }),
             is_virtual_table: false,
             virtual_table_params: Vec::new(),
