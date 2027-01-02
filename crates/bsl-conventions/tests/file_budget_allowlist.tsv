@@ -68,7 +68,7 @@ crates/mcp-server/src/diagnostics_state/resident.rs	1950
 crates/mcp-server/src/graph/debt.rs	2200
 crates/mcp-server/src/graph/snapshot.rs	1550
 crates/mcp-server/src/graph/state.rs	2800
-crates/mcp-server/src/graph_db.rs	3000
+crates/mcp-server/src/graph_db.rs	2781
 crates/mcp-server/src/graph_pg_overlay.rs	1317
 crates/mcp-server/src/graph_query.rs	2250
 crates/mcp-server/src/lib.rs	4050
