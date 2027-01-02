@@ -23,18 +23,8 @@ pub fn find_references<DB: RootDatabase>(
 ) -> Vec<Location> {
     let _span = tracing::info_span!("find_references", ?file_id).entered();
 
-    let parse = db.parse(file_id);
-    let root = parse.syntax_node();
-
-    let token = match root.token_at_offset(offset).right_biased() {
-        Some(t) if t.kind().is_name_token() => t,
-        _ => return Vec::new(),
-    };
-
-    let sema = Semantics::new(db);
-    let symbol = match sema.symbol_for_token(file_id, &token) {
-        Some(symbol) => symbol,
-        None => return Vec::new(),
+    let Some(symbol) = symbol_at(db, file_id, offset) else {
+        return Vec::new();
     };
 
     let scope = symbol.reference_scope(db);
@@ -115,8 +105,7 @@ fn for_each_reference_token_in_file<DB: RootDatabase>(
         return;
     }
 
-    let parse = db.parse(file_id);
-    let root = parse.syntax_node();
+    let root = reference_tree(db, file_id);
     // Share one FileSymbolCtx across every occurrence in the file so per-file
     // caches (`method_ranges`, `shadowed_field_bases`, etc.)
     // are computed once instead of rebuilt per token.
@@ -808,9 +797,8 @@ fn resolve_by_text(
 
     let mut anchors: Vec<AnchorCandidate> = Vec::new();
     let mut capped = false;
-    let sema = Semantics::new(db);
     for token in tokens {
-        let Some(symbol) = sema.symbol_for_token(file_id, &token) else { continue };
+        let Some(symbol) = symbol_at(db, file_id, token.text_range().start()) else { continue };
         let asked_for = line.is_some_and(|asked| asked == line_of(&token));
         if let Some(known) = anchors.iter_mut().find(|known| same_anchor(&known.symbol, &symbol)) {
             // A later token of a symbol already known replaces the stored one only when it
@@ -898,10 +886,21 @@ fn enclosing_method_range(token: &syntax::SyntaxToken) -> Option<TextRange> {
         .map(|node| node.text_range())
 }
 
-fn symbol_at(db: &RootDatabaseImpl, file_id: FileId, offset: TextSize) -> Option<SemanticSymbol> {
-    let parse = db.parse(file_id);
-    let root = parse.syntax_node();
-    let token = root.token_at_offset(offset).right_biased()?;
+/// The tree occurrences are resolved in: what an extension method inserts is code there,
+/// at the offsets of the file.
+pub(crate) fn reference_tree<DB: RootDatabase>(db: &DB, file_id: FileId) -> syntax::SyntaxNode {
+    match hir::inserted_code(db, file_id) {
+        Some(code) => code.parse.syntax_node(),
+        None => db.parse(file_id).syntax_node(),
+    }
+}
+
+pub(crate) fn symbol_at<DB: RootDatabase>(
+    db: &DB,
+    file_id: FileId,
+    offset: TextSize,
+) -> Option<SemanticSymbol> {
+    let token = reference_tree(db, file_id).token_at_offset(offset).right_biased()?;
     if !token.kind().is_name_token() {
         return None;
     }

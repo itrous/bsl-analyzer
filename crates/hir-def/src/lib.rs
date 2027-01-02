@@ -15,6 +15,7 @@ pub mod extension_merge;
 pub mod graph_index;
 pub(crate) mod heap_estimate;
 pub mod hir;
+mod inserted_code;
 mod intercepted_calls;
 pub mod item_tree;
 pub mod method_body;
@@ -56,6 +57,7 @@ pub use body::{
 };
 pub use call_hierarchy_index::{CallHierarchyReverseIndex, MethodCallPair};
 pub use hir::{BinaryOp, Binding, Expr, IfStmt, Literal, Stmt, UnaryOp};
+pub use inserted_code::{inserted_code, InsertedCode};
 
 pub use cfg_types::{
     BindingId, ExprId, IdConversion, LocalOffset, LocalRange, MethodOffset, StmtId,
@@ -774,7 +776,17 @@ impl ModuleBodies {
     pub(crate) fn method_env_scope(&self, key: MethodKey) -> crate::common_module_ref::EnvScope {
         self.bodies
             .get(&key)
-            .and_then(|entry| self.method_env_scopes.get(&entry.base).copied())
+            .map(|entry| self.method_env_scope_at(entry.base))
+            .unwrap_or(crate::common_module_ref::EnvScope::all())
+    }
+
+    pub(crate) fn method_env_scope_at(
+        &self,
+        base: MethodOffset,
+    ) -> crate::common_module_ref::EnvScope {
+        self.method_env_scopes
+            .get(&base)
+            .copied()
             .unwrap_or(crate::common_module_ref::EnvScope::all())
     }
 

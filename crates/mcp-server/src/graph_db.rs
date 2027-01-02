@@ -137,34 +137,19 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 40: an exchange plan no longer reserves catalog names (`Владелец`, `Родитель`, `ЭтоГруппа`,
 // `Предопределенный`, `ИмяПредопределенныхДанных`), so its own attribute of such a name is a node
 // with query edges. Older graphs lack both for unchanged sources.
-// 41: a variable set to `Неопределено` on one path and to a common module on another keeps the
-// module where the paths join. Older graphs lack those `call` edges and hold
-// `dynamic_calls` rows in their place while the sources they were built from still match, so
-// they must be rebuilt before serving.
-// 42: composite `(from_id, kind)` / `(to_id, kind)` indexes on `edges` accelerate filtered
-// `neighbors` queries (`edge_kinds=["subsystem_membership"]`, etc.) without scanning all edges
-// of a hot node.
-// 43: `resolve_chunks` stores prefix-grouped node ids (including synthesized `module/<scope>`
-// ids) for parallel bounded-memory `graph(action="resolve")`.
-// 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
-// those rows a patch of an older graph never finds the module that attaches the handler.
-// 45: object and dependent IDs use the declared spelling whenever it is unambiguous, and
-// patching one form's module keeps the elements of namesake forms that share its node (base
-// and extension). Version-44 graphs can lack those elements or depend on first-reference
-// casing while every source fingerprint matches, so they must be rebuilt before serving.
-// 46: a piece of a query text concatenated with a run-time value yields the `query_ref` edges of
-// every query in it, not only of a piece whose first word starts a query. Older graphs lack
-// those edges for unchanged sources, so they must be rebuilt before serving.
-// 47: `unresolved_calls` stores canonical folded scopes for common/manager modules, including
-// manager calls of objects without a manager module. Older graphs lack those rows or store
-// unfolded scopes, so they must be rebuilt before serving.
+// 41..47: `Неопределено`-branch common-module join; composite `(from_id, kind)`/`(to_id, kind)`
+// edge indexes; `resolve_chunks`; idle-handler `unresolved_calls`; declared-spelling aux IDs and
+// namesake form elements; concatenated dynamic-text `query_ref`; folded `unresolved_calls` scopes.
 // 48: `query_ref` edges include the names a query gains from text appended to its holder by a
 // later assignment (`Запрос.Текст = Запрос.Текст + "..."`). An older graph lacks those edges, and
 // no fingerprint moves for unchanged sources.
 // 49: `ПродолжитьВызов` inside an `&Вместо` interceptor is a `call` edge to the method it
 // replaces. Older graphs lack those edges, and the `unresolved_calls` rows of the interceptors
 // without an original, for unchanged sources.
-pub(crate) const SCHEMA_VERSION: u32 = 49;
+// 50: what a `#Вставка` block of an extension method calls and reads is an edge of that method.
+// Older graphs lack those edges, and the `unresolved_calls` and `dynamic_calls` rows of such
+// blocks, for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 50;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
