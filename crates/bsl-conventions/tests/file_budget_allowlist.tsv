@@ -66,7 +66,6 @@ crates/mcp-server/src/cache.rs	1150
 crates/mcp-server/src/diagnostics_state/drift.rs	2600
 crates/mcp-server/src/diagnostics_state/lifecycle.rs	1150
 crates/mcp-server/src/diagnostics_state/resident.rs	1950
-crates/mcp-server/src/graph/build.rs	4400
 crates/mcp-server/src/graph/debt.rs	2200
 crates/mcp-server/src/graph/snapshot.rs	1550
 crates/mcp-server/src/graph/state.rs	2800
