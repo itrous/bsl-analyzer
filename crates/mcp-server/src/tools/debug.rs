@@ -436,17 +436,32 @@ pub fn debug_locals(
         }
         return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
     }
-    let mut out = format!("# Local Variables (stack level {})\n\n", level);
-    let _ = writeln!(out, "| Name | Type | Value |");
-    let _ = writeln!(out, "|------|------|-------|");
-    for v in &vars {
-        let expandable = if v.expandable { " >" } else { "" };
-        let _ = writeln!(out, "| {}{expandable} | {} | {} |", v.name, v.type_name, v.value);
-    }
+    let mut out = format_locals(level, &vars);
     if !warnings.is_empty() {
         out.push_str(&warnings);
     }
     Ok(text_within_budget(out, max_output_tokens, LOCALS_NOTE))
+}
+
+/// A value is any text of the running program: a pipe or a line break in it would split the row
+/// into extra columns or lines, and the budget's row-boundary cut would land inside a value.
+fn format_locals(level: u32, vars: &[bsl_debug::session::Variable]) -> String {
+    use crate::tools::metadata::escape_markdown;
+
+    let mut out = format!("# Local Variables (stack level {level})\n\n");
+    let _ = writeln!(out, "| Name | Type | Value |");
+    let _ = writeln!(out, "|------|------|-------|");
+    for v in vars {
+        let _ = writeln!(
+            out,
+            "| {}{} | {} | {} |",
+            escape_markdown(&v.name),
+            if v.expandable { " >" } else { "" },
+            escape_markdown(&v.type_name),
+            escape_markdown(&v.value)
+        );
+    }
+    out
 }
 
 pub fn debug_eval(
@@ -495,6 +510,36 @@ fn format_eval(expression: &str, value: &str, type_name: &str, max_output_tokens
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_keeps_its_row_whatever_its_value_holds() {
+        let local =
+            |name: &str, type_name: &str, value: &str, expandable| bsl_debug::session::Variable {
+                name: name.into(),
+                type_name: type_name.into(),
+                value: value.into(),
+                expandable,
+            };
+        let out = format_locals(
+            1,
+            &[
+                local("Строка", "Строка", "\"Кресло | офисное\nсерое\"", false),
+                local("Путь", "Строка", "\"C:\\Обмен\"", false),
+                local("Сумма", "Число", "12,3", false),
+                local("Данные", "Структура", "Структура", true),
+            ],
+        );
+        let rows: Vec<&str> = out.lines().skip(4).collect();
+        assert_eq!(
+            rows,
+            [
+                "| Строка | Строка | \"Кресло \\| офисное серое\" |",
+                "| Путь | Строка | \"C:\\\\Обмен\" |",
+                "| Сумма | Число | 12,3 |",
+                "| Данные > | Структура | Структура |",
+            ]
+        );
+    }
 
     #[test]
     fn eval_within_budget_is_untouched() {
