@@ -7326,6 +7326,217 @@ fn proceed_call_of_an_interceptor_targets_its_original() {
     assert_eq!(unresolved, ["cfe1/CommonModules/Случаи/Ext/Module.bsl::р_неттакого"]);
 }
 
+/// A base configuration with a catalog `Склады` and the common modules `Ядро` and `Общий`,
+/// and an extension whose `Общий` holds `extension`. The extension module is file 2.
+fn extension_of_common_module(extension: &str) -> (tempfile::TempDir, RootDatabaseImpl) {
+    let temp = stdx::test_temp::tempdir().unwrap();
+    for (kind, path, properties) in [
+        ("Catalog", "cf/Catalogs/Склады.xml", "<Name>Склады</Name>"),
+        ("CommonModule", "cf/CommonModules/Ядро.xml", "<Name>Ядро</Name><Server>true</Server>"),
+    ] {
+        let path = temp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml = format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses">
+                <{kind} uuid="00000000-0000-0000-0000-000000000001">
+                    <Properties>{properties}</Properties>
+                </{kind}>
+            </MetaDataObject>"#
+        );
+        std::fs::write(path, xml).unwrap();
+    }
+    std::fs::write(temp.path().join("cf/Configuration.xml"), "<Configuration/>").unwrap();
+    let base = "Процедура Правка() Экспорт\nКонецПроцедуры\n";
+    let core = ["Снаружи", "Вставлено", "Удалено", "Условие"]
+        .map(|name| format!("Функция {name}() Экспорт\nКонецФункции\n"))
+        .concat();
+    let files = [
+        ("cf/CommonModules/Ядро/Ext/Module.bsl", core.as_str()),
+        ("cf/CommonModules/Общий/Ext/Module.bsl", base),
+        ("cfe/CommonModules/Общий/Ext/Module.bsl", extension),
+    ];
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(
+        vec![(None, temp.path().join("cf")), (Some("Р".to_owned()), temp.path().join("cfe"))],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    let mut file_set = FileSet::new();
+    for (id, (path, _)) in files.iter().enumerate() {
+        let path = temp.path().join(path);
+        file_set.insert(FileId(id as u32), VfsPath::new(path.to_string_lossy().as_ref()));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    for (id, (_, text)) in files.iter().enumerate() {
+        db.set_file_source_root(FileId(id as u32), SourceRootId(0));
+        db.set_file_text(FileId(id as u32), text);
+    }
+    (temp, db)
+}
+
+/// Every edge out of the extension module as `caller kind target | source text of the site`.
+fn extension_edges(db: &RootDatabaseImpl) -> Vec<String> {
+    use hir::call_graph::{CallSite, GraphNode};
+    use hir::graph_index::{workspace_call_graph_via_index, GraphIndex};
+    use hir::ConfigsDatabase;
+
+    let source_root = db.source_root_input(SourceRootId(0)).root(db);
+    let modules: Vec<ModuleId> = source_root.iter().map(ModuleId::new).collect();
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let index = GraphIndex::build(db, &modules);
+    assert_eq!(workspace_call_graph_via_index(db, &modules, &index), *graph);
+
+    let text = db.file_text(FileId(2));
+    let node = |node: &GraphNode| match node {
+        GraphNode::Method(method) => method.local_id.name.as_str().to_owned(),
+        GraphNode::Mdo { object_name, .. } => format!("объект {}", object_name.as_str()),
+        other => panic!("unexpected node {other:?}"),
+    };
+    let mut edges: Vec<String> = graph
+        .edges()
+        .filter(|edge| {
+            matches!(&edge.from, GraphNode::Method(from) if from.module.file_id == FileId(2))
+        })
+        .map(|edge| {
+            let site = match edge.call_site {
+                CallSite::Recorded(range) => &text[range],
+                _ => "",
+            };
+            format!("{} {:?} {} | {site}", node(&edge.from), edge.kind, node(&edge.to))
+        })
+        .collect();
+    edges.sort();
+    edges
+}
+
+/// What a `#Вставка` block does is done by the extension method that inserts it, at its
+/// place in the extension module; what a `#Удаление` block did is not done.
+#[test]
+fn inserted_code_gives_its_edges_to_the_extension_method() {
+    let extension = "\
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Правка()
+\tЯдро.Снаружи();
+\t#Вставка
+\tЯдро.Вставлено();
+\tЯдро . Вставлено ();
+\tСвоя();
+\tСправочники.Склады.СоздатьЭлемент();
+\tПодключитьОбработчикОжидания(\"Своя\", 1);
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ С.Ссылка ИЗ Справочник.Склады КАК С\");
+\t#КонецВставки
+\t#Удаление
+\tЯдро.Удалено();
+\t#КонецУдаления
+КонецПроцедуры
+
+// The parser reads a header inserted for a deleted one in place, so it is there to be counted
+// twice.
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Заголовок()
+\t#Удаление
+\tЕсли Ядро.Удалено() Тогда
+\t#КонецУдаления
+\t#Вставка
+\tЕсли Ядро.Условие() Тогда
+\t#КонецВставки
+\tЯдро.Снаружи();
+\t#Вставка
+\tЯдро.Вставлено();
+\t#КонецВставки
+\tКонецЕсли;
+КонецПроцедуры
+
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Обёртка()
+\t#Вставка
+\tЕсли Ядро.Условие() Тогда
+\t#КонецВставки
+\tЯдро.Снаружи();
+\t#Вставка
+\tЯдро.Вставлено();
+\tКонецЕсли;
+\t#КонецВставки
+КонецПроцедуры
+
+// A name of the method's own hides the module, wherever it gets its value.
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Тень(Ядро)
+\t#Вставка
+\tЯдро.Вставлено();
+\t#КонецВставки
+КонецПроцедуры
+
+&Вместо(\"Правка\")
+Процедура Р_Вместо()
+\tЯдро.Снаружи();
+\tПродолжитьВызов();
+КонецПроцедуры
+
+Процедура Своя() Экспорт
+\tЯдро.Снаружи();
+КонецПроцедуры
+";
+    let (_temp, db) = extension_of_common_module(extension);
+
+    assert_eq!(
+        extension_edges(&db),
+        [
+            "р_вместо DirectQualifiedModule правка | ПродолжитьВызов()",
+            "р_вместо DirectQualifiedModule снаружи | Ядро.Снаружи()",
+            "р_заголовок DirectQualifiedModule вставлено | Ядро.Вставлено()",
+            "р_заголовок DirectQualifiedModule снаружи | Ядро.Снаружи()",
+            "р_заголовок DirectQualifiedModule условие | Ядро.Условие()",
+            "р_обёртка DirectQualifiedModule вставлено | Ядро.Вставлено()",
+            "р_обёртка DirectQualifiedModule снаружи | Ядро.Снаружи()",
+            "р_обёртка DirectQualifiedModule условие | Ядро.Условие()",
+            "р_правка DirectLocal своя | Своя()",
+            "р_правка DirectQualifiedModule вставлено | Ядро . Вставлено ()",
+            "р_правка DirectQualifiedModule вставлено | Ядро.Вставлено()",
+            "р_правка DirectQualifiedModule снаружи | Ядро.Снаружи()",
+            "р_правка IdleHandler своя | ПодключитьОбработчикОжидания(\"Своя\", 1)",
+            "р_правка ManagerCreates объект Склады | Справочники.Склады.СоздатьЭлемент()",
+            "р_правка QueryRef объект Склады | ",
+            "своя DirectQualifiedModule снаружи | Ядро.Снаружи()",
+        ]
+    );
+}
+
+/// The edges follow an edit of the extension and do not depend on the base module. Code
+/// that cannot be read as a part of its method costs the module nothing it had before.
+#[test]
+fn inserted_code_edges_follow_an_edit_of_the_extension() {
+    let extension = |inserted: &str| {
+        format!(
+            "&ИзменениеИКонтроль(\"Правка\")\nПроцедура Р_Правка()\n{inserted}\n\
+             Ядро.Снаружи();\nКонецПроцедуры\n\
+             Процедура Своя()\nЯдро.Снаружи();\nКонецПроцедуры\n"
+        )
+    };
+    let outside = [
+        "р_правка DirectQualifiedModule снаружи | Ядро.Снаружи()",
+        "своя DirectQualifiedModule снаружи | Ядро.Снаружи()",
+    ];
+    let inserted = "р_правка DirectQualifiedModule вставлено | Ядро.Вставлено()";
+    let (_temp, mut db) = extension_of_common_module(&extension(""));
+    assert_eq!(extension_edges(&db), outside);
+
+    db.set_file_text(FileId(2), &extension("#Вставка\nЯдро.Вставлено();\n#КонецВставки"));
+    assert_eq!(extension_edges(&db), [&[inserted], &outside[..]].concat());
+
+    db.set_file_text(FileId(1), "");
+    assert_eq!(extension_edges(&db), [&[inserted], &outside[..]].concat());
+
+    for unreadable in [
+        "#Удаление\nЯдро.Вставлено();\n#КонецУдаления",
+        "#Вставка\n#Удаление\nЯдро.Вставлено();\n#КонецУдаления\n#КонецВставки",
+        "#Вставка\nКонецПроцедуры\nПроцедура Чужая()\nЯдро.Вставлено();\n#КонецВставки",
+    ] {
+        db.set_file_text(FileId(2), &extension(unreadable));
+        let edges = extension_edges(&db);
+        assert_eq!(edges, outside, "{unreadable}");
+    }
+}
+
 /// Proof of the weaving inference fallback: a `&Вместо` interceptor in an extension
 /// module calls a base-module function `БазХелпер` (which returns 1) and assigns its
 /// result. Inferred via `infer_weaving` the call resolves through the base sibling

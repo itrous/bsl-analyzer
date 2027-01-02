@@ -136,6 +136,29 @@ fn extension_diagnostics_are_a_stable_superset_without_spurious_inference() {
     );
 }
 
+/// A private method of the extension that only an insertion calls is used; one that only a
+/// deletion calls is not.
+#[test]
+fn a_method_called_from_an_insertion_is_not_unused() {
+    let fx = setup_with(
+        BASE,
+        "&ИзменениеИКонтроль(\"Цель\")\nФункция Расш1_Цель()\n\
+         #Вставка\n\tВставленная();\n#КонецВставки\n\
+         #Удаление\n\tУдалённая();\n#КонецУдаления\n\tВозврат 0;\nКонецФункции\n\
+         Процедура Вставленная()\nКонецПроцедуры\n\
+         Процедура Удалённая()\nКонецПроцедуры\n",
+    );
+    let unused: Vec<String> = fx
+        .analysis
+        .diagnostics(fx.ext_file, &DiagnosticsConfig::all_enabled())
+        .into_iter()
+        .filter(|diagnostic| diagnostic.code == ide::DiagnosticCode::UnusedLocalMethod)
+        .map(|diagnostic| diagnostic.message)
+        .collect();
+    let [message] = unused.as_slice() else { panic!("one unused method: {unused:?}") };
+    assert!(message.contains("Удалённая"), "{message}");
+}
+
 #[test]
 fn weaving_interceptor_signature_mismatch_is_reported() {
     let fx = setup_with(SIG_BASE, SIG_EXT_BAD);
