@@ -750,6 +750,10 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
 }
 
 #[cfg(test)]
+#[path = "handlers/unresolved_field_returned_structure_tests.rs"]
+mod unresolved_field_returned_structure_tests;
+
+#[cfg(test)]
 #[path = "handlers/create_query_in_cycle_tests.rs"]
 mod create_query_in_cycle_tests;
 

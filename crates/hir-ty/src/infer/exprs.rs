@@ -244,6 +244,8 @@ impl<'db> InferenceContext<'db> {
                             field,
                         )
                         || closed_platform_object;
+                    let returned_structure =
+                        self.returned_structure_without_field(base_id, base_ty, field);
                     // `Метаданные.Справочники` is closed on the same grounds as the manager
                     // collection, but only where the configuration is visible: an external
                     // processor or a loose module names objects of a configuration this
@@ -290,6 +292,7 @@ impl<'db> InferenceContext<'db> {
                             && !self.extension_form_lists_item(field);
                     if !field.is_missing()
                         && (closed_receiver
+                            || returned_structure.is_some()
                             || closed_metadata_collection
                             || closed_description
                             || closed_attribute_collection
@@ -299,7 +302,7 @@ impl<'db> InferenceContext<'db> {
                     {
                         self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedField {
                             expr: expr_id,
-                            receiver_ty: base_ty,
+                            receiver_ty: returned_structure.unwrap_or(base_ty),
                             field_name: field.clone(),
                         });
                     }
@@ -446,8 +449,14 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.get(&receiver).copied().unwrap_or_else(|| self.db.unknown());
             let receiver_kind = self.db.lookup_type(receiver_ty);
             let value = match &receiver_kind {
-                TypeKind::Structure(facet) if facet.closed => key
-                    .and_then(|key| crate::structure_keys::structure_projection_field(facet, key)),
+                // The function may have written another value under the key after constructing it.
+                TypeKind::Structure(facet)
+                    if facet.closed && !self.holds_returned_structure(receiver) =>
+                {
+                    key.and_then(|key| {
+                        crate::structure_keys::structure_projection_field(facet, key)
+                    })
+                }
                 _ => None,
             };
             if matches!(receiver_kind, TypeKind::Structure(_) | TypeKind::Unknown | TypeKind::Any)

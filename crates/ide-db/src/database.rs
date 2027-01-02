@@ -56,6 +56,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "proc_signature_query",
     "doc_see_signature_query",
     "structure_param_keys_query",
+    "returned_structure_query",
     "method_cfg_query",
     "method_body_events_query",
     "reaching_definitions_query",
