@@ -5,6 +5,7 @@ pub mod at_client_at_server_form_method;
 pub mod await_outside_async;
 pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
+pub mod borrowed_object_mismatch;
 pub mod builtin_function_name_as_declaration;
 pub mod cached_public;
 pub mod calculation_register_repeated_full_write;
@@ -666,6 +667,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::SameMetadataObjectAndChildNames => {
             Some(&same_metadata_object_and_child_names::METADATA)
         }
+        DiagnosticCode::BorrowedObjectMismatch => Some(&borrowed_object_mismatch::METADATA),
         DiagnosticCode::UnusedLocalVariable => Some(&unused_local_variable::METADATA),
         DiagnosticCode::TimeoutsInExternalResources => {
             Some(&timeouts_in_external_resources::METADATA)

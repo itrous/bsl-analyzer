@@ -237,6 +237,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::ProtectedModule => &[],
         DiagnosticCode::RedundantAccessToObject => &[],
         DiagnosticCode::SameMetadataObjectAndChildNames => &[474],
+        DiagnosticCode::BorrowedObjectMismatch => &[],
         DiagnosticCode::ScheduledJobHandler => &[540],
         // Проверяемое требование — std487 «Минимизация количества серверных вызовов и трафика»; остальные поясняют контекст.
         DiagnosticCode::ServerCallsInFormEvents => &[487, 630],

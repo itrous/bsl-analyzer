@@ -15,6 +15,7 @@ pub(crate) const METADATA_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::CommonModuleVariables,
     DiagnosticCode::ExportVariables,
     DiagnosticCode::SameMetadataObjectAndChildNames,
+    DiagnosticCode::BorrowedObjectMismatch,
     DiagnosticCode::DenyIncompleteValues,
     DiagnosticCode::DocumentRealTimePostingOfCalculations,
     DiagnosticCode::ForbiddenMetadataName,
@@ -88,6 +89,8 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
 
     diagnostics
         .extend(handlers::same_metadata_object_and_child_names::from_metadata(metadata_ref, ctx));
+
+    diagnostics.extend(handlers::borrowed_object_mismatch::check(ctx));
 
     diagnostics.extend(handlers::deny_incomplete_values::from_metadata(metadata_ref, ctx));
 

@@ -101,6 +101,10 @@ impl AnalysisProvider for SalsaProvider<'_> {
         })
     }
 
+    fn borrowed_objects(&self, file_id: FileId) -> Option<Arc<crate::BorrowedObjects>> {
+        self.db.borrowed_objects_for_file(file_id)
+    }
+
     fn platform_help_available(&self) -> bool {
         hir::platform_help_available(self.db.platform_data())
     }
