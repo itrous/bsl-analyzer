@@ -189,7 +189,18 @@ impl LoweringContext<'_> {
                                 // set may be incomplete (extensions, virtual tables, …).
                                 if table.metadata.as_ref().is_some_and(|m| m.field_model_complete())
                                 {
+                                    // A nested query has no declaration to look the columns up in.
+                                    let available_fields = match table.metadata.as_ref() {
+                                        Some(crate::hir::ResolvedTable::TempTable {
+                                            fields,
+                                            ..
+                                        }) if !table.subquery.is_empty() => {
+                                            fields.iter().map(|f| f.name.clone()).collect()
+                                        }
+                                        _ => Vec::new(),
+                                    };
                                     self.diagnostics.push(SdblDiagnostic::UnknownField {
+                                        available_fields,
                                         table_name: table.full_name.clone(),
                                         field_name: column_name_str.to_string(),
                                         range: ident_ranges
@@ -374,6 +385,7 @@ impl LoweringContext<'_> {
                 return Some(SdblDiagnostic::UnknownField {
                     table_name,
                     field_name: name.to_string(),
+                    available_fields: Vec::new(),
                     range: ident_ranges[index],
                 });
             };
