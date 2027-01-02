@@ -36,12 +36,16 @@ impl Scope<'_> {
     /// - any resolved table with `field_model_complete()`.
     pub(crate) fn table_has_closed_fields(&self, table: &TableRef) -> bool {
         if let Some(first) = table.subquery.first() {
-            return !first.select.fields.is_empty()
-                && first.select.fields.iter().all(|f| {
-                    !f.is_asterisk
-                        && !f.has_parse_error
-                        && !matches!(f.expr, crate::hir::ExprHir::InlineTable { .. })
-                });
+            let Some(resolved) = table.metadata.as_ref() else {
+                return false;
+            };
+            if resolved.field_model_complete() {
+                return true;
+            }
+            return self.metadata.is_none()
+                && !first.select.fields.is_empty()
+                && resolved.fields().len() == first.select.fields.len()
+                && resolved.fields().iter().all(|f| !f.provisional);
         }
         if let Some(resolved) = table.metadata.as_ref() {
             if resolved.field_model_complete() {

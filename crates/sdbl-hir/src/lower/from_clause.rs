@@ -11,7 +11,7 @@ use syntax::ast::AstNode;
 use text_size::TextRange;
 
 use super::context::LoweringContext;
-use super::output_columns::output_columns;
+use super::output_columns::output_columns_indexed;
 
 impl LoweringContext<'_> {
     pub(super) fn lower_from_clause(
@@ -79,8 +79,8 @@ impl LoweringContext<'_> {
 
     pub(super) fn lower_data_source(&mut self, ds: &syntax::ast::SdblDataSource) -> TableRef {
         if let Some(subquery) = ds.subquery() {
-            let mut all_hirs = Vec::new();
-            let mut all_fields = Vec::new();
+            let mut all_hirs: Vec<Box<SdblHir>> = Vec::new();
+            let mut all_fields: Vec<(usize, FieldDef)> = Vec::new();
             let mut names_known = false;
 
             let queries: Vec<_> = subquery.queries().collect();
@@ -89,16 +89,22 @@ impl LoweringContext<'_> {
             for (query_index, query) in queries.into_iter().enumerate() {
                 self.scope.push_derived_table_frame();
 
+                let prior: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
                 let union_outputs =
                     if query_index == 0 { None } else { Some(all_fields.as_slice()) };
-                let nested_hir =
-                    self.lower_query(&query, has_union_siblings, query_index == 0, union_outputs);
+                let nested_hir = self.lower_query(
+                    &query,
+                    has_union_siblings,
+                    query_index == 0,
+                    union_outputs,
+                    &prior,
+                );
 
                 self.scope.pop_frame();
 
                 // The first part alone names the columns of a union.
                 if query_index == 0 {
-                    (all_fields, names_known) = output_columns(&nested_hir, &query, false);
+                    (all_fields, names_known) = output_columns_indexed(&nested_hir, &query, false);
                 }
 
                 all_hirs.push(Box::new(nested_hir));
@@ -127,7 +133,7 @@ impl LoweringContext<'_> {
                 alias: alias_name.clone(),
                 metadata: Some(crate::hir::ResolvedTable::TempTable {
                     name: alias_name.map(|a| a.to_string()).unwrap_or_default(),
-                    fields: all_fields,
+                    fields: all_fields.into_iter().map(|(_, f)| f).collect(),
                     field_model_complete: self.resolver.is_some() && names_known,
                 }),
                 is_virtual_table: false,

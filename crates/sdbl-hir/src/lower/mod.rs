@@ -29,7 +29,7 @@ use syntax::Parse;
 
 use crate::hir::SdblHir;
 use crate::source_map::SdblSourceMap;
-use output_columns::output_columns;
+use output_columns::output_columns_indexed;
 
 pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
@@ -138,13 +138,15 @@ fn lower_sdbl_to_hir_impl(
         let first_member = sdbl_queries.len();
         let mut member_asts = Vec::new();
 
-        let mut first_part_outputs: Option<(Vec<crate::hir::FieldDef>, bool)> = None;
+        let mut first_part_outputs: Option<(Vec<(usize, crate::hir::FieldDef)>, bool)> = None;
         if let Some(main_query) = subquery.main_query() {
             ctx.scope.push_frame();
 
-            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true, None);
-            let (main_outputs, names_known) =
-                output_columns(&query_hir, &main_query, !has_union_siblings);
+            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true, None, &[]);
+            let (main_outputs_indexed, names_known) =
+                output_columns_indexed(&query_hir, &main_query, !has_union_siblings);
+            let main_outputs: Vec<crate::hir::FieldDef> =
+                main_outputs_indexed.iter().map(|(_, f)| f.clone()).collect();
             ctx.lower_totals_by_clause(select_query.syntax(), &main_outputs);
             // Диагностики, возникшие при лоуверинге ИТОГИ, иначе достанутся
             // следующему запросу пакета или потеряются на последнем.
@@ -176,14 +178,14 @@ fn lower_sdbl_to_hir_impl(
 
                     ctx.scope.add_temp_table_with_completeness(
                         temp_name.to_string(),
-                        main_outputs.clone(),
+                        main_outputs,
                         temp_complete,
                         names_known,
                     );
                 }
             }
             if has_union_siblings {
-                first_part_outputs = Some((main_outputs, names_known));
+                first_part_outputs = Some((main_outputs_indexed, names_known));
             }
 
             member_asts.push(main_query);
@@ -230,11 +232,14 @@ fn lower_sdbl_to_hir_impl(
             if let Some(union_query) = union_clause.query() {
                 ctx.scope.push_frame();
 
+                let prior: Vec<&crate::hir::SdblHir> =
+                    sdbl_queries[first_member..].iter().map(|q| &q.hir).collect();
                 let query_hir = ctx.lower_query(
                     &union_query,
                     true,
                     false,
                     first_part_outputs.as_ref().map(|(fields, _)| fields.as_slice()),
+                    &prior,
                 );
                 let range = union_query.syntax().text_range();
 
@@ -274,9 +279,11 @@ fn lower_sdbl_to_hir_impl(
                 if let Some(ref temp_name) = into_member.hir.into_table {
                     let member_refs: Vec<&crate::hir::SdblHir> =
                         sdbl_queries[first_member..].iter().map(|q| &q.hir).collect();
-                    let (mut merged_fields, schema_complete) =
+                    let (mut merged_indexed, schema_complete) =
                         first_part_outputs.take().unwrap_or_default();
-                    union::apply_union_field_types(&member_refs, &mut merged_fields);
+                    union::apply_union_field_types(&member_refs, &mut merged_indexed);
+                    let merged_fields: Vec<crate::hir::FieldDef> =
+                        merged_indexed.into_iter().map(|(_, f)| f).collect();
                     let field_model_complete = ctx.resolver.is_some() && schema_complete;
                     ctx.scope.add_temp_table_with_completeness(
                         temp_name.to_string(),
@@ -543,7 +550,8 @@ impl LoweringContext<'_> {
         query: &syntax::ast::SdblQuery,
         has_union_siblings: bool,
         check_field_aliases: bool,
-        union_outputs: Option<&[crate::hir::FieldDef]>,
+        union_outputs: Option<&[(usize, crate::hir::FieldDef)]>,
+        prior_union_members: &[&SdblHir],
     ) -> SdblHir {
         let saved_empty_cond_vts = std::mem::take(&mut self.empty_condition_vt_ranges);
         self.record_keyword_by_text(
@@ -583,42 +591,6 @@ impl LoweringContext<'_> {
         let has_index_by =
             query.syntax().children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY);
         let order_by_ast = query.order_by_clause();
-        let trailing_outputs = (order_by_ast.is_some() || has_index_by).then(|| {
-            // The parser attaches a union's trailing `ORDER BY` / `INDEX BY` to the last branch,
-            // while the platform names the union's result columns from the first branch.
-            match union_outputs {
-                Some(first_outputs) => first_outputs.to_vec(),
-                None => {
-                    output_columns::output_columns_for_tables(&from, &joins, &select, query, false)
-                        .0
-                }
-            }
-        });
-
-        let is_union_tail = union_outputs.is_some();
-        let order_by = order_by_ast.map(|o| {
-            // A union's trailing `ORDER BY` speaks only of the union's output columns (never the
-            // last branch's local sources), so its outputs frame is opaque.
-            self.push_select_outputs_frame(
-                trailing_outputs.clone().unwrap_or_default(),
-                is_union_tail,
-                o.syntax().text_range(),
-            );
-            let order_by = self.lower_order_by(&o);
-            self.scope.pop_frame();
-            order_by
-        });
-
-        if has_index_by {
-            let outputs = trailing_outputs.as_deref().unwrap_or(&[]);
-            if is_union_tail {
-                self.push_select_outputs_frame(outputs.to_vec(), true, query.syntax().text_range());
-                self.lower_index_by_clause(query.syntax(), outputs);
-                self.scope.pop_frame();
-            } else {
-                self.lower_index_by_clause(query.syntax(), outputs);
-            }
-        }
 
         let (into_table, into_append) = match self.lower_into_clause(query.syntax()) {
             Some((name, is_append)) => (Some(name), is_append),
@@ -626,7 +598,7 @@ impl LoweringContext<'_> {
         };
 
         if let (Some(top_value), Some(range)) = (top, top_range) {
-            let has_order_by = order_by.is_some();
+            let has_order_by = order_by_ast.is_some();
             let has_where = where_clause.is_some();
 
             if has_union_siblings || !has_order_by {
@@ -653,11 +625,58 @@ impl LoweringContext<'_> {
             where_clause,
             group_by,
             having,
-            order_by,
+            order_by: None,
             unions: vec![],
             diagnostics: std::mem::take(&mut self.diagnostics),
             range,
         };
+
+        if order_by_ast.is_some() || has_index_by {
+            // The parser attaches a union's trailing `ORDER BY` / `INDEX BY` to the last branch,
+            // while the platform names the union's result columns from the first branch and merges
+            // each column's type across every branch.
+            let is_union_tail = union_outputs.is_some();
+            let trailing_outputs: Vec<crate::hir::FieldDef> = match union_outputs {
+                Some(first_outputs) => {
+                    let mut merged = first_outputs.to_vec();
+                    let mut members: Vec<&SdblHir> =
+                        Vec::with_capacity(prior_union_members.len() + 1);
+                    members.extend_from_slice(prior_union_members);
+                    members.push(&hir);
+                    union::apply_union_field_types(&members, &mut merged);
+                    merged.into_iter().map(|(_, f)| f).collect()
+                }
+                None => output_columns::output_columns(&hir, query, !has_union_siblings).0,
+            };
+
+            if let Some(o) = order_by_ast {
+                // A union's trailing `ORDER BY` speaks only of the union's output columns (never
+                // the last branch's local sources), so its outputs frame is opaque.
+                self.push_select_outputs_frame(
+                    trailing_outputs.clone(),
+                    is_union_tail,
+                    o.syntax().text_range(),
+                );
+                hir.order_by = Some(self.lower_order_by(&o));
+                self.scope.pop_frame();
+            }
+
+            if has_index_by {
+                if is_union_tail {
+                    self.push_select_outputs_frame(
+                        trailing_outputs.clone(),
+                        true,
+                        query.syntax().text_range(),
+                    );
+                    self.lower_index_by_clause(query.syntax(), &trailing_outputs);
+                    self.scope.pop_frame();
+                } else {
+                    self.lower_index_by_clause(query.syntax(), &trailing_outputs);
+                }
+            }
+
+            hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
+        }
 
         let empty_cond_vts =
             std::mem::replace(&mut self.empty_condition_vt_ranges, saved_empty_cond_vts);

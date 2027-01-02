@@ -84,22 +84,30 @@ impl LoweringContext<'_> {
                     let saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
                     let mut main_hir =
-                        self.lower_query(&main_query, has_union_siblings, true, None);
+                        self.lower_query(&main_query, has_union_siblings, true, None, &[]);
                     self.scope.pop_frame();
 
                     let union_outputs = has_union_siblings.then(|| {
-                        super::super::output_columns::output_columns(&main_hir, &main_query, false)
-                            .0
+                        super::super::output_columns::output_columns_indexed(
+                            &main_hir,
+                            &main_query,
+                            false,
+                        )
+                        .0
                     });
-                    let mut union_entries = Vec::new();
+                    let mut union_entries: Vec<(bool, text_size::TextRange, SdblHir)> = Vec::new();
                     for union_clause in subquery.union_clauses() {
                         if let Some(union_query) = union_clause.query() {
                             self.scope.push_frame();
+                            let prior: Vec<&SdblHir> = std::iter::once(&main_hir)
+                                .chain(union_entries.iter().map(|(_, _, hir)| hir))
+                                .collect();
                             let union_hir = self.lower_query(
                                 &union_query,
                                 true,
                                 false,
                                 union_outputs.as_deref(),
+                                &prior,
                             );
                             self.scope.pop_frame();
                             union_entries.push((

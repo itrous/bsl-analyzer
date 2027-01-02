@@ -589,4 +589,75 @@ fn union_derived_and_temp_tables_keep_platform_column_names_and_merged_types() {
         "type mismatch on bilingual ADD column must still report: {:?}",
         pkg.all_diagnostics().collect::<Vec<_>>()
     );
+
+    // Primary-name match in `ДОБАВИТЬ ВТ` beats secondary bilingual match so `Ссылка1`/`Ref` binds
+    // to target `Ссылка1` instead of colliding with earlier `Ссылка`/`Ref`.
+    let append_primary_priority =
+        "ВЫБРАТЬ Т.Ссылка, Т.Ссылка КАК Ссылка1 ПОМЕСТИТЬ ВТ ИЗ Справочник.Товары КАК Т;\n\
+         ВЫБРАТЬ П.Ссылка, П.Ссылка1 ДОБАВИТЬ ВТ \
+         ИЗ (ВЫБРАТЬ Т.Ссылка КАК Ссылка, Т.Ссылка ИЗ Справочник.Товары КАК Т) КАК П";
+    let pkg =
+        lower_sdbl_to_hir(&parser::parse_sdbl(append_primary_priority), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::TempTableAppendMismatch { .. })),
+        "primary name Ссылка1 must match target Ссылка1 without duplicate collision: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+
+    // Named columns in a UNION keep their merged types even alongside an unnamed literal column.
+    let union_with_literal = "SELECT 1 AS X INTO TT;\n\
+         SELECT D.X AS X ADD TT FROM (SELECT \"a\" AS X, 1 UNION ALL SELECT \"b\", 2) AS D";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_with_literal), None);
+    assert!(
+        pkg.all_diagnostics().any(|d| matches!(
+            d,
+            SdblDiagnostic::TempTableAppendMismatch {
+                problem: sdbl_hir::TempTableAppendProblem::TypeMismatch { .. },
+                ..
+            }
+        )),
+        "named UNION column beside unnamed literal must keep merged String type: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+    let union_ref_with_literal = "ВЫБРАТЬ П.Вид.Артикул КАК А \
+         ИЗ (ВЫБРАТЬ Т.Вид, 1 ИЗ Справочник.Товары КАК Т \
+             ОБЪЕДИНИТЬ ВСЕ \
+             ВЫБРАТЬ Т.Вид, 2 ИЗ Справочник.Товары КАК Т) КАК П";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_ref_with_literal), Some(configuration()));
+    let meta = pkg.queries()[0].hir.from[0].metadata.as_ref().unwrap();
+    assert!(
+        matches!(meta.fields()[0].ty, sdbl_hir::SdblType::Ref(_)),
+        "expected Ref type on named column beside unnamed literal, got {:?}",
+        meta.fields()[0].ty
+    );
+
+    // Union trailing `ORDER BY` uses union-merged types across all branches (no false TypeMismatch
+    // when branch 2 widens the type, and unlimited string from branch 2 is still flagged).
+    let union_order_by_wide =
+        "SELECT 1 AS X UNION ALL SELECT \"s\" AS X ORDER BY CASE WHEN X = \"s\" THEN 0 ELSE 1 END";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_order_by_wide), None);
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::TypeMismatch { .. })),
+        "UNION ORDER BY must use merged Number | String type: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+    let union_order_by_unlimited =
+        "SELECT CAST(&A AS STRING(10)) AS X UNION ALL SELECT CAST(&B AS STRING) AS X ORDER BY X";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_order_by_unlimited), None);
+    assert!(
+        pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::UnlimitedStringUsage { .. })),
+        "UNION ORDER BY must see unlimited string from second branch: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+
+    // `check_grouped_asterisk` skips provisional columns (e.g. parenthesized `(Т.Ссылка)`).
+    let grouped_provisional = "ВЫБРАТЬ Д.*, КОЛИЧЕСТВО(*) КАК Ч \
+         ИЗ (ВЫБРАТЬ (Т.Ссылка), Т.Вид КАК Вид ИЗ Справочник.Товары КАК Т) КАК Д \
+         СГРУППИРОВАТЬ ПО Д.Вид";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(grouped_provisional), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::GroupingError { .. })),
+        "provisional subquery column must not trigger GroupingError under Д.*: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
 }

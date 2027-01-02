@@ -82,10 +82,18 @@ impl LoweringContext<'_> {
 
         let mut first_diagnostics = Vec::new();
         for (col, field) in incoming_cols.iter().zip(members[0].hir.select.fields.iter()) {
-            let matched = target.fields.iter().enumerate().find(|(_, tf)| {
-                tf.matches_name(&col.name)
-                    || col.name_en.as_deref().is_some_and(|en| tf.matches_name(en))
-            });
+            // Prefer an exact primary-name match over a bilingual secondary-name match so an
+            // incoming column like `Ссылка1`/`Ref` binds to target `Ссылка1` rather than colliding
+            // with an earlier target `Ссылка`/`Ref` or `КАК Ref`.
+            let matched = target
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, tf)| tf.matches_name(&col.name))
+                .or_else(|| {
+                    let en = col.name_en.as_deref()?;
+                    target.fields.iter().enumerate().find(|(_, tf)| tf.matches_name(en))
+                });
             if let Some((idx, target_field)) = matched {
                 if matched_targets[idx] {
                     col_targets.push(None);

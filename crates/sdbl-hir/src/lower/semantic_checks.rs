@@ -169,6 +169,9 @@ impl LoweringContext<'_> {
         };
         let alias = table.binding_name();
         for col in fields {
+            if col.provisional {
+                continue;
+            }
             let parts = [Name::from(alias), Name::from(col.name.as_str())];
             if !column_ref_covered_by_group(&parts, group_exprs, hir, &self.scope) {
                 let field_name = if alias.is_empty() {

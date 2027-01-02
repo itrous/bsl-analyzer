@@ -22,18 +22,28 @@ pub(super) fn output_columns(
     query: &syntax::ast::SdblQuery,
     trust_types: bool,
 ) -> (Vec<FieldDef>, bool) {
-    output_columns_for_tables(&hir.from, &hir.joins, &hir.select, query, trust_types)
+    let (indexed, complete) = output_columns_indexed(hir, query, trust_types);
+    (indexed.into_iter().map(|(_, field)| field).collect(), complete)
 }
 
-/// Shared column computation for both finished `SdblHir`s and in-flight clauses (`ORDER BY`,
-/// `TOTALS`) that see the same `SELECT` outputs over `from` + `joins`.
-pub(super) fn output_columns_for_tables(
+/// Like [`output_columns`], preserving each emitted column's 0-based index in `hir.select.fields`
+/// so `UNION` type merging stays aligned even when an unnamed expression (e.g. a literal) is
+/// omitted from the named list.
+pub(super) fn output_columns_indexed(
+    hir: &SdblHir,
+    query: &syntax::ast::SdblQuery,
+    trust_types: bool,
+) -> (Vec<(usize, FieldDef)>, bool) {
+    output_columns_for_tables_indexed(&hir.from, &hir.joins, &hir.select, query, trust_types)
+}
+
+fn output_columns_for_tables_indexed(
     from: &[TableRef],
     joins: &[JoinHir],
     select: &SelectHir,
     query: &syntax::ast::SdblQuery,
     trust_types: bool,
-) -> (Vec<FieldDef>, bool) {
+) -> (Vec<(usize, FieldDef)>, bool) {
     let tables: Vec<&TableRef> = from.iter().chain(joins.iter().map(|j| &j.table)).collect();
     let ast_fields = matching_ast_fields(select, query);
     let query_opaque = select.fields.is_empty()
@@ -67,7 +77,7 @@ pub(super) fn output_columns_for_tables(
             complete = false;
             open_prefix = true;
             if let Some(alias) = &field.alias {
-                columns.push(FieldDef::new(alias.as_str(), field.ty.clone()));
+                columns.push((index, FieldDef::new(alias.as_str(), field.ty.clone())));
             }
             continue;
         }
@@ -122,7 +132,7 @@ pub(super) fn output_columns_for_tables(
         {
             column = column.with_declared_type();
         }
-        columns.push(column);
+        columns.push((index, column));
     }
     (columns, complete)
 }

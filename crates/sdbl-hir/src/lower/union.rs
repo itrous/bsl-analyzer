@@ -289,22 +289,21 @@ fn derived_table_field_types_cached(
     )
 }
 
-/// Updates `first_fields` (already named by `output_columns` from the first union branch) with
-/// column types merged across every union member by expanded output position. When any member
-/// contains an unexpandable `*`, widths differ, or `first_fields` does not align 1-to-1 with
-/// `members[0].select.fields`, column types degrade conservatively to `SdblType::Unknown` so no
-/// shifted index ever claims a wrong concrete type.
+/// Updates `first_fields` (already named by `output_columns_indexed` from the first union branch)
+/// with column types merged across every union member by expanded output position. Each entry's
+/// `usize` is its original index in `members[0].select.fields`, so an omitted unnamed expression
+/// (such as a literal) does not discard the types of named columns in the same union. When the
+/// first member contains an `*`, any member has an unexpandable `*`, or widths differ, column
+/// types degrade conservatively to `SdblType::Unknown`.
 pub(super) fn apply_union_field_types(
     members: &[&SdblHir],
-    first_fields: &mut [crate::hir::FieldDef],
+    first_fields: &mut [(usize, crate::hir::FieldDef)],
 ) {
     let Some(first) = members.first() else {
         return;
     };
     let aligned_types: Option<Vec<crate::types::SdblType>> = (|| {
-        if first.select.fields.iter().any(|f| f.is_asterisk)
-            || first_fields.len() != first.select.fields.len()
-        {
+        if first.select.fields.iter().any(|f| f.is_asterisk) {
             return None;
         }
         let mut count_cache = FxHashMap::default();
@@ -331,14 +330,14 @@ pub(super) fn apply_union_field_types(
         )
     })();
 
-    for (idx, field) in first_fields.iter_mut().enumerate() {
+    for (select_idx, field) in first_fields.iter_mut() {
         field.declared_type = false;
         field.ty = if field.provisional {
             crate::types::SdblType::Unknown
         } else {
             aligned_types
                 .as_ref()
-                .and_then(|cols| cols.get(idx).cloned())
+                .and_then(|cols| cols.get(*select_idx).cloned())
                 .unwrap_or(crate::types::SdblType::Unknown)
         };
     }
