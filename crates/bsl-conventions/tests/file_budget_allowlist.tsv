@@ -15,7 +15,6 @@ crates/bsl-analyzer/src/server.rs	3400
 crates/bsl-analyzer/src/smoke.rs	1250
 crates/bsl-analyzer/src/workspace.rs	2300
 crates/bsl-check-executor/src/native_check/compiler.rs	1250
-crates/bsl-check-executor/src/native_check/profile.rs	4000
 crates/bsl-debug/src/session.rs	1400
 crates/bsl-metadata/src/configuration.rs	1187
 crates/bsl-metadata/src/loader.rs	2600
