@@ -48,7 +48,7 @@ pub enum SdblDiagnostic {
         table_name: String,
         field_name: String,
         /// The columns of a nested query standing as the source; empty for other sources.
-        available_fields: Vec<String>,
+        available_fields: std::sync::Arc<[String]>,
         range: TextRange,
     },
 
@@ -876,7 +876,7 @@ mod tests {
         let diag = SdblDiagnostic::UnknownField {
             table_name: "Справочник.Валюты".to_string(),
             field_name: "НесуществующееПоле".to_string(),
-            available_fields: Vec::new(),
+            available_fields: std::sync::Arc::from([]),
             range: syntax::MODULE_RANGE,
         };
         assert!(diag.message().contains("НесуществующееПоле"));

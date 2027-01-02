@@ -228,26 +228,23 @@ impl LoweringContext<'_> {
     /// that cannot reach the sources at all.
     pub(super) fn push_select_outputs_frame(
         &mut self,
+        from: &[crate::hir::TableRef],
+        joins: &[crate::hir::JoinHir],
         select: &SelectHir,
+        query: &syntax::ast::SdblQuery,
         opaque: bool,
         range: text_size::TextRange,
     ) {
         self.scope.push_outputs_frame(opaque);
+        let (fields, _) =
+            super::output_columns::output_columns_for_tables(from, joins, select, query, false);
         let outputs = crate::hir::TableRef {
             parts: Vec::new(),
             full_name: String::new(),
             alias: None,
             metadata: Some(crate::hir::ResolvedTable::TempTable {
                 name: String::new(),
-                fields: select
-                    .fields
-                    .iter()
-                    .filter_map(|field| {
-                        field
-                            .alias_or_name()
-                            .map(|name| crate::hir::FieldDef::new(name.as_str(), field.ty.clone()))
-                    })
-                    .collect(),
+                fields,
                 field_model_complete: false,
             }),
             is_virtual_table: false,
@@ -263,7 +260,8 @@ impl LoweringContext<'_> {
     pub(super) fn lower_totals_by_clause(
         &mut self,
         query_node: &syntax::SyntaxNode,
-        select: &SelectHir,
+        hir: &crate::hir::SdblHir,
+        main_query: &syntax::ast::SdblQuery,
     ) {
         let Some(totals_clause) =
             query_node.children().find(|n| n.kind() == syntax::SyntaxKind::SDBL_TOTALS_BY)
@@ -273,7 +271,14 @@ impl LoweringContext<'_> {
 
         // `ИТОГИ` speaks of the result columns only: a bare name there is a select output, never
         // a source field.
-        self.push_select_outputs_frame(select, true, totals_clause.text_range());
+        self.push_select_outputs_frame(
+            &hir.from,
+            &hir.joins,
+            &hir.select,
+            main_query,
+            true,
+            totals_clause.text_range(),
+        );
 
         let mut after_by = false;
 
@@ -311,7 +316,8 @@ impl LoweringContext<'_> {
                 }
                 syntax::NodeOrToken::Node(node) if is_sdbl_clause_expr(&node) => {
                     if after_by {
-                        if let Some((column_ref, field)) = simple_selected_output_ref(&node, select)
+                        if let Some((column_ref, field)) =
+                            simple_selected_output_ref(&node, &hir.select)
                         {
                             if let Some(token) =
                                 column_ref.children_with_tokens().find_map(|it| it.into_token())

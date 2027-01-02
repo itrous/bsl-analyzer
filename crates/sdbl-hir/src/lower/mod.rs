@@ -140,7 +140,7 @@ fn lower_sdbl_to_hir_impl(
             ctx.scope.push_frame();
 
             let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true);
-            ctx.lower_totals_by_clause(select_query.syntax(), &query_hir.select);
+            ctx.lower_totals_by_clause(select_query.syntax(), &query_hir, &main_query);
             // Диагностики, возникшие при лоуверинге ИТОГИ, иначе достанутся
             // следующему запросу пакета или потеряются на последнем.
             query_hir.diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
@@ -304,6 +304,31 @@ fn lower_sdbl_to_hir_impl(
     crate::hir::SdblPackage { queries: sdbl_queries, parameter_sources, source_map: ctx.source_map }
 }
 
+/// Resolves a source binding name against `tables` with the same precedence as
+/// `Scope::add_table`: an explicit alias shadows an unaliased table's short name.
+/// Returns `None` if no source matches or multiple sources collide at the winning precedence.
+pub(super) fn resolve_unique_source_in<'a>(
+    tables: &[&'a crate::hir::TableRef],
+    name: &str,
+) -> Option<&'a crate::hir::TableRef> {
+    use stdx::case::CaseExt;
+
+    let wanted = name.fold_lower();
+    let mut explicit = tables
+        .iter()
+        .copied()
+        .filter(|t| t.alias.as_deref().is_some_and(|a| a.fold_lower() == wanted));
+    if let Some(first) = explicit.next() {
+        return explicit.next().is_none().then_some(first);
+    }
+    let mut implicit = tables
+        .iter()
+        .copied()
+        .filter(|t| t.alias.is_none() && t.binding_name().fold_lower() == wanted);
+    let first = implicit.next()?;
+    implicit.next().is_none().then_some(first)
+}
+
 /// Resolves a source binding name against `hir`'s `FROM` and `JOIN` tables with the same
 /// precedence as `Scope::add_table`: an explicit alias shadows an unaliased table's short name.
 /// Returns `None` if no source matches or multiple sources collide at the winning precedence.
@@ -311,28 +336,21 @@ pub(super) fn resolve_unique_source<'a>(
     hir: &'a SdblHir,
     name: &str,
 ) -> Option<&'a crate::hir::TableRef> {
-    use stdx::case::CaseExt;
-
-    let wanted = name.fold_lower();
-    let mut explicit =
-        hir.all_tables().filter(|t| t.alias.as_deref().is_some_and(|a| a.fold_lower() == wanted));
-    if let Some(first) = explicit.next() {
-        return explicit.next().is_none().then_some(first);
-    }
-    let mut implicit =
-        hir.all_tables().filter(|t| t.alias.is_none() && t.binding_name().fold_lower() == wanted);
-    let first = implicit.next()?;
-    implicit.next().is_none().then_some(first)
+    let tables: Vec<&crate::hir::TableRef> = hir.all_tables().collect();
+    resolve_unique_source_in(&tables, name)
 }
 
 /// Whether `expr` is `Источник.Поле` where the field is declared by the source: an attribute of
 /// a metadata table, or a column of an earlier temporary table that was itself copied so.
-fn copies_declared_attribute(hir: &SdblHir, expr: &crate::hir::ExprHir) -> bool {
+pub(super) fn copies_declared_attribute_in(
+    tables: &[&crate::hir::TableRef],
+    expr: &crate::hir::ExprHir,
+) -> bool {
     use crate::hir::{ExprHir, ResolvedTable};
 
     let ExprHir::ColumnRef { parts, .. } = expr else { return false };
     let [source, column] = parts.as_slice() else { return false };
-    let Some(table) = resolve_unique_source(hir, source.as_str()) else {
+    let Some(table) = resolve_unique_source_in(tables, source.as_str()) else {
         return false;
     };
     let Some(resolved) = table.metadata.as_ref() else { return false };
@@ -537,7 +555,14 @@ impl LoweringContext<'_> {
         let group_by = query.group_by_clause().map(|g| self.lower_group_by(&g));
 
         let order_by = query.order_by_clause().map(|o| {
-            self.push_select_outputs_frame(&select, false, o.syntax().text_range());
+            self.push_select_outputs_frame(
+                &from,
+                &joins,
+                &select,
+                query,
+                false,
+                o.syntax().text_range(),
+            );
             let order_by = self.lower_order_by(&o);
             self.scope.pop_frame();
             order_by

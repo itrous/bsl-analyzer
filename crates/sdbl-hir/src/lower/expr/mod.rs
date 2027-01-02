@@ -190,15 +190,11 @@ impl LoweringContext<'_> {
                                 if table.metadata.as_ref().is_some_and(|m| m.field_model_complete())
                                 {
                                     // A nested query has no declaration to look the columns up in.
-                                    let available_fields = match table.metadata.as_ref() {
-                                        Some(crate::hir::ResolvedTable::TempTable {
-                                            fields,
-                                            ..
-                                        }) if !table.subquery.is_empty() => {
-                                            fields.iter().map(|f| f.name.clone()).collect()
-                                        }
-                                        _ => Vec::new(),
-                                    };
+                                    let available_fields =
+                                        super::context::nested_available_fields_cached(
+                                            &mut self.nested_available_fields,
+                                            table,
+                                        );
                                     self.diagnostics.push(SdblDiagnostic::UnknownField {
                                         available_fields,
                                         table_name: table.full_name.clone(),
@@ -385,7 +381,7 @@ impl LoweringContext<'_> {
                 return Some(SdblDiagnostic::UnknownField {
                     table_name,
                     field_name: name.to_string(),
-                    available_fields: Vec::new(),
+                    available_fields: std::sync::Arc::from([]),
                     range: ident_ranges[index],
                 });
             };

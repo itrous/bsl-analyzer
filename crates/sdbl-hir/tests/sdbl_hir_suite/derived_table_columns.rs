@@ -43,7 +43,7 @@ fn unknown(query: &str) -> Vec<(String, String, Vec<String>)> {
         .all_diagnostics()
         .filter_map(|diagnostic| match diagnostic {
             SdblDiagnostic::UnknownField { table_name, field_name, available_fields, .. } => {
-                Some((table_name.clone(), field_name.clone(), available_fields.clone()))
+                Some((table_name.clone(), field_name.clone(), available_fields.to_vec()))
             }
             _ => None,
         })
@@ -243,4 +243,157 @@ fn a_dereference_follows_a_column_by_the_other_spelling_of_its_standard_field() 
     let mut chains = Vec::new();
     package.queries()[0].hir.collect_dereference_chains(&mut chains);
     assert_eq!(chains, [(MdoType::Catalog, "Товары".to_string(), vec!["Артикул".to_string()])]);
+}
+
+#[test]
+fn russian_and_english_standard_field_names_are_numbered_independently() {
+    let goods = "ИЗ Справочник.Товары КАК Т";
+    // `КАК Ref` takes `Ref`, so unaliased `Т.Ссылка` keeps `Ссылка` and gets `Ref1`.
+    assert_eq!(
+        columns(&format!("ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ref {goods}")),
+        [("Ссылка".to_string(), Some("Ref1".to_string())), ("Ref".to_string(), None)]
+    );
+    accepted("П.Ссылка, П.Ref, П.Ref1", &format!("ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ref {goods}"));
+    // Explicit alias `Ref` wins for dereference typing and does not collide with `Т.Ссылка`.
+    assert_eq!(
+        unknown(
+            "ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ref ПОМЕСТИТЬ ВТ ИЗ Справочник.Товары КАК Т;\n\
+             ВЫБРАТЬ П.Ref.Артикул, П.Ref1 КАК Р ИЗ ВТ КАК П"
+        ),
+        []
+    );
+
+    // `КАК Ссылка` takes `Ссылка`, so unaliased `Т.Ссылка` gets `Ссылка1` while keeping `Ref`.
+    assert_eq!(
+        columns(&format!("ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ссылка {goods}")),
+        [("Ссылка1".to_string(), Some("Ref".to_string())), ("Ссылка".to_string(), None)]
+    );
+    accepted("П.Ссылка1, П.Ref, П.Ссылка", &format!("ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ссылка {goods}"));
+    assert_eq!(
+        unknown(&outer("П.Ref1", &format!("ВЫБРАТЬ Т.Ссылка, Т.Вид КАК Ссылка {goods}"))),
+        [missing("Ref1", &["Ссылка1", "Ссылка"])]
+    );
+
+    // Three-column numbering with an alias occupying `Ref1` vs `Ссылка1`.
+    assert_eq!(
+        columns(&format!("ВЫБРАТЬ Т.Ссылка, Т.Ссылка, Т.Вид КАК Ref1 {goods}")),
+        [
+            ("Ссылка".to_string(), Some("Ref".to_string())),
+            ("Ссылка1".to_string(), Some("Ref2".to_string())),
+            ("Ref1".to_string(), None),
+        ]
+    );
+    assert_eq!(
+        columns(&format!("ВЫБРАТЬ Т.Ссылка, Т.Ссылка, Т.Вид КАК Ссылка1 {goods}")),
+        [
+            ("Ссылка".to_string(), Some("Ref".to_string())),
+            ("Ссылка2".to_string(), Some("Ref1".to_string())),
+            ("Ссылка1".to_string(), None),
+        ]
+    );
+}
+
+#[test]
+fn open_projection_columns_stay_provisional_and_do_not_collide_with_outer_aliases() {
+    let q = "ВЫБРАТЬ Ref.А КАК Р ИЗ (ВЫБРАТЬ (Т.Ссылка).Вид, 1 КАК А ИЗ Справочник.Товары КАК Т) КАК Ref";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(q), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(
+            |d| matches!(d, SdblDiagnostic::AmbiguousQualifiedHead { head, .. } if head == "Ref")
+        ),
+        "parenthesized dereference must not claim non-provisional Ref: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+
+    let after_star =
+        "ВЫБРАТЬ Ссылка.А КАК Р ИЗ (ВЫБРАТЬ *, Т.Ссылка, 1 КАК А ИЗ Справочник.Товары КАК Т) КАК Ссылка";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(after_star), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(
+            d,
+            SdblDiagnostic::AmbiguousQualifiedHead { head, .. } if head == "Ссылка"
+        )),
+        "unaliased column after `*` must stay provisional: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn order_by_resolves_numbered_select_output_names_before_joined_subqueries() {
+    let q = "ВЫБРАТЬ А.Вид, Б.Вид \
+             ИЗ (ВЫБРАТЬ Т.Вид, Т.Вид ИЗ Справочник.Товары КАК Т) КАК А, \
+                (ВЫБРАТЬ Т.Вид, Т.Вид ИЗ Справочник.Товары КАК Т) КАК Б \
+             УПОРЯДОЧИТЬ ПО Вид1";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(q), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics()
+            .any(|d| matches!(d, SdblDiagnostic::AmbiguousColumnRef { column_name, .. } if column_name == "Вид1")),
+        "ORDER BY Вид1 must resolve to the second select output: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn unaliased_source_qualifier_prefers_the_longest_matching_table_name() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.10">
+    <AccumulationRegister uuid="20000000-0000-0000-0000-000000000001">
+        <Properties><Name>Остатки1</Name><RegisterType>Balance</RegisterType></Properties>
+        <ChildObjects>
+            <Resource uuid="20000000-0000-0000-0000-000000000003">
+                <Properties><Name>Ресурс2</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties>
+            </Resource>
+        </ChildObjects>
+    </AccumulationRegister>
+</MetaDataObject>"#;
+    let mut config = Configuration::new("TestConfig");
+    config.add_register(bsl_metadata::xml_parser::parse_accumulation_register_xml(xml).unwrap());
+    let config = Arc::new(config);
+
+    let q = "ВЫБРАТЬ П.Ресурс2Остаток ИЗ (\
+             ВЫБРАТЬ РегистрНакопления.Остатки1.Остатки.Ресурс2Остаток \
+             ИЗ РегистрНакопления.Остатки1, РегистрНакопления.Остатки1.Остатки()\
+             ) КАК П";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(q), Some(config));
+    let meta = pkg.queries()[0].hir.from[0].metadata.as_ref().unwrap();
+    assert_eq!(meta.fields()[0].name, "Ресурс2Остаток");
+    assert!(meta.field_model_complete());
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::UnknownField { .. })),
+        "unexpected UnknownField: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn repeated_unknown_fields_against_a_wide_subquery_share_their_available_fields_buffer() {
+    let list = |p: &str| (0..128).map(|i| format!("{p}{i}")).collect::<Vec<_>>().join(", ");
+    let q = format!("SELECT {} FROM (SELECT {}) AS P", list("P.X"), list("1 AS Y"));
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(&q), Some(configuration()));
+    let mut diag_count = 0usize;
+    let mut ptrs = std::collections::HashSet::new();
+    for d in pkg.all_diagnostics() {
+        if let SdblDiagnostic::UnknownField { available_fields, .. } = d {
+            diag_count += 1;
+            for name in available_fields.iter() {
+                ptrs.insert(name.as_ptr());
+            }
+        }
+    }
+    assert_eq!(diag_count, 128);
+    assert_eq!(
+        ptrs.len(),
+        128,
+        "all misses against the same subquery must share one Arc<[String]>"
+    );
+}
+
+#[test]
+fn many_repeated_unaliased_columns_are_numbered_in_linear_time() {
+    let inner = format!("ВЫБРАТЬ {} ИЗ Справочник.Товары КАК Т", vec!["Т.Вид"; 1000].join(", "));
+    let out = names(&inner);
+    assert_eq!(out.len(), 1000);
+    assert_eq!(out[0], "Вид");
+    assert_eq!(out[1], "Вид1");
+    assert_eq!(out[999], "Вид999");
 }

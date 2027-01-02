@@ -28,6 +28,26 @@ pub struct LoweringContext<'a> {
     /// Virtual-table call ranges (with their slot names) in the current query whose condition
     /// parameter slot is empty while another parameter is filled.
     pub(super) empty_condition_vt_ranges: Vec<(text_size::TextRange, Vec<String>)>,
+
+    /// Shared column lists for nested-query `UnknownField` diagnostics, keyed by the subquery
+    /// source range so repeated misses against the same wide subquery do not re-clone every name.
+    pub(super) nested_available_fields:
+        rustc_hash::FxHashMap<text_size::TextRange, std::sync::Arc<[String]>>,
+}
+
+pub(super) fn nested_available_fields_cached(
+    cache: &mut rustc_hash::FxHashMap<text_size::TextRange, std::sync::Arc<[String]>>,
+    table: &crate::hir::TableRef,
+) -> std::sync::Arc<[String]> {
+    let Some(crate::hir::ResolvedTable::TempTable { fields, .. }) = table.metadata.as_ref() else {
+        return std::sync::Arc::from([]);
+    };
+    if table.subquery.is_empty() {
+        return std::sync::Arc::from([]);
+    }
+    std::sync::Arc::clone(
+        cache.entry(table.range).or_insert_with(|| fields.iter().map(|f| f.name.clone()).collect()),
+    )
 }
 
 impl<'a> LoweringContext<'a> {
@@ -51,6 +71,7 @@ impl<'a> LoweringContext<'a> {
             graph_only,
             syntax_clean: false,
             empty_condition_vt_ranges: Vec::new(),
+            nested_available_fields: rustc_hash::FxHashMap::default(),
         }
     }
 
