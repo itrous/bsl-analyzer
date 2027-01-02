@@ -11,7 +11,6 @@ crates/bsl-analyzer/src/handlers/notification.rs	1450
 crates/bsl-analyzer/src/handlers/request.rs	2550
 crates/bsl-analyzer/src/metadata_rename/journal.rs	1700
 crates/bsl-analyzer/src/metadata_rename/runtime.rs	1450
-crates/bsl-analyzer/src/server.rs	3400
 crates/bsl-analyzer/src/smoke.rs	1250
 crates/bsl-analyzer/src/workspace.rs	2300
 crates/bsl-check-executor/src/native_check/compiler.rs	1250
