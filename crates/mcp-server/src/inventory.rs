@@ -98,7 +98,9 @@ fn no_generic_or_unclassified_production_lease_callers() {
 #[test]
 fn fence_callers_are_exactly_classified() {
     let expected = [
-        ("graph/build.rs", 3),
+        ("graph/build/fused_sink.rs", 1),
+        ("graph/build/patch.rs", 1),
+        ("graph/build/publish.rs", 1),
         ("graph/snapshot.rs", 1),
         ("state/bootstrap.rs", 3),
         ("state/embed.rs", 4),
@@ -149,7 +151,7 @@ fn production_graph_backup_has_one_audited_owner() {
     }
     assert!(copies.is_empty(), "unaccounted graph file copies in production code: {copies:?}");
     assert_eq!(backups.len(), 1, "the bounded SQLite backup must have one production owner");
-    assert_eq!(backups[0].0, PathBuf::from("graph/build.rs"));
+    assert_eq!(backups[0].0, PathBuf::from("graph/build/patch.rs"));
 }
 
 /// The published graph file is opened only by the graph module that lends its handles: a
@@ -364,7 +366,7 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The budget of a patch's SQL: a watchdog thread that interrupts the statement in flight.
     ("graph_db.rs", "begin_body_patch", ".recv_timeout(", Waiting::Bounded),
     // SQLite online backup's short retry within the incremental candidate's 60-second deadline.
-    ("graph/build.rs", "apply_patch_candidate_inner", "thread::sleep", Waiting::Bounded),
+    ("graph/build/patch.rs", "apply_patch_candidate_inner", "thread::sleep", Waiting::Bounded),
     // A replacement waits for the reads in flight, bounded by the installation wait.
     ("graph/snapshot.rs", "pause_for_replacement", ".wait_timeout(", Waiting::Bounded),
     // A superseded graph waits for its reads in flight before it closes the file; it ends when
