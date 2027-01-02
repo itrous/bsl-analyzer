@@ -324,28 +324,10 @@ pub(crate) fn collect_structure_shapes(
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, expr);
                 }
-                if matches!(seed_roots, SeedRoots::ReturnedLiterals) {
-                    if let Expr::Path(name) = expr {
-                        returned_roots.insert(name.as_str().fold_lower());
-                    } else {
-                        invalidate_expression_escapes(
-                            body,
-                            &mut shapes,
-                            *value,
-                            forwarder,
-                            EscapeKind::Full,
-                            seed_roots,
-                        );
-                    }
+                if let (SeedRoots::ReturnedLiterals, Expr::Path(name)) = (seed_roots, expr) {
+                    returned_roots.insert(name.as_str().fold_lower());
                 } else {
-                    invalidate_expression_escapes(
-                        body,
-                        &mut shapes,
-                        *value,
-                        forwarder,
-                        EscapeKind::Full,
-                        seed_roots,
-                    );
+                    invalidate_escape_expression(body, &mut shapes, *value, forwarder, seed_roots);
                 }
             }
             Stmt::Raise { value: Some(value) } => {
@@ -610,6 +592,11 @@ pub(crate) fn materialize(
             return None;
         }
         return crate::structure_returns::close_over_key_names(db, flow_ty, shape.key_names());
+    }
+    // Literal shapes replace `flow_ty` wholesale; never collapse a union of structures into a
+    // single branch's or later reassignment's constructor shape.
+    if !matches!(db.lookup_type(flow_ty), bsl_types::kind::TypeKind::Structure(_)) {
+        return None;
     }
     // No known keys → keep the plain untyped structure (unchanged display/behaviour).
     let projection = shape_to_projection(db, shape, 0)?;

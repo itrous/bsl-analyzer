@@ -233,10 +233,68 @@ pub(crate) fn is_structure_or_structure_union(db: &dyn HirDatabase, ty: TypeId) 
     }
 }
 
-/// `known`, the type a call's result already has, closed over the proven `keys`. Everything known
-/// of the fields stays as it is; keys added from the proof carry `Unknown` so flow-insensitive
-/// writes later in the body never overwrite earlier nested field types. A key `known` has and the
-/// proof lacks leaves the set open.
+/// Whether `ty` is a closed `Structure`, or a non-empty union of closed `Structure` arms, where
+/// every arm lacks `field`. Checking every arm avoids flagging `?(Условие, С1, С2).А` when `С1`
+/// has `А` and `С2` does not.
+pub(crate) fn is_closed_structure_without_field(
+    db: &dyn HirDatabase,
+    ty: TypeId,
+    field: &str,
+) -> bool {
+    let arm_lacks = |arm: TypeId| {
+        matches!(
+            db.lookup_type(arm),
+            TypeKind::Structure(facet)
+                if facet.closed
+                    && crate::structure_keys::structure_projection_field(facet, field).is_none()
+        )
+    };
+    match db.lookup_type(ty) {
+        TypeKind::Structure(_) => arm_lacks(ty),
+        TypeKind::Union(arms) => !arms.is_empty() && arms.iter().copied().all(arm_lacks),
+        _ => false,
+    }
+}
+
+/// A single closed `Structure` carrying the key names of `ty` for diagnostic display, when `ty` is
+/// a union of closed structures that all share the same key set (avoiding duplicate
+/// `Структура(К) | Структура(К)`). Unions with distinct key sets stay unchanged.
+pub(crate) fn closed_structure_display_ty(db: &dyn HirDatabase, ty: TypeId) -> TypeId {
+    let TypeKind::Union(arms) = db.lookup_type(ty) else { return ty };
+    let Some((&first, rest)) = arms.split_first() else { return ty };
+    let TypeKind::Structure(first_facet) = db.lookup_type(first) else { return ty };
+    if !first_facet.closed {
+        return ty;
+    }
+    let Some(first_proj) = first_facet.fields.as_ref() else { return ty };
+    let first_names: Vec<String> = first_proj.fields.iter().map(|f| f.name.clone()).collect();
+    let all_same_keys = rest.iter().all(|&arm| {
+        let TypeKind::Structure(facet) = db.lookup_type(arm) else { return false };
+        if !facet.closed {
+            return false;
+        }
+        let Some(proj) = facet.fields.as_ref() else { return false };
+        let names: Vec<String> = proj.fields.iter().map(|f| f.name.clone()).collect();
+        same_names(&first_names, &names)
+    });
+    if !all_same_keys {
+        return ty;
+    }
+    let unknown = db.unknown();
+    let fields: Vec<ProjectionField> = first_names
+        .into_iter()
+        .map(|name| ProjectionField::new(name, unknown, ProjectionFieldSource::StructureLiteral))
+        .collect();
+    db.structure_typed_closed(
+        Arc::new(Projection::new(fields.into(), ProjectionOrigin::StructureLiteral, None)),
+        first_facet.origin.unwrap_or(TypeOrigin::BslLiteral),
+    )
+}
+
+/// `known`, the type a call's result already has, closed over the proven `keys`. Each `Structure`
+/// arm is closed individually so union field lookups keep per-arm nested structure types; keys
+/// added from the proof carry `Unknown` so flow-insensitive writes later in the body never
+/// overwrite earlier nested field types. A key `known` has and the proof lacks leaves the set open.
 pub(crate) fn close_over_key_names<'a>(
     db: &dyn HirDatabase,
     known: TypeId,
@@ -246,69 +304,49 @@ pub(crate) fn close_over_key_names<'a>(
     if key_list.is_empty() {
         return None;
     }
-    let proven = |name: &str| key_list.iter().any(|key| eq_ignore_case(key, name));
 
-    let arms: Vec<&bsl_types::facet::StructureFacet> = match db.lookup_type(known) {
-        TypeKind::Structure(facet) => vec![facet],
+    match db.lookup_type(known) {
+        TypeKind::Structure(facet) => close_structure_facet(db, facet, &key_list),
         TypeKind::Union(arms) if !arms.is_empty() => {
-            let mut facets = Vec::with_capacity(arms.len());
+            let mut closed_arms = Vec::with_capacity(arms.len());
             for &arm in arms.iter() {
                 let TypeKind::Structure(facet) = db.lookup_type(arm) else { return None };
-                facets.push(facet);
+                closed_arms.push(close_structure_facet(db, facet, &key_list)?);
             }
-            facets
+            Some(db.union(closed_arms))
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
 
-    for facet in &arms {
-        let fields_ok = facet
-            .fields
-            .as_ref()
-            .is_none_or(|projection| projection.fields.iter().all(|field| proven(&field.name)));
-        let keys_ok = facet.keys.iter().flat_map(|names| names.iter()).all(|name| proven(name));
-        if !fields_ok || !keys_ok {
-            return None;
+fn close_structure_facet(
+    db: &dyn HirDatabase,
+    facet: &bsl_types::facet::StructureFacet,
+    key_list: &[&str],
+) -> Option<TypeId> {
+    let proven = |name: &str| key_list.iter().any(|key| eq_ignore_case(key, name));
+    let fields_ok = facet
+        .fields
+        .as_ref()
+        .is_none_or(|projection| projection.fields.iter().all(|field| proven(&field.name)));
+    let keys_ok = facet.keys.iter().flat_map(|names| names.iter()).all(|name| proven(name));
+    if !fields_ok || !keys_ok {
+        return None;
+    }
+    let unknown = db.unknown();
+    let mut fields: Vec<ProjectionField> =
+        facet.fields.as_ref().map_or_else(Vec::new, |projection| projection.fields.to_vec());
+    for &key in key_list {
+        if !fields.iter().any(|field| eq_ignore_case(&field.name, key)) {
+            fields.push(ProjectionField::new(
+                key.to_string(),
+                unknown,
+                ProjectionFieldSource::StructureLiteral,
+            ));
         }
     }
-
-    let unknown = db.unknown();
-    let (fields, origin, type_origin) = if let [facet] = arms.as_slice() {
-        let mut fields: Vec<ProjectionField> =
-            facet.fields.as_ref().map_or_else(Vec::new, |projection| projection.fields.to_vec());
-        for &key in &key_list {
-            if !fields.iter().any(|field| eq_ignore_case(&field.name, key)) {
-                fields.push(ProjectionField::new(
-                    key.to_string(),
-                    unknown,
-                    ProjectionFieldSource::StructureLiteral,
-                ));
-            }
-        }
-        let origin =
-            facet.fields.as_ref().map_or(ProjectionOrigin::StructureLiteral, |known| known.origin);
-        (fields, origin, facet.origin.unwrap_or(TypeOrigin::BslLiteral))
-    } else {
-        let fields: Vec<ProjectionField> = key_list
-            .iter()
-            .map(|&key| {
-                let arm_tys: Option<Vec<TypeId>> = arms
-                    .iter()
-                    .map(|facet| {
-                        crate::structure_keys::structure_projection_field(facet, key)
-                            .filter(|&ty| ty != unknown)
-                    })
-                    .collect();
-                let ty = match arm_tys {
-                    Some(tys) => db.union(tys),
-                    None => unknown,
-                };
-                ProjectionField::new(key.to_string(), ty, ProjectionFieldSource::StructureLiteral)
-            })
-            .collect();
-        (fields, ProjectionOrigin::StructureLiteral, TypeOrigin::BslLiteral)
-    };
-
+    let origin =
+        facet.fields.as_ref().map_or(ProjectionOrigin::StructureLiteral, |known| known.origin);
     let projection = Arc::new(Projection::new(fields.into(), origin, None));
-    Some(db.structure_typed_closed(projection, type_origin))
+    Some(db.structure_typed_closed(projection, facet.origin.unwrap_or(TypeOrigin::BslLiteral)))
 }

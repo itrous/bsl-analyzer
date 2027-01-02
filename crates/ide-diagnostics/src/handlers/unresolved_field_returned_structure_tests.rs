@@ -393,3 +393,21 @@ fn a_union_of_structures_with_the_same_keys_is_still_checked() {
     assert_reported(&module(callee, DIRECT));
     assert_reported(&module(callee, THROUGH_LOCAL));
 }
+
+#[test]
+fn reassigning_a_union_local_to_a_constructor_does_not_overwrite_earlier_reads() {
+    let callee = "    Д = Новый Структура(\"Путь\", Новый Структура(\"Имя\", 1));\n    \
+                  Если Условие Тогда\n        Возврат Д;\n    КонецЕсли;\n    \
+                  Возврат Новый Структура(\"Путь\", Новый Структура(\"Имя\", 2));";
+    let body = "    Ответ = Сведения(Условие);\n    Х = Ответ.Путь.Имя;\n    \
+                Ответ = Новый Структура;\n    \
+                Ответ.Вставить(\"Путь\", Новый Структура(\"Код\", 3));\n    Возврат Х;";
+    assert_silent(&module(callee, body));
+}
+
+#[test]
+fn ternary_over_distinct_closed_structures_stays_silent_for_keys_of_either_arm() {
+    let code = "Процедура Тест(Условие)\n    С1 = Новый Структура(\"А\", 1);\n    \
+                С2 = Новый Структура(\"Б\", 2);\n    Х = ?(Условие, С1, С2).А;\nКонецПроцедуры\n";
+    assert_silent(code);
+}

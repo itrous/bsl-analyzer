@@ -224,10 +224,11 @@ impl<'db> InferenceContext<'db> {
             receiver_ty,
             keys.fields.iter().map(|f| f.name.as_str()),
         )?;
-        let TypeKind::Structure(facet) = self.db.lookup_type(closed) else { return None };
+        let display = crate::structure_returns::closed_structure_display_ty(self.db, closed);
+        let TypeKind::Structure(facet) = self.db.lookup_type(display) else { return None };
         crate::structure_keys::structure_projection_field(facet, field.as_str())
             .is_none()
-            .then_some(closed)
+            .then_some(display)
     }
 
     /// Whether the keys known for this local come from the function it was assigned from.

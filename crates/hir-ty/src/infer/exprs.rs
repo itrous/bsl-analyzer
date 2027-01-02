@@ -231,7 +231,11 @@ impl<'db> InferenceContext<'db> {
                             base_ty,
                         )
                         && closed_metadata_object)
-                        || matches!(base_kind, TypeKind::Structure(facet) if facet.closed)
+                        || crate::structure_returns::is_closed_structure_without_field(
+                            self.db,
+                            base_ty,
+                            field.as_str(),
+                        )
                         || crate::manager_lookup::manager_members_closed(
                             self.db,
                             &obj_resolver,
@@ -302,7 +306,11 @@ impl<'db> InferenceContext<'db> {
                     {
                         self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedField {
                             expr: expr_id,
-                            receiver_ty: returned_structure.unwrap_or(base_ty),
+                            receiver_ty: returned_structure.unwrap_or_else(|| {
+                                crate::structure_returns::closed_structure_display_ty(
+                                    self.db, base_ty,
+                                )
+                            }),
                             field_name: field.clone(),
                         });
                     }
