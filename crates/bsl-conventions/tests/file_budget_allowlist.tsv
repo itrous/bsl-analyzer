@@ -15,7 +15,6 @@ crates/bsl-analyzer/src/server.rs	3400
 crates/bsl-analyzer/src/smoke.rs	1250
 crates/bsl-analyzer/src/workspace.rs	2300
 crates/bsl-check-executor/src/native_check/compiler.rs	1250
-crates/bsl-check-executor/src/native_check/profile.rs	4000
 crates/bsl-debug/src/session.rs	1400
 crates/bsl-metadata/src/configuration.rs	1187
 crates/bsl-metadata/src/loader.rs	2600
@@ -68,10 +67,9 @@ crates/mcp-server/src/diagnostics_state/resident.rs	1950
 crates/mcp-server/src/graph/debt.rs	2200
 crates/mcp-server/src/graph/snapshot.rs	1550
 crates/mcp-server/src/graph/state.rs	2800
-crates/mcp-server/src/graph_db.rs	3000
+crates/mcp-server/src/graph_db.rs	2781
 crates/mcp-server/src/graph_pg_overlay.rs	1317
 crates/mcp-server/src/graph_query.rs	2250
-crates/mcp-server/src/lib.rs	4050
 crates/mcp-server/src/state/bootstrap.rs	3500
 crates/mcp-server/src/state/embed.rs	1800
 crates/mcp-server/src/state/mod.rs	1550

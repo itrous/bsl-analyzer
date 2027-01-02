@@ -123,8 +123,11 @@ struct ChunkBuilder<'a> {
 
 impl<'a> ChunkBuilder<'a> {
     fn new(conn: &'a Connection) -> anyhow::Result<Self> {
-        let insert_stmt =
-            conn.prepare("INSERT INTO resolve_chunks (chunk_id, data) VALUES (?1, ?2)")?;
+        let insert_stmt = conn.prepare(
+            "INSERT INTO resolve_chunks (chunk_id, data) VALUES (?1, ?2)
+             ON CONFLICT(chunk_id) DO UPDATE SET data = excluded.data
+             WHERE resolve_chunks.data IS NOT excluded.data",
+        )?;
         Ok(Self {
             insert_stmt,
             next_chunk_id: 0,
@@ -192,10 +195,10 @@ impl<'a> ChunkBuilder<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> anyhow::Result<()> {
+    fn finish(mut self) -> anyhow::Result<i64> {
         self.flush_group()?;
         self.flush_chunk()?;
-        Ok(())
+        Ok(self.next_chunk_id)
     }
 }
 
@@ -204,7 +207,6 @@ impl<'a> ChunkBuilder<'a> {
 /// already-stored `module/...` rows so every chunk entry is globally unique.
 pub(crate) fn rebuild_resolve_chunks(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(RESOLVE_CHUNKS_DDL).context("ensuring resolve_chunks table")?;
-    conn.execute("DELETE FROM resolve_chunks", []).context("clearing resolve_chunks")?;
 
     // Collect any already-stored `module/...` ids via a PK range scan so
     // synthesized module ids derived from `method` rows never duplicate them.
@@ -258,7 +260,12 @@ pub(crate) fn rebuild_resolve_chunks(conn: &Connection) -> anyhow::Result<()> {
         }
     }
 
-    builder.finish()
+    // Regenerate every chunk, but avoid journaling identical payloads. The caller's
+    // transaction covers replacement and removal, including an empty index.
+    let end = builder.finish()?;
+    conn.execute("DELETE FROM resolve_chunks WHERE chunk_id < 0 OR chunk_id >= ?1", [end])
+        .context("removing obsolete resolve chunks")?;
+    Ok(())
 }
 
 fn scan_chunk_into<'a>(
@@ -390,6 +397,50 @@ mod tests {
         for &(id, kind) in entries {
             stmt.execute(params![id, kind]).unwrap();
         }
+    }
+
+    #[test]
+    fn resolve_chunks_preserve_equal_blobs_and_repair_the_exact_range() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        seed_nodes(&conn, &[]);
+        conn.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<12000)
+            INSERT INTO nodes SELECT printf('method/common/M%d/Name%010d',i,i), 'method' FROM seq",
+        )
+        .unwrap();
+        let snapshot = |db: &Connection| {
+            db.prepare("SELECT chunk_id, data FROM resolve_chunks ORDER BY chunk_id")
+                .unwrap()
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        rebuild_resolve_chunks(&conn).unwrap();
+        let expected = snapshot(&conn);
+        assert!(expected.len() > 3);
+        let before = conn.total_changes();
+        rebuild_resolve_chunks(&conn).unwrap();
+        assert_eq!(conn.total_changes(), before);
+        conn.execute_batch(
+            "UPDATE resolve_chunks SET data=X'00' WHERE chunk_id=1;
+            DELETE FROM resolve_chunks WHERE chunk_id=2;
+            INSERT INTO resolve_chunks VALUES(-1,X'00'),(99999,X'00');",
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        rebuild_resolve_chunks(&conn).unwrap();
+        assert_eq!(conn.total_changes() - before, 4);
+        assert_eq!(snapshot(&conn), expected);
+        let tx = conn.transaction().unwrap();
+        tx.execute("DELETE FROM nodes WHERE id <> 'method/common/M1/Name0000000001'", []).unwrap();
+        rebuild_resolve_chunks(&tx).unwrap();
+        assert_eq!(snapshot(&tx).len(), 1);
+        tx.execute("DELETE FROM nodes", []).unwrap();
+        rebuild_resolve_chunks(&tx).unwrap();
+        assert!(snapshot(&tx).is_empty());
+        tx.rollback().unwrap();
+        assert_eq!(snapshot(&conn), expected);
     }
 
     #[test]
