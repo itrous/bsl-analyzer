@@ -188,6 +188,11 @@ pub trait RootDatabase:
     /// roots are registered or the file's path is unknown.
     fn visible_roots_for_file(&self, file_id: FileId) -> Option<crate::VisibleRoots>;
 
+    /// Borrowed objects of the extension that owns the file, compared with its base.
+    fn borrowed_objects_for_file(&self, _file_id: FileId) -> Option<Arc<crate::BorrowedObjects>> {
+        None
+    }
+
     /// Resolve the indexed XML declaration `FileId` for a metadata reference
     /// inside `config_root`, verifying that the declaration parses in that root.
     fn indexed_metadata_reference_file_id(

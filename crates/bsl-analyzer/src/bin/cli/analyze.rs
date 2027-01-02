@@ -8,6 +8,7 @@ use std::{
 use clap::ValueEnum;
 use ide_db::metadata;
 
+mod borrowed;
 mod suppressed;
 mod targets;
 use targets::{resolve_target_filter, select_only_externals_files, TargetFilter};
@@ -1325,6 +1326,7 @@ fn analyze_salsa(
         suppressed_list.push(suppressed);
     }
 
+    borrowed::warn_unreported(&db, &config);
     let incomplete_files: Vec<_> = file_ids
         .iter()
         .zip(&completeness_list)

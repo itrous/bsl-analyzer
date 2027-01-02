@@ -1,0 +1,352 @@
+//! `BorrowedObjectMismatch` end to end: `analyze` over a configuration and an extension that
+//! borrows its document. The module of the extension never reads the borrowed attribute.
+//! The expectations repeat the verdicts of 8.3.27.2490 on the same pairs.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+const CODE: &str = "BorrowedObjectMismatch";
+const OBJECT_MODULE: &str = "ext/Documents/Заявка/Ext/ObjectModule.bsl";
+const CODE_TEXT: &str = "Функция Тест() Экспорт\n\tВозврат 1;\nКонецФункции\n";
+
+const OWNER: u32 = 1;
+const ATTRIBUTE: u32 = 2;
+const SECTION: u32 = 3;
+const COLUMN: u32 = 4;
+
+fn uuid(id: u32) -> String {
+    format!("00000000-0000-0000-0000-{id:012}")
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// One declaration; `borrows` is the identity of the base declaration it adopts, `Some(None)`
+/// an adopted one that does not record it.
+fn node(tag: &str, name: &str, id: u32, borrows: Option<Option<u32>>, children: &str) -> String {
+    let ownership = borrows.map_or(String::new(), |base| {
+        let base = base.map_or(String::new(), |base| {
+            format!("<ExtendedConfigurationObject>{}</ExtendedConfigurationObject>", uuid(base))
+        });
+        format!("<ObjectBelonging>Adopted</ObjectBelonging>{base}")
+    });
+    format!(
+        "<{tag} uuid=\"{}\"><Properties>{ownership}<Name>{name}</Name></Properties>\
+         <ChildObjects>{children}</ChildObjects></{tag}>",
+        uuid(id)
+    )
+}
+
+fn descriptor(object: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"2.20\">{object}</MetaDataObject>"
+    )
+}
+
+fn configuration(extension: bool, objects: &str) -> String {
+    let purpose = if extension {
+        "<ObjectBelonging>Adopted</ObjectBelonging>\
+         <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>"
+    } else {
+        ""
+    };
+    descriptor(&format!(
+        "<Configuration uuid=\"{}\"><Properties><Name>Тест</Name>{purpose}</Properties>\
+         <ChildObjects>{objects}</ChildObjects></Configuration>",
+        uuid(if extension { 901 } else { 900 })
+    ))
+}
+
+fn attribute(name: &str, id: u32) -> String {
+    node("Attribute", name, id, None, "")
+}
+
+fn section(children: &str) -> String {
+    node("TabularSection", "Товары", SECTION, None, children)
+}
+
+/// The project of the issue: the base document with `children`, and an extension that borrows
+/// the document, its attribute, its tabular section and the attribute of the section.
+fn project(root: &Path, base_id: u32, children: &str) {
+    let document = "<Document>Заявка</Document>";
+    write(&root.join("src/Configuration.xml"), &configuration(false, document));
+    write(
+        &root.join("src/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", base_id, None, children)),
+    );
+    let column = node("Attribute", "Цена", 104, Some(Some(COLUMN)), "");
+    let borrowed = [
+        node("Attribute", "Сумма", 102, Some(Some(ATTRIBUTE)), ""),
+        node("TabularSection", "Товары", 103, Some(Some(SECTION)), &column),
+        node("Attribute", "Е_Свой", 105, None, ""),
+    ];
+    extension(root, &node("Document", "Заявка", 101, Some(Some(OWNER)), &borrowed.concat()));
+    write(&root.join(OBJECT_MODULE), CODE_TEXT);
+}
+
+fn extension(root: &Path, document: &str) {
+    write(&root.join("ext/Configuration.xml"), &configuration(true, "<Document>Заявка</Document>"));
+    write(&root.join("ext/Documents/Заявка.xml"), &descriptor(document));
+    write(
+        &root.join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\n\
+         extensions = [{ name = \"Расш\", path = \"ext\", scope = \"InfoBase\" }]\n",
+    );
+}
+
+fn complete() -> String {
+    attribute("Сумма", ATTRIBUTE) + &section(&attribute("Цена", COLUMN))
+}
+
+/// `(module, message)` of every finding, and the warnings of the run.
+fn analyze(root: &Path) -> (Vec<(String, String)>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .current_dir(root)
+        .args(["analyze", "-s", ".", "--format", "jsonl", "--only-diagnostic", CODE])
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .expect("failed to run the analyzer");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{stderr}");
+    let mut findings = Vec::new();
+    for line in String::from_utf8(output.stdout).unwrap().lines().filter(|l| !l.trim().is_empty()) {
+        let event: Value = serde_json::from_str(line).unwrap();
+        for finding in event["diagnostics"].as_array().into_iter().flatten() {
+            if finding["code"] == CODE {
+                let path = event["path"].as_str().unwrap().replace('\\', "/");
+                findings.push((path, finding["message"].as_str().unwrap().to_owned()));
+            }
+        }
+    }
+    (findings, stderr)
+}
+
+/// The one finding, in the object module of the borrowed document.
+fn only_message(root: &Path) -> String {
+    let (findings, _) = analyze(root);
+    let [(path, message)] = findings.as_slice() else {
+        panic!("one finding expected: {findings:?}");
+    };
+    assert!(path.ends_with(OBJECT_MODULE), "{path}");
+    message.clone()
+}
+
+#[test]
+fn a_borrowed_document_that_matches_its_base_is_clean() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(!stderr.contains("borrowed objects"), "{stderr}");
+}
+
+#[test]
+fn a_changed_base_is_reported_once_with_the_full_name() {
+    let with_section = |first: String| first + &section(&attribute("Цена", COLUMN));
+    let cases = [
+        (OWNER, with_section(String::new()), "нет", "«Документ.Заявка.Реквизит.Сумма»."),
+        (OWNER, with_section(attribute("Итог", ATTRIBUTE)), "нет", "переименован в «Итог»"),
+        (OWNER, with_section(attribute("Сумма", 77)), "другой объект", "Реквизит.Сумма»"),
+        (OWNER, with_section(attribute("СУММА", ATTRIBUTE)), "регистром букв", "«СУММА»"),
+        (OWNER, attribute("Сумма", ATTRIBUTE), "нет", "«Документ.Заявка.ТабличнаяЧасть.Товары»."),
+        (
+            OWNER,
+            attribute("Сумма", ATTRIBUTE) + &section(""),
+            "нет",
+            "«Документ.Заявка.ТабличнаяЧасть.Товары.Реквизит.Цена».",
+        ),
+        (77, complete(), "другой объект", "«Документ.Заявка»"),
+    ];
+    for (base_id, children, problem, name) in cases {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        project(dir.path(), base_id, &children);
+        let message = only_message(dir.path());
+        assert!(message.contains(problem) && message.contains(name), "{message}");
+        assert!(message.ends_with("Documents/Заявка.xml"), "{message}");
+    }
+}
+
+#[test]
+fn a_document_gone_from_the_base_is_reported_unless_the_base_still_lists_it() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    std::fs::remove_file(dir.path().join("src/Documents/Заявка.xml")).unwrap();
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+
+    let other = "<Document>Другой</Document>";
+    write(&dir.path().join("src/Configuration.xml"), &configuration(false, other));
+    assert!(only_message(dir.path()).contains("«Документ.Заявка»."));
+}
+
+#[test]
+fn an_unreadable_base_descriptor_is_not_taken_for_a_loss() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, "");
+    write(&dir.path().join("src/Documents/Заявка.xml"), "<MetaDataObject><Document>");
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared"), "{stderr}");
+}
+
+#[test]
+fn a_borrowed_attribute_without_an_identity_is_paired_by_name() {
+    let borrowed = node("Attribute", "Сумма", 102, Some(None), "");
+    let document = node("Document", "Заявка", 101, Some(Some(OWNER)), &borrowed);
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    extension(dir.path(), &document);
+    assert!(analyze(dir.path()).0.is_empty());
+
+    project(dir.path(), OWNER, "");
+    extension(dir.path(), &document);
+    assert!(only_message(dir.path()).contains("Реквизит.Сумма»"));
+}
+
+#[test]
+fn the_finding_moves_to_another_module_when_the_document_has_none() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let manager = "ext/Documents/Заявка/Ext/ManagerModule.bsl";
+    write(&dir.path().join(manager), CODE_TEXT);
+    only_message(dir.path());
+
+    std::fs::remove_file(dir.path().join(OBJECT_MODULE)).unwrap();
+    let common = "ext/CommonModules/Е_Общий/Ext/Module.bsl";
+    write(&dir.path().join(common), CODE_TEXT);
+    assert!(analyze(dir.path()).0[0].0.ends_with(manager));
+
+    std::fs::remove_file(dir.path().join(manager)).unwrap();
+    let (findings, _) = analyze(dir.path());
+    assert!(findings.len() == 1 && findings[0].0.ends_with(common), "{findings:?}");
+
+    std::fs::remove_file(dir.path().join(common)).unwrap();
+    write(&dir.path().join("src/CommonModules/Общий/Ext/Module.bsl"), CODE_TEXT);
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("no module can carry"), "{stderr}");
+}
+
+#[test]
+fn an_extension_without_its_base_configuration_is_not_checked() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, "");
+    std::fs::remove_file(dir.path().join("bsl-analyzer.toml")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("src")).unwrap();
+    let (findings, _) = analyze(&dir.path().join("ext"));
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn an_attribute_of_a_dependency_extension_counts_as_declared() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let document = "<Document>Заявка</Document>";
+    write(&dir.path().join("lib/Configuration.xml"), &configuration(true, document));
+    let own = attribute("Сумма", ATTRIBUTE);
+    write(
+        &dir.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, Some(Some(OWNER)), &own)),
+    );
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n]\n",
+    );
+    assert!(analyze(dir.path()).0.is_empty());
+}
+
+#[test]
+fn register_fields_and_enumeration_values_are_compared() {
+    for (kind, folder, tag, full) in [
+        (
+            "InformationRegister",
+            "InformationRegisters",
+            "Dimension",
+            "РегистрСведений.Имя.Измерение.Поле",
+        ),
+        (
+            "InformationRegister",
+            "InformationRegisters",
+            "Resource",
+            "РегистрСведений.Имя.Ресурс.Поле",
+        ),
+        ("Enum", "Enums", "EnumValue", "Перечисление.Имя.ЗначениеПеречисления.Поле"),
+    ] {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        project(dir.path(), OWNER, &complete());
+        let listed = format!("<Document>Заявка</Document><{kind}>Имя</{kind}>");
+        write(&dir.path().join("src/Configuration.xml"), &configuration(false, &listed));
+        write(&dir.path().join("ext/Configuration.xml"), &configuration(true, &listed));
+        let base = node(kind, "Имя", 50, None, &node(tag, "Другое", 52, None, ""));
+        write(&dir.path().join(format!("src/{folder}/Имя.xml")), &descriptor(&base));
+        let field = node(tag, "Поле", 151, Some(Some(51)), "");
+        let borrowed = node(kind, "Имя", 150, Some(Some(50)), &field);
+        write(&dir.path().join(format!("ext/{folder}/Имя.xml")), &descriptor(&borrowed));
+        let (findings, _) = analyze(dir.path());
+        assert!(findings.len() == 1 && findings[0].1.contains(full), "{findings:?}");
+    }
+}
+
+#[test]
+fn an_edt_pair_is_compared() {
+    let mdo = |kind: &str, id: u32, body: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mdclass:{kind} \
+             xmlns:mdclass=\"http://g5.1c.ru/v8/dt/metadata/mdclass\" uuid=\"{}\">{body}</mdclass:{kind}>",
+            uuid(id)
+        )
+    };
+    let listed = "<documents>Document.Заявка</documents>";
+    let adopted = |id: u32| {
+        format!(
+            "<objectBelonging>Adopted</objectBelonging>\
+             <extendedConfigurationObject>{}</extendedConfigurationObject>",
+            uuid(id)
+        )
+    };
+    for (base_name, expected) in [("Сумма", 0), ("Итог", 1)] {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("src/Configuration/Configuration.mdo"),
+            &mdo("Configuration", 900, &format!("<name>Тест</name>{listed}")),
+        );
+        let base =
+            format!("<attributes uuid=\"{}\"><name>{base_name}</name></attributes>", uuid(2));
+        write(
+            &root.join("src/Documents/Заявка/Заявка.mdo"),
+            &mdo("Document", OWNER, &format!("<name>Заявка</name>{base}")),
+        );
+        let header = "<name>Расш</name><objectBelonging>Adopted</objectBelonging>\
+                      <configurationExtensionPurpose>Customization</configurationExtensionPurpose>";
+        write(
+            &root.join("ext/Configuration/Configuration.mdo"),
+            &mdo("Configuration", 901, &format!("{header}{listed}")),
+        );
+        let field = format!(
+            "<attributes uuid=\"{}\"><name>Сумма</name>{}</attributes>",
+            uuid(102),
+            adopted(ATTRIBUTE)
+        );
+        write(
+            &root.join("ext/Documents/Заявка/Заявка.mdo"),
+            &mdo("Document", 101, &format!("<name>Заявка</name>{}{field}", adopted(OWNER))),
+        );
+        write(&root.join("ext/Documents/Заявка/ObjectModule.bsl"), CODE_TEXT);
+        write(
+            &root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"src\"\n\
+             extensions = [{ name = \"Расш\", path = \"ext\", scope = \"InfoBase\" }]\n",
+        );
+        let (findings, stderr) = analyze(root);
+        assert_eq!(findings.len(), expected, "{findings:?} {stderr}");
+    }
+}

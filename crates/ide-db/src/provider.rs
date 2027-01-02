@@ -80,6 +80,11 @@ pub trait AnalysisProvider {
         metadata_object_roots(self.visible_configurations(file_id), kind, name)
     }
 
+    /// Borrowed objects of the extension that owns the file, compared with its base.
+    fn borrowed_objects(&self, _file_id: FileId) -> Option<Arc<crate::BorrowedObjects>> {
+        None
+    }
+
     /// Propagate cancellation while a consumer is traversing already-computed facts.
     fn check_cancellation(&self) {}
 

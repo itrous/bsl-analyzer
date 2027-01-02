@@ -1,0 +1,33 @@
+use ide_db::RootDatabaseImpl;
+
+/// Names printed for one extension; the rest are counted.
+const LISTED: usize = 10;
+
+/// Name the borrowed objects the run says nothing about: their sources are not in the dump, or
+/// the extension has no module to carry the finding. Silence would read as "nothing is wrong".
+pub(super) fn warn_unreported(db: &RootDatabaseImpl, config: &ide::DiagnosticsConfig) {
+    if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch) {
+        return;
+    }
+    for (extension, borrowed) in db.borrowed_objects(base_db::SourceRootId(0)) {
+        let without_module = borrowed.mismatches.iter().filter(|it| it.module.is_none());
+        let without_module: Vec<&str> = without_module.map(|it| it.full_name.as_str()).collect();
+        let unchecked: Vec<&str> = borrowed.unchecked.iter().map(String::as_str).collect();
+        for (names, problem) in [
+            (unchecked, "were not compared with the base configuration, their sources are missing"),
+            (without_module, "do not match the base configuration, no module can carry a finding"),
+        ] {
+            if names.is_empty() {
+                continue;
+            }
+            let more = match names.len().saturating_sub(LISTED) {
+                0 => String::new(),
+                rest => format!(" and {rest} more"),
+            };
+            let listed = names[..names.len().min(LISTED)].join(", ");
+            eprintln!(
+                "warning: borrowed objects of extension '{extension}' {problem}: {listed}{more}"
+            );
+        }
+    }
+}
