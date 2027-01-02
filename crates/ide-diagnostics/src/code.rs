@@ -273,6 +273,16 @@ pub enum DiagnosticCode {
 
     UnknownSuppressionCode,
     SuppressionWithoutCode,
+
+    ChangeAndValidateInsteadOfAround,
+    CommonModuleNameClientCached,
+    CommonModuleNameServerCallCached,
+    ExtensionMethodVisibleMode,
+    FormCommandModifiesData,
+    FormCommandsSingleActionHandler,
+    FormContextShadowing,
+    FormItemsSingleEventHandler,
+    InvocationFormEventHandler,
 }
 
 impl DiagnosticCode {

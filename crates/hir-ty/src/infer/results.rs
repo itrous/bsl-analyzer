@@ -92,6 +92,11 @@ pub(crate) mod heap_estimate {
                 r.call_arg_bindings.len(),
             )
             + map_table_bytes::<ExprId, ()>(r.platform_type_ctor_calls.len())
+            + map_table_bytes::<ExprId, Vec<hir_def::MethodId>>(r.user_call_targets.len())
+            + r.user_call_targets
+                .values()
+                .map(|targets| vec_bytes::<hir_def::MethodId>(targets.len()))
+                .sum::<usize>()
             + vec_bytes::<ExprId>(r.return_expr_ids.len())
             + vec_bytes::<FormDataMetadataCall>(r.form_data_metadata_calls.len())
             + vec_bytes::<ExprId>(r.spreadsheet_style_constructors.len())
@@ -235,7 +240,7 @@ pub(super) enum BareNameVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyInferenceResult {
     pub owner: DefWithBodyId,
-    pub(super) text_flow: TextFlow,
+    pub(crate) text_flow: TextFlow,
     pub var_types: FxHashMap<String, TypeId>,
     pub implicit_locals: FxHashMap<String, ImplicitLocalInfo>,
     pub binding_types: FxHashMap<BindingId, TypeId>,
@@ -251,6 +256,10 @@ pub struct BodyInferenceResult {
     pub(crate) rejected_assignment_targets: FxHashSet<ExprId>,
     pub diagnostics: Vec<InferenceDiagnostic>,
     pub call_arg_bindings: Vec<CallArgBinding>,
+    /// All reachable user-method targets resolved at each call site (including all
+    /// `#Если` variants of a local method, whereas `call_arg_bindings` carries only the
+    /// primary candidate for argument checking).
+    pub(crate) user_call_targets: FxHashMap<ExprId, Vec<hir_def::MethodId>>,
     /// Statements walked inside a `#Если` branch nothing proves compiled (see
     /// `InferenceContext::in_uncompiled_branch`): the syntax-level checks that
     /// must stay silent there read it.
@@ -304,6 +313,7 @@ impl BodyInferenceResult {
             rejected_assignment_targets: FxHashSet::default(),
             diagnostics: Vec::new(),
             call_arg_bindings: Vec::new(),
+            user_call_targets: FxHashMap::default(),
             uncompiled_stmts: Vec::new(),
             dead_stmts: Vec::new(),
             owner_is_dead: false,

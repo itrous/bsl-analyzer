@@ -815,7 +815,7 @@ impl SharedState {
     /// take the guard through the admission above; a request path takes it through the
     /// cancellable acquire and applies here, so the two differ only in how they waited.
     pub(super) fn apply_to_engine<T>(
-        guard: &mut std::sync::MutexGuard<'_, Option<bsl_search::SearchEngine>>,
+        guard: &mut Option<bsl_search::SearchEngine>,
         lease: &crate::workspace_lease::WorkspaceLease,
         apply: impl FnOnce(
             &mut bsl_search::SearchEngine,
@@ -954,30 +954,54 @@ impl SharedState {
                 }
                 Err(_) => (false, false, false),
             };
-        let Some(engine) = self.search_engine.try_snapshot() else {
-            let semantic = match &sample {
-                Some(sample)
-                    if sample.pass_id.is_some()
-                        && sample.state != bsl_search::IndexPassState::Ready =>
-                {
-                    Target::native(Kind::Semantic, sample)
-                }
-                _ => Target::unknown(Kind::Semantic).with_attempt(sample.as_ref()),
-            };
-            return Indexing::workspace(Target::unknown(Kind::Lexical), semantic, sample.as_ref());
+        let slot = self.search_engine.try_snapshot();
+        let engine = slot.as_ref().and_then(|slot| slot.as_ref());
+        // A search keeps the engine for its whole run, so under parallel calls a busy engine is
+        // ordinary and no reason to doubt that it is there.
+        let published = match &slot {
+            Some(slot) => Some(slot.is_some()),
+            None => self.search_engine.published_while_busy(),
         };
-        let lexical = if engine.is_some() {
+        let unconditional_cache_refusal = self.graph.cache_refusal("search index").is_some()
+            && (self.workspace_lease.coordination_failed()
+                || self.workspace_lease.foreign_workspace().is_some());
+        let lexical = if published.is_none() {
+            Target::unknown(Kind::Lexical)
+        } else if published == Some(true) {
             Target::new(Kind::Lexical, State::Ready, None)
+        } else if unconditional_cache_refusal {
+            Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
         } else if self.workspace_search_initializing.load(Ordering::Relaxed) {
             Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
-        } else if runtime_failed {
+        } else if self.workspace_lease.is_superseded() {
+            Target::new(Kind::Lexical, State::Superseded, Some(Reason::Superseded))
+        } else if runtime_failed
+            || self.search_boot_refusal.get().is_some()
+            || self.graph.cache_refusal("search index").is_some()
+        {
             Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
         } else {
-            Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing))
+            match self.search_consumer.try_lock() {
+                Ok(phase) if matches!(*phase, ConsumerPhase::Abandoned) => {
+                    Target::new(Kind::Lexical, State::Failed, Some(Reason::NativeFailure))
+                }
+                Ok(_) => Target::new(Kind::Lexical, State::Waiting, Some(Reason::Initializing)),
+                Err(_) => Target::unknown(Kind::Lexical),
+            }
         };
         let remote =
             matches!(self.workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay);
-        let warmup = if remote {
+        let active_native_pass = sample.as_ref().filter(|sample| {
+            sample.pass_id.is_some()
+                && matches!(
+                    sample.state,
+                    bsl_search::IndexPassState::Running
+                        | bsl_search::IndexPassState::Failed
+                        | bsl_search::IndexPassState::Cancelled
+                        | bsl_search::IndexPassState::Superseded
+                )
+        });
+        let warmup = if remote && slot.is_some() {
             self.overlay_warmup.try_lock().ok().map(|state| match &*state {
                 OverlayWarmupState::Failed(_) | OverlayWarmupState::EmbeddingFailed(_) => {
                     State::Failed
@@ -994,7 +1018,7 @@ impl SharedState {
         } else {
             None
         };
-        let semantic = if sample.is_none() || !runtime_known {
+        let semantic = if sample.is_none() {
             Target::unknown(Kind::Semantic)
         } else if runtime_disabled {
             Target::new(Kind::Semantic, State::Disabled, Some(Reason::SemanticDisabled))
@@ -1002,19 +1026,17 @@ impl SharedState {
             Target::new(Kind::Semantic, State::Superseded, Some(Reason::Superseded))
         } else if self.workspace_lease.is_released() {
             Target::new(Kind::Semantic, State::Cancelled, Some(Reason::Cancelled))
-        } else if let Some(sample) = sample.as_ref().filter(|sample| {
-            sample.pass_id.is_some()
-                && matches!(
-                    sample.state,
-                    bsl_search::IndexPassState::Running
-                        | bsl_search::IndexPassState::Failed
-                        | bsl_search::IndexPassState::Cancelled
-                        | bsl_search::IndexPassState::Superseded
-                )
-        }) {
+        } else if let Some(sample) = active_native_pass {
+            // Even when `semantic_runtime` is contended, an already-read non-ready pass snapshot
+            // still carries authoritative phase, counters, and terminal state.
             Target::native(Kind::Semantic, sample)
+        } else if !runtime_known {
+            Target::unknown(Kind::Semantic)
         } else if runtime_failed {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
+        } else if slot.is_none() {
+            // Everything below inspects the search engine or overlay retry state.
+            Target::unknown(Kind::Semantic)
         } else if self.embed_flight.is_in_flight()
             || self
                 .overlay_retry
@@ -1030,7 +1052,7 @@ impl SharedState {
             Target::new(Kind::Semantic, State::Failed, Some(Reason::NativeFailure))
         } else if matches!(warmup, Some(State::Superseded)) {
             Target::new(Kind::Semantic, State::Superseded, Some(Reason::Superseded))
-        } else if let Some(engine) = engine.as_ref() {
+        } else if let Some(engine) = engine {
             match engine.try_workspace_overlay_retry_signals() {
                 None => Target::unknown(Kind::Semantic),
                 Some(signals) if signals.demands_a_pass() || signals.pending_dirty_paths > 0 => {
@@ -1133,7 +1155,7 @@ impl SharedState {
             if matches!(self.workspace_search_mode, WorkspaceSearchMode::PostgresRemoteOverlay)
                 && lexical.state == State::Ready
             {
-                match (self.baseline.try_external(), engine.as_ref()) {
+                match (self.baseline.try_external(), engine) {
                     (Some(baseline), Some(engine)) => match baseline {
                         Some(baseline) => {
                             // Semantic identity and coverage do not gate lexical search, so an

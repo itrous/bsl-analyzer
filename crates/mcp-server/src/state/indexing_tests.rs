@@ -99,6 +99,51 @@ fn indexing_local_qualification_projection() {
     assert_eq!(targets(&state)[1]["reason_code"], "native_failure");
 }
 
+/// Parallel calls meet a busy engine all the time, and "unknown" next to hits from that very
+/// index contradicts itself.
+#[test]
+fn a_running_search_does_not_hide_that_the_index_is_ready() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
+    *state.search_engine.lock().unwrap() =
+        Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
+    let free = targets(&state);
+    assert_eq!(free[0]["state"], "ready");
+    assert_eq!(free[1]["state"], "disabled");
+
+    let mut held = state.search_engine.lock().unwrap();
+    assert_eq!(targets(&state), free);
+    *held = None;
+    drop(held);
+
+    let _held = state.search_engine.lock().unwrap();
+    assert_eq!(targets(&state)[0]["state"], "waiting", "an empty slot is not a ready index");
+}
+
+#[test]
+fn running_semantic_pass_progress_survives_contended_engine_and_runtime() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
+    *state.search_engine.lock().unwrap() =
+        Some(SearchEngine::fts_only(&dir.path().join("search.db")).unwrap());
+    *state.semantic_runtime.lock().unwrap() = SemanticRuntimeStatus::Indexing;
+    let pass = state.index_progress.begin_pass();
+    pass.token().set_totals(1, 5, 1);
+    pass.token().advance(3, 0);
+
+    let _engine = state.search_engine.lock().unwrap();
+    let _runtime = state.semantic_runtime.lock().unwrap();
+    let observed = targets(&state);
+    assert_eq!(observed[0]["state"], "ready", "{observed}");
+    assert_eq!(observed[1]["state"], "running", "{observed}");
+    assert_eq!(observed[1]["progress"]["completed"], 3, "{observed}");
+
+    // Lease supersession must still override the active pass even while `semantic_runtime` is held.
+    state.workspace_lease.supersede_for_test();
+    let superseded = targets(&state);
+    assert_eq!(superseded[1]["state"], "superseded", "{superseded}");
+}
+
 #[tokio::test]
 async fn indexing_workspace_responses() {
     let state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
@@ -712,6 +757,10 @@ fn indexing_remote_qualification_combines_publication_and_overlay() {
         }
         assert_eq!(targets(&state)[0]["state"], "ready");
         assert_eq!(targets(&state)[1]["state"], "ready");
+        let _held = state.search_engine.lock().unwrap();
+        let busy = targets(&state);
+        assert_eq!(busy[0]["state"], "unknown", "remote lexical requires engine snapshot: {busy}");
+        assert_eq!(busy[0]["reason_code"], "snapshot_unavailable", "{busy}");
     }
     baseline.seed_status_cache_for_test(qualified.clone(), std::time::Duration::ZERO);
     state
@@ -933,6 +982,14 @@ async fn search_code_names_the_failure_of_an_index_that_did_not_open() {
     assert_eq!(data["reasonCode"], targets(&state)[0]["reason_code"], "one reason, two places");
     assert!(data.get("retry_after_ms").is_none(), "{data}");
     assert!(refused.message.contains("not a database"), "the cause is named: {}", refused.message);
+    // The cache directory is named after a hash, so the file is not one to be found by guessing.
+    let file = layout.search_db_path().display().to_string();
+    assert!(refused.message.contains(&file), "the file is named: {}", refused.message);
+    assert_eq!(
+        crate::tools::search::index_initialization(&state, McpProfile::Workspace),
+        crate::tools::search::EmptyIndex::Refused(refused.message.to_string()),
+        "`status` gives the same reason"
+    );
 
     // A newer generation took the workspace meanwhile: reconnecting helps, whatever failed here.
     std::fs::write(layout.lease_path(), foreign_lease(99)).unwrap();
@@ -1079,6 +1136,19 @@ async fn search_code_refuses_foreign_workspace_cache_without_waiting() {
     assert_eq!(data["reasonCode"], "cache_unavailable", "{}", refused.message);
     assert!(data.get("retry_after_ms").is_none(), "{data}");
     assert!(refused.message.contains("serves workspace"), "{}", refused.message);
+    let status = server
+        .workspace_search(
+            Parameters(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_body = status.structured_content.expect("status is structured");
+    assert_eq!(status_body["state"], "failed", "{status_body}");
+    assert_eq!(
+        status_body["indexing"]["targets"][0]["state"], "failed",
+        "unconditional cache refusal during boot must mark lexical failed too: {status_body}"
+    );
 
     // Once the boot finishes, the refusal stays `cache_unavailable` even if the lease file goes
     // away and heartbeat later claims the directory.
@@ -1111,8 +1181,27 @@ async fn search_code_keeps_cache_refusal_after_recovery_and_fails_on_abandoned_i
 
     let abandoned = SharedState::shared(bsl_platform::ProcessPlatform::instance());
     *abandoned.search_consumer.lock().unwrap() = ConsumerPhase::Abandoned;
-    let server = McpServer::new(McpProfile::Workspace, abandoned);
+    let server = McpServer::new(McpProfile::Workspace, abandoned.clone());
     let refused = search_code(&server, "Needle").await.expect_err("abandoned init will not build");
     assert_eq!(refused.data.unwrap()["reasonCode"], "native_failure", "{}", refused.message);
+    let status = server
+        .workspace_search(
+            Parameters(serde_json::from_value(json!({"action": "status"})).unwrap()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let status_body = status.structured_content.expect("status is structured");
+    assert_eq!(status_body["state"], "failed", "{status_body}");
+    assert_eq!(
+        status_body["indexing"]["targets"][0]["state"], "failed",
+        "lexical target must agree with failed status: {status_body}"
+    );
+    // When `search_consumer` is momentarily contended, lexical reports `unknown` instead of
+    // falsely claiming `waiting`/`initializing`.
+    let _held = abandoned.search_consumer.lock().unwrap();
+    let contended = serde_json::to_value(abandoned.workspace_indexing()).unwrap();
+    assert_eq!(contended["targets"][0]["state"], "unknown", "{contended}");
+    drop(_held);
     server.shutdown();
 }

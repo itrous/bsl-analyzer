@@ -5,7 +5,10 @@
 
 The `Set permissions for new objects` flag should normally be enabled only for full-access administrative roles. If it is enabled for another role, that role will automatically accumulate permissions for newly created metadata objects.
 
-The current implementation loads role metadata and reports every role with `setForNewObjects=true` unless its name is explicitly included in the allowed-role list.
+The current implementation loads role metadata and checks both directions:
+
+- roles outside `namesFullAccessRole` must have `setForNewObjects = false`;
+- roles listed in `namesFullAccessRole` (`FullAccess` / `ПолныеПрава`) must have both `setForNewObjects = true` and `setForAttributesByDefault = true`.
 
 ## Examples
 

@@ -738,9 +738,9 @@ mod structure {
         fn checked_in() -> Self {
             Self {
                 module: include_str!("point_refresh.rs").to_owned(),
-                engine: include_str!("engine.rs").to_owned(),
+                engine: include_str!("engine/overlay.rs").to_owned(),
                 overlay: include_str!("workspace_overlay.rs").to_owned(),
-                store: include_str!("store.rs").to_owned(),
+                store: include_str!("store/baseline.rs").to_owned(),
             }
         }
 

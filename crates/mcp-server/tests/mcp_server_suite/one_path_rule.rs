@@ -66,25 +66,16 @@ impl<'ast> Visit<'ast> for Containments {
 
     /// `#[cfg(test)]` items are not the daemon.
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if item.attrs.iter().any(is_cfg_test) {
+        if crate::is_test_only_attrs(&item.attrs) {
             return;
         }
         syn::visit::visit_item_mod(self, item);
     }
 }
 
-fn is_cfg_test(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("cfg")
-        && attr.parse_args::<syn::Meta>().is_ok_and(|meta| meta.path().is_ident("test"))
-}
-
 fn count_in(path: &Path) -> usize {
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("{} is not readable: {error}", path.display()));
-    let file = syn::parse_file(&source)
-        .unwrap_or_else(|error| panic!("{} does not parse: {error}", path.display()));
     let mut found = Containments::default();
-    found.visit_file(&file);
+    crate::visit_production_module_tree(path, &mut |file| found.visit_file(file));
     found.count
 }
 

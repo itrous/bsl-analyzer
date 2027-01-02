@@ -840,10 +840,6 @@ pub enum BodyDiagnostic<R = TextRange> {
         range: R,
     },
 
-    UsingCancelParameter {
-        range: R,
-    },
-
     UsingExternalCodeTools {
         range: R,
     },
@@ -1061,9 +1057,6 @@ impl<R> BodyDiagnostic<R> {
             }
             BodyDiagnostic::UnaryPlusInConcatenation { range } => {
                 BodyDiagnostic::UnaryPlusInConcatenation { range: f(range) }
-            }
-            BodyDiagnostic::UsingCancelParameter { range } => {
-                BodyDiagnostic::UsingCancelParameter { range: f(range) }
             }
             BodyDiagnostic::UsingExternalCodeTools { range } => {
                 BodyDiagnostic::UsingExternalCodeTools { range: f(range) }
@@ -1329,7 +1322,6 @@ impl<R: Copy> BodyDiagnostic<R> {
             BodyDiagnostic::TernaryOperatorUsage { range } => *range,
             BodyDiagnostic::TooManyReturns { method_name_range, .. } => *method_name_range,
             BodyDiagnostic::UnaryPlusInConcatenation { range } => *range,
-            BodyDiagnostic::UsingCancelParameter { range } => *range,
             BodyDiagnostic::UsingExternalCodeTools { range } => *range,
             BodyDiagnostic::UsingGoto { range } => *range,
             BodyDiagnostic::LabelWithoutGoto { range, .. } => *range,

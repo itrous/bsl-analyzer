@@ -232,6 +232,7 @@ LineLength = { maxLineLength = 120 }
 | `DuplicatedInsertionIntoCollection` | `isAllowedMethodADD` | `true` |
 | `EmptyMethod` | `allowMethodComments` | `true` |
 | `EmptyMethod` | `excludeNames` | пусто |
+| `FormContextShadowing` | `excludedNames` | пусто |
 | `IdenticalExpressions` | `popularDivisors` | `60, 1024` |
 | `IfConditionComplexity` | `maxIfConditionComplexity` | `3` |
 | `IncorrectUseOfBspStrTemplate` | `templateFunctions` | `["СтроковыеФункцииКлиентСервер.ПодставитьПараметрыВСтроку", "StringFunctionsClientServer.SubstituteParametersInString"]` |
@@ -290,6 +291,9 @@ LineLength = { maxLineLength = 120 }
 | `UnusedLocalVariable` | `analyzeForLoopVariables` | `true` |
 | `UnusedLocalVariable` | `excludeNames` | пусто |
 | `UnusedParameters` | `attachableMethodPrefixes` | `подключаемый_,attachable_` |
+| `UsingCancelParameter` | `checkEventOnly` | по умолчанию только для `paramsToFalse` |
+| `UsingCancelParameter` | `paramsToFalse` | `СтандартнаяОбработка`, `StandardProcessing`, `Выполнение`, `Perform` |
+| `UsingCancelParameter` | `paramsToTrue` | `Отказ`, `Cancel` |
 | `UsingHardcodeNetworkAddress` | `searchPopularVersionExclusion` | `^(1\|2\|3\|8\.3\|11)\.` |
 | `UsingHardcodeNetworkAddress` | `searchWordsExclusion` | `Верси`, `ЗапуститьПриложение`, `Пространств`, `Драйвер` и их английские имена, через `\|` |
 | `UsingHardcodePath` | `searchWordsStdPathsUnix` | корневые каталоги Unix (`bin`, `etc`, `home`, `tmp`, `var` и другие), через `\|` |

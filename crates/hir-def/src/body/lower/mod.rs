@@ -52,8 +52,6 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) by_value_params: FxHashMap<String, BindingIdx>,
 
-    pub(crate) cancel_params: FxHashSet<String>,
-
     pub(crate) pending_sdbl: Vec<(TextRange, syntax::SdblQuery)>,
 
     pub(crate) loop_depth: usize,
@@ -115,7 +113,6 @@ impl LoweringCtx {
             param_names: FxHashSet::default(),
             by_ref_param_names: FxHashSet::default(),
             by_value_params: FxHashMap::default(),
-            cancel_params: FxHashSet::default(),
             pending_sdbl: Vec::new(),
             loop_depth: 0,
             foreach_collections: Vec::new(),

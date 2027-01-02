@@ -162,6 +162,76 @@ pub fn interception_applicable(kind: InterceptionKind, base: &MethodSymbol) -> b
     !(base.is_function && matches!(kind, InterceptionKind::Before | InterceptionKind::After))
 }
 
+/// Environments in which an extension interceptor/override method is definitely compiled
+/// that are absent from the union of possible compilation environments of the intercepted
+/// base method declaration(s).
+///
+/// Returns [`crate::execution_env::EnvFlags::EMPTY`] when `base_methods` is empty, when
+/// either module's base environment is unknown, or when the extension method's contexts are
+/// a subset of the base declarations' combined contexts. When an interceptor in a managed
+/// form omits its own compilation directive, it inherits the base declaration(s)' directive
+/// (matching [`crate::execution_env::body_env`]), rather than defaulting to `&НаСервере`.
+pub fn extension_method_extra_envs(
+    ext_metadata: &crate::ModuleMetadata,
+    ext_method: &crate::module_interface::MethodDecl,
+    base_metadata: &crate::ModuleMetadata,
+    base_methods: &[&crate::module_interface::MethodDecl],
+    opts: &crate::execution_env::EnvOptions,
+) -> crate::execution_env::EnvFlags {
+    use crate::execution_env::{
+        directive_env, is_compilation_directive, module_base_env, EnvFlags,
+    };
+
+    if base_methods.is_empty() || ext_method.preproc_contradiction {
+        return EnvFlags::EMPTY;
+    }
+
+    let ext_base = module_base_env(ext_metadata, opts);
+    let base_base = module_base_env(base_metadata, opts);
+    if ext_base.is_empty() || base_base.is_empty() {
+        return EnvFlags::EMPTY;
+    }
+
+    let method_directive_env = |metadata: &crate::ModuleMetadata,
+                                decl: &crate::module_interface::MethodDecl,
+                                base: EnvFlags| {
+        if metadata.is_ordinary_form_module() {
+            return base;
+        }
+        let directive = decl.directives.iter().copied().find(is_compilation_directive);
+        base & directive_env(directive, metadata.module_type, opts)
+    };
+
+    let mut base_possible = EnvFlags::EMPTY;
+    let mut inherited_ext_dir_env = EnvFlags::EMPTY;
+    for &base_method in base_methods {
+        if !base_method.preproc_contradiction {
+            base_possible = base_possible
+                | (method_directive_env(base_metadata, base_method, base_base)
+                    & (base_method.preproc_env | base_method.preproc_undecided));
+        }
+        let base_directive = base_method.directives.iter().copied().find(is_compilation_directive);
+        inherited_ext_dir_env = inherited_ext_dir_env
+            | (ext_base & directive_env(base_directive, ext_metadata.module_type, opts));
+    }
+
+    let ext_dir_env = if ext_metadata.is_ordinary_form_module() {
+        ext_base
+    } else if let Some(ext_directive) =
+        ext_method.directives.iter().copied().find(is_compilation_directive)
+    {
+        ext_base & directive_env(Some(ext_directive), ext_metadata.module_type, opts)
+    } else {
+        // A directive-less interceptor/override in a managed form inherits the extended
+        // method's compilation directive; in non-form modules `directive_env` is `ALL`
+        // regardless, so `inherited_ext_dir_env` equals `ext_base`.
+        inherited_ext_dir_env
+    };
+
+    let ext_definite = ext_dir_env & ext_method.preproc_env;
+    ext_definite.without(base_possible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +432,117 @@ mod tests {
         assert!(interception_applicable(InterceptionKind::Around, &base));
         assert!(interception_applicable(InterceptionKind::Before, &base));
         assert!(interception_applicable(InterceptionKind::After, &base));
+    }
+
+    #[test]
+    fn extension_method_extra_envs_detects_broader_extension_context() {
+        use crate::execution_env::{initial_server_mode_envs, EnvFlags, EnvOptions, ModeEnvs};
+        use crate::item_tree::AnnotationKind;
+        use crate::module_interface::MethodDecl;
+        use crate::name::Name;
+        use crate::{MethodId, MethodKey, ModuleId, ModuleMetadata};
+        use bsl_metadata::ModuleType;
+
+        let make_decl =
+            |directives: &[AnnotationKind], preproc_env: EnvFlags, undecided: EnvFlags| {
+                MethodDecl {
+                    id: MethodId {
+                        module: ModuleId::new(vfs::FileId(0)),
+                        local_id: MethodKey::first("М"),
+                    },
+                    name: Name::new("М"),
+                    is_function: false,
+                    is_export: true,
+                    params: Vec::new(),
+                    directives: directives.into(),
+                    preproc_env,
+                    preproc_undecided: undecided,
+                    preproc_contradiction: false,
+                    preproc_server_true: initial_server_mode_envs(preproc_env).0,
+                    preproc_server_false: initial_server_mode_envs(preproc_env).1,
+                    preproc_modes: ModeEnvs::ALL,
+                    docs: None,
+                    return_type_ref: None,
+                }
+            };
+
+        let form_meta = ModuleMetadata::unknown(ModuleType::FormModule);
+        let opts = EnvOptions::default();
+
+        let base_server = make_decl(&[AnnotationKind::AtServer], EnvFlags::ALL, EnvFlags::EMPTY);
+        let ext_client = make_decl(
+            &[AnnotationKind::AtClient, AnnotationKind::Instead],
+            EnvFlags::ALL,
+            EnvFlags::EMPTY,
+        );
+        let extra = extension_method_extra_envs(
+            &form_meta,
+            &ext_client,
+            &form_meta,
+            &[&base_server],
+            &opts,
+        );
+        assert_eq!(extra, opts.managed_client_envs());
+
+        let ext_server = make_decl(
+            &[AnnotationKind::AtServer, AnnotationKind::Instead],
+            EnvFlags::ALL,
+            EnvFlags::EMPTY,
+        );
+        assert_eq!(
+            extension_method_extra_envs(
+                &form_meta,
+                &ext_server,
+                &form_meta,
+                &[&base_server],
+                &opts
+            ),
+            EnvFlags::EMPTY
+        );
+
+        let base_both =
+            make_decl(&[AnnotationKind::AtClientAtServerNoContext], EnvFlags::ALL, EnvFlags::EMPTY);
+        assert_eq!(
+            extension_method_extra_envs(&form_meta, &ext_server, &form_meta, &[&base_both], &opts),
+            EnvFlags::EMPTY
+        );
+
+        let base_undecided = make_decl(&[AnnotationKind::AtServer], EnvFlags::EMPTY, EnvFlags::ALL);
+        assert_eq!(
+            extension_method_extra_envs(
+                &form_meta,
+                &ext_server,
+                &form_meta,
+                &[&base_undecided],
+                &opts,
+            ),
+            EnvFlags::EMPTY
+        );
+
+        // Directive-less interceptor in a managed form inherits the base method's `&НаКлиенте`.
+        let base_client = make_decl(&[AnnotationKind::AtClient], EnvFlags::ALL, EnvFlags::EMPTY);
+        let ext_no_dir = make_decl(&[AnnotationKind::Instead], EnvFlags::ALL, EnvFlags::EMPTY);
+        assert_eq!(
+            extension_method_extra_envs(
+                &form_meta,
+                &ext_no_dir,
+                &form_meta,
+                &[&base_client],
+                &opts
+            ),
+            EnvFlags::EMPTY
+        );
+
+        // Base method split across two `#Если` variants covers both server and client.
+        assert_eq!(
+            extension_method_extra_envs(
+                &form_meta,
+                &ext_no_dir,
+                &form_meta,
+                &[&base_server, &base_client],
+                &opts,
+            ),
+            EnvFlags::EMPTY
+        );
     }
 }

@@ -13,6 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use process_record::ProcessRecordGuard;
 use serde::{Deserialize, Serialize};
 
+mod paused_start;
 mod process_record;
 pub(crate) mod shared;
 
@@ -512,18 +513,41 @@ pub fn run(command: McpCommand) -> Result<(), Box<dyn Error + Send + Sync>> {
 
 fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     let http_options = validate_serve_args(&args)?;
-    // The source root is known before any project read below: cover it with the pause gate
-    // so a signal already on disk holds even the first configuration read.
-    if let Some(dir) = args.source_dir.as_deref() {
-        stdx::read_gate::register(dir);
+    let profile = profile_of(args.runtime_profile);
+    let mode = resolve_serve_mode(args.mode, profile)?;
+    if matches!(mode, McpServeMode::Broker | McpServeMode::BrokerRequired | McpServeMode::Daemon) {
+        require_workspace_broker(profile, args.source_dir.clone())?;
+    }
+    if matches!(profile, mcp_server::McpProfile::Workspace | mcp_server::McpProfile::Lite) {
+        args.source_set
+            .validate_syntax()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     }
     if let Some(ref options) = http_options {
         warn_on_wildcard_allowlist(&options.allowed_hosts);
     }
-    // Both early gates run before a credential helper, a pool or a daemon exists:
-    // a typo in either knob must stop the launch, not surface on the first search.
+    // Validate static env knobs and baseline config selection before waiting on a source pause;
+    // load an external config outside `--source-dir` up front, deferring one under a pause gate.
     super::baseline_config::pool_max()?;
-    let external = super::baseline_config::select_baseline_config(args.baseline_config.as_deref())?;
+    let baseline_path =
+        super::baseline_config::resolve_baseline_config_path(args.baseline_config.as_deref())?;
+    if let Some(dir) = args.source_dir.as_deref() {
+        stdx::read_gate::register(dir);
+    }
+    let external = match baseline_path.as_deref() {
+        Some(path) if stdx::read_gate::gates_for(path).is_empty() => {
+            Some(super::baseline_config::load_baseline_config(path)?)
+        }
+        _ => None,
+    };
+    if let Some(dir) = args.source_dir.as_deref() {
+        paused_start::admit(dir, mode)?;
+    }
+    let external = match (external, baseline_path.as_deref()) {
+        (Some(over), _) => Some(over),
+        (None, Some(path)) => Some(super::baseline_config::load_baseline_config(path)?),
+        (None, None) => None,
+    };
     if let Some(over) = &external {
         if !mcp_server::project::set_baseline_override(over.clone()) {
             return Err(io::Error::new(
@@ -543,7 +567,6 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     let raw_password =
         resolve_onec_password(&args.onec_password, env::var("BSL_ONEC_PASSWORD").ok());
     let password = decode_password(&raw_password);
-    let profile = profile_of(args.runtime_profile);
     if matches!(profile, mcp_server::McpProfile::Workspace | mcp_server::McpProfile::Lite) {
         let source_arg = args.source_dir.as_deref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "this profile requires --source-dir")
@@ -559,7 +582,7 @@ fn run_mcp_serve(args: McpServeArgs) -> Result<(), Box<dyn Error + Send + Sync>>
     let (source_dir, workspace_cache) =
         resolve_workspace_inputs(profile, args.source_dir.clone(), args.cache_dir.as_deref())?;
 
-    match resolve_serve_mode(args.mode, profile)? {
+    match mode {
         McpServeMode::Stdio => run_mcp_server(
             profile,
             ServerInputs {

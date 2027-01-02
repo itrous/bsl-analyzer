@@ -17,6 +17,7 @@ pub struct AnalysisContext<'a> {
     privileged_common_module_names_folded: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
     unused_local_skip_names: OnceLock<Arc<rustc_hash::FxHashSet<String>>>,
     module_member_shadow_scopes: OnceLock<Arc<hir::call_graph::ModuleMemberShadowScopes>>,
+    form_body_shared_sets: OnceLock<Arc<ide_db::FormBodySharedSets>>,
 }
 
 /// The whole-file view: [`AnalysisContext`] plus the file's positional
@@ -161,6 +162,7 @@ impl<'a> AnalysisContext<'a> {
             privileged_common_module_names_folded: OnceLock::new(),
             unused_local_skip_names: OnceLock::new(),
             module_member_shadow_scopes: OnceLock::new(),
+            form_body_shared_sets: OnceLock::new(),
         }
     }
 
@@ -202,6 +204,16 @@ impl<'a> AnalysisContext<'a> {
 
     pub fn global_function_is_thick_client_only(&self, name: &str) -> Option<bool> {
         self.provider.global_function_is_thick_client_only(name)
+    }
+
+    pub(crate) fn form_body_shared_sets(&self) -> &ide_db::FormBodySharedSets {
+        self.form_body_shared_sets
+            .get_or_init(|| self.provider.form_body_shared_sets(self.file_id))
+            .as_ref()
+    }
+
+    pub fn form_command_main_attr_writes(&self) -> Vec<hir::FormCommandMainAttrWrite> {
+        self.provider.form_command_main_attr_writes(self.file_id)
     }
 
     /// The position-free declaration interface of this file's module.
@@ -532,6 +544,10 @@ impl<'a> AnalysisContext<'a> {
 
     pub fn module_metadata(&self) -> Arc<hir::ModuleMetadata> {
         let module_id = hir::ModuleId::new(self.file_id);
+        self.query(|p| p.module_metadata(module_id))
+    }
+
+    pub fn module_metadata_for(&self, module_id: hir::ModuleId) -> Arc<hir::ModuleMetadata> {
         self.query(|p| p.module_metadata(module_id))
     }
 

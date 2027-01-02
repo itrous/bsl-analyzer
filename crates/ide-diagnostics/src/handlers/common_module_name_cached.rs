@@ -9,10 +9,11 @@ define_common_module_name_check! {
     clean_code_attribute: CleanCodeAttribute::Consistent,
     predicate: |m: &bsl_metadata::CommonModule, _oas| {
         m.return_values_reuse() != bsl_metadata::ReturnValueReuse::DontUse
+            && !crate::common_module_helpers::is_client_cached(m)
+            && !crate::common_module_helpers::is_server_call_cached(m)
     },
-    keywords: &["повторноеиспользование", "повтисп", "cached"],
-    name_should_contain: true,
-    message: "Имя кэшируемого общего модуля должно содержать 'ПовтИсп' или 'Cached'",
+    suffixes: &["повторноеиспользование", "повтисп", "cached"],
+    message: "Имя кэшируемого общего модуля должно оканчиваться на 'ПовтИсп' или 'Cached'",
 }
 
 #[cfg(test)]
@@ -95,6 +96,46 @@ mod tests {
         let metadata = make_common_module_metadata(module);
         let diagnostics = check_metadata_diagnostic(metadata, "", from_metadata);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn test_cached_keyword_must_be_suffix() {
+        let module = bsl_metadata::CommonModule::builder()
+            .name("ПовтИспРасчеты")
+            .server(true)
+            .return_values_reuse(bsl_metadata::ReturnValueReuse::DuringSession)
+            .build();
+        let metadata = make_common_module_metadata(module);
+        assert_eq!(check_metadata_diagnostic(metadata, "", from_metadata).len(), 1);
+    }
+
+    #[test]
+    fn test_client_and_server_call_cached_delegated_to_specific_rules() {
+        let client_cached = bsl_metadata::CommonModule::builder()
+            .name("Расчеты")
+            .client_managed_application(true)
+            .client_ordinary_application(true)
+            .return_values_reuse(bsl_metadata::ReturnValueReuse::DuringSession)
+            .build();
+        assert!(check_metadata_diagnostic(
+            make_common_module_metadata(client_cached),
+            "",
+            from_metadata
+        )
+        .is_empty());
+
+        let server_call_cached = bsl_metadata::CommonModule::builder()
+            .name("Расчеты")
+            .server(true)
+            .server_call(true)
+            .return_values_reuse(bsl_metadata::ReturnValueReuse::DuringSession)
+            .build();
+        assert!(check_metadata_diagnostic(
+            make_common_module_metadata(server_call_cached),
+            "",
+            from_metadata
+        )
+        .is_empty());
     }
 
     #[test]

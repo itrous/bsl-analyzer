@@ -130,6 +130,8 @@ impl<'db> SalsaProvider<'db> {
                 ),
                 DefWithBodyId::ModuleCode => true,
             }
+        } else if let Some(wid) = self.weaving_for(file_id) {
+            hir::weaving_owner_has_form_context(self.db, wid, owner)
         } else {
             hir::owner_has_form_context(self.db, file_id, owner)
         }

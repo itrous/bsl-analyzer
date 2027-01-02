@@ -243,11 +243,17 @@ pub struct GraphNameSource<'a> {
     graph: Option<&'a GraphDb>,
     roots: Option<&'a bsl_search::WorkspaceRoots>,
     state: ide::ProviderState,
+    failure: std::sync::OnceLock<String>,
 }
 
 impl<'a> GraphNameSource<'a> {
     pub fn answering(graph: &'a GraphDb, roots: Option<&'a bsl_search::WorkspaceRoots>) -> Self {
-        Self { graph: Some(graph), roots, state: ide::ProviderState::Answered }
+        Self {
+            graph: Some(graph),
+            roots,
+            state: ide::ProviderState::Answered,
+            failure: std::sync::OnceLock::new(),
+        }
     }
 
     /// The graph cannot answer, and the reason travels into the report.
@@ -257,7 +263,20 @@ impl<'a> GraphNameSource<'a> {
             ide::ProviderState::Answered,
             "an absent graph cannot be reported as having answered",
         );
-        Self { graph: None, roots: None, state }
+        Self { graph: None, roots: None, state, failure: std::sync::OnceLock::new() }
+    }
+
+    /// No graph build is running or scheduled to answer for this process; `failure` says why.
+    pub fn failed(failure: String) -> Self {
+        Self {
+            failure: std::sync::OnceLock::from(failure),
+            ..Self::absent(ide::ProviderState::Failed)
+        }
+    }
+
+    /// Why this source failed — known before lookup or captured when querying the graph failed.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 }
 
@@ -323,7 +342,11 @@ impl ide::ExternalNameSource for GraphNameSource<'_> {
         let Some(graph) = self.graph else {
             return Ok(ide::ProviderHits::new(Vec::new(), 0));
         };
-        let result = graph.resolve(query, limit).map_err(|e| e.to_string())?;
+        let result = graph.resolve(query, limit).map_err(|e| {
+            let msg = e.to_string();
+            let _ = self.failure.set(msg.clone());
+            msg
+        })?;
         let candidates = result
             .candidates
             .iter()

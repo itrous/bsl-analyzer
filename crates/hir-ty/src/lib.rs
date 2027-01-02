@@ -14,6 +14,7 @@ mod documented_type;
 pub mod field_enum;
 pub mod field_lookup;
 pub mod form_attr;
+pub mod form_command_writes;
 pub mod form_items;
 pub mod form_self;
 pub mod indexability;
@@ -79,6 +80,7 @@ pub use catch_log_wrapper::{catch_handlers_project_log, ProjectCatchLog};
 pub use documented_type::platform_object_exprs;
 pub use field_enum::{FieldInfo, FieldOrigin};
 pub use field_lookup::lookup_field;
+pub use form_command_writes::{form_command_main_attr_writes, FormCommandMainAttrWrite};
 pub use form_items::{
     is_form_items_collection_ty, lower_form_element_for_file, FORM_ITEMS_TYPE_EN,
     FORM_ITEMS_TYPE_RU,
@@ -91,6 +93,7 @@ pub use hir_def::ty::{
 pub use hir_def::type_ref::{BuiltinTypeRef, TypeRef};
 pub use hir_def::ConfigsDatabase;
 pub use indexability::{non_indexable_accesses, NonIndexableAccess};
+pub use infer::weaving_owner_has_form_context;
 pub use infer::{
     owner_compilation_modes, owner_possible_env_modes, routed_owner_compilation_modes,
     unshadowed_platform_global_calls, unshadowed_platform_global_calls_for_policy,

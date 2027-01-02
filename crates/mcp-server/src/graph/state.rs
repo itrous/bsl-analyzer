@@ -878,20 +878,7 @@ impl GraphState {
         // Asked once, and not at all when the answer cannot matter: a terminal lease is
         // latched, and confirming ownership can go to disk.
         let owns = !terminal && self.lease.owns_caches_now();
-        let (status, reload) = {
-            let inner = lock_recover(&self.inner);
-            (inner.status.clone(), inner.published.as_ref().map(|p| p.reload.clone()))
-        };
-        Facts {
-            ready: matches!(status, GraphStatus::Ready { .. }),
-            failed: matches!(status, GraphStatus::Failed(_)),
-            idle: matches!(status, GraphStatus::Idle),
-            in_flight: matches!(status, GraphStatus::Loading)
-                || matches!(reload, Some(ReloadState::Running)),
-            owns,
-            terminal,
-            stopping: self.stop.is_stopped(),
-        }
+        Facts { owns, terminal, ..self.local_facts() }
     }
 
     /// What the graph owes right now, for a test that must see a debt rather than a flag.
@@ -2586,6 +2573,14 @@ impl GraphState {
         let mut inner = lock_recover(&self.inner);
         inner.status = GraphStatus::Loading;
         inner.build_ticker = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_without_retry(&self, reason: &str) {
+        self.record_admission_failure(FailureKind::Operation, |inner| {
+            inner.status = GraphStatus::Failed(reason.to_owned());
+            inner.build_ticker = None;
+        });
     }
 
     /// Who watches this graph's drift, and how. A graph whose watcher never started or has

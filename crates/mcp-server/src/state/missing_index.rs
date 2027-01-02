@@ -29,7 +29,27 @@ pub(super) fn record_boot_refusal(
     if is_cache {
         let message = graph.cache_refusal("search index").unwrap_or_else(|| error.to_string());
         let _ = slot.set(MissingIndex::cache(message));
+    } else if let Some(cache) = graph.cache().filter(|_| is_damaged(error)) {
+        let _ = slot.set(MissingIndex::failed(format_args!(
+            "{error}; the index file {} is damaged: stop the server and delete it, the next start \
+             builds it again from the sources",
+            cache.search_db_path().display()
+        )));
     }
+}
+
+/// Whether the file itself is at fault, so that replacing it is what helps. A locked, full or
+/// unreadable database is not: deleting that one would lose a good index.
+fn is_damaged(error: &bsl_search::SearchError) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        error,
+        bsl_search::SearchError::Sqlite(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+    )
 }
 
 pub(super) fn reject_foreign_workspace<T>(

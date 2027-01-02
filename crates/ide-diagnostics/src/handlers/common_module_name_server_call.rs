@@ -9,6 +9,7 @@ define_common_module_name_check! {
     clean_code_attribute: CleanCodeAttribute::Consistent,
     predicate: |m: &bsl_metadata::CommonModule, _oas| {
         crate::common_module_helpers::is_server_call(m)
+            && !crate::common_module_helpers::is_server_call_cached(m)
     },
     keywords: &["вызовсервера", "servercall"],
     name_should_contain: true,
@@ -64,5 +65,19 @@ mod tests {
         let metadata = make_common_module_metadata(module);
         let diagnostics = check_metadata_diagnostic(metadata, "", from_metadata);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn test_privileged_cached_server_call_still_checked_by_server_call_rule() {
+        let module = bsl_metadata::CommonModule::builder()
+            .name("РасчетыПовтИсп")
+            .privileged(true)
+            .server_call(true)
+            .server(true)
+            .return_values_reuse(bsl_metadata::ReturnValueReuse::DuringSession)
+            .build();
+        let metadata = make_common_module_metadata(module);
+        let diagnostics = check_metadata_diagnostic(metadata, "", from_metadata);
+        assert_eq!(diagnostics.len(), 1);
     }
 }

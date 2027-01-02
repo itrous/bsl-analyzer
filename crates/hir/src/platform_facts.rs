@@ -120,6 +120,21 @@ pub fn form_context_property_names(
     names
 }
 
+/// Folded (ru and en) standard platform property names of a specific managed form's own
+/// context (`ФормаКлиентскогоПриложения` plus the extension contributed by its main attribute,
+/// if known). Used to detect shadowing of form context members without pulling in properties
+/// of unrelated form extensions.
+pub fn managed_form_standard_property_names(
+    platform: &PlatformDataInner,
+    form: &bsl_metadata::Form,
+) -> Vec<String> {
+    hir_ty::form_self::managed_form_platform_type_names(form)
+        .flat_map(|type_name| platform.get_type_properties(type_name))
+        .flat_map(|prop| [fold_lower_per_char(&prop.name), fold_lower_per_char(&prop.english_name)])
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 /// The module the platform is looking at: its kind plus the metadata object that owns it.
 /// Both facts together decide which events can be raised here at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +242,75 @@ pub fn is_event_handler_of_owner(name: &str, owner: EventModuleOwner) -> bool {
 
     let lower = name.fold_lower();
     events.iter().any(|names| names.contains(&lower.as_str()))
+}
+
+/// Whether `name` is a platform-invoked event handler for the specific module kind and
+/// metadata owner described by `owner`.
+///
+/// Only `ModuleType::Unknown` falls back to the cross-module union
+/// [`is_platform_event_handler`]; known module types check only events the platform actually
+/// raises on that module kind and (when known) that metadata object kind.
+pub fn is_module_event_handler(name: &str, owner: EventModuleOwner) -> bool {
+    use bsl_metadata::{MdoType, ModuleType};
+    use bsl_platform::event_handlers as eh;
+
+    match owner.module_type {
+        ModuleType::ObjectModule => {
+            if is_event_handler_of_owner(name, owner) {
+                return true;
+            }
+            let Some(mdo_type) = owner.mdo_type else {
+                return eh::is_object_module_event_handler(name);
+            };
+            let lower = name.fold_lower();
+            let key = lower.as_str();
+            match mdo_type {
+                MdoType::Document => {
+                    eh::PERSISTENT_OBJECT_COMMON_HANDLERS.contains(&key)
+                        || eh::NUMBERED_OBJECT_HANDLERS.contains(&key)
+                        || eh::DOCUMENT_POSTING_HANDLERS.contains(&key)
+                }
+                MdoType::Catalog
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::ExchangePlan => {
+                    eh::PERSISTENT_OBJECT_COMMON_HANDLERS.contains(&key)
+                        || eh::CODED_OBJECT_HANDLERS.contains(&key)
+                }
+                MdoType::BusinessProcess | MdoType::Task => {
+                    eh::PERSISTENT_OBJECT_COMMON_HANDLERS.contains(&key)
+                        || eh::NUMBERED_OBJECT_HANDLERS.contains(&key)
+                }
+                MdoType::Report
+                | MdoType::ExternalReport
+                | MdoType::DataProcessor
+                | MdoType::ExternalDataProcessor => {
+                    eh::PROCESSING_OBJECT_COMMON_HANDLERS.contains(&key)
+                }
+                _ => false,
+            }
+        }
+        ModuleType::ManagerModule => {
+            eh::is_manager_module_event_handler(name) || is_event_handler_of_owner(name, owner)
+        }
+        ModuleType::RecordSetModule | ModuleType::ValueManagerModule => {
+            eh::is_record_or_value_manager_event_handler(name)
+                || is_event_handler_of_owner(name, owner)
+        }
+        ModuleType::CommandModule => eh::is_command_module_event_handler(name),
+        ModuleType::ManagedApplicationModule
+        | ModuleType::OrdinaryApplicationModule
+        | ModuleType::ApplicationModule
+        | ModuleType::ExternalConnectionModule
+        | ModuleType::SessionModule => {
+            is_application_or_session_event_handler(name, owner.module_type)
+        }
+        ModuleType::Unknown => {
+            is_platform_event_handler(name) || is_event_handler_of_owner(name, owner)
+        }
+        _ => false,
+    }
 }
 
 /// Application- and session-module lifecycle hooks that the platform invokes in
