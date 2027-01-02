@@ -178,7 +178,7 @@ impl McpServer {
                     }
                     _ => unreachable!(),
                 };
-                let limit = limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(limit)?;
                 let max_output_tokens = usize::MAX;
                 let engine = self.state.search_engine().clone();
                 let platform = self.state.platform();

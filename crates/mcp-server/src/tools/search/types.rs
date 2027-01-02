@@ -493,6 +493,15 @@ pub(super) fn direct_search_max_window(limit: usize) -> usize {
     )
 }
 
+/// How many hits a search returns: 10 unless asked, 50 at most. Zero is refused: the answer to it
+/// would be "No results found" about a query that has them.
+pub(crate) fn hit_limit(requested: Option<usize>) -> Result<usize, McpError> {
+    match requested {
+        Some(0) => Err(McpError::invalid_params("limit must be at least 1", None)),
+        requested => Ok(requested.unwrap_or(10).min(50)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
