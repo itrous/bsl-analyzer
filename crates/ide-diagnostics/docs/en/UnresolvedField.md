@@ -17,6 +17,16 @@ A function's documented return type ("Возвращаемое значение"
 
 A field read through a local variable is reported only if every write reaching the read gives the variable a metadata object without that field (or `Undefined`). A variable assigned objects of different kinds in `Если`/`ИначеЕсли` branches is silent for a field one of them has; a parameter, a declaration or an element of a loop over an unknown collection among the writes also keeps it silent. A value copied from another local (`А = Б`, `А = Б.Ссылка`) and a field read through a chain from a local (`Б.Ссылка.Поле`) are judged by every write of that local. Known limitation: a value the variable takes outside its assignments is not taken into account. If a configuration method it is passed to assigns its by-reference parameter, or `Выполнить` assigns the variable, the field is judged by the assignments alone and may be reported although the new object has it.
 
+Structure keys are also checked on the result of a function of the same module. The key set counts as complete when every `Возврат` of the function hands over a structure with the same keys: a `Новый Структура("Key", ...)` constructor with a string literal, or a local variable that holds such a structure and is extended only by `Вставить` calls with a literal key. Access is checked both on the call itself (`Details().Path`) and through a variable (`Answer = Details(); Answer.Path`), as long as the calling code neither changes the key set nor passes the structure on. The check stays silent if the keys differ between branches, a key is computed, the structure is reachable under another name (a by-reference parameter, a module variable, a form attribute), the module declares several functions of that name, or the documented return value lists a key the function does not create. A call of another module's function and a function that returns the result of another function are not checked.
+
+```bsl
+Функция Details()
+    Возврат Новый Структура("Path", "example");
+КонецФункции
+
+Path = Details().ProcessingPath; // <-- the function returns the "Path" key only
+```
+
 
 Metadata collections are checked the same way:
 

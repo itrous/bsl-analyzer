@@ -72,9 +72,34 @@ pub(crate) struct StructureShape {
     /// Keys in first-seen order; de-duplicated last-wins on value by case-insensitive name.
     fields: Vec<StructField>,
     invalidated: bool,
+    /// The root took the result of a call, and the flow already types that value: the shape only
+    /// adds the proof that the key set is complete, verified against the call's resolved target.
+    returned_by_call: Option<(ExprId, hir_def::MethodId)>,
 }
 
 impl StructureShape {
+    /// The shape of a local that took a call's result with exactly these keys.
+    fn returned_by_call(callee: ExprId, method: hir_def::MethodId, keys: &Projection) -> Self {
+        let fields = keys
+            .fields
+            .iter()
+            .map(|f| StructField { name: f.name.clone(), source: ValueSource::Resolved(f.ty) })
+            .collect();
+        Self { fields, invalidated: false, returned_by_call: Some((callee, method)) }
+    }
+
+    pub(crate) fn is_returned_by_call(&self) -> bool {
+        self.returned_by_call.is_some()
+    }
+
+    pub(crate) fn returned_by_callee(&self) -> Option<(ExprId, hir_def::MethodId)> {
+        self.returned_by_call
+    }
+
+    pub(crate) fn key_names(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().map(|f| f.name.as_str())
+    }
+
     pub(crate) fn upsert(&mut self, name: &str, source: ValueSource) {
         if let Some(existing) = self.fields.iter_mut().find(|f| eq_ignore_case(&f.name, name)) {
             existing.source = source;
@@ -101,7 +126,7 @@ impl StructureShape {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         !self.invalidated && !self.fields.is_empty()
     }
 }
@@ -111,6 +136,9 @@ impl StructureShape {
 pub(crate) enum SeedRoots<'a> {
     /// Stage 1: roots are locals assigned a `Новый Структура` literal in this body.
     NewLiterals,
+    /// The same roots, collected for what the body returns: `Возврат С` hands the structure over
+    /// as the body left it, so it does not open the shape.
+    ReturnedLiterals,
     /// Stage 2: roots are the (by-reference) parameter names — pre-tracked even though they are not
     /// constructed here; only `.Вставить` and forwarding contribute their keys.
     ParamNames(&'a [String]),
@@ -137,6 +165,10 @@ pub(crate) fn collect_structure_shapes(
     // Записи внутри ветки, цикла или попытки могут не состояться, поэтому доказательством
     // полного состава ключей они не служат: их форма остаётся открытой.
     let conditional = conditionally_executed_stmts(body);
+    // Roots already handed to `Возврат` in `ReturnedLiterals`: a later unconditional `Вставить`
+    // means an earlier return handed out fewer keys than the later one.
+    let mut returned_roots: FxHashSet<String> = FxHashSet::default();
+    let mut loop_vars: Option<FxHashSet<String>> = None;
 
     if let SeedRoots::ParamNames(names) = seed_roots {
         for name in names {
@@ -151,11 +183,25 @@ pub(crate) fn collect_structure_shapes(
         let conditionally_executed = conditional.contains(&id);
         match stmt {
             Stmt::Assign { target, value } => {
-                invalidate_expression_escapes(body, &mut shapes, *target, forwarder, false);
-                invalidate_expression_escapes(body, &mut shapes, *value, forwarder, true);
-                // Seed: `Local = Новый Структура(...)` — Stage-1 (`NewLiterals`) only; a constructor
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *target,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *value,
+                    forwarder,
+                    EscapeKind::Full,
+                    seed_roots,
+                );
+                // Seed: `Local = Новый Структура(...)` — never for `ParamNames`: a constructor
                 // assignment to a parameter is a reassignment that breaks aliasing (handled below).
-                if matches!(seed_roots, SeedRoots::NewLiterals) {
+                if !matches!(seed_roots, SeedRoots::ParamNames(_)) {
                     // Правая часть читается ДО того, как имя получит новое значение:
                     // `С = Новый Структура("А", С.Б)` — это чтение прежнего `С`.
                     record_used_names_in_expr(body, *value, &mut used_before_seed);
@@ -165,7 +211,11 @@ pub(crate) fn collect_structure_shapes(
                         {
                             let key = name.as_str().fold_lower();
                             if let Some(existing) = shapes.get_mut(&key) {
-                                existing.merge(shape);
+                                if existing.returned_by_call.is_some() {
+                                    *existing = shape;
+                                } else {
+                                    existing.merge(shape);
+                                }
                                 existing.invalidate();
                             } else {
                                 if conditionally_executed || used_before_seed.contains(&key) {
@@ -183,6 +233,37 @@ pub(crate) fn collect_structure_shapes(
                 // before the reassignment completes, so fold BEFORE freezing the root below.
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, body.expr_idx(*value));
+                }
+
+                // Seed: `Local = Функция()` whose every return hands over the same keys. Only a
+                // proven set is of use here: an open one adds nothing to the type of the call.
+                if let (
+                    SeedRoots::NewLiterals,
+                    Some(fw),
+                    Expr::Path(name),
+                    Expr::Call { callee, .. },
+                ) = (seed_roots, forwarder, body.expr_idx(*target), body.expr_idx(*value))
+                {
+                    if matches!(body.expr_idx(*callee), Expr::Path(_)) {
+                        let key = name.as_str().fold_lower();
+                        let loops = loop_vars.get_or_insert_with(|| loop_variables(body));
+                        if !conditionally_executed
+                            && !shapes.contains_key(&key)
+                            && !used_before_seed.contains(&key)
+                            && !loops.contains(&key)
+                        {
+                            if let Some((callee_id, method, keys)) =
+                                fw.returned_structure(body, body.expr_idx(*value))
+                            {
+                                shapes.insert(
+                                    key,
+                                    StructureShape::returned_by_call(callee_id, method, keys),
+                                );
+                                record_used_names(body, stmt, &mut used_before_seed);
+                                continue;
+                            }
+                        }
+                    }
                 }
 
                 let target_path = receiver_root_path(body, ExprId::from_idx(*target), 0);
@@ -216,7 +297,9 @@ pub(crate) fn collect_structure_shapes(
                                 // Запись под условием и добавляет ключ, которого может не
                                 // быть, и подменяет значение, которое могло остаться
                                 // прежним, — набор ключей корня после неё не доказан.
-                                if conditionally_executed {
+                                if conditionally_executed
+                                    || (path.is_empty() && returned_roots.contains(&root))
+                                {
                                     root_shape.invalidate();
                                 }
                             }
@@ -227,27 +310,38 @@ pub(crate) fn collect_structure_shapes(
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, call);
                 }
-                invalidate_expression_escapes(body, &mut shapes, *expr_idx, forwarder, false);
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *expr_idx,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
             }
             Stmt::Return { value: Some(value) } => {
                 let expr = body.expr_idx(*value);
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, expr);
                 }
-                invalidate_expression_escapes(body, &mut shapes, *value, forwarder, true);
+                if let (SeedRoots::ReturnedLiterals, Expr::Path(name)) = (seed_roots, expr) {
+                    returned_roots.insert(name.as_str().fold_lower());
+                } else {
+                    invalidate_escape_expression(body, &mut shapes, *value, forwarder, seed_roots);
+                }
             }
             Stmt::Raise { value: Some(value) } => {
-                invalidate_escape_expression(body, &mut shapes, *value, forwarder);
+                invalidate_escape_expression(body, &mut shapes, *value, forwarder, seed_roots);
             }
             Stmt::Execute { expr } => {
                 // Текст исполняемого кода произволен: он может вставить ключ в любую структуру
                 // тела, не называя её ни одним операндом этого оператора.
-                invalidate_escape_expression(body, &mut shapes, *expr, forwarder);
+                invalidate_escape_expression(body, &mut shapes, *expr, forwarder, seed_roots);
                 invalidate_every_shape(&mut shapes);
             }
             Stmt::AddHandler { event, handler } | Stmt::RemoveHandler { event, handler } => {
-                invalidate_escape_expression(body, &mut shapes, *event, forwarder);
-                invalidate_escape_expression(body, &mut shapes, *handler, forwarder);
+                invalidate_escape_expression(body, &mut shapes, *event, forwarder, seed_roots);
+                invalidate_escape_expression(body, &mut shapes, *handler, forwarder, seed_roots);
             }
             Stmt::If(if_stmt) => {
                 invalidate_expression_escapes(
@@ -255,21 +349,57 @@ pub(crate) fn collect_structure_shapes(
                     &mut shapes,
                     if_stmt.condition,
                     forwarder,
-                    false,
+                    EscapeKind::None,
+                    seed_roots,
                 );
                 for (condition, _) in if_stmt.elsif_branches.iter() {
-                    invalidate_expression_escapes(body, &mut shapes, *condition, forwarder, false);
+                    invalidate_expression_escapes(
+                        body,
+                        &mut shapes,
+                        *condition,
+                        forwarder,
+                        EscapeKind::None,
+                        seed_roots,
+                    );
                 }
             }
             Stmt::While { condition, .. } => {
-                invalidate_expression_escapes(body, &mut shapes, *condition, forwarder, false);
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *condition,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
             }
             Stmt::For { from, to, .. } => {
-                invalidate_expression_escapes(body, &mut shapes, *from, forwarder, false);
-                invalidate_expression_escapes(body, &mut shapes, *to, forwarder, false);
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *from,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *to,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
             }
             Stmt::ForEach { collection, .. } => {
-                invalidate_expression_escapes(body, &mut shapes, *collection, forwarder, false);
+                invalidate_expression_escapes(
+                    body,
+                    &mut shapes,
+                    *collection,
+                    forwarder,
+                    EscapeKind::None,
+                    seed_roots,
+                );
             }
             _ => {}
         }
@@ -374,6 +504,18 @@ fn conditionally_executed_stmts(body: &Body) -> FxHashSet<StmtId> {
     nested
 }
 
+/// Loop variables written by `Для` / `Для Каждого` in this body (lowercased).
+pub(crate) fn loop_variables(body: &Body) -> FxHashSet<String> {
+    body.stmts_iter()
+        .filter_map(|(_, stmt)| match stmt {
+            Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
+                Some(body.binding_idx(*var).name.as_str().fold_lower())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Открывает формы всех корней, названных в выражении.
 fn invalidate_named_roots(
     body: &Body,
@@ -435,13 +577,27 @@ pub(crate) fn property_out_arg(
     Some((receiver, output, key))
 }
 
-/// Materialise the typed structure for `local_lower` using value types known so far.
+/// Materialise the typed structure for `local_lower`, whose flow type is `flow_ty`, using value
+/// types known so far.
 pub(crate) fn materialize(
     db: &dyn HirDatabase,
     shapes: &FxHashMap<String, StructureShape>,
     local_lower: &str,
+    flow_ty: TypeId,
+    confirm_callee: impl FnOnce(ExprId, hir_def::MethodId) -> bool,
 ) -> Option<TypeId> {
     let shape = shapes.get(local_lower)?;
+    if let Some((callee, method)) = shape.returned_by_call {
+        if !shape.is_closed() || !confirm_callee(callee, method) {
+            return None;
+        }
+        return crate::structure_returns::close_over_key_names(db, flow_ty, shape.key_names());
+    }
+    // Literal shapes replace `flow_ty` wholesale; never collapse a union of structures into a
+    // single branch's or later reassignment's constructor shape.
+    if !matches!(db.lookup_type(flow_ty), bsl_types::kind::TypeKind::Structure(_)) {
+        return None;
+    }
     // No known keys → keep the plain untyped structure (unchanged display/behaviour).
     let projection = shape_to_projection(db, shape, 0)?;
     Some(if shape.is_closed() {
@@ -510,7 +666,11 @@ pub(crate) fn scalar_type(db: &dyn HirDatabase, kind: ScalarKind) -> TypeId {
 }
 
 /// The shape of a `Новый Структура(...)` constructor expression, or `None` if `expr` is not one.
-fn constructor_shape_of(body: &Body, expr: ExprId, depth: usize) -> Option<StructureShape> {
+pub(crate) fn constructor_shape_of(
+    body: &Body,
+    expr: ExprId,
+    depth: usize,
+) -> Option<StructureShape> {
     if depth > MAX_NEST_DEPTH {
         return Some(StructureShape { invalidated: true, ..StructureShape::default() });
     }
@@ -628,13 +788,24 @@ fn invalidate_shape_path(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeKind {
+    None,
+    /// Passed to a `Знач` parameter: 1C copies the reference, not the structure itself, so the
+    /// callee can still mutate keys via `.Вставить`. Returned-structure proofs treat this as an
+    /// escape, while direct `NewLiterals` roots keep their established by-value contract.
+    ByValArg,
+    Full,
+}
+
 fn invalidate_escape_expression(
     body: &Body,
     shapes: &mut FxHashMap<String, StructureShape>,
     expr: hir_def::hir::ExprIdx,
     forwarder: Option<&crate::structure_param_keys::Forwarder>,
+    seed_roots: SeedRoots,
 ) {
-    invalidate_expression_escapes(body, shapes, expr, forwarder, true);
+    invalidate_expression_escapes(body, shapes, expr, forwarder, EscapeKind::Full, seed_roots);
 }
 
 fn invalidate_expression_escapes(
@@ -642,11 +813,17 @@ fn invalidate_expression_escapes(
     shapes: &mut FxHashMap<String, StructureShape>,
     expr: hir_def::hir::ExprIdx,
     forwarder: Option<&crate::structure_param_keys::Forwarder>,
-    escapes: bool,
+    escapes: EscapeKind,
+    seed_roots: SeedRoots,
 ) {
-    if escapes {
+    if escapes != EscapeKind::None {
         if let Some((root, path)) = receiver_root_path(body, ExprId::from_idx(expr), 0) {
-            invalidate_shape_path(shapes, &root, &path);
+            let invalidate = escapes == EscapeKind::Full
+                || matches!(seed_roots, SeedRoots::ReturnedLiterals)
+                || shapes.get(&root).is_some_and(StructureShape::is_returned_by_call);
+            if invalidate {
+                invalidate_shape_path(shapes, &root, &path);
+            }
             return;
         }
     }
@@ -682,26 +859,55 @@ fn invalidate_expression_escapes(
                     invalidate_every_shape(shapes);
                 }
             }
-            invalidate_expression_escapes(body, shapes, *callee, forwarder, false);
+            invalidate_expression_escapes(
+                body,
+                shapes,
+                *callee,
+                forwarder,
+                EscapeKind::None,
+                seed_roots,
+            );
             for (index, arg) in args.iter().copied().enumerate() {
                 let by_value =
                     forwarder.is_some_and(|fw| fw.argument_is_by_value(body, node, index));
-                invalidate_expression_escapes(body, shapes, arg, forwarder, !by_value);
+                let arg_escape = if by_value { EscapeKind::ByValArg } else { EscapeKind::Full };
+                invalidate_expression_escapes(body, shapes, arg, forwarder, arg_escape, seed_roots);
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
-            invalidate_expression_escapes(body, shapes, *receiver, forwarder, false);
+            invalidate_expression_escapes(
+                body,
+                shapes,
+                *receiver,
+                forwarder,
+                EscapeKind::None,
+                seed_roots,
+            );
             for arg in args.iter().copied() {
-                invalidate_expression_escapes(body, shapes, arg, forwarder, true);
+                invalidate_expression_escapes(
+                    body,
+                    shapes,
+                    arg,
+                    forwarder,
+                    EscapeKind::Full,
+                    seed_roots,
+                );
             }
         }
         Expr::New { args, .. } | Expr::Array(args) => {
             for arg in args.iter().copied() {
-                invalidate_expression_escapes(body, shapes, arg, forwarder, true);
+                invalidate_expression_escapes(
+                    body,
+                    shapes,
+                    arg,
+                    forwarder,
+                    EscapeKind::Full,
+                    seed_roots,
+                );
             }
         }
         _ => hir_def::body::events::for_each_expr_child(body, expr, &mut |child| {
-            invalidate_expression_escapes(body, shapes, child, forwarder, escapes);
+            invalidate_expression_escapes(body, shapes, child, forwarder, escapes, seed_roots);
         }),
     }
 }

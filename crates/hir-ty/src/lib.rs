@@ -59,6 +59,7 @@ pub mod sdbl_bridge;
 pub mod static_string;
 pub mod structure_keys;
 pub mod structure_param_keys;
+pub mod structure_returns;
 pub mod subtype;
 pub mod temp_file_wrapper;
 pub mod this_object;
