@@ -326,6 +326,7 @@ impl LoweringContext<'_> {
                                     field_name: field.alias_or_name().map(|name| name.to_string()),
                                     context:
                                         crate::diagnostics::UnlimitedStringUsageContext::TotalsBy,
+                                    compared: None,
                                     range: column_ref.text_range(),
                                 });
                             }

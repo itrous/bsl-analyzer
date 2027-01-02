@@ -311,6 +311,7 @@ pub fn standards(code: DiagnosticCode) -> &'static [u16] {
         DiagnosticCode::UnionFieldCountMismatch => &[],
         DiagnosticCode::UnknownPredefinedValueInQuery => &[],
         DiagnosticCode::UnknownQueryFunction => &[],
+        DiagnosticCode::IncompatibleOperandTypeInQuery => &[],
         DiagnosticCode::InvalidVirtualTableParameters => &[],
         DiagnosticCode::UnlimitedLengthStringUsageInQuery => &[432],
         DiagnosticCode::RefOveruse => &[654],

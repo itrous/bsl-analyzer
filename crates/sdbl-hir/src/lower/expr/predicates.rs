@@ -453,6 +453,13 @@ impl LoweringContext<'_> {
         };
         self.diagnostics
             .push(crate::diagnostics::SdblDiagnostic::LikeUsage { range: tight_range, kind });
+        if let (Some(value_node), Some(pattern_node)) = (&first_child, &pattern_child) {
+            // Lowering drops the member read from parentheses, so the type of such an operand
+            // is not the type of its value.
+            if !contains_paren_deref(value_node) && !contains_paren_deref(pattern_node) {
+                self.check_like_operand_types((value_node, &expr), (pattern_node, &pattern));
+            }
+        }
 
         ExprHir::Like {
             expr: Box::new(expr),

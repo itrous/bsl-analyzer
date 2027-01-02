@@ -108,6 +108,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownPredefinedValueInQuery,
     DiagnosticCode::UnknownQueryFunction,
+    DiagnosticCode::IncompatibleOperandTypeInQuery,
     DiagnosticCode::UnlimitedLengthStringUsageInQuery,
     DiagnosticCode::RefOveruse,
     DiagnosticCode::RegisterRecorderFieldInQuery,
@@ -523,6 +524,10 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::unknown_predefined_value_in_query::dispatch,
     ),
     (DiagnosticCode::UnknownQueryFunction, handlers::unknown_query_function::dispatch),
+    (
+        DiagnosticCode::IncompatibleOperandTypeInQuery,
+        handlers::incompatible_operand_type_in_query::dispatch,
+    ),
     (
         DiagnosticCode::UnlimitedLengthStringUsageInQuery,
         handlers::unlimited_length_string_usage_in_query::dispatch,

@@ -263,6 +263,7 @@ pub enum DiagnosticCode {
     UnionFieldCountMismatch,
     UnknownPredefinedValueInQuery,
     UnknownQueryFunction,
+    IncompatibleOperandTypeInQuery,
     UnlimitedLengthStringUsageInQuery,
     RefOveruse,
     RegisterRecorderFieldInQuery,

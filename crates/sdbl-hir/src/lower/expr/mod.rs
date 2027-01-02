@@ -657,6 +657,7 @@ impl LoweringContext<'_> {
         let mut name_tokens: Vec<syntax::SyntaxToken> = Vec::new();
         let mut decimals: Vec<u32> = Vec::new();
         let mut in_parens = false;
+        let mut has_length = false;
 
         for child in type_node.children_with_tokens() {
             let Some(token) = child.into_token() else { continue };
@@ -664,7 +665,10 @@ impl LoweringContext<'_> {
                 kind if kind.is_name_token() && !in_parens => {
                     name_tokens.push(token);
                 }
-                syntax::SyntaxKind::L_PAREN => in_parens = true,
+                syntax::SyntaxKind::L_PAREN => {
+                    in_parens = true;
+                    has_length = true;
+                }
                 syntax::SyntaxKind::R_PAREN => in_parens = false,
                 syntax::SyntaxKind::DECIMAL if in_parens => {
                     if let Ok(n) = token.text().parse::<u32>() {
@@ -680,7 +684,16 @@ impl LoweringContext<'_> {
         }
 
         if name_tokens.len() == 1 {
-            return classify_primitive_cast_target(name_tokens[0].text(), &decimals);
+            let target = classify_primitive_cast_target(name_tokens[0].text(), &decimals);
+            // `СТРОКА` without a length is an unlimited string, unless the text breaks off here.
+            return match target {
+                SdblType::String { length: None }
+                    if !has_length && has_direct_token(node, syntax::SyntaxKind::R_PAREN) =>
+                {
+                    SdblType::string_with_length(0)
+                }
+                target => target,
+            };
         }
 
         if name_tokens.len() == 2 {
