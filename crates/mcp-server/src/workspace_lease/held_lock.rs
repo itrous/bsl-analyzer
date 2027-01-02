@@ -2,9 +2,11 @@
 //! read-modify-write of the lease record.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
 use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
 
 use super::{lock_recover, LockGuard};
 use crate::cache::LEASE_OWNER_LOCK_FILE;
@@ -26,68 +28,53 @@ impl ExclusiveFileLock {
     }
 }
 
+/// Stable OS identity of an open regular lock file (`(dev, ino)` on Unix,
+/// `(volume_serial, file_index)` on Windows).
+///
+/// Stored in `writer.lease` so a contender only treats a free `writer.lease.owner.lock` as proof
+/// of a crashed owner when it locks the exact OS file object the record's owner held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LockFileId {
+    volume: u64,
+    file: u64,
+}
+
+struct HeldOwnerLock {
+    _file: File,
+    id: LockFileId,
+}
+
 /// The lock an owner of the workspace keeps next to its record. The operating system lets it go
 /// when the process dies, however it dies, so a successor does not wait the heartbeat out.
-///
-/// The locked file carries the owner's lease token so a successor can tell the lock file that the
-/// record's owner actually held from a newly created or replaced file at the same path.
 #[derive(Default)]
-pub(super) struct OwnerLock(Mutex<Option<File>>);
+pub(super) struct OwnerLock(Mutex<Option<HeldOwnerLock>>);
 
 impl OwnerLock {
-    /// Hold the lock next to the record at `record` and keep it stamped with `token`, unless
-    /// another process holds it. Asked under the claim lock only, so no claimer probes it while
-    /// its owner is about to take it. An owner that took the workspace from a live one gets it at
-    /// a later stamp, once that one has let go.
-    pub(super) fn hold(&self, record: &Path, token: u64) -> bool {
+    /// Hold the lock next to the record at `record`, unless another process holds it. Asked under
+    /// the claim lock only, so no claimer probes it while its owner is about to take it. An owner
+    /// that took the workspace from a live one gets it at a later stamp, once that one has let go.
+    pub(super) fn hold(&self, record: &Path) -> Option<LockFileId> {
         let mut held = lock_recover(&self.0);
         let path = record.with_file_name(LEASE_OWNER_LOCK_FILE);
-        if held.as_ref().is_some_and(|file| !still_at(file, &path, token)) {
+        if held.as_ref().is_some_and(|current| path_identity(&path) != Some(current.id)) {
             *held = None;
         }
         if held.is_none() {
             *held = try_acquire_owner_lock(&path, true);
         }
-        if let Some(file) = held.as_ref() {
-            if read_token_from_file(file) != Some(token)
-                && write_token_to_file(file, token).is_err()
-            {
-                *held = None;
-            }
-        }
-        held.is_some()
+        held.as_ref().map(|current| current.id)
     }
 
-    /// Try to acquire the owner lock for a claim and read the token it already carried, if any.
-    ///
-    /// Taken anew rather than kept: the directory may have been wiped under a live owner, and a
-    /// lock on the deleted file leaves the new one free for anybody to take. When `create` is
-    /// false, only an existing lock file is probed — a missing file cannot prove the recorded
-    /// owner died.
-    pub(super) fn retake(&self, record: &Path, create: bool) -> (bool, Option<u64>) {
+    /// [`Self::hold`] for a new claim. Taken anew rather than kept: the directory may have been
+    /// wiped under a live owner, and a lock on the deleted file leaves the new one free for
+    /// anybody to take. When `create` is false, only an existing lock file is probed — a missing
+    /// file cannot prove the recorded owner died.
+    pub(super) fn retake(&self, record: &Path, create: bool) -> Option<LockFileId> {
         let mut held = lock_recover(&self.0);
         *held = None;
         let path = record.with_file_name(LEASE_OWNER_LOCK_FILE);
-        match try_acquire_owner_lock(&path, create) {
-            Some(file) => {
-                let token = read_token_from_file(&file);
-                *held = Some(file);
-                (true, token)
-            }
-            None => (false, None),
-        }
-    }
-
-    /// Record `token` in the currently held owner lock file after `writer.lease` has been written.
-    /// Stamping after the lease record ensures a failed `writer.lease` write never overwrites the
-    /// previous owner's token.
-    pub(super) fn stamp(&self, token: u64) {
-        let held = lock_recover(&self.0);
-        if let Some(file) = held.as_ref() {
-            if let Err(error) = write_token_to_file(file, token) {
-                tracing::debug!(%error, "could not stamp lease owner lock");
-            }
-        }
+        *held = try_acquire_owner_lock(&path, create);
+        held.as_ref().map(|current| current.id)
     }
 
     pub(super) fn let_go(&self) {
@@ -97,20 +84,26 @@ impl OwnerLock {
 
 /// Open and exclusively lock `path` without blocking.
 ///
-/// On Windows, `allow_read_and_delete` selects `FILE_SHARE_READ | FILE_SHARE_DELETE` (for the
-/// long-lived owner lock, so a cache directory may be copied or wiped under a live owner), while
-/// `false` uses `share_mode(0)` so short-lived critical-section locks cannot be renamed out from
-/// under an active holder.
+/// For the long-lived owner lock (`allow_read_and_delete = true`), Unix refuses symlinks via
+/// `O_NOFOLLOW`, and Windows uses `FILE_SHARE_READ | FILE_SHARE_DELETE` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so a cache directory may be copied or wiped under a live owner
+/// without following reparse points. Short-lived critical-section locks keep `share_mode(0)` on
+/// Windows so they cannot be renamed out from under an active holder.
 #[cfg(unix)]
 pub(super) fn open_exclusive_lock(
     path: &Path,
     create: bool,
-    _allow_read_and_delete: bool,
+    allow_read_and_delete: bool,
 ) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
-    let file =
-        OpenOptions::new().create(create).read(true).write(true).truncate(false).open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(create).read(true).write(true).truncate(false);
+    if allow_read_and_delete {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
     // SAFETY: `flock` takes a live descriptor and a flag word; `file` owns the descriptor
     // for the whole call and the lock is released when it closes.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -127,17 +120,20 @@ pub(super) fn open_exclusive_lock(
     allow_read_and_delete: bool,
 ) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_DELETE: u32 = 0x4;
-    let share_mode = if allow_read_and_delete { FILE_SHARE_READ | FILE_SHARE_DELETE } else { 0 };
-    OpenOptions::new()
-        .create(create)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .share_mode(share_mode)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.create(create).read(true).write(true).truncate(false);
+    if allow_read_and_delete {
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    } else {
+        options.share_mode(0);
+    }
+    options.open(path)
 }
 
 #[cfg(unix)]
@@ -155,51 +151,78 @@ pub(super) fn is_lock_contention(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
 }
 
-fn try_acquire_owner_lock(path: &Path, create: bool) -> Option<File> {
-    match open_exclusive_lock(path, create, true) {
-        Ok(file) => Some(file),
+fn try_acquire_owner_lock(path: &Path, create: bool) -> Option<HeldOwnerLock> {
+    let file = match open_exclusive_lock(path, create, true) {
+        Ok(file) => file,
         Err(error)
             if is_lock_contention(&error)
                 || (!create && error.kind() == io::ErrorKind::NotFound) =>
         {
-            None
+            return None;
         }
         Err(error) => {
             tracing::debug!(%error, path = %path.display(), "no lease owner lock");
-            None
+            return None;
         }
-    }
+    };
+    let id = file_identity(&file)?;
+    Some(HeldOwnerLock { _file: file, id })
 }
 
-fn still_at(file: &File, path: &Path, token: u64) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+fn file_identity(file: &File) -> Option<LockFileId> {
+    use std::os::unix::fs::MetadataExt;
 
-        let _ = token;
-        let (Ok(held_meta), Ok(path_meta)) = (file.metadata(), std::fs::metadata(path)) else {
-            return false;
-        };
-        held_meta.dev() == path_meta.dev() && held_meta.ino() == path_meta.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        File::open(path).ok().and_then(|file| read_token_from_file(&file)) == Some(token)
-    }
+    let meta = file.metadata().ok()?;
+    meta.file_type().is_file().then(|| LockFileId { volume: meta.dev(), file: meta.ino() })
 }
 
-fn read_token_from_file(mut file: &File) -> Option<u64> {
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut buf = String::new();
-    // Bound the read so a foreign or corrupted file at the lock path cannot allocate freely.
-    file.take(64).read_to_string(&mut buf).ok()?;
-    buf.trim().parse().ok()
+#[cfg(windows)]
+fn file_identity(file: &File) -> Option<LockFileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live handle and `info` is valid writable storage.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
+        return None;
+    }
+    Some(LockFileId {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
 }
 
-fn write_token_to_file(mut file: &File, token: u64) -> io::Result<()> {
-    file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    write!(file, "{token}\n")?;
-    file.flush()
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_file: &File) -> Option<LockFileId> {
+    None
+}
+
+#[cfg(unix)]
+pub(super) fn path_identity(path: &Path) -> Option<LockFileId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then(|| LockFileId { volume: meta.dev(), file: meta.ino() })
+}
+
+#[cfg(windows)]
+pub(super) fn path_identity(path: &Path) -> Option<LockFileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let file =
+        OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn path_identity(_path: &Path) -> Option<LockFileId> {
+    None
 }
