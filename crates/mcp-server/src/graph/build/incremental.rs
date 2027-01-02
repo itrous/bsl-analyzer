@@ -21,6 +21,7 @@ impl GraphState {
         generation: u64,
         observed_through: u64,
     ) -> PublishAttemptOutcome {
+        let mut attempt = crate::patch_metrics::Attempt::start(generation);
         let started = std::time::Instant::now();
         tracing::info!(generation, fact_seq = observed_through, "graph incremental reload started");
         if lock_recover(&self.pending_candidate).is_some() {
@@ -56,8 +57,10 @@ impl GraphState {
         // the profile recompute, the pre-fingerprint and the patch, so neither a
         // config edit nor a file landing mid-operation can hand two passes two
         // different trees. Only the straddle check walks again.
+        let config = crate::patch_metrics::time("configuration");
         let project =
             crate::graph::ProjectSnapshot::load_excluding(workspace_root, &self.cache_exclusions());
+        drop(config);
         if !project.semantic_dependency_roots().is_empty() {
             // An owner outside the graph's file keys can affect every caller's projection.
             return self.note_incremental("semantic_owner_dependencies");
@@ -75,7 +78,9 @@ impl GraphState {
             }
             _ => return self.note_incremental("topology_moved"),
         }
+        let scan = crate::patch_metrics::time("pre_scan");
         let pre = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        drop(scan);
         // Before the diff, not inside the bracket: a diff against a short scan reads
         // hidden files as removals, and an unreadable EMPTY subtree does not move the
         // stats at all — the diff cannot see incompleteness, only the verdict can.
@@ -94,6 +99,7 @@ impl GraphState {
                 .map(|hub| crate::change_hub::CursorLease::new(hub.clone())),
             cutoff: coherence_cutoff,
         });
+        let classify = crate::patch_metrics::time("classify");
         // A symlink target outside every registered root is retained under the
         // walked spelling during a full build. The point patch receives canonical
         // paths from the analyzer, so it cannot safely reconstruct that alias map;
@@ -232,6 +238,8 @@ impl GraphState {
 
         // Recompute each modified module's profile and partition into body-only
         // (signature unchanged) and signature-changed.
+        drop(classify);
+        let profiles_timer = crate::patch_metrics::time("profiles");
         let profiles = if current_changed_paths.is_empty() {
             rustc_hash::FxHashMap::default()
         } else {
@@ -248,6 +256,8 @@ impl GraphState {
                 }
             }
         };
+        drop(profiles_timer);
+        let planning = crate::patch_metrics::time("plan");
         let mut sig_changed: Vec<(String, &crate::graph_db::ModuleProfile)> = Vec::new();
         let mut removed_profiles = Vec::new();
         for p in &drifted_bsl_paths {
@@ -358,12 +368,14 @@ impl GraphState {
                 changed
             },
         };
+        drop(planning);
         let built_at = chrono::Utc::now().to_rfc3339();
         #[cfg(test)]
         if let Some(hook) = lock_recover(&self.after_profile_hook).take() {
             hook(self);
         }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let compute = crate::patch_metrics::time("compute");
             let patch = match crate::graph_db::compute_body_patch_with_metadata(
                 &project,
                 &pre,
@@ -375,6 +387,7 @@ impl GraphState {
                 &xml_observations,
                 Some(&profiles),
                 GRAPH_BUILD_BATCH,
+                Some(&self.declarations),
             ) {
                 Ok(patch) => patch,
                 Err(err) => match crate::graph_db::incremental_fallback_reason(&err) {
@@ -382,6 +395,8 @@ impl GraphState {
                     None => return Err(LoadFailure::operation(err)),
                 },
             };
+            drop(compute);
+            let post_scan = crate::patch_metrics::time("post_scan");
             let post_project = crate::graph::ProjectSnapshot::load_excluding(
                 workspace_root,
                 &self.cache_exclusions(),
@@ -394,6 +409,7 @@ impl GraphState {
             // cannot drift apart if the gate ever moves. A hub delivery after the analyzer
             // started is the ABA window: the changed bytes may have been observed and then
             // restored before the post-scan.
+            drop(post_scan);
             let hub_moved = self.observation() > coherence_cutoff;
             let hub_unhealthy = self.change_hub.as_ref().is_some_and(|hub| {
                 !matches!(
@@ -414,6 +430,7 @@ impl GraphState {
                 built_at,
                 publication_id: self.next_publication_id(),
             };
+            crate::patch_metrics::publication(&meta.publication_id);
             #[cfg(test)]
             let injected_budget =
                 self.inject_patch_budget_once.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -611,6 +628,7 @@ impl GraphState {
                     );
                 }
                 *lock_recover(&self.scan) = None;
+                let install = crate::patch_metrics::time("install");
                 if let Err(error) = install_failure(self.install_prepared_snapshot(
                     prepared,
                     Published {
@@ -636,6 +654,8 @@ impl GraphState {
                         LoadFailureReason::OperationError => PublishAttemptOutcome::Refused(error),
                     };
                 }
+                drop(install);
+                attempt.published(publication_id.as_deref());
                 #[cfg(test)]
                 lock_recover(&self.incremental_decisions).push("published");
                 // The body-only gate proved the stored topology unchanged.

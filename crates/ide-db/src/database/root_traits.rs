@@ -548,6 +548,7 @@ impl metadata::MetadataDb for RootDatabaseImpl {
         // root and the internally-parallel loader is about to run on the build pool
         // — record which root slipped through before the loader's own check fires.
         if stdx::par_guard::no_nested_parallelism() {
+            self.note_pool_miss();
             tracing::error!(
                 path = %key.display(),
                 "graph config cache miss inside a no-nested-parallelism job; \

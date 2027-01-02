@@ -15,6 +15,7 @@ pub(crate) mod build;
 pub(crate) mod byte_budget;
 pub(crate) mod content_hash;
 mod debt;
+pub(crate) mod declaration_cache;
 pub(crate) mod input;
 pub(crate) mod mdo_files;
 pub(crate) mod scan;

@@ -388,38 +388,13 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
     }
 
     fn warm_config_roots(&self, modules: &[ModuleId]) {
-        // Load each root through its own key rather than through
-        // `module_metadata`: that query returns early for service modules whose
-        // service resolves out of the DECLARED roots, so a representative can
-        // report success without its attributed root ever being read — and the
-        // dedup below would then skip every remaining module of that root.
-        //
-        // Deduped on the interned key, not the root path: two files of one root
-        // under different declared roots carry different revisions, and it is
-        // the key that the loader memoises.
-        let mut warmed = rustc_hash::FxHashSet::default();
-        let mut walked = rustc_hash::FxHashMap::default();
-        for module in modules {
-            let Some(path) = vfs_helpers::get_file_path(self, module.file_id) else {
-                continue;
-            };
-            let root = find_configuration_root_in_pass(&path, &mut walked);
-            let Some(path_input) = self.configuration_input_with_walk(&path, root) else {
-                continue;
-            };
-            if warmed.insert(path_input) {
-                let _ = metadata::MetadataDb::load_configuration(self, path_input);
-                // The per-file memos a batch also parks on (the extension merge
-                // above all) hang off `module_metadata`, so one representative
-                // still pays for them here rather than inside the pool.
-                let _ = hir::DefDatabase::module_metadata(self, *module);
-                // Inference resolves global names over every root the module sees, not
-                // only its own; a root reached only that way would otherwise load first
-                // inside a pool job, where the loader's `rayon::scope` lets the waiting
-                // worker steal a sibling job that carries another database clone.
-                let _ = RootDatabase::get_all_configurations(self, module.file_id);
-            }
-        }
+        self.warm_graph_roots(modules, None);
+    }
+    fn index_execution_context(&self, module: ModuleId) -> Option<hir::ExecutionContext> {
+        self.index_dispatch_context(module)
+    }
+    fn warm_index_roots(&self, modules: &[ModuleId]) {
+        self.warm_graph_roots(modules, Some(&self.dir_config_root_cache));
     }
 
     fn resolve_metadata_object(

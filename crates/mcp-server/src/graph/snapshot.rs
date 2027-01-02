@@ -324,6 +324,7 @@ impl Drop for FileUse {
 /// whatever file is in place.
 pub(super) struct ReplacementPause {
     store: GraphStore,
+    _closed: crate::patch_metrics::Timer,
 }
 
 impl Drop for ReplacementPause {
@@ -694,6 +695,8 @@ impl GraphStore {
             return Pausing::Retired;
         }
         pool.installing = true;
+        let closed = crate::patch_metrics::time("admission_closed");
+        let wait = crate::patch_metrics::time("reader_wait");
         while !pool.quiet() {
             let left = deadline
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()))
@@ -711,10 +714,11 @@ impl GraphStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+        drop(wait);
         let closing = std::mem::take(&mut pool.entries);
         drop(pool);
         drop(closing);
-        Pausing::Paused(ReplacementPause { store: self.clone() })
+        Pausing::Paused(ReplacementPause { store: self.clone(), _closed: closed })
     }
 
     /// Serve `entry`'s publication from the file at `path` from now on; further handles open on

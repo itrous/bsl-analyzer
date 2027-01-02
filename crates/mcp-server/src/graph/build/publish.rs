@@ -30,6 +30,7 @@ pub(super) fn open_installed_replacement(
     out_path: &Path,
     pause: crate::graph::snapshot::ReplacementPause,
 ) -> Result<PreparedSnapshotPool, LoadFailure> {
+    let _open = crate::patch_metrics::time("open_pool");
     let mut last = None;
     for attempt in 0..OPEN_ATTEMPTS {
         if attempt > 0 && graph.pause(std::time::Duration::from_secs(1)) {

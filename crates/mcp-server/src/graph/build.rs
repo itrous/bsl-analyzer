@@ -11509,6 +11509,7 @@ mod form_twin_tests {
             &[(metadata_path.clone(), semantic_hash)],
             None,
             stdx::batch::BatchBudget::files(1),
+            None,
         )
         .unwrap();
         assert!(
@@ -11823,6 +11824,7 @@ mod form_twin_tests {
             &[(xml_abs.clone(), xml_hash)],
             None,
             GRAPH_BUILD_BATCH,
+            None,
         )
         .unwrap();
         let saved_xml = root.join("saved-server-xml.xml");

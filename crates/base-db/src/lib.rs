@@ -57,10 +57,16 @@ pub struct FrozenFileContentSnapshot {
     unreadable: Arc<FxHashSet<FileId>>,
     protected: Arc<FxHashSet<FileId>>,
     disk_aliases: Arc<RwLock<FxHashMap<PathBuf, PathBuf>>>,
+    disk_reads: Arc<AtomicU64>,
     drifted: Arc<AtomicBool>,
 }
 
 impl FrozenFileContentSnapshot {
+    /// Lazy text read attempts, shared by all database clones using this snapshot.
+    pub fn lazy_disk_reads(&self) -> u64 {
+        self.disk_reads.load(Ordering::Relaxed)
+    }
+
     /// Creates a file-content view captured before a batch database is opened.
     pub fn new(
         revisions: Arc<FxHashMap<FileId, u64>>,
@@ -75,6 +81,7 @@ impl FrozenFileContentSnapshot {
             unreadable: Arc::default(),
             protected: Arc::default(),
             disk_aliases: Arc::new(RwLock::new(FxHashMap::default())),
+            disk_reads: Arc::default(),
             drifted: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1467,8 +1474,11 @@ mod tests {
         db.set_file_source_root(file_id, SourceRootId(0));
         // disk-backed: no overlay text, only the content revision
         db.set_file_revision_from_disk(file_id, input::content_revision(content));
-
+        let frozen =
+            Arc::new(FrozenFileContentSnapshot::new(Default::default(), Default::default()));
+        db.frozen_file_content = Some(frozen.clone());
         assert_eq!(&*db.file_text(file_id), content);
+        assert_eq!(frozen.lazy_disk_reads(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

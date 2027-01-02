@@ -25,11 +25,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use bsl_metadata::MdoType;
 
 mod catalog;
+mod declarations;
+pub use declarations::{DeclarationCache, DeclarationStats};
 mod declared_names;
 pub use declared_names::DeclaredNames;
 mod dynamic_calls;
 mod handler_edges;
 mod idle_handlers;
+mod order;
 pub use catalog::project_workspace_catalog_edges;
 pub use handler_edges::{
     project_workspace_scheduled_job_edges, project_workspace_scheduled_job_edges_with_unresolved,
@@ -64,7 +67,7 @@ struct ModuleMethods {
     /// Folded name → first declaration, mirroring `SymbolTree::find_method`.
     by_name: FxHashMap<NormName, MethodRef>,
     /// Every method in declaration order.
-    all: Vec<GraphMethodEntry>,
+    all: Arc<[GraphMethodEntry]>,
     /// Whether this module's body could be read, as answered by the database that
     /// actually read it. Recorded here because the index is what the batches share:
     /// a batch database registers inputs only for its own files, so asking IT about
@@ -142,12 +145,26 @@ impl GraphIndex {
         db: &DB,
         batch: &[ModuleId],
     ) {
+        self.add_batch_timed(executor, db, batch);
+    }
+
+    /// Elapsed extraction (including parallel workers) and serial merge, respectively.
+    pub fn add_batch_timed<DB: ConfigsDatabase + Clone + Send>(
+        &mut self,
+        executor: &impl BatchExecutor,
+        db: &DB,
+        batch: &[ModuleId],
+    ) -> (std::time::Duration, std::time::Duration) {
+        let start = std::time::Instant::now();
         let extracted = parallel_per_module(executor, db, batch, |db, module| {
             (module, Self::extract_module_data(db, module))
         });
+        let extraction = start.elapsed();
+        let merge = std::time::Instant::now();
         for (module, (all, module_dispatch, unread, extension)) in extracted {
             self.insert_module_data(module, all, module_dispatch, unread, extension);
         }
+        (extraction, merge.elapsed())
     }
 
     /// [`Self::add_batch`] fused with per-module extraction of the pair-relevant
@@ -195,24 +212,10 @@ impl GraphIndex {
         db: &dyn ConfigsDatabase,
         module: ModuleId,
     ) -> (Vec<GraphMethodEntry>, Option<MethodDispatch>, bool, Option<String>) {
-        let item_tree = db.item_tree(module.file_id);
         let text = db.file_text(module.file_id);
-        let mut all = crate::call_graph::extract_graph_methods(&item_tree);
-        for entry in &mut all {
-            let start = u32::from(entry.name_range.start()) as usize;
-            let end = u32::from(entry.sig_end) as usize;
-            entry.signature_hash = text.get(start..end).map_or(0, signature_hash);
-        }
-        let module_dispatch = db
-            .module_metadata(module)
-            .execution_context
-            .and_then(MethodDispatch::from_execution_context);
-        (
-            all,
-            module_dispatch,
-            db.file_is_unread(module.file_id),
-            db.file_extension_name(module.file_id),
-        )
+        let all = Self::declarations(db, module, &text);
+        let (dispatch, unread, extension) = Self::module_context(db, module);
+        (all, dispatch, unread, extension)
     }
 
     /// The mutating half of [`Self::add_module`]: fold one module's extracted methods
@@ -225,9 +228,20 @@ impl GraphIndex {
         unread: bool,
         extension: Option<String>,
     ) {
+        self.insert_shared(module, all.into(), module_dispatch, unread, extension);
+    }
+
+    fn insert_shared(
+        &mut self,
+        module: ModuleId,
+        all: Arc<[GraphMethodEntry]>,
+        module_dispatch: Option<MethodDispatch>,
+        unread: bool,
+        extension: Option<String>,
+    ) {
         // First-wins folded map, matching `SymbolTree::find_method`.
         let mut by_name = FxHashMap::default();
-        for entry in &all {
+        for entry in all.iter() {
             by_name
                 .entry(entry.local_id.name)
                 .or_insert(MethodRef { local_id: entry.local_id, is_export: entry.is_export });
@@ -286,7 +300,7 @@ impl GraphIndex {
         let methods = self.methods.get(&module)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         methods.unread.hash(&mut hasher);
-        for entry in &methods.all {
+        for entry in methods.all.iter() {
             entry.name.as_str().hash(&mut hasher);
             entry.signature_hash.hash(&mut hasher);
             entry.is_export.hash(&mut hasher);
@@ -324,7 +338,7 @@ impl GraphIndex {
         let methods = self.methods.get(&module)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         methods.unread.hash(&mut hasher);
-        for entry in &methods.all {
+        for entry in methods.all.iter() {
             entry.local_id.hash(&mut hasher);
             entry.name.as_str().hash(&mut hasher);
             entry.is_export.hash(&mut hasher);
@@ -372,7 +386,7 @@ impl GraphIndex {
     /// consumer that needs each method's name/ranges/dispatch without re-scanning the
     /// whole-workspace node set per module. `None` if the module is not indexed.
     pub fn module_method_entries(&self, module: ModuleId) -> Option<&[GraphMethodEntry]> {
-        self.methods.get(&module).map(|m| m.all.as_slice())
+        self.methods.get(&module).map(|m| m.all.as_ref())
     }
 
     /// Method lookup mirroring `SymbolTree::find_method` (lowercased, first-wins).
@@ -1486,6 +1500,8 @@ where
     })
 }
 
+mod scheduling;
+
 /// A batch's SDBL `query_ref` edges. Run across every batch only after
 /// [`project_batch_call_edges`] has run across all of them, sharing the same
 /// `state`, so query-only metadata objects inherit the spelling the fold's Pass 3
@@ -2586,38 +2602,6 @@ impl<'a> GraphRowEncoder<'a> {
         }
     }
 
-    /// The method nodes of the index (the set of [`GraphIndex::method_nodes`]) in the
-    /// order of their durable ids: modules by id prefix, methods by name within one.
-    /// A store clustered by the id then takes them as appends instead of inserts all
-    /// over its tree, and namesake declarations of one module — which share an id —
-    /// arrive first-declared first, so which of them the store keeps is the same
-    /// every build rather than whichever a hash order put first.
-    ///
-    /// Only the order within a module is exact: across modules the prefix order
-    /// differs from the id order where one prefix is a prefix of another, which costs
-    /// the store nothing.
-    pub fn method_nodes_in_id_order(&self) -> impl Iterator<Item = MethodId> + '_ {
-        let mut modules: Vec<(String, Option<&str>, ModuleId)> = self
-            .index
-            .modules()
-            .map(|module| {
-                (
-                    self.method_id_prefix(module).0,
-                    self.paths.get(&module.file_id).map(String::as_str),
-                    module,
-                )
-            })
-            .collect();
-        modules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        modules.into_iter().flat_map(move |(_, _, module)| {
-            let mut entries: Vec<&GraphMethodEntry> =
-                self.index.module_method_entries(module).unwrap_or_default().iter().collect();
-            // Stable, so namesakes keep their declaration order (their ordinal).
-            entries.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-            entries.into_iter().map(move |entry| MethodId { module, local_id: entry.local_id })
-        })
-    }
-
     pub fn node_row(&self, node: &GraphNode) -> NodeRow {
         let (id, addressable) = self.encode(node);
         match node {
@@ -3015,6 +2999,13 @@ mod module_layout_hash_tests {
         let encoder = GraphRowEncoder::new(&index, &paths, None, &no_objects);
 
         let order: Vec<MethodId> = encoder.method_nodes_in_id_order().collect();
+        for chosen in [vec![], vec![later], vec![earlier], vec![later, earlier]] {
+            let subset = chosen.into_iter().collect::<FxHashSet<_>>();
+            assert_eq!(
+                encoder.selected_method_nodes(&subset).collect::<Vec<_>>(),
+                order.iter().copied().filter(|m| subset.contains(&m.module)).collect::<Vec<_>>()
+            );
+        }
         let ids: Vec<String> =
             order.iter().map(|m| encoder.encode(&GraphNode::Method(*m)).0).collect();
         assert_eq!(

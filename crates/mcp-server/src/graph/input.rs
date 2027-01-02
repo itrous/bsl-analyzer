@@ -452,7 +452,15 @@ pub(crate) fn db_for_files(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
-    db_for_files_inner(source_root, batch_files, configs, config_cache, None, None)
+    db_for_files_inner(
+        source_root,
+        batch_files,
+        configs,
+        config_cache,
+        None,
+        None,
+        ide::BatchPurpose::Standard,
+    )
 }
 
 /// [`db_for_files`] that honours the walked spelling of each canonical path for the gate.
@@ -463,7 +471,15 @@ pub(crate) fn db_for_files_aliased(
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
     aliases: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> BatchLoad {
-    db_for_files_inner(source_root, batch_files, configs, config_cache, None, Some(aliases))
+    db_for_files_inner(
+        source_root,
+        batch_files,
+        configs,
+        config_cache,
+        None,
+        Some(aliases),
+        ide::BatchPurpose::Standard,
+    )
 }
 
 /// Open one lowering batch against the build's shared immutable source snapshot.
@@ -473,6 +489,16 @@ pub(crate) fn db_for_files_in_snapshot(
     configs: &ide::WorkspaceConfigsSnapshot,
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
 ) -> BatchLoad {
+    db_for_projection(snapshot, batch_files, configs, config_cache, ide::BatchPurpose::Standard)
+}
+
+pub(crate) fn db_for_projection(
+    snapshot: &GraphBatchSnapshot,
+    batch_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    purpose: ide::BatchPurpose<'_>,
+) -> BatchLoad {
     db_for_files_inner(
         &snapshot.source_root,
         batch_files,
@@ -480,6 +506,7 @@ pub(crate) fn db_for_files_in_snapshot(
         config_cache,
         Some(snapshot),
         None,
+        purpose,
     )
 }
 
@@ -490,8 +517,18 @@ fn db_for_files_inner(
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
     snapshot: Option<&GraphBatchSnapshot>,
     aliases: Option<&std::collections::HashMap<PathBuf, PathBuf>>,
+    mut purpose: ide::BatchPurpose<'_>,
 ) -> BatchLoad {
+    use std::time::{Duration, Instant};
+    let lazy_before = snapshot.map_or(0, |s| s.file_content.lazy_disk_reads());
+    if let ide::BatchPurpose::CachedGraphIndex { text_lengths: sizes } = &mut purpose {
+        sizes.reserve(batch_files.len());
+    }
+    let started = Instant::now();
+    let setup = crate::patch_metrics::time("batch_prepare_db");
     let mut db = RootDatabaseImpl::default();
+    let create = started.elapsed();
+    let start = Instant::now();
     if let Some(cache) = config_cache {
         db.set_graph_config_cache(Arc::clone(cache));
     }
@@ -508,6 +545,10 @@ fn db_for_files_inner(
     }
     // The reads (and their UTF-8 checks) are independent, so they go to the pool;
     // the database inputs are then set in `batch_files` order as before.
+    let install = start.elapsed();
+    drop(setup);
+    let start = Instant::now();
+    let reads = crate::patch_metrics::time("batch_read_files");
     let texts: Vec<std::io::Result<String>> = {
         use rayon::prelude::*;
         batch_files
@@ -521,12 +562,29 @@ fn db_for_files_inner(
             })
             .collect()
     };
+    let read = start.elapsed();
+    drop(reads);
+    let mut verify = Duration::ZERO;
+    let mut roots = Duration::ZERO;
+    let mut set = Duration::ZERO;
+    let mut bytes = 0;
+    let _populate = crate::patch_metrics::time("batch_populate_db");
     let mut unread = Vec::new();
     for ((file_id, path), text) in batch_files.iter().zip(texts) {
+        let start = Instant::now();
         if let Some(snapshot) = snapshot {
             snapshot.note_loaded_file(*file_id, &text);
         }
+        verify += start.elapsed();
+        if let ide::BatchPurpose::CachedGraphIndex { text_lengths: sizes } = &mut purpose {
+            let size = text.as_ref().map_or(0, String::len);
+            sizes.push(size);
+            bytes += size;
+        }
+        let start = Instant::now();
         db.set_file_source_root(*file_id, GRAPH_SOURCE_ROOT);
+        roots += start.elapsed();
+        let start = Instant::now();
         match text {
             Ok(text) => db.set_file_text(*file_id, &text),
             Err(e) => {
@@ -538,12 +596,43 @@ fn db_for_files_inner(
                 unread.push(path.clone());
             }
         }
+        set += start.elapsed();
     }
+    let start = Instant::now();
     db.set_workspace_configs_snapshot(configs.clone());
-    if let Some(snapshot) = snapshot {
-        db.set_dir_config_root_cache(Arc::clone(&snapshot.dir_config_root_cache));
+    // A cached index batch shares marker answers only with its own metadata queries.
+    if matches!(purpose, ide::BatchPurpose::Standard) {
+        if let Some(snapshot) = snapshot {
+            db.set_dir_config_root_cache(Arc::clone(&snapshot.dir_config_root_cache));
+        }
     }
-    ide::warm_batch_config_roots(&db, batch_files);
+    let configs_time = start.elapsed();
+    // No worker may run before the cached runner warms attributed and declared roots.
+    match purpose {
+        ide::BatchPurpose::Standard => ide::warm_batch_config_roots(&db, batch_files),
+        ide::BatchPurpose::CachedGraphIndex { .. } => {
+            db.observe_graph_warmup();
+            crate::patch_metrics::count(
+                "index_lazy_reads_open",
+                (snapshot.map_or(0, |s| s.file_content.lazy_disk_reads()) - lazy_before) as usize,
+            );
+            crate::patch_metrics::index_input(
+                batch_files.len(),
+                unread.len(),
+                bytes,
+                [
+                    ("index_db_create", create),
+                    ("index_snapshot_install", install),
+                    ("index_read_files", read),
+                    ("index_verify_revision", verify),
+                    ("index_register_roots", roots),
+                    ("index_set_text", set),
+                    ("index_set_configs", configs_time),
+                    ("index_input_warm", Duration::ZERO),
+                ],
+            );
+        }
+    }
     BatchLoad { db, unread }
 }
 
@@ -667,6 +756,95 @@ mod tests {
             "[source]\nroot = \"src/cf\"\nextensions = [{ name = \"Расш\", path = \"src/cfe/Расш\", scope = \"InfoBase\" }]\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn cached_graph_index_warms_once_before_workers_including_nested_and_extension_roots() {
+        use super::{db_for_projection, enumerate_bsl_files};
+        use ide::graph_index::{DeclarationCache, DeclarationStats, GraphIndex};
+        use std::sync::Arc;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        workspace_with_an_extension(dir.path());
+        let nested = dir.path().join("src/cf/Nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_common_module(&nested, "Вложенный", true, "Процедура П() Экспорт КонецПроцедуры");
+        let project = ProjectSnapshot::load(dir.path());
+        let files = enumerate_bsl_files(&project);
+        assert_eq!(files.len(), 3);
+        let snapshot = GraphBatchSnapshot::capture(&files);
+        let modules: Vec<_> = files.iter().map(|(id, _)| ide::ModuleId::new(*id)).collect();
+        let mut declarations =
+            DeclarationCache::new(1024 * 1024, |text| *blake3::hash(text.as_bytes()).as_bytes());
+        for width in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            let cache = Arc::new(ide::GraphConfigCache::default());
+            let mut lengths = Vec::new();
+            let db = db_for_projection(
+                &snapshot,
+                &files,
+                &project.configs,
+                Some(&cache),
+                ide::BatchPurpose::CachedGraphIndex { text_lengths: &mut lengths },
+            )
+            .db;
+            assert!(cache.is_empty());
+            let mut stats = DeclarationStats::default();
+            let paths =
+                files.iter().map(|(id, p)| (*id, p.to_string_lossy().into_owned())).collect();
+            declarations.prepare(&paths, &mut stats);
+            GraphIndex::new().add_batch_cached(
+                &ide::RayonBatchExecutor(&pool),
+                &db,
+                &modules,
+                &lengths,
+                &mut declarations,
+                &mut stats,
+            );
+            let (samples, misses) = db.take_graph_warmup();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].unique, 3);
+            assert_eq!(stats.hits, if width == 1 { 0 } else { 3 });
+            assert_eq!(misses, 0);
+            assert_eq!(cache.len(), 3);
+        }
+        let eager = Arc::new(ide::GraphConfigCache::default());
+        let _loaded = db_for_files_in_snapshot(&snapshot, &files, &project.configs, Some(&eager));
+        assert_eq!(eager.len(), 3);
+    }
+
+    #[test]
+    fn cached_graph_index_rechecks_markers_in_the_next_batch() {
+        use super::db_for_projection;
+        use hir::ConfigsDatabase;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let nested = dir.path().join("Nested");
+        fs::create_dir_all(&nested).unwrap();
+        let marker = nested.join("Configuration.xml");
+        let path = nested.join("Module.bsl");
+        fs::write(&path, "").unwrap();
+        let files = [(vfs::FileId(1), path)];
+        let snapshot = GraphBatchSnapshot::capture(&files);
+        for present in [false, true, false] {
+            if present {
+                fs::write(&marker, "<Configuration/>").unwrap();
+            } else if marker.exists() {
+                fs::remove_file(&marker).unwrap();
+            }
+            let db = db_for_projection(
+                &snapshot,
+                &files,
+                &ide::WorkspaceConfigsSnapshot::default(),
+                None,
+                ide::BatchPurpose::CachedGraphIndex { text_lengths: &mut Vec::new() },
+            )
+            .db;
+            db.warm_index_roots(&[ide::ModuleId::new(files[0].0)]);
+            let (stats, misses) = db.take_graph_warmup();
+            assert_eq!(stats[0].unique, usize::from(present));
+            assert_eq!(misses, 0);
+            assert!(snapshot.dir_config_root_cache.is_empty());
+        }
     }
 
     #[test]

@@ -462,6 +462,9 @@ pub fn file_text_unmemoized(db: &dyn SourceDatabase, file_id: FileId) -> Cow<'_,
     }
 
     let path = disk_path(db, file_id);
+    if let Some(snapshot) = frozen {
+        snapshot.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     enum DiskRead {
         Text(String),
         Paused,

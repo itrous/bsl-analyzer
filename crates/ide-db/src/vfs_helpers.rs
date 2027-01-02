@@ -70,13 +70,19 @@ pub(crate) fn find_configuration_root_cached(
     cache: &DirConfigRootCache,
     file_path: &Path,
 ) -> Option<PathBuf> {
-    let mut current = file_path.parent()?;
+    walk_cached(cache, file_path).0
+}
+
+pub(crate) fn walk_cached(cache: &DirConfigRootCache, file_path: &Path) -> (Option<PathBuf>, bool) {
+    let Some(mut current) = file_path.parent() else { return (None, false) };
+    let mut cached = false;
     if let Some(hit) = cache.get(current) {
-        return hit.value().clone();
+        return (hit.value().clone(), true);
     }
     let mut climbed = Vec::new();
     let found = loop {
         if let Some(hit) = cache.get(current) {
+            cached = true;
             break hit.value().clone();
         }
         climbed.push(current.to_path_buf());
@@ -91,7 +97,7 @@ pub(crate) fn find_configuration_root_cached(
     for dir in climbed {
         cache.insert(dir, found.clone());
     }
-    found
+    (found, cached)
 }
 
 /// [`RootDatabaseImpl::find_configuration_root`] for many files in one pass: each
@@ -100,11 +106,13 @@ pub(crate) fn find_configuration_root_cached(
 pub(crate) fn find_configuration_root_in_pass(
     file_path: &Path,
     known: &mut rustc_hash::FxHashMap<PathBuf, Option<PathBuf>>,
+    hits: &mut usize,
 ) -> Option<PathBuf> {
     let mut climbed = Vec::new();
     let mut current = file_path.parent()?;
     let found = loop {
         if let Some(answer) = known.get(current) {
+            *hits += 1;
             break answer.clone();
         }
         climbed.push(current.to_path_buf());

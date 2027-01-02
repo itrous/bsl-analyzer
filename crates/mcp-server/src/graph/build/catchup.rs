@@ -329,6 +329,7 @@ pub(super) fn catch_up_straddled_candidate(
             &xml_observations,
             Some(&profiles),
             GRAPH_BUILD_BATCH,
+            Some(&graph.declarations),
         ) {
             Ok(patch) => patch,
             Err(err) if crate::graph_db::incremental_fallback_reason(&err).is_some() => {

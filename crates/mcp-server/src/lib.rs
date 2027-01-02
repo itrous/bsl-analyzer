@@ -22,6 +22,7 @@ mod handlers;
 mod http;
 mod indexing;
 mod initialization;
+mod patch_metrics;
 pub use initialization::{refuse_initialization, refuse_stdio, InitializationFailure};
 #[cfg(test)]
 mod indexing_runtime_tests;

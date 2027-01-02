@@ -271,6 +271,7 @@ pub(super) fn apply_patch_candidate_inner(
         #[cfg(test)]
         graph.prepare_backup_destination_for_test(&destination);
         {
+            let _backup = crate::patch_metrics::time("backup");
             let backup = Backup::new(&source, &mut destination).map_err(LoadFailure::operation)?;
             loop {
                 if std::time::Instant::now() >= deadline {
@@ -358,7 +359,9 @@ pub(super) fn apply_patch_candidate_inner(
         })?;
         #[cfg(test)]
         graph.enter_patch_precommit_hook();
+        let commit = crate::patch_metrics::time("candidate_commit");
         transaction.commit().map_err(LoadFailure::operation)?;
+        drop(commit);
         if std::time::Instant::now() >= deadline {
             return Err(LoadFailure::refused(
                 "incremental graph candidate reached its 60-second deadline after SQL",
@@ -576,6 +579,7 @@ pub(super) fn apply_patch_candidate_inner(
             "incremental graph candidate has insufficient budget for the bounded reader wait",
         ));
     }
+    let _replace = crate::patch_metrics::time("replace");
     match publish_or_discard(graph, &candidate, db_path, base, true)? {
         Replaced::Done(pause) => {
             let _ = std::fs::remove_file(candidate_marker_path(&candidate));
@@ -728,7 +732,9 @@ pub(super) fn write_patch_in_place(
         )
     });
     if graph.observation() > coherence_cutoff || hub_unhealthy {
+        let rollback = crate::patch_metrics::time("rollback_precommit");
         drop(transaction);
+        drop(rollback);
         settle_after_rollback(graph, db_path, base, &pause);
         return Err(LoadFailure::new(
             LoadFailureReason::TransientRefusal,
@@ -736,7 +742,9 @@ pub(super) fn write_patch_in_place(
         ));
     }
     if !graph.validate_workspace_scope() {
+        let rollback = crate::patch_metrics::time("rollback_precommit");
         drop(transaction);
+        drop(rollback);
         settle_after_rollback(graph, db_path, base, &pause);
         return Err(LoadFailure::operation(
             "workspace cache scope changed before graph patch publication",
@@ -744,6 +752,7 @@ pub(super) fn write_patch_in_place(
     }
     let mut held = Some(transaction);
     let outcome = graph.lease.publish_short(&mut held, |held| {
+        let _commit = crate::patch_metrics::time("commit");
         held.take().expect("the transaction is committed once").commit()
     });
     match outcome {

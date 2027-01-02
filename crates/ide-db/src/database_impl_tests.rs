@@ -11258,7 +11258,7 @@ fn the_pass_walk_answers_every_module_as_its_own_walk_does() {
     let mut known = rustc_hash::FxHashMap::default();
     for module in &modules {
         assert_eq!(
-            super::find_configuration_root_in_pass(module, &mut known),
+            super::find_configuration_root_in_pass(module, &mut known, &mut 0),
             db.find_configuration_root(module),
             "{}",
             module.display()
@@ -12837,4 +12837,42 @@ fn data_lock_control_mode_falls_back_in_single_file_mode_and_skips_plain_queries
         .unwrap()
         .iter()
         .all(|row| !row.name.contains("load_configuration")));
+}
+
+#[test]
+fn graph_index_dispatch_matches_full_metadata_for_static_and_dynamic_modules() {
+    use hir::ConfigsDatabase as _;
+    let dir = stdx::test_temp::tempdir().unwrap();
+    let paths = [
+        "Catalogs/Products/Ext/ObjectModule.bsl",
+        "Documents/Sale/Ext/ManagerModule.bsl",
+        "InformationRegisters/Stock/Ext/RecordSetModule.bsl",
+        "Constants/Flag/Ext/ValueManagerModule.bsl",
+        "Reports/Sales/Forms/Settings/Ext/Form/Module.bsl",
+        "Catalogs/Products/Commands/Print/Ext/CommandModule.bsl",
+        "CommonModules/Api/Ext/Module.bsl",
+        "HTTPServices/Api/Ext/Module.bsl",
+        "WebServices/Api/Ext/Module.bsl",
+        "src/Catalogs/Products/ObjectModule.bsl",
+        "src/CommonForms/Settings/Module.bsl",
+        "Ext/SessionModule.bsl",
+        "Other.bsl",
+    ];
+    let mut db = RootDatabaseImpl::default();
+    let mut files = FileSet::new();
+    for (i, path) in paths.iter().enumerate() {
+        files.insert(FileId(i as u32), VfsPath::new(dir.path().join(path)));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(files));
+    for (i, path) in paths.iter().enumerate() {
+        let id = FileId(i as u32);
+        db.set_file_source_root(id, SourceRootId(0));
+        db.set_file_text(id, "");
+        let m = ModuleId::new(id);
+        assert_eq!(
+            db.index_execution_context(m),
+            db.module_metadata(m).execution_context,
+            "{path}"
+        );
+    }
 }
