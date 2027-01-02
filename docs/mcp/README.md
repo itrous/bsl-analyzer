@@ -343,8 +343,9 @@ namespace добавляется один раз. Профиль `reference` н�
 
 Например, `--cache-dir /data/bsl-cache` размещает граф в
 `/data/bsl-cache/workspaces/v1/<digest>/bsl-graph.db`. Там же находятся
-`bsl-search.db`, SQLite WAL/SHM, vector sidecars, `writer.lease` и
-`writer.lease.lock`, временный граф, его locks/stall report и opt-in daemon log.
+`bsl-search.db`, SQLite WAL/SHM, vector sidecars, `writer.lease`,
+`writer.lease.lock` и `writer.lease.owner.lock`, временный граф, его locks/stall report
+и opt-in daemon log.
 State-журнал векторов, reference cache и broker runtime endpoints сохраняют
 свои отдельные системные каталоги.
 

@@ -22,6 +22,8 @@ pub(crate) const SWEPT_DIR_PREFIX: &str = ".swept-";
 /// `lease_path` and the sweep reads it in sibling directories, so both take the name from here.
 pub(crate) const LEASE_FILE: &str = "writer.lease";
 pub(crate) const LEASE_LOCK_FILE: &str = "writer.lease.lock";
+/// Locked by the process a lease record names for as long as it owns the workspace.
+pub(crate) const LEASE_OWNER_LOCK_FILE: &str = "writer.lease.owner.lock";
 /// Lock file that serializes a digest's scope registration with its removal. It lives in the
 /// cache family, never inside the digest directory: on Windows an open handle inside a
 /// directory makes renaming that directory fail.
@@ -747,8 +749,15 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 /// makes the directory unidentifiable, so it stays.
 fn is_lone_stale_log(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    let entries: Vec<_> =
-        entries.flatten().filter(|entry| entry.file_name() != LEASE_LOCK_FILE).collect();
+    let entries: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let is_lease_lock = (name == LEASE_LOCK_FILE || name == LEASE_OWNER_LOCK_FILE)
+                && entry.file_type().is_ok_and(|kind| kind.is_file());
+            !is_lease_lock
+        })
+        .collect();
     let [only] = entries.as_slice() else { return false };
     if rotated_log_path(&daemon_log_in(dir)).is_none_or(|trail| only.path() != trail) {
         return false;
@@ -2318,6 +2327,22 @@ mod tests {
             std::fs::write(dir.join("bsl-search.db"), b"x").unwrap();
             family.layout.sweep_family();
             assert!(dir.exists());
+        }
+
+        #[test]
+        fn old_rotated_log_ignores_only_regular_lease_lock_files() {
+            let family = new_family(CacheOrigin::Default);
+            let with_file = lone_log(&family, "a", 2 * DAY);
+            std::fs::write(with_file.join(LEASE_OWNER_LOCK_FILE), b"1\n").unwrap();
+
+            let with_dir = lone_log(&family, "b", 2 * DAY);
+            let extra = with_dir.join(LEASE_OWNER_LOCK_FILE);
+            std::fs::create_dir(&extra).unwrap();
+            std::fs::write(extra.join("keep"), b"x").unwrap();
+
+            family.layout.sweep_family();
+            assert!(!with_file.exists(), "a regular owner lock file beside a stale log is swept");
+            assert!(extra.join("keep").exists(), "a directory named like a lock file is kept");
         }
 
         #[test]
