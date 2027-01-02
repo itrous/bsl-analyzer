@@ -1764,3 +1764,65 @@ fn a_declaration_line_is_published_without_its_trailing_whitespace() {
     // so the assertion above is about the trailing run and not about the reader at large.
     assert_eq!(snippet("МойМодуль.БезХвоста"), "Функция БезХвоста(А) Экспорт");
 }
+
+/// Every body an extension puts in place of a method or around it is a declaration of that
+/// method, whichever annotation puts it there. An annotation that names another method adds none.
+#[test]
+fn a_method_card_lists_the_interceptors_of_every_annotation() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-method-interceptors");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        file_set.insert(file, VfsPath::from(root.join("CommonModules/Общий/Ext/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(FileId(0), SourceRootId(0));
+    db.set_file_source_root(FileId(1), SourceRootId(0));
+    db.set_file_text(
+        FileId(0),
+        "Процедура Правка(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Замена(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Обёртка(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Своя(А) Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        FileId(1),
+        "&ИзменениеИКонтроль(\"Правка\")\nПроцедура р_Правка(А)\n#Вставка\nА = 1;\n\
+         #КонецВставки\nКонецПроцедуры\n\
+         &Вместо(\"Замена\")\nПроцедура р_Замена(А)\nКонецПроцедуры\n\
+         &Перед(\"Обёртка\")\nПроцедура р_Перед(А)\nКонецПроцедуры\n\
+         &После(\"Обёртка\")\nПроцедура р_После(А)\nКонецПроцедуры\n\
+         &ИзменениеИКонтроль(\"Своя\")\nПроцедура р_Своя()\nКонецПроцедуры\n",
+    );
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    let sites = |method: &str| -> Vec<(&str, Option<String>, Option<String>)> {
+        by_name(&db, &format!("Общий.{method}"))
+            .expect("the method resolves")
+            .definitions
+            .into_iter()
+            .map(|site| (site.role.as_str(), site.source_extension, site.definition.snippet))
+            .collect()
+    };
+    let own = Some("Расширение".to_string());
+
+    for (method, expected) in [
+        ("Правка", vec![("base", None), ("instead", own.clone())]),
+        ("Замена", vec![("base", None), ("instead", own.clone())]),
+        ("Обёртка", vec![("base", None), ("before", own.clone()), ("after", own.clone())]),
+        // Its parameters differ from the base method's, so the extension does not apply it.
+        ("Своя", vec![("base", None)]),
+    ] {
+        let found = sites(method);
+        let places: Vec<_> = found.iter().map(|(role, from, _)| (*role, from.clone())).collect();
+        assert_eq!(places, expected, "{method}: {found:?}");
+    }
+    assert!(sites("Правка")[1]
+        .2
+        .as_deref()
+        .is_some_and(|line| line.contains("&ИзменениеИКонтроль(\"Правка\")")));
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
