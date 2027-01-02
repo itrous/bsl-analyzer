@@ -412,18 +412,18 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         Some(Definition::BuiltinMethodHandle { handle: resolution.handle, method_name })
     }
 
+    pub fn declared_method_at_token(&self, token: &syntax::SyntaxToken) -> Option<MethodId> {
+        let is_decl = token.kind() == SyntaxKind::IDENT
+            && crate::name_classify::is_method_declaration_name(token);
+        let (_, local_id) = is_decl.then(|| self.enclosing_method(token))??;
+        Some(MethodId { module: self.module_id, local_id })
+    }
+
     pub fn resolve_name_to_definition(&self, token: &syntax::SyntaxToken) -> Option<Definition> {
         let _span = tracing::info_span!("resolve_name_to_definition").entered();
 
         if token.kind() != SyntaxKind::IDENT && crate::field_name_receiver(token).is_none() {
             return None;
-        }
-
-        // Preserve the exact `#Если` branch's MethodKey for a method's own declaration name.
-        if crate::name_classify::is_method_declaration_name(token) {
-            if let Some((_, local_id)) = self.enclosing_method(token) {
-                return Some(Definition::Method(MethodId { module: self.module_id, local_id }));
-            }
         }
 
         let token_text = token.text();

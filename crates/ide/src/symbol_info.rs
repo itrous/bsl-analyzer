@@ -16,8 +16,8 @@ use hir::execution_env::EnvFlags;
 use hir::{
     compute_execution_context, execution_environment_at, kernel_type_label, method_return_type,
     root_metadata_object_type, root_metadata_ref_type, root_object_manager_type, DefDatabase,
-    Definition, ExecutionContext, HirDatabase, HirFieldOrigin, ManagerType, MethodId, ModuleId,
-    Name, Semantics, Type as HirType,
+    Definition, ExecutionContext, FileSymbolCtx, HirDatabase, HirFieldOrigin, ManagerType,
+    MethodId, ModuleId, Name, Type as HirType,
 };
 use ide_db::base_db::{Locale, RootQueryDb, SourceDatabase, SourceRootId};
 use ide_db::{
@@ -1104,8 +1104,11 @@ fn resolve_position(
     let root = parse.syntax_node();
     let token = root.token_at_offset(offset).right_biased()?;
 
-    let sema = Semantics::new(db);
-    let def = sema.resolve_name_to_definition(pos.file_id, &token)?;
+    let ctx = FileSymbolCtx::new(db, pos.file_id);
+    let def = ctx
+        .declared_method_at_token(&token)
+        .map(Definition::Method)
+        .or_else(|| ctx.resolve_name_to_definition(&token))?;
 
     let name = def.name(db).map(|n| n.as_str().to_string()).unwrap_or_else(|| token.text().into());
     let kind = kind_for_definition(&def);
