@@ -136,11 +136,14 @@ fn lower_sdbl_to_hir_impl(
         let first_member = sdbl_queries.len();
         let mut member_asts = Vec::new();
 
+        let mut first_part_outputs: Option<Vec<crate::hir::FieldDef>> = None;
         if let Some(main_query) = subquery.main_query() {
             ctx.scope.push_frame();
 
-            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true);
-            ctx.lower_totals_by_clause(select_query.syntax(), &query_hir, &main_query);
+            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true, None);
+            let (main_outputs, names_known) =
+                output_columns(&query_hir, &main_query, !has_union_siblings);
+            ctx.lower_totals_by_clause(select_query.syntax(), &main_outputs);
             // Диагностики, возникшие при лоуверинге ИТОГИ, иначе достанутся
             // следующему запросу пакета или потеряются на последнем.
             query_hir.diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
@@ -158,22 +161,24 @@ fn lower_sdbl_to_hir_impl(
             ctx.scope.pop_frame();
 
             if let Some(ref temp_name) = query_hir.into_table {
-                let (temp_fields, names_known) =
-                    output_columns(&query_hir, &main_query, !has_union_siblings);
                 let temp_complete = ctx.resolver.is_some() && names_known;
 
                 tracing::debug!(
                     temp_table = %temp_name,
-                    fields_count = temp_fields.len(),
+                    fields_count = main_outputs.len(),
                     temp_complete,
                     "registering temporary table in scope for subsequent queries"
                 );
 
                 ctx.scope.add_temp_table_with_completeness(
                     temp_name.to_string(),
-                    temp_fields,
+                    main_outputs.clone(),
                     temp_complete,
                 );
+            }
+
+            if has_union_siblings {
+                first_part_outputs = Some(main_outputs);
             }
 
             member_asts.push(main_query);
@@ -220,7 +225,8 @@ fn lower_sdbl_to_hir_impl(
             if let Some(union_query) = union_clause.query() {
                 ctx.scope.push_frame();
 
-                let query_hir = ctx.lower_query(&union_query, true, false);
+                let query_hir =
+                    ctx.lower_query(&union_query, true, false, first_part_outputs.as_deref());
                 let range = union_query.syntax().text_range();
 
                 tracing::debug!(
@@ -518,6 +524,7 @@ impl LoweringContext<'_> {
         query: &syntax::ast::SdblQuery,
         has_union_siblings: bool,
         check_field_aliases: bool,
+        union_outputs: Option<&[crate::hir::FieldDef]>,
     ) -> SdblHir {
         let saved_empty_cond_vts = std::mem::take(&mut self.empty_condition_vt_ranges);
         self.record_keyword_by_text(
@@ -554,12 +561,24 @@ impl LoweringContext<'_> {
 
         let group_by = query.group_by_clause().map(|g| self.lower_group_by(&g));
 
-        let order_by = query.order_by_clause().map(|o| {
+        let has_index_by =
+            query.syntax().children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY);
+        let order_by_ast = query.order_by_clause();
+        let trailing_outputs = (order_by_ast.is_some() || has_index_by).then(|| {
+            // The parser attaches a union's trailing `ORDER BY` / `INDEX BY` to the last branch,
+            // while the platform names the union's result columns from the first branch.
+            match union_outputs {
+                Some(first_outputs) => first_outputs.to_vec(),
+                None => {
+                    output_columns::output_columns_for_tables(&from, &joins, &select, query, false)
+                        .0
+                }
+            }
+        });
+
+        let order_by = order_by_ast.map(|o| {
             self.push_select_outputs_frame(
-                &from,
-                &joins,
-                &select,
-                query,
+                trailing_outputs.clone().unwrap_or_default(),
                 false,
                 o.syntax().text_range(),
             );
@@ -568,7 +587,9 @@ impl LoweringContext<'_> {
             order_by
         });
 
-        self.lower_index_by_clause(query.syntax(), &select);
+        if has_index_by {
+            self.lower_index_by_clause(query.syntax(), trailing_outputs.as_deref().unwrap_or(&[]));
+        }
 
         let into_table = self.lower_into_clause(query.syntax());
 

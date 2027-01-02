@@ -337,8 +337,15 @@ impl<'a> Scope<'a> {
         for frame in self.frames.iter().rev() {
             if frame.outputs {
                 if let Some(field) = Self::output_named(frame, column_name) {
-                    // An output that is itself ambiguous was reported where it is written.
-                    return if field.ty == SdblType::Error { SdblType::Unknown } else { field.ty };
+                    // An output that is itself ambiguous was reported where it is written, and
+                    // a provisional output (for example after `*`) may actually belong to an
+                    // expanded column of another type — stop source ambiguity without claiming
+                    // a proven type.
+                    return if field.provisional || field.ty == SdblType::Error {
+                        SdblType::Unknown
+                    } else {
+                        field.ty
+                    };
                 }
             }
 

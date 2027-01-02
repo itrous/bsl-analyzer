@@ -397,3 +397,78 @@ fn many_repeated_unaliased_columns_are_numbered_in_linear_time() {
     assert_eq!(out[1], "Вид1");
     assert_eq!(out[999], "Вид999");
 }
+
+#[test]
+fn provisional_columns_stay_provisional_when_reprojected_without_alias() {
+    let q = "ВЫБРАТЬ Ref.А КАК Р \
+             ИЗ (ВЫБРАТЬ М.Ссылка, 1 КАК А \
+                 ИЗ (ВЫБРАТЬ Д.*, Т.Ссылка \
+                     ИЗ (ВЫБРАТЬ 1 КАК Ссылка) КАК Д, Справочник.Товары КАК Т) КАК М) КАК Ref";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(q), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(
+            |d| matches!(d, SdblDiagnostic::AmbiguousQualifiedHead { head, .. } if head == "Ref")
+        ),
+        "reprojected provisional column must not trigger AmbiguousQualifiedHead: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn totals_and_order_by_respect_final_output_names_provisionality_and_union_first_branch() {
+    let mut config = Configuration::new("TestConfig");
+    let mut log = MetadataObject::new(MdoType::Catalog, "Лог");
+    log.add_attribute(Attribute {
+        name: "Описание".into(),
+        name_en: None,
+        attr_type: AttributeType::String { length: None },
+    });
+    log.add_attribute(Attribute {
+        name: "Номер".into(),
+        name_en: None,
+        attr_type: AttributeType::String { length: Some(20) },
+    });
+    config.add_metadata_object(log);
+    let config = Arc::new(config);
+
+    let unlimited = |query: &str| {
+        lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(Arc::clone(&config)))
+            .all_diagnostics()
+            .filter(|d| matches!(d, SdblDiagnostic::UnlimitedStringUsage { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Explicit alias `КАК Описание1` on limited string wins over unaliased `П.Описание1` (which
+    // becomes `Описание11`), so `ИТОГИ ... ПО Описание1` targets the limited column.
+    assert_eq!(
+        unlimited(
+            "ВЫБРАТЬ П.Описание1, П.Номер КАК Описание1, 1 КАК Ч \
+             ИЗ (ВЫБРАТЬ Т.Описание, Т.Описание, Т.Номер ИЗ Справочник.Лог КАК Т) КАК П \
+             ИТОГИ СУММА(Ч) ПО Описание1"
+        ),
+        []
+    );
+
+    // Union trailing `ORDER BY` resolves against the first branch's outputs (`Описание1` is
+    // limited `Т.Номер`), not the last branch's local auto-numbered `Описание1`.
+    assert_eq!(
+        unlimited(
+            "ВЫБРАТЬ Т.Номер КАК Описание1, Т.Описание КАК Текст ИЗ Справочник.Лог КАК Т \
+             ОБЪЕДИНИТЬ ВСЕ \
+             ВЫБРАТЬ Т.Номер КАК Описание, Т.Описание ИЗ Справочник.Лог КАК Т \
+             УПОРЯДОЧИТЬ ПО Описание1"
+        ),
+        []
+    );
+
+    // A provisional output after `А.*` must not be treated as a proven unlimited string in ORDER BY.
+    assert_eq!(
+        unlimited(
+            "ВЫБРАТЬ А.*, Т.Номер КАК Описание, Т.Описание \
+             ИЗ (ВЫБРАТЬ 1 КАК Описание1) КАК А, Справочник.Лог КАК Т \
+             УПОРЯДОЧИТЬ ПО Описание1"
+        ),
+        []
+    );
+}

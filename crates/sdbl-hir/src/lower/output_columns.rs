@@ -178,24 +178,30 @@ fn path_behind_source<'a>(tables: &[&TableRef], parts: &'a [Name]) -> &'a [Name]
 }
 
 /// Both names of the column an unaliased reference to a single field produces, or `None` when
-/// they cannot be proven: a dereference, or a field the source model does not list.
+/// they cannot be proven: a dereference, a provisional source column, or a field the source model
+/// does not list.
 fn source_column(tables: &[&TableRef], parts: &[Name]) -> Option<(String, Option<String>)> {
     let [column] = path_behind_source(tables, parts) else { return None };
-    let found = |source: &TableRef| {
+    // `Some(Some(...))` = proven column; `Some(None)` = offered provisionally (still counts as a
+    // candidate for unqualified collision, but cannot be promoted to proven); `None` = absent.
+    let found = |source: &TableRef| -> Option<Option<(String, Option<String>)>> {
         if source.parameter.is_some() {
-            return Some((column.to_string(), None));
+            return Some(Some((column.to_string(), None)));
         }
         let field = source.metadata.as_ref()?.find_field(column)?;
-        Some((field.name.clone(), field.name_en.clone()))
+        if field.provisional {
+            return Some(None);
+        }
+        Some(Some((field.name.clone(), field.name_en.clone())))
     };
     match qualifier_len(tables, parts) {
         0 => {
             let mut sources = tables.iter().copied().filter_map(found);
             let first = sources.next()?;
-            sources.next().is_none().then_some(first)
+            sources.next().is_none().then_some(first).flatten()
         }
-        1 => found(super::resolve_unique_source_in(tables, &parts[0])?),
-        _ => found(full_name_source(tables, parts)?),
+        1 => found(super::resolve_unique_source_in(tables, &parts[0])?).flatten(),
+        _ => found(full_name_source(tables, parts)?).flatten(),
     }
 }
 

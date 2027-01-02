@@ -89,7 +89,10 @@ impl LoweringContext<'_> {
             for (query_index, query) in queries.into_iter().enumerate() {
                 self.scope.push_derived_table_frame();
 
-                let nested_hir = self.lower_query(&query, has_union_siblings, query_index == 0);
+                let union_outputs =
+                    if query_index == 0 { None } else { Some(all_fields.as_slice()) };
+                let nested_hir =
+                    self.lower_query(&query, has_union_siblings, query_index == 0, union_outputs);
 
                 self.scope.pop_frame();
 
