@@ -52,14 +52,10 @@ pub fn from_metadata(
     // is a deviation too.
     // `Глобальный`, `Привилегированный` and `ПовторноеИспользование` do not matter.
     let ordinary = ctx.config.ordinary_app_support;
-    let is_client = !module.is_server_call()
-        && !module.is_server()
-        && !module.is_external_connection()
-        && (module.is_client_ordinary_application() || module.is_client_managed_application());
 
     let is_valid = is_server_for_type_check(module, ordinary)
         || common_module_helpers::is_server_call(module)
-        || is_client
+        || common_module_helpers::is_client_any(module)
         || is_client_server_for_type_check(module, ordinary);
 
     if is_valid {

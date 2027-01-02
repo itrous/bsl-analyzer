@@ -11,7 +11,7 @@ use syntax::{Parse, SyntaxNode};
 use vfs::FileId;
 
 use crate::{
-    metadata::{intern_configuration_path, ConfigurationPathInput},
+    metadata::ConfigurationPathInput,
     provider::{AnalysisProvider, VisibleConfigWithRoot},
     RootDatabase,
 };
@@ -113,44 +113,23 @@ impl AnalysisProvider for SalsaProvider<'_> {
         hir::platform_facts::global_function_is_thick_client_only(self.db.platform_data(), name)
     }
 
-    fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
-        let load = |name: Option<String>, path: std::path::PathBuf| {
-            let path_input = intern_configuration_path(
-                self.db,
-                &path.to_string_lossy(),
-                self.db.config_root_revision_for_path(&path),
-            );
-            let configuration = self.db.load_configuration(path_input);
-            VisibleConfigWithRoot {
-                config: bsl_config::VisibleConfig { name, configuration },
-                root: path,
-            }
-        };
+    fn form_body_shared_sets(&self, file_id: FileId) -> Arc<crate::FormBodySharedSets> {
+        crate::body_shared_sets::form_body_shared_sets_query(
+            self.db,
+            FileIdInput::new(self.db, file_id),
+        )
+    }
 
-        // Only the roots the FILE may see: base + its dependency chain. An
-        // unrelated sibling extension must not leak into per-file diagnostics
-        // even though it is registered in the workspace.
-        match self.db.visible_roots_for_file(file_id) {
-            Some(roots) => roots
-                .main
-                .into_iter()
-                .map(|path| load(None, path))
-                .chain(roots.chain.into_iter().map(|(name, path)| load(Some(name), path)))
-                .collect(),
-            None => match self.configuration_path_input {
-                Some(path_input) => {
-                    let root = std::path::PathBuf::from(path_input.path(self.db));
-                    vec![VisibleConfigWithRoot {
-                        config: bsl_config::VisibleConfig {
-                            name: None,
-                            configuration: self.db.load_configuration(path_input),
-                        },
-                        root,
-                    }]
-                }
-                None => Vec::new(),
-            },
-        }
+    fn form_command_main_attr_writes(&self, file_id: FileId) -> Vec<hir::FormCommandMainAttrWrite> {
+        hir::form_command_main_attr_writes(self.db, file_id)
+    }
+
+    fn visible_configurations(&self, file_id: FileId) -> Vec<VisibleConfigWithRoot> {
+        crate::body_shared_sets::visible_configurations(
+            self.db,
+            self.configuration_path_input,
+            file_id,
+        )
     }
 
     fn common_module_for_file(&self, file_id: FileId) -> Option<Arc<bsl_metadata::CommonModule>> {

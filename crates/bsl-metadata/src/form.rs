@@ -63,6 +63,23 @@ pub struct FormEventHandler {
     pub handler_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormCommand {
+    pub name: String,
+    pub actions: Vec<String>,
+    /// Value of `ModifiesSavedData` / `ModifiesData` (Designer) or `modifiesSavedData` /
+    /// `modifiesData` (EDT). `None` when the command's schema/metadata is unknown.
+    pub modifies_data: Option<bool>,
+}
+
+impl FormCommand {
+    pub fn estimated_heap_size(&self) -> usize {
+        self.name.capacity()
+            + stdx::heap::vec_bytes::<String>(self.actions.len())
+            + self.actions.iter().map(String::capacity).sum::<usize>()
+    }
+}
+
 impl FormEventHandler {
     /// Heap bytes owned by this handler: its event-type/handler-name strings.
     pub fn estimated_heap_size(&self) -> usize {
@@ -235,6 +252,7 @@ pub struct Form {
     pub elements: Vec<FormElement>,
     pub event_handlers: Vec<FormEventHandler>,
     pub command_handlers: Vec<String>,
+    pub commands: Vec<FormCommand>,
     pub attributes: Vec<FormAttribute>,
     /// The dialog carries `<BaseForm>`: a form borrowed by an extension, whose
     /// bindings also name the base form's handlers, which live in the base module.
@@ -270,6 +288,7 @@ impl Form {
             elements: Vec::new(),
             event_handlers: Vec::new(),
             command_handlers: Vec::new(),
+            commands: Vec::new(),
             attributes: Vec::new(),
             has_base_form: false,
             base_form_merged: false,
@@ -294,6 +313,7 @@ impl Form {
             elements,
             event_handlers: Vec::new(),
             command_handlers: Vec::new(),
+            commands: Vec::new(),
             attributes: Vec::new(),
             has_base_form: false,
             base_form_merged: false,
@@ -320,6 +340,7 @@ impl Form {
             elements,
             event_handlers,
             command_handlers,
+            commands: Vec::new(),
             attributes: Vec::new(),
             has_base_form: false,
             base_form_merged: false,
@@ -457,6 +478,10 @@ impl Form {
         &self.command_handlers
     }
 
+    pub fn commands(&self) -> &[FormCommand] {
+        &self.commands
+    }
+
     /// Heap bytes owned by this form, memoised by `ide-db`'s
     /// `module_metadata_query` for Salsa's `heap_size` hook: its name plus the
     /// element/handler/command-handler/attribute vecs and each entry's own
@@ -470,6 +495,8 @@ impl Form {
             + self.event_handlers.iter().map(FormEventHandler::estimated_heap_size).sum::<usize>()
             + stdx::heap::vec_bytes::<String>(self.command_handlers.len())
             + self.command_handlers.iter().map(String::capacity).sum::<usize>()
+            + stdx::heap::vec_bytes::<FormCommand>(self.commands.len())
+            + self.commands.iter().map(FormCommand::estimated_heap_size).sum::<usize>()
             + stdx::heap::vec_bytes::<FormAttribute>(self.attributes.len())
             + self.attributes.iter().map(FormAttribute::estimated_heap_size).sum::<usize>()
     }

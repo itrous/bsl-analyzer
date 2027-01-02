@@ -143,6 +143,36 @@ pub(crate) fn child_bool(node: roxmltree::Node<'_, '_>, tag: &str) -> bool {
     child_text(node, tag).is_some_and(|s| s.eq_ignore_ascii_case("true"))
 }
 
+/// Strict tri-state boolean parser: recognises `true`/`1` and `false`/`0` (case-insensitive)
+/// and yields `None` for empty or malformed text so invalid XML never masquerades as `false`.
+pub(crate) fn parse_strict_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Concatenates every text child of `node` (rejecting nested elements) before applying
+/// [`parse_strict_bool`], so XML comments/PIs splitting text cannot hide junk or break valid values.
+pub(crate) fn node_strict_bool(node: roxmltree::Node<'_, '_>) -> Option<bool> {
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_element() {
+            return None;
+        }
+        if child.is_text() {
+            if let Some(chunk) = child.text() {
+                text.push_str(chunk);
+            }
+        }
+    }
+    parse_strict_bool(&text)
+}
+
 pub(crate) fn child_u32(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<u32> {
     // Configurator XML is tight, but a dumped or hand-edited element can carry a newline or a
     // space around the digits. Parsing that as absent would drop a count the file did state.

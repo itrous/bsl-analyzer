@@ -38,10 +38,10 @@ mod branch_flow;
 pub use branch_flow::FormDataMetadataCall;
 #[path = "infer_form_self.rs"]
 mod form_self_members;
-pub use form_self_members::routed_owner_compilation_modes;
 use form_self_members::{
     effective_body_env, routed_inference_context, weaving_body_env, RoutedEnv,
 };
+pub use form_self_members::{routed_owner_compilation_modes, weaving_owner_has_form_context};
 #[path = "infer_guarded_calls.rs"]
 mod guarded_calls;
 use guarded_calls::{guarded_global_call, guarded_module_call};
@@ -440,6 +440,7 @@ pub struct InferenceContext<'db> {
     possible_server_true: hir_def::execution_env::EnvFlags,
     possible_server_false: hir_def::execution_env::EnvFlags,
     possible_mobile: u8,
+    initial_server_mode: Option<bool>,
 
     /// The statement walk is inside a `#Если` branch, or a method under a
     /// module-level one, that every environment of a known body decidably

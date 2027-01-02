@@ -6,6 +6,8 @@ use crate::form::{
 };
 use crate::metadata_object::AttributeType;
 
+use super::form_commands::{parse_designer_form_commands, parse_edt_form_commands};
+
 use super::form_sidecar::{read_ordinary_form_sidecar_in, SidecarRejection};
 use super::helpers::{
     child_bool, child_text, find_child, is_edt_form_root, is_edt_mdclass_root, mdo_uuid,
@@ -66,21 +68,12 @@ pub fn parse_form_xml(xml: &str) -> Result<Form> {
 
     let event_handlers = collect_all_events(form_node);
 
-    let command_handlers: Vec<String> = form_node
+    let has_base_form =
+        form_node.children().any(|n| n.is_element() && n.tag_name().name() == "BaseForm");
+    let (command_handlers, commands) = form_node
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "Commands")
-        .map(|commands| {
-            commands
-                .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "Command")
-                .flat_map(|cmd| cmd.children())
-                .filter(|n| n.is_element() && n.tag_name().name() == "Action")
-                .filter_map(|n| n.text())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
+        .map(|node| parse_designer_form_commands(node, !has_base_form))
         .unwrap_or_default();
 
     let attributes: Vec<FormAttribute> = form_node
@@ -97,9 +90,9 @@ pub fn parse_form_xml(xml: &str) -> Result<Form> {
 
     let mut form =
         Form::with_handlers(name, form_type, uuid, elements, event_handlers, command_handlers);
+    form.commands = commands;
     form.attributes = attributes;
-    form.has_base_form =
-        form_node.children().any(|n| n.is_element() && n.tag_name().name() == "BaseForm");
+    form.has_base_form = has_base_form;
 
     tracing::debug!(
         form_name = %form.name(),
@@ -776,19 +769,8 @@ fn parse_edt_form_root(root: roxmltree::Node<'_, '_>) -> Form {
     let mut event_handlers = Vec::new();
     collect_edt_events_recursive(root, &mut event_handlers);
 
-    let mut command_handlers = Vec::new();
-    for cmd in root.children().filter(|n| n.is_element() && n.tag_name().name() == "formCommands") {
-        if let Some(action) = find_child(cmd, "action") {
-            for h in action
-                .children()
-                .filter(|n| n.is_element() && matches!(n.tag_name().name(), "handler" | "handlers"))
-            {
-                if let Some(name) = child_text(h, "name").map(str::trim).filter(|s| !s.is_empty()) {
-                    command_handlers.push(name.to_string());
-                }
-            }
-        }
-    }
+    let has_base_form = find_child(root, "baseForm").is_some();
+    let (command_handlers, commands) = parse_edt_form_commands(root, !has_base_form);
 
     let attributes: Vec<FormAttribute> = root
         .children()
@@ -804,8 +786,9 @@ fn parse_edt_form_root(root: roxmltree::Node<'_, '_>) -> Form {
         event_handlers,
         command_handlers,
     );
+    form.commands = commands;
     form.attributes = attributes;
-    form.has_base_form = find_child(root, "baseForm").is_some();
+    form.has_base_form = has_base_form;
     form.edt_layout = true;
     form
 }
@@ -2657,5 +2640,76 @@ mod tests {
         let wrong: Vec<_> = broken.elements_with_wrong_data_path().collect();
         assert_eq!(wrong.len(), 1);
         assert_eq!(wrong[0].data_path.as_deref(), Some("~Объект.УдаленныйРеквизит"));
+    }
+
+    #[test]
+    fn parses_form_commands_and_modifies_data_in_designer_and_edt() {
+        let designer = parse_form_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <Commands>
+        <Command name="Заполнить" id="1">
+            <Action>ЗаполнитьПометку</Action>
+        </Command>
+        <Command name="Сохранить" id="2">
+            <Action>СохранитьИзменения</Action>
+            <ModifiesSavedData>true</ModifiesSavedData>
+        </Command>
+    </Commands>
+</Form>"#,
+        )
+        .unwrap();
+        assert_eq!(designer.commands().len(), 2);
+        assert_eq!(designer.commands()[0].name, "Заполнить");
+        assert_eq!(designer.commands()[0].actions, vec!["ЗаполнитьПометку"]);
+        assert_eq!(designer.commands()[0].modifies_data, Some(false));
+        assert_eq!(designer.commands()[1].name, "Сохранить");
+        assert_eq!(designer.commands()[1].actions, vec!["СохранитьИзменения"]);
+        assert_eq!(designer.commands()[1].modifies_data, Some(true));
+
+        let multi_action_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <Commands>
+        <Command name="Провести" id="1">
+            <Action callType="Before">Расш_Провести</Action>
+            <Action callType="After">Расш_Провести</Action>
+        </Command>
+    </Commands>
+</Form>"#;
+        let multi = parse_form_xml(multi_action_xml).unwrap();
+        assert_eq!(multi.commands().len(), 1);
+        assert_eq!(multi.commands()[0].actions, vec!["Расш_Провести", "Расш_Провести"]);
+
+        let borrowed = parse_form_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <BaseForm version="2.20"/>
+    <Commands>
+        <Command name="Заимствованная" id="1">
+            <Action>Заимствованная</Action>
+        </Command>
+    </Commands>
+</Form>"#,
+        )
+        .unwrap();
+        assert_eq!(borrowed.commands()[0].modifies_data, None);
+
+        let edt = parse_form_xml(
+            r#"<form:Form xmlns:form="http://g5.1c.ru/v8/dt/form">
+    <formCommands>
+        <name>К1</name>
+        <action><handler><name>ВыполнитьК1</name></handler></action>
+    </formCommands>
+    <formCommands>
+        <name>К2</name>
+        <action><handler><name>ВыполнитьК2</name></handler></action>
+        <modifiesSavedData>true</modifiesSavedData>
+    </formCommands>
+</form:Form>"#,
+        )
+        .unwrap();
+        assert_eq!(edt.commands().len(), 2);
+        assert_eq!(edt.commands()[0].modifies_data, Some(false));
+        assert_eq!(edt.commands()[1].modifies_data, Some(true));
     }
 }

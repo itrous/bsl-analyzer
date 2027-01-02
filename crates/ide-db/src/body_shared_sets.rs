@@ -10,11 +10,78 @@ use std::sync::Arc;
 use base_db::FileIdInput;
 use hir::call_graph::ModuleMemberShadowScopes;
 use hir::ModuleId;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::case::{fold_lower_per_char, CaseExt};
 use vfs::FileId;
 
+use crate::provider::VisibleConfigWithRoot;
 use crate::RootDatabase;
+
+pub(crate) fn visible_configurations(
+    db: &dyn RootDatabase,
+    configuration_path_input: Option<crate::metadata::ConfigurationPathInput<'_>>,
+    file_id: FileId,
+) -> Vec<VisibleConfigWithRoot> {
+    let load = |name: Option<String>, path: std::path::PathBuf| {
+        let path_input = crate::metadata::intern_configuration_path(
+            db,
+            &path.to_string_lossy(),
+            db.config_root_revision_for_path(&path),
+        );
+        let configuration = db.load_configuration(path_input);
+        VisibleConfigWithRoot {
+            config: bsl_config::VisibleConfig { name, configuration },
+            root: path,
+        }
+    };
+
+    // Only the roots the FILE may see: base + its dependency chain. An
+    // unrelated sibling extension must not leak into per-file diagnostics
+    // even though it is registered in the workspace.
+    match db.visible_roots_for_file(file_id) {
+        Some(roots) => roots
+            .main
+            .into_iter()
+            .map(|path| load(None, path))
+            .chain(roots.chain.into_iter().map(|(name, path)| load(Some(name), path)))
+            .collect(),
+        None => match configuration_path_input {
+            Some(path_input) => {
+                let root = std::path::PathBuf::from(path_input.path(db));
+                vec![VisibleConfigWithRoot {
+                    config: bsl_config::VisibleConfig {
+                        name: None,
+                        configuration: db.load_configuration(path_input),
+                    },
+                    root,
+                }]
+            }
+            None => Vec::new(),
+        },
+    }
+}
+
+pub(crate) fn privileged_common_module_names(configs: &[VisibleConfigWithRoot]) -> Vec<String> {
+    use bsl_metadata::traits::MdObject;
+    configs
+        .iter()
+        .flat_map(|visible| visible.config.configuration.common_modules())
+        .filter(|module| module.is_privileged())
+        .map(|module| module.name().to_owned())
+        .collect()
+}
+
+pub(crate) fn metadata_object_roots(
+    configs: Vec<VisibleConfigWithRoot>,
+    kind: bsl_metadata::MdoType,
+    name: &str,
+) -> Vec<std::path::PathBuf> {
+    configs
+        .into_iter()
+        .filter(|visible| visible.config.configuration.has_metadata_object(kind, name))
+        .map(|visible| visible.root)
+        .collect()
+}
 
 /// Lowercased attribute/tabular-section/register/form-context names that refer
 /// to the module's implicit context rather than local variables.
@@ -107,6 +174,60 @@ pub(crate) fn unused_local_skip_names_query<'db>(
     let mut names = module_attribute_skip_names(&metadata, || db.platform_data());
     names.extend(hir::module_implicit_field_names(db, file_id));
     Arc::new(names)
+}
+
+/// Per-file managed form lookup tables shared across every per-method body check.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FormBodySharedSets {
+    /// Folded standard platform property names of this managed form's context.
+    pub standard_properties: FxHashSet<String>,
+    /// Folded form attribute name -> declared display name.
+    pub form_attributes: FxHashMap<String, String>,
+    /// Folded event handler names bound in `Form.xml` / `Form.form` (excluding unnamed UUID events).
+    pub bound_event_handlers: FxHashSet<String>,
+}
+
+pub(crate) fn compute_form_body_shared_sets<'a>(
+    metadata: &hir::ModuleMetadata,
+    platform: impl FnOnce() -> &'a bsl_platform::PlatformDataInner,
+) -> FormBodySharedSets {
+    if metadata.module_type != bsl_metadata::ModuleType::FormModule {
+        return FormBodySharedSets::default();
+    }
+    let Some(form) = metadata.form.as_deref() else {
+        return FormBodySharedSets::default();
+    };
+    if !form.is_managed() {
+        return FormBodySharedSets::default();
+    }
+
+    let standard_properties =
+        hir::platform_facts::managed_form_standard_property_names(platform(), form)
+            .into_iter()
+            .collect();
+    let form_attributes = form
+        .attributes()
+        .iter()
+        .map(|attr| (fold_lower_per_char(&attr.name), attr.name.clone()))
+        .collect();
+    let bound_event_handlers = form
+        .event_handlers()
+        .iter()
+        .filter(|h| !h.is_unnamed_event())
+        .map(|h| h.handler_name.fold_lower())
+        .collect();
+
+    FormBodySharedSets { standard_properties, form_attributes, bound_event_handlers }
+}
+
+#[salsa::tracked(lru = 256, returns(clone))]
+pub(crate) fn form_body_shared_sets_query<'db>(
+    db: &'db dyn RootDatabase,
+    file_id_input: FileIdInput<'db>,
+) -> Arc<FormBodySharedSets> {
+    let file_id = file_id_input.file_id(db);
+    let metadata = db.module_metadata(ModuleId::new(file_id));
+    Arc::new(compute_form_body_shared_sets(&metadata, || db.platform_data()))
 }
 
 #[salsa::tracked(lru = 256, returns(clone))]

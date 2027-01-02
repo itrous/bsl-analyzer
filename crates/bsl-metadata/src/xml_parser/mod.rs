@@ -8,6 +8,7 @@ mod defined_type;
 mod enum_parser;
 mod event_subscription;
 mod form;
+mod form_commands;
 pub mod form_inspection;
 mod form_sidecar;
 pub(crate) mod helpers;

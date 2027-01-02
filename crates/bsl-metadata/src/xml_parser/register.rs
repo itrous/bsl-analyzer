@@ -7,8 +7,8 @@ use crate::register::{
 
 use super::helpers::{
     child_bool, child_text, child_u32, find_child, find_mdo_element, is_edt_mdclass_root,
-    parse_edt_extension_ownership, parse_extension_ownership, parse_uuid, parse_xml,
-    same_ns_find_child,
+    node_strict_bool, parse_edt_extension_ownership, parse_extension_ownership, parse_uuid,
+    parse_xml, same_ns_find_child,
 };
 use super::standard_attributes::{
     add_accumulation_register_standard_attrs, add_information_register_standard_attrs,
@@ -523,36 +523,6 @@ fn parse_schedule_value_ref(raw: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Strict tri-state boolean parser: recognises `true`/`1` and `false`/`0` (case-insensitive)
-/// and yields `None` for empty or malformed text so invalid XML never masquerades as `false`.
-fn parse_strict_bool(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-        Some(true)
-    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Concatenates every text child of `node` (rejecting nested elements) before applying
-/// [`parse_strict_bool`], so XML comments/PIs splitting malformed text cannot hide trailing junk.
-fn node_strict_bool(node: roxmltree::Node<'_, '_>) -> Option<bool> {
-    let mut text = String::new();
-    for child in node.children() {
-        if child.is_element() {
-            return None;
-        }
-        if child.is_text() {
-            if let Some(chunk) = child.text() {
-                text.push_str(chunk);
-            }
-        }
-    }
-    parse_strict_bool(&text)
 }
 
 /// A boolean property that only some register kinds carry: absent stays `None`, so a consumer

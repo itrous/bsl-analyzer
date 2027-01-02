@@ -11,6 +11,7 @@ pub mod calculation_register_repeated_full_write;
 pub mod calculation_register_virtual_table_without_recorder;
 pub mod canonical_spelling_keywords;
 pub mod chained_in_predicate_in_query;
+pub mod change_and_validate_instead_of_around;
 pub mod code_after_async_call;
 pub mod code_block_before_sub;
 pub mod code_out_of_region;
@@ -23,11 +24,13 @@ pub mod common_module_invalid_type;
 pub mod common_module_missing_api;
 pub mod common_module_name_cached;
 pub mod common_module_name_client;
+pub mod common_module_name_client_cached;
 pub mod common_module_name_client_server;
 pub mod common_module_name_full_access;
 pub mod common_module_name_global;
 pub mod common_module_name_global_client;
 pub mod common_module_name_server_call;
+pub mod common_module_name_server_call_cached;
 pub mod common_module_name_words;
 pub mod common_module_variables;
 pub mod compilation_directive_lost;
@@ -75,14 +78,19 @@ pub mod excessive_auto_test_check;
 pub mod execute_external_code;
 pub mod execute_external_code_in_common_module;
 pub mod export_variables;
+pub mod extension_method_visible_mode;
 pub mod external_app_starting;
 pub mod extra_commas;
 pub mod fields_from_joins_without_is_null;
 pub mod file_system_access;
 pub mod forbidden_metadata_name;
+pub mod form_command_modifies_data;
+pub mod form_commands_single_action_handler;
+pub mod form_context_shadowing;
 pub mod form_data_has_no_metadata_method;
 pub mod form_data_to_value;
 pub mod form_event_handler_directive;
+pub mod form_items_single_event_handler;
 pub mod full_outer_join_query;
 pub mod function_name_starts_with_get;
 pub mod function_out_parameter;
@@ -105,6 +113,7 @@ pub mod incorrect_use_of_str_template;
 pub mod internet_access;
 pub mod invalid_character_in_file;
 pub mod invalid_virtual_table_parameters;
+pub mod invocation_form_event_handler;
 pub mod is_in_role_method;
 pub mod iterator_collides_collection;
 pub mod join_with_sub_query;
@@ -714,6 +723,29 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
 
         DiagnosticCode::UnknownSuppressionCode => Some(&crate::suppression::UNKNOWN_CODE_METADATA),
         DiagnosticCode::SuppressionWithoutCode => Some(&crate::suppression::WITHOUT_CODE_METADATA),
+        DiagnosticCode::ChangeAndValidateInsteadOfAround => {
+            Some(&change_and_validate_instead_of_around::METADATA)
+        }
+        DiagnosticCode::CommonModuleNameClientCached => {
+            Some(&common_module_name_client_cached::METADATA)
+        }
+        DiagnosticCode::CommonModuleNameServerCallCached => {
+            Some(&common_module_name_server_call_cached::METADATA)
+        }
+        DiagnosticCode::ExtensionMethodVisibleMode => {
+            Some(&extension_method_visible_mode::METADATA)
+        }
+        DiagnosticCode::FormCommandModifiesData => Some(&form_command_modifies_data::METADATA),
+        DiagnosticCode::FormCommandsSingleActionHandler => {
+            Some(&form_commands_single_action_handler::METADATA)
+        }
+        DiagnosticCode::FormContextShadowing => Some(&form_context_shadowing::METADATA),
+        DiagnosticCode::FormItemsSingleEventHandler => {
+            Some(&form_items_single_event_handler::METADATA)
+        }
+        DiagnosticCode::InvocationFormEventHandler => {
+            Some(&invocation_form_event_handler::METADATA)
+        }
     }
 }
 

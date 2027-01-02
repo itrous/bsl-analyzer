@@ -8,7 +8,9 @@ define_common_module_name_check! {
     tags: &[MetadataTag::Standard, MetadataTag::Badpractice, MetadataTag::Unpredictable],
     clean_code_attribute: CleanCodeAttribute::Consistent,
     predicate: |m: &bsl_metadata::CommonModule, oas| {
-        !m.is_global() && crate::common_module_helpers::is_client(m, oas)
+        !m.is_global()
+            && crate::common_module_helpers::is_client(m, oas)
+            && !crate::common_module_helpers::is_client_cached(m)
     },
     keywords: &["клиент", "client"],
     name_should_contain: true,
@@ -71,5 +73,20 @@ mod tests {
         let metadata = make_non_common_module_metadata(bsl_metadata::ModuleType::ManagerModule);
         let diagnostics = check_metadata_diagnostic(metadata, "", from_metadata);
         assert_eq!(diagnostics.len(), 0);
+    }
+
+    #[test]
+    fn test_privileged_cached_client_still_checked_by_client_rule() {
+        let module = bsl_metadata::CommonModule::builder()
+            .name("ЧтоТоПовтИсп")
+            .global(false)
+            .privileged(true)
+            .client_ordinary_application(true)
+            .client_managed_application(true)
+            .return_values_reuse(bsl_metadata::ReturnValueReuse::DuringSession)
+            .build();
+        let metadata = make_common_module_metadata(module);
+        let diagnostics = check_metadata_diagnostic(metadata, "", from_metadata);
+        assert_eq!(diagnostics.len(), 1);
     }
 }

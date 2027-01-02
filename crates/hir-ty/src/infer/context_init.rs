@@ -77,7 +77,13 @@ impl<'db> InferenceContext<'db> {
                 && initial_st.is_empty()
                 && initial_sf.is_empty()
                 && initial_mobile == 0);
-        let mut scopes = BodyCompileScopes::default();
+        let initial_server_mode = match (initial_st.is_empty(), initial_sf.is_empty()) {
+            (true, false) if with_body_env => Some(false),
+            (false, true) if with_body_env => Some(true),
+            _ => None,
+        };
+        let mut scopes =
+            BodyCompileScopes { server_mode: initial_server_mode, ..Default::default() };
         collect_body_compile_scopes(
             body,
             body.body_stmts_typed(),
@@ -211,9 +217,10 @@ impl<'db> InferenceContext<'db> {
             possible_server_true: initial_st,
             possible_server_false: initial_sf,
             possible_mobile: initial_mobile,
+            initial_server_mode,
             in_dead_branch: initial_dead_branch,
             in_dead_mode: initial_dead_mode,
-            owner_is_dead: initial_dead_branch,
+            owner_is_dead: initial_dead_mode,
             uncompiled_stmts: Vec::new(),
             dead_stmts: Vec::new(),
             min_platform: db
@@ -424,6 +431,7 @@ impl<'db> InferenceContext<'db> {
             rejected_assignment_targets: self.rejected_assignment_targets,
             diagnostics: self.diagnostics,
             call_arg_bindings: self.call_arg_bindings,
+            user_call_targets: self.user_call_targets,
             uncompiled_stmts: self.uncompiled_stmts,
             dead_stmts: self.dead_stmts,
             owner_is_dead: self.owner_is_dead,

@@ -323,10 +323,19 @@ impl<'db> InferenceContext<'db> {
                     this.in_dead_branch = state.in_dead_branch;
                     this.in_dead_mode = state.in_dead_mode;
                 };
-                enter(self, cursor.enter_in_mode(Some(&preproc.condition), None));
+                enter(
+                    self,
+                    cursor.enter_in_mode(Some(&preproc.condition), self.initial_server_mode),
+                );
                 self.infer_stmts(&preproc.then_branch);
                 for (idx, (_, _, branch)) in preproc.elsif_branches.iter().enumerate() {
-                    enter(self, cursor.enter_in_mode(preproc.elsif_conditions.get(idx), None));
+                    enter(
+                        self,
+                        cursor.enter_in_mode(
+                            preproc.elsif_conditions.get(idx),
+                            self.initial_server_mode,
+                        ),
+                    );
                     self.infer_stmts(branch);
                 }
                 if let Some(else_branch) = &preproc.else_branch {

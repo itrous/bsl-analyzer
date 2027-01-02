@@ -6,9 +6,14 @@ In event handlers that receive the `Cancel` / `Отказ` parameter, you should
 
 The safe forms are:
 
-- `Cancel = True`
-- `Cancel = Cancel Or Check()`
-- `Cancel = Check() Or Cancel`
+- for `True`-preserving parameters (`Cancel` / `Отказ`): `Cancel = True`, `Cancel = Cancel Or Check()`;
+- for `False`-preserving event parameters (`StandardProcessing` / `СтандартнаяОбработка`, `Perform` / `Выполнение`): `StandardProcessing = False`, `StandardProcessing = StandardProcessing And Condition()`.
+
+## Configuration
+
+- `paramsToTrue` (list of strings, default: `Отказ, Cancel`) — parameters that must preserve `True` via `Or`.
+- `paramsToFalse` (list of strings, default: `СтандартнаяОбработка, StandardProcessing, Выполнение, Perform`) — event parameters that must preserve `False` via `And`.
+- `checkEventOnly` (boolean) — when `true`, restrict checks to confirmed event handlers; when `false`, check all methods. By default `paramsToFalse` checks only confirmed event handlers.
 
 Assignments such as `Cancel = False`, `Cancel = Check()`, or expressions with `And` are unsafe because they can discard an earlier cancellation decision made by another check or another handler.
 
