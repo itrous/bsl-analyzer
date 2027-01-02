@@ -1110,13 +1110,12 @@ impl WorkspaceLease {
         if self.inner.fail_managed_restamp.swap(false, Ordering::SeqCst) {
             return Err(io::Error::other("injected managed restamp failure"));
         }
-        write_record(
-            path,
-            self.inner.generation.load(Ordering::SeqCst),
-            self.inner.token.load(Ordering::SeqCst),
-            self.inner.workspace.as_deref(),
-            self.inner.owner_lock.hold(path),
-        )?;
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        let token = self.inner.token.load(Ordering::SeqCst);
+        let workspace = self.inner.workspace.as_deref();
+        self.inner.owner_lock.with_held(path, |owner_lock| {
+            write_record(path, generation, token, workspace, owner_lock)
+        })?;
         *stamped = Some(now);
         Ok(())
     }
@@ -3471,6 +3470,37 @@ mod tests {
         assert!(lease.owns_caches_now());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         assert!(record_at(&cache.lease_path()).owner_lock.is_none());
+    }
+
+    /// A failed restamp while the owner lock path is temporarily replaced must keep holding the
+    /// previous lock file that `writer.lease` still names.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restamp_keeps_the_previous_owner_lock_held() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
+        let owner_lock_path = cache.root().join(crate::cache::LEASE_OWNER_LOCK_FILE);
+        let moved_lock_path = cache.root().join("moved.owner.lock");
+
+        let first = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        std::fs::rename(&owner_lock_path, &moved_lock_path).unwrap();
+        std::os::unix::fs::symlink(&moved_lock_path, &owner_lock_path).unwrap();
+        let mut peer_record = record_at(&cache.lease_path());
+        peer_record.pid = std::process::id().wrapping_add(1);
+        std::fs::write(cache.lease_path(), serde_json::to_vec(&peer_record).unwrap()).unwrap();
+
+        let blocking_tmp = cache.lease_path().with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&blocking_tmp).unwrap();
+        assert!(matches!(heartbeat_tick(&first), LeaseOperationOutcome::OperationError(_)));
+        std::fs::remove_dir(&blocking_tmp).unwrap();
+
+        std::fs::remove_file(&owner_lock_path).unwrap();
+        std::fs::rename(&moved_lock_path, &owner_lock_path).unwrap();
+        let second = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        assert!(
+            !second.owns_caches_now(),
+            "the live owner must still hold its original lock file after a failed restamp"
+        );
     }
 
     /// A failed `write_record` during a claim must release the owner lock so a healthy peer can

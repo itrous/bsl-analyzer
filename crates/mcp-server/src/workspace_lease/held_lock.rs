@@ -50,19 +50,26 @@ struct HeldOwnerLock {
 pub(super) struct OwnerLock(Mutex<Option<HeldOwnerLock>>);
 
 impl OwnerLock {
-    /// Hold the lock next to the record at `record`, unless another process holds it. Asked under
-    /// the claim lock only, so no claimer probes it while its owner is about to take it. An owner
-    /// that took the workspace from a live one gets it at a later stamp, once that one has let go.
-    pub(super) fn hold(&self, record: &Path) -> Option<LockFileId> {
+    /// Hold the lock next to the record at `record` across `write`, keeping any previously held
+    /// lock handle until `write` succeeds. Asked under the claim lock only, so no claimer probes
+    /// it while its owner is about to take it. An owner that took the workspace from a live one
+    /// gets it at a later stamp, once that one has let go.
+    pub(super) fn with_held<R>(
+        &self,
+        record: &Path,
+        write: impl FnOnce(Option<LockFileId>) -> io::Result<R>,
+    ) -> io::Result<R> {
         let mut held = lock_recover(&self.0);
         let path = record.with_file_name(LEASE_OWNER_LOCK_FILE);
-        if held.as_ref().is_some_and(|current| path_identity(&path) != Some(current.id)) {
-            *held = None;
+        if held.as_ref().is_some_and(|current| path_identity(&path) == Some(current.id)) {
+            return write(held.as_ref().map(|current| current.id));
         }
-        if held.is_none() {
-            *held = try_acquire_owner_lock(&path, true);
+        let replacement = try_acquire_owner_lock(&path, true);
+        let result = write(replacement.as_ref().map(|current| current.id));
+        if result.is_ok() {
+            *held = replacement;
         }
-        held.as_ref().map(|current| current.id)
+        result
     }
 
     /// [`Self::hold`] for a new claim. Taken anew rather than kept: the directory may have been
@@ -120,10 +127,10 @@ pub(super) fn open_exclusive_lock(
     allow_read_and_delete: bool,
 ) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    };
 
-    const FILE_SHARE_READ: u32 = 0x1;
-    const FILE_SHARE_DELETE: u32 = 0x4;
     let mut options = OpenOptions::new();
     options.create(create).read(true).write(true).truncate(false);
     if allow_read_and_delete {
