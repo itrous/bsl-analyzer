@@ -29,7 +29,7 @@
 //! a bare blob against a chunk id, with no record of the model behind it, and the embedding
 //! configuration is one of the axes that forks a generation in the first place.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,7 @@ thread_local! {
 use crate::cache::{LEASE_FILE, LEASE_LOCK_FILE};
 
 mod held_lock;
+use held_lock::is_lock_contention;
 pub(crate) use held_lock::ExclusiveFileLock;
 
 /// How often the owner restamps its record so the others can tell it is still alive.
@@ -680,9 +681,19 @@ impl WorkspaceLease {
                 return false;
             }
         }
-        let owner_lock = self.inner.owner_lock.retake(path);
-        let owner_is_gone = owner_lock && found.as_ref().is_some_and(|record| record.owner_lock);
-        if !owner_is_gone && !claimable(found.as_ref()) {
+        let can_claim = claimable(found.as_ref());
+        let found_has_owner_lock = found.as_ref().is_some_and(|record| record.owner_lock);
+        let (owner_lock, locked_token) = if can_claim || found_has_owner_lock {
+            self.inner.owner_lock.retake(path, can_claim)
+        } else {
+            self.inner.owner_lock.let_go();
+            (false, None)
+        };
+        let owner_is_gone = owner_lock
+            && found
+                .as_ref()
+                .is_some_and(|record| record.owner_lock && locked_token == Some(record.token));
+        if !owner_is_gone && !can_claim {
             self.inner.owner_lock.let_go();
             *lock_recover(&self.inner.busy) =
                 found.filter(|record| !is_stale(record)).map(|record| BusyOwner {
@@ -697,7 +708,11 @@ impl WorkspaceLease {
         let token = new_token();
         let workspace = self.inner.workspace.as_deref();
         if write_record(path, generation, token, workspace, owner_lock).is_err() {
+            self.inner.owner_lock.let_go();
             return false;
+        }
+        if owner_lock {
+            self.inner.owner_lock.stamp(token);
         }
         self.inner.generation.store(generation, Ordering::SeqCst);
         self.inner.token.store(token, Ordering::SeqCst);
@@ -1100,12 +1115,13 @@ impl WorkspaceLease {
         if self.inner.fail_managed_restamp.swap(false, Ordering::SeqCst) {
             return Err(io::Error::other("injected managed restamp failure"));
         }
+        let token = self.inner.token.load(Ordering::SeqCst);
         write_record(
             path,
             self.inner.generation.load(Ordering::SeqCst),
-            self.inner.token.load(Ordering::SeqCst),
+            token,
             self.inner.workspace.as_deref(),
-            self.inner.owner_lock.hold(path),
+            self.inner.owner_lock.hold(path, token),
         )?;
         *stamped = Some(now);
         Ok(())
@@ -1636,39 +1652,8 @@ impl LockGuard {
         }
     }
 
-    #[cfg(unix)]
     fn try_acquire(path: &Path) -> io::Result<Self> {
-        use std::os::unix::io::AsRawFd;
-
-        let file =
-            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
-        // SAFETY: `flock` takes a live descriptor and a flag word; `file` owns the descriptor
-        // for the whole call and the lock is released when it closes.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { _file: file })
-    }
-
-    /// Windows has no `flock`, but an open for writing that does not share writing is exclusive by
-    /// itself: a second opener fails with a sharing violation until the first handle closes.
-    /// Reading and deleting stay shared, as they are under `flock`: a cache directory may be copied
-    /// or wiped under a live owner.
-    #[cfg(windows)]
-    fn try_acquire(path: &Path) -> io::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        const FILE_SHARE_READ: u32 = 0x1;
-        const FILE_SHARE_DELETE: u32 = 0x4;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .open(path)?;
-        Ok(Self { _file: file })
+        Ok(Self { _file: held_lock::open_exclusive_lock(path, true, false)? })
     }
 }
 
@@ -1693,21 +1678,6 @@ impl Drop for StandLock {
     fn drop(&mut self) {
         stand_held_locks().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.path);
     }
-}
-
-#[cfg(unix)]
-fn is_lock_contention(error: &io::Error) -> bool {
-    error.raw_os_error().is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
-}
-
-#[cfg(windows)]
-fn is_lock_contention(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(32 | 33))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_lock_contention(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock
 }
 
 #[cfg(test)]
@@ -3413,8 +3383,9 @@ mod tests {
         assert!(ExclusiveFileLock::try_acquire(&path).unwrap().is_some(), "free after the crash");
     }
 
-    /// A fresh record over a free owner lock is a crashed owner: its workspace is taken at once,
-    /// not after the heartbeat window. Without the lock the same record is a live owner's.
+    /// A fresh record over a free owner lock carrying its token is a crashed owner: its workspace
+    /// is taken at once, not after the heartbeat window. Without the lock the same record is a
+    /// live owner's.
     #[test]
     fn a_crashed_owner_is_succeeded_without_waiting_its_heartbeat_out() {
         for (owner_lock, taken) in [(true, true), (false, false)] {
@@ -3426,12 +3397,113 @@ mod tests {
                 ..foreign_owner(dir.path(), Some(PROGRAM_VERSION), now_secs())
             };
             std::fs::write(cache.lease_path(), serde_json::to_string(&crashed).unwrap()).unwrap();
+            if owner_lock {
+                std::fs::write(
+                    cache.root().join(crate::cache::LEASE_OWNER_LOCK_FILE),
+                    format!("{}\n", crashed.token),
+                )
+                .unwrap();
+            }
 
             let lease = WorkspaceLease::claim(dir.path());
             assert_eq!(lease.owns_caches_now(), taken, "owner_lock: {owner_lock}");
             assert_eq!(lease.busy_owner().is_none(), taken);
             assert_eq!(record_at(&cache.lease_path()).owner_lock, taken);
         }
+    }
+
+    /// Removing or replacing only the owner lock file while the lease record stays fresh must not
+    /// look like a crashed owner, and the live owner's next restamp re-acquires the live path.
+    #[test]
+    fn a_missing_or_replaced_owner_lock_does_not_evict_a_live_owner() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
+        let owner_lock_path = cache.root().join(crate::cache::LEASE_OWNER_LOCK_FILE);
+
+        let first = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        let original_token = record_at(&cache.lease_path()).token;
+
+        // Move the lock file away while `first` is still alive, then present `first` as a peer pid.
+        std::fs::rename(&owner_lock_path, cache.root().join("moved.owner.lock")).unwrap();
+        let mut peer_record = record_at(&cache.lease_path());
+        peer_record.pid = std::process::id().wrapping_add(1);
+        std::fs::write(cache.lease_path(), serde_json::to_vec(&peer_record).unwrap()).unwrap();
+
+        let contender = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        assert!(!contender.owns_caches_now(), "missing owner lock must not evict a live owner");
+        assert!(contender.busy_owner().is_some());
+        assert!(first.owns_caches_now());
+
+        // Replacing the lock file with a foreign token must also keep the live owner intact.
+        std::fs::write(&owner_lock_path, format!("{}\n", original_token.wrapping_add(1))).unwrap();
+        assert!(
+            !contender.owns_caches_now(),
+            "foreign-token owner lock must not evict a live owner"
+        );
+        assert!(first.owns_caches_now());
+
+        // A heartbeat restamp re-attaches `first` to the live lock file path and stamps its token.
+        assert!(matches!(heartbeat_tick(&first), LeaseOperationOutcome::Applied(())));
+        assert!(
+            ExclusiveFileLock::try_acquire(&owner_lock_path).unwrap().is_none(),
+            "restamp re-acquired the owner lock on the live path"
+        );
+
+        // Once `first` lets go without removing the record (simulating a crash after repair),
+        // the contender immediately takes over.
+        first.inner.owner_lock.let_go();
+        let mut crashed_after_repair = record_at(&cache.lease_path());
+        crashed_after_repair.pid = std::process::id().wrapping_add(1);
+        std::fs::write(cache.lease_path(), serde_json::to_vec(&crashed_after_repair).unwrap())
+            .unwrap();
+        assert!(contender.owns_caches_now(), "repaired owner lock allows immediate takeover");
+    }
+
+    /// A failed `write_record` during a claim must release the owner lock without disturbing the
+    /// crashed owner's token, so a healthy peer can still take the workspace over at once.
+    #[test]
+    fn a_failed_claim_write_releases_the_owner_lock() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
+        cache.ensure().unwrap();
+        let mut crashed = foreign_owner(dir.path(), Some(PROGRAM_VERSION), now_secs());
+        crashed.pid = std::process::id().wrapping_add(1);
+        crashed.owner_lock = true;
+        std::fs::write(cache.lease_path(), serde_json::to_vec(&crashed).unwrap()).unwrap();
+        std::fs::write(
+            cache.root().join(crate::cache::LEASE_OWNER_LOCK_FILE),
+            format!("{}\n", crashed.token),
+        )
+        .unwrap();
+
+        let blocking_tmp = cache.lease_path().with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&blocking_tmp).unwrap();
+        let failed_claim = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        assert!(!failed_claim.owns_caches_now());
+        std::fs::remove_dir(&blocking_tmp).unwrap();
+
+        let healthy = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        assert!(
+            healthy.owns_caches_now(),
+            "healthy contender should take over after a failed claim write: {:?}",
+            healthy.busy_owner()
+        );
+        drop(failed_claim);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publication_lock_cannot_be_renamed_while_held_on_windows() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
+        let lease = WorkspaceLease::claim_cache_without_heartbeat(&cache);
+        let outcome = publish_test(&lease, || {
+            assert!(
+                std::fs::rename(cache.lease_lock_path(), cache.root().join("moved.lock")).is_err(),
+                "an active publication lock must not be renameable on Windows"
+            );
+        });
+        assert!(matches!(outcome, LeaseOperationOutcome::Applied(())));
     }
 
     /// The owner lock follows the ownership: held through a wipe of the directory, handed to the

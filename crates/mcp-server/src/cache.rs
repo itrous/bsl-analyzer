@@ -753,7 +753,9 @@ fn is_lone_stale_log(dir: &Path) -> bool {
         .flatten()
         .filter(|entry| {
             let name = entry.file_name();
-            name != LEASE_LOCK_FILE && name != LEASE_OWNER_LOCK_FILE
+            let is_lease_lock = (name == LEASE_LOCK_FILE || name == LEASE_OWNER_LOCK_FILE)
+                && entry.file_type().is_ok_and(|kind| kind.is_file());
+            !is_lease_lock
         })
         .collect();
     let [only] = entries.as_slice() else { return false };
@@ -2325,6 +2327,22 @@ mod tests {
             std::fs::write(dir.join("bsl-search.db"), b"x").unwrap();
             family.layout.sweep_family();
             assert!(dir.exists());
+        }
+
+        #[test]
+        fn old_rotated_log_ignores_only_regular_lease_lock_files() {
+            let family = new_family(CacheOrigin::Default);
+            let with_file = lone_log(&family, "a", 2 * DAY);
+            std::fs::write(with_file.join(LEASE_OWNER_LOCK_FILE), b"1\n").unwrap();
+
+            let with_dir = lone_log(&family, "b", 2 * DAY);
+            let extra = with_dir.join(LEASE_OWNER_LOCK_FILE);
+            std::fs::create_dir(&extra).unwrap();
+            std::fs::write(extra.join("keep"), b"x").unwrap();
+
+            family.layout.sweep_family();
+            assert!(!with_file.exists(), "a regular owner lock file beside a stale log is swept");
+            assert!(extra.join("keep").exists(), "a directory named like a lock file is kept");
         }
 
         #[test]
