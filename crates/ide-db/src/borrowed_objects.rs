@@ -10,10 +10,10 @@ use std::sync::Arc;
 use base_db::{FileIdInput, SourceDatabase, SourceRootId, SourceRootInput};
 use bsl_metadata::borrowed_declarations::{configuration_listed_objects, ChildKind, Declaration};
 use bsl_metadata::{MdoType, ModuleType, ObjectBelonging};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use vfs::FileId;
 
-use crate::metadata::{common_module_index, config_index, MetadataListingInput, RootKind};
+use crate::metadata::{MetadataListingInput, RootKind, WorkspaceConfigsSnapshot};
 use crate::{RootDatabase, RootDatabaseImpl};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,14 +59,42 @@ impl ListedObjects {
     }
 }
 
+/// Per-layer `(kind, fold_lower_per_char(name)) -> FileId` index preserving colliding case
+/// variants on case-sensitive file systems and matching `eq_ignore_case` normalization across all
+/// object kinds including common modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LayerFilesIndex {
+    by_key: FxHashMap<(MdoType, String), Vec<FileId>>,
+}
+
+impl LayerFilesIndex {
+    fn lookup(&self, kind: MdoType, name: &str) -> &[FileId] {
+        self.by_key
+            .get(&(kind, stdx::case::fold_lower_per_char(name)))
+            .map_or(&[][..], Vec::as_slice)
+    }
+}
+
+fn problem_heap(problem: &BorrowedObjectProblem) -> usize {
+    match problem {
+        BorrowedObjectProblem::Missing { renamed_to } => {
+            renamed_to.as_ref().map_or(0, String::capacity)
+        }
+        BorrowedObjectProblem::AnotherObject => 0,
+        BorrowedObjectProblem::LetterCase { base_name } => base_name.capacity(),
+    }
+}
+
 fn borrowed_objects_heap(value: &Arc<BorrowedObjects>) -> usize {
-    stdx::heap::vec_bytes::<BorrowedObjectMismatch>(value.mismatches.len())
-        + stdx::heap::vec_bytes::<String>(value.unchecked.len())
+    stdx::heap::vec_bytes::<BorrowedObjectMismatch>(value.mismatches.capacity())
+        + stdx::heap::vec_bytes::<String>(value.unchecked.capacity())
         + value.unchecked.iter().map(String::capacity).sum::<usize>()
         + value
             .mismatches
             .iter()
-            .map(|it| it.full_name.capacity() + it.descriptor.capacity())
+            .map(|it| {
+                it.full_name.capacity() + it.descriptor.capacity() + problem_heap(&it.problem)
+            })
             .sum::<usize>()
 }
 
@@ -82,6 +110,17 @@ fn listed_objects_heap(value: &Option<Arc<ListedObjects>>) -> usize {
             + stdx::heap::vec_bytes::<(MdoType, String)>(it.entries.capacity())
             + it.entries.iter().map(|(_, name)| name.capacity()).sum::<usize>()
     })
+}
+
+fn layer_files_index_heap(value: &Arc<LayerFilesIndex>) -> usize {
+    stdx::heap::map_table_bytes::<(MdoType, String), Vec<FileId>>(value.by_key.len())
+        + value
+            .by_key
+            .iter()
+            .map(|((_, name), files)| {
+                name.capacity() + stdx::heap::vec_bytes::<FileId>(files.capacity())
+            })
+            .sum::<usize>()
 }
 
 /// `None` for a descriptor that could not be read.
@@ -108,6 +147,20 @@ fn configuration_listed_objects_query(
     let by_key =
         entries.iter().map(|(kind, name)| (*kind, stdx::case::fold_lower_per_char(name))).collect();
     Some(Arc::new(ListedObjects { by_key, entries }))
+}
+
+/// Structure-only per-layer file index tracked on `MetadataListingInput`, shared across all
+/// extensions of the same base configuration and unaffected by XML content edits.
+#[salsa::tracked(lru = 32, returns(ref), heap_size = layer_files_index_heap)]
+fn layer_files_index_query(
+    db: &dyn RootDatabase,
+    listing: MetadataListingInput,
+) -> Arc<LayerFilesIndex> {
+    let mut by_key: FxHashMap<(MdoType, String), Vec<FileId>> = FxHashMap::default();
+    for (kind, name, main) in listed_objects(db, listing) {
+        by_key.entry((kind, stdx::case::fold_lower_per_char(name))).or_default().push(main);
+    }
+    Arc::new(LayerFilesIndex { by_key })
 }
 
 /// One configuration the extension borrows from: its objects and its descriptor.
@@ -153,19 +206,6 @@ fn listed_objects(
     objects.chain(modules.map(|it| (MdoType::CommonModule, it.name.as_str(), it.main)))
 }
 
-fn lookup_in_layer(
-    db: &dyn RootDatabase,
-    listing: MetadataListingInput,
-    kind: MdoType,
-    name: &str,
-) -> Option<FileId> {
-    if kind == MdoType::CommonModule {
-        common_module_index(db, listing).lookup(name)
-    } else {
-        config_index(db, listing).lookup(kind, name).map(|ids| ids.main)
-    }
-}
-
 #[allow(clippy::too_many_arguments, reason = "Salsa tracked query inputs for one extension root")]
 #[salsa::tracked(lru = 16, returns(clone), heap_size = borrowed_objects_heap)]
 fn borrowed_objects_query(
@@ -190,27 +230,38 @@ fn borrowed_objects_query(
     let mut seen_in_extension: FxHashSet<(MdoType, String)> = FxHashSet::default();
 
     for (kind, name, main) in listed_objects(db, extension) {
-        seen_in_extension.insert((kind, stdx::case::fold_lower_per_char(name)));
         let Some(borrowed) = read(main) else {
+            seen_in_extension.insert((kind, stdx::case::fold_lower_per_char(name)));
             result.unchecked.push(format!("{}.{name}", kind.russian_name()));
             continue;
         };
         seen_in_extension.insert((kind, stdx::case::fold_lower_per_char(&borrowed.name)));
-        if borrowed.belonging != ObjectBelonging::Adopted {
-            continue;
+        match borrowed.belonging {
+            ObjectBelonging::Own => continue,
+            ObjectBelonging::Unknown => {
+                result.unchecked.push(format!("{}.{}", kind.russian_name(), borrowed.name));
+                continue;
+            }
+            ObjectBelonging::Adopted => {}
         }
         let full_name = format!("{}.{}", kind.russian_name(), borrowed.name);
 
         let mut declared = Vec::new();
         let mut incomplete = false;
         for (layer_listing, layer_descriptor) in &layers {
-            if let Some(file) = lookup_in_layer(db, *layer_listing, kind, &borrowed.name) {
-                match read(file) {
-                    Some(decl) => declared.push(decl),
-                    None => {
-                        incomplete = true;
-                        break;
+            let files = layer_files_index_query(db, *layer_listing).lookup(kind, &borrowed.name);
+            if !files.is_empty() {
+                for &file in files {
+                    match read(file) {
+                        Some(decl) => declared.push(decl),
+                        None => {
+                            incomplete = true;
+                            break;
+                        }
                     }
+                }
+                if incomplete {
+                    break;
                 }
             } else if listed_in(*layer_descriptor)
                 .is_none_or(|listed| listed.contains(kind, &borrowed.name))
@@ -243,8 +294,20 @@ fn borrowed_objects_query(
         let renamed = renamed.flatten();
 
         let mut problems = Vec::new();
-        compare(&borrowed, &named, renamed, full_name, &mut problems);
-        found.extend(problems.into_iter().map(|(name, problem)| (name, problem, main)));
+        let mut unknown_belonging = false;
+        compare(
+            &borrowed,
+            &named,
+            renamed,
+            full_name.clone(),
+            &mut problems,
+            &mut unknown_belonging,
+        );
+        if unknown_belonging {
+            result.unchecked.push(full_name);
+        } else {
+            found.extend(problems.into_iter().map(|(name, problem)| (name, problem, main)));
+        }
     }
 
     if let Some(listed) = listed_in(extension_descriptor) {
@@ -287,15 +350,22 @@ fn borrowed_objects_query(
 /// the base configuration and dependency extensions, then its children with theirs.
 ///
 /// Only `Own` declarations satisfy a borrowed declaration itself; `Adopted` declarations in
-/// dependency extensions contribute their own added children only when they overlay a matched
-/// target. Like the platform, a declaration that has no pair answers for its children.
+/// dependency extensions contribute their own added children only when they overlay the specific
+/// matched target. When multiple independent `Own` targets match by name (without a recorded
+/// `ExtendedConfigurationObject`), each target is evaluated separately rather than merging their
+/// children. Like the platform, a declaration that has no pair answers for its children.
 fn compare(
     borrowed: &Declaration,
     declared: &[&Declaration],
     renamed_to: Option<&str>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
+    unknown_belonging: &mut bool,
 ) {
+    if declared.iter().any(|base| base.belonging == ObjectBelonging::Unknown) {
+        *unknown_belonging = true;
+        return;
+    }
     let targets: Vec<&Declaration> =
         declared.iter().copied().filter(|base| base.belonging == ObjectBelonging::Own).collect();
     if targets.is_empty() {
@@ -310,28 +380,88 @@ fn compare(
             _ => true,
         })
         .collect();
-    let Some(first) = same_targets.first() else {
+    if same_targets.is_empty() {
         problems.push((full_name, BorrowedObjectProblem::AnotherObject));
         return;
-    };
-    if same_targets.iter().all(|base| base.name != borrowed.name) {
-        let base_name = first.name.clone();
+    }
+
+    let targets_count = same_targets.len();
+    if targets_count == 1 {
+        compare_against_target(
+            borrowed,
+            same_targets[0],
+            declared,
+            targets_count,
+            full_name,
+            problems,
+            unknown_belonging,
+        );
+        return;
+    }
+
+    // Multiple independent `Own` targets matched by name without a disambiguating UUID:
+    // evaluate each target with only its own overlays and keep the best single-target match.
+    let mut best: Option<Vec<(String, BorrowedObjectProblem)>> = None;
+    for target in same_targets {
+        let mut candidate_problems = Vec::new();
+        let mut candidate_unknown = false;
+        compare_against_target(
+            borrowed,
+            target,
+            declared,
+            targets_count,
+            full_name.clone(),
+            &mut candidate_problems,
+            &mut candidate_unknown,
+        );
+        if candidate_unknown {
+            *unknown_belonging = true;
+            return;
+        }
+        if candidate_problems.is_empty() {
+            return;
+        }
+        if best.as_ref().is_none_or(|prev| candidate_problems.len() < prev.len()) {
+            best = Some(candidate_problems);
+        }
+    }
+    if let Some(best) = best {
+        problems.extend(best);
+    }
+}
+
+fn compare_against_target(
+    borrowed: &Declaration,
+    target: &Declaration,
+    declared: &[&Declaration],
+    targets_count: usize,
+    full_name: String,
+    problems: &mut Vec<(String, BorrowedObjectProblem)>,
+    unknown_belonging: &mut bool,
+) {
+    if target.name != borrowed.name {
+        let base_name = target.name.clone();
         problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
     }
 
     let overlays = declared.iter().copied().filter(|candidate| {
         candidate.belonging == ObjectBelonging::Adopted
-            && same_targets.iter().any(|target| match (candidate.extends, target.uuid) {
+            && match (candidate.extends, target.uuid) {
                 (Some(ov), Some(tgt)) => ov == tgt,
-                (None, _) => true,
+                (None, _) => targets_count == 1,
                 _ => false,
-            })
+            }
     });
-    let contributors: Vec<&Declaration> = same_targets.iter().copied().chain(overlays).collect();
+    let contributors: Vec<&Declaration> = std::iter::once(target).chain(overlays).collect();
 
     for (kind, child) in &borrowed.children {
-        if child.belonging != ObjectBelonging::Adopted {
-            continue;
+        match child.belonging {
+            ObjectBelonging::Own => continue,
+            ObjectBelonging::Unknown => {
+                *unknown_belonging = true;
+                return;
+            }
+            ObjectBelonging::Adopted => {}
         }
         let siblings = || {
             contributors
@@ -351,7 +481,10 @@ fn compare(
             })
             .map(|sibling| sibling.name.as_str());
         let name = child_name(&full_name, *kind, &child.name);
-        compare(child, &named, renamed, name, problems);
+        compare(child, &named, renamed, name, problems, unknown_belonging);
+        if *unknown_belonging {
+            return;
+        }
     }
 }
 
@@ -363,25 +496,29 @@ fn relative_to(path: &Path, roots: &[PathBuf; 2]) -> Option<PathBuf> {
     roots.iter().find_map(|root| path.strip_prefix(root).ok()).map(Path::to_path_buf)
 }
 
-/// Readable modules owned directly by this extension (excluding nested registered roots), by their
-/// path from its root.
+/// Readable project modules owned directly by this extension (excluding detached editor buffers
+/// and nested registered roots), by their path from its root.
 fn extension_modules(
     db: &dyn RootDatabase,
     roots: &[PathBuf; 2],
     excluded_subroots: &[PathBuf],
     modules: SourceRootInput,
 ) -> Vec<(PathBuf, FileId)> {
-    let files = modules.root(db).file_set();
-    files
+    let source_root = modules.root(db);
+    let files = source_root.file_set();
+    source_root
         .iter()
-        .filter(|file| hir::is_bsl_source(files, *file) && !db.file_is_unread(*file))
+        .filter(|file| hir::is_bsl_source(files, *file))
         .filter_map(|file| {
             let path = files.path_for_file(&file)?;
             let raw = path.as_path();
             if excluded_subroots.iter().any(|sub| raw.starts_with(sub)) {
                 return None;
             }
-            Some((relative_to(raw, roots)?, file))
+            let relative = relative_to(raw, roots)?;
+            // Check `file_is_unread` only for modules inside this extension so the query does not
+            // depend on LOW-durability revisions of unrelated base-configuration BSL files.
+            (!db.file_is_unread(file)).then_some((relative, file))
         })
         .collect()
 }
@@ -428,6 +565,18 @@ impl RootDatabaseImpl {
             .collect()
     }
 
+    /// The comparison for one named extension of the project, if registered.
+    pub fn borrowed_objects_for_extension(
+        &self,
+        extension_name: &str,
+        modules: SourceRootId,
+    ) -> Option<Arc<BorrowedObjects>> {
+        let snapshot = self.workspace_configs_snapshot();
+        let index =
+            snapshot.paths.iter().position(|(name, _)| name.as_deref() == Some(extension_name))?;
+        self.borrowed_objects_of(index, modules)
+    }
+
     fn borrowed_objects_of(
         &self,
         index: usize,
@@ -445,7 +594,10 @@ impl RootDatabaseImpl {
         let layers = std::iter::once(base)
             .chain(snapshot.closures[index].iter().copied())
             .map(|layer| {
-                Some((listing(layer)?, self.configuration_descriptor(&snapshot.paths[layer].1)))
+                Some((
+                    listing(layer)?,
+                    self.configuration_descriptor(&snapshot, &snapshot.paths[layer].1),
+                ))
             })
             .collect::<Option<Vec<BaseLayer>>>()?;
         let root = snapshot.paths[index].1.clone();
@@ -465,7 +617,7 @@ impl RootDatabaseImpl {
                 }
             }
         }
-        let extension_descriptor = self.configuration_descriptor(&root);
+        let extension_descriptor = self.configuration_descriptor(&snapshot, &root);
         let modules = self.try_source_root_input(modules)?;
         Some(borrowed_objects_query(
             self,
@@ -479,12 +631,20 @@ impl RootDatabaseImpl {
         ))
     }
 
-    fn configuration_descriptor(&self, root: &Path) -> Option<FileId> {
+    fn configuration_descriptor(
+        &self,
+        snapshot: &WorkspaceConfigsSnapshot,
+        root: &Path,
+    ) -> Option<FileId> {
         let source = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
-        bsl_metadata::source_layout::header_candidates_for_root(root).into_iter().find_map(
-            |(path, modes)| {
-                let path = path.to_string_lossy().into_owned();
-                base_db::resolve_vfs_path_ci_query(self, source, path, modes)
+        crate::vfs_helpers::root_path_candidates(Some(snapshot), root).into_iter().find_map(
+            |candidate_root| {
+                bsl_metadata::source_layout::header_candidates_for_root(candidate_root)
+                    .into_iter()
+                    .find_map(|(path, modes)| {
+                        let path = path.to_string_lossy().into_owned();
+                        base_db::resolve_vfs_path_ci_query(self, source, path, modes)
+                    })
             },
         )
     }

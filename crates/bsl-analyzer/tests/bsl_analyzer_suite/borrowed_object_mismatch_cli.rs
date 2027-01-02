@@ -429,3 +429,98 @@ fn xml_name_rename_without_file_rename_is_reported_as_missing_not_letter_case() 
     assert!(msg.contains("нет") && msg.contains("переименован в «Заказ»"), "{msg}");
     assert!(!msg.contains("регистром букв"), "{msg}");
 }
+
+#[test]
+fn independent_own_targets_without_extends_uuid_do_not_merge_children() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let document = "<Document>Заявка</Document>";
+    write(&dir.path().join("lib/Configuration.xml"), &configuration(true, document));
+    let own = node("TabularSection", "Товары", 203, None, &attribute("Сумма", ATTRIBUTE));
+    write(
+        &dir.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, Some(Some(OWNER)), &own)),
+    );
+    let cols = node("Attribute", "Цена", 104, Some(Some(COLUMN)), "")
+        + &node("Attribute", "Сумма", 105, Some(Some(ATTRIBUTE)), "");
+    let ts = node("TabularSection", "Товары", 103, Some(None), &cols);
+    extension(dir.path(), &node("Document", "Заявка", 101, Some(Some(OWNER)), &ts));
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n]\n",
+    );
+    let (findings, _) = analyze(dir.path());
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn one_extension_xml_does_not_account_for_two_header_entries() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    write(
+        &dir.path().join("ext/Configuration.xml"),
+        &configuration(true, "<Document>Заявка</Document><Document>Заказ</Document>"),
+    );
+    write(
+        &dir.path().join("ext/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заказ", 201, None, "")),
+    );
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+}
+
+#[test]
+fn unknown_object_belonging_warns_instead_of_reporting_missing() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    let xml = node("Document", "Заявка", OWNER, None, &complete()).replacen(
+        "<Properties>",
+        "<Properties><ObjectBelonging/>",
+        1,
+    );
+    write(&dir.path().join("src/Documents/Заявка.xml"), &descriptor(&xml));
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn colliding_case_files_in_one_layer_preserve_exact_match() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    write(
+        &dir.path().join("src/Documents/заявка.xml"),
+        &descriptor(&node("Document", "заявка", 77, None, &complete())),
+    );
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?} {stderr}");
+}
+
+#[test]
+fn common_module_unicode_case_mismatch_matches_configuration_header_key() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    write(
+        &dir.path().join("src/Configuration.xml"),
+        &configuration(false, "<Document>Заявка</Document><CommonModule>AΣ</CommonModule>"),
+    );
+    write(
+        &dir.path().join("src/CommonModules/AΣ.xml"),
+        &descriptor(&node("CommonModule", "AΣ", 50, None, "")),
+    );
+    write(
+        &dir.path().join("ext/Configuration.xml"),
+        &configuration(true, "<Document>Заявка</Document><CommonModule>Aσ</CommonModule>"),
+    );
+    write(
+        &dir.path().join("ext/CommonModules/Aσ.xml"),
+        &descriptor(&node("CommonModule", "Aσ", 150, Some(Some(50)), "")),
+    );
+    let (findings, stderr) = analyze(dir.path());
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert!(findings[0].1.contains("регистром букв"), "{findings:?}");
+}

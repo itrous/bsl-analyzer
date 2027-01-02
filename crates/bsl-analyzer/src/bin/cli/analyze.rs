@@ -1326,7 +1326,8 @@ fn analyze_salsa(
         suppressed_list.push(suppressed);
     }
 
-    borrowed::warn_unreported(&db, &config);
+    let scope_active = scope.is_some() || narrowed_by_target;
+    borrowed::warn_unreported(&db, &config, &file_ids, scope_active, only_externals);
     let incomplete_files: Vec<_> = file_ids
         .iter()
         .zip(&completeness_list)
@@ -1344,8 +1345,6 @@ fn analyze_salsa(
             );
         }
     }
-
-    let scope_active = scope.is_some() || narrowed_by_target;
 
     let baseline_summary = if baseline_command.is_none() {
         let presentation_filter = scope_args.incremental || only_diagnostic.is_some();

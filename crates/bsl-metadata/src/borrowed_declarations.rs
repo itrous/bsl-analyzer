@@ -8,7 +8,7 @@
 use crate::mdo_collections;
 use crate::xml_parser::helpers::{
     child_text, edt_child_text, find_child, is_edt_mdclass_root, parse_edt_extension_ownership,
-    parse_extension_ownership, parse_xml,
+    parse_extension_ownership, parse_xml, same_ns_find_child,
 };
 use crate::{MdoType, ObjectBelonging, Uuid};
 
@@ -144,12 +144,9 @@ pub fn configuration_listed_objects(xml: &str) -> Option<Vec<(MdoType, String)>>
         {
             let tag = node.tag_name().name();
             let Some(kind) = mdo_collections::ALL.iter().find_map(|info| {
-                (info.mdo_type.is_some()
-                    && info.xml_dir.len() == tag.len()
-                    && tag.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
-                    && info.xml_dir.eq_ignore_ascii_case(tag))
-                .then_some(info.mdo_type)
-                .flatten()
+                (info.mdo_type.is_some() && is_edt_collection_tag(tag, info.xml_dir))
+                    .then_some(info.mdo_type)
+                    .flatten()
             }) else {
                 continue;
             };
@@ -165,10 +162,14 @@ pub fn configuration_listed_objects(xml: &str) -> Option<Vec<(MdoType, String)>>
     if root.tag_name().name() != "MetaDataObject" {
         return None;
     }
-    let configuration = find_child(root, "Configuration")?;
-    let listed = find_child(configuration, "ChildObjects")?;
+    let configuration = same_ns_find_child(root, "Configuration")?;
+    let listed = same_ns_find_child(configuration, "ChildObjects")?;
+    let expected_ns = listed.tag_name().namespace();
     let mut objects = Vec::new();
-    for node in listed.children().filter(|node| node.is_element()) {
+    for node in listed
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().namespace() == expected_ns)
+    {
         let tag = node.tag_name().name();
         let Some(kind) = mdo_collections::ALL
             .iter()
@@ -181,6 +182,15 @@ pub fn configuration_listed_objects(xml: &str) -> Option<Vec<(MdoType, String)>>
         }
     }
     Some(objects)
+}
+
+fn is_edt_collection_tag(tag: &str, xml_dir: &str) -> bool {
+    let (Some((&tag_first, tag_rest)), Some((&dir_first, dir_rest))) =
+        (tag.as_bytes().split_first(), xml_dir.as_bytes().split_first())
+    else {
+        return false;
+    };
+    tag_first == dir_first.to_ascii_lowercase() && tag_rest == dir_rest
 }
 
 #[cfg(test)]
@@ -226,11 +236,13 @@ mod tests {
 
     #[test]
     fn a_configuration_lists_its_objects_in_both_formats() {
-        let designer = "<MetaDataObject><Configuration><Properties/><ChildObjects>\
+        let designer =
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v='urn:vendor'>\
+            <Configuration><Properties/><ChildObjects><v:Document>Чужой</v:Document>\
             <Document>Заявка</Document></ChildObjects></Configuration></MetaDataObject>";
         let edt = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' \
             xmlns:v='urn:vendor'><name>Тест</name><comment>Document.Комментарий</comment>\
-            <v:documents>Document.Чужой</v:documents>\
+            <v:documents>Document.Чужой</v:documents><dOcuments>Document.Регистр</dOcuments>\
             <documents>Document.Заявка</documents></m:Configuration>";
         for xml in [designer, edt] {
             let listed = configuration_listed_objects(xml).unwrap();

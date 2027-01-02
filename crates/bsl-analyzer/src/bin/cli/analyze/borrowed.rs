@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 
 use ide_db::RootDatabaseImpl;
 
@@ -7,15 +9,36 @@ const LISTED: usize = 10;
 
 /// Name the borrowed objects the run says nothing about: their sources are not in the dump, or
 /// the extension has no module to carry the finding. Silence would read as "nothing is wrong".
-pub(super) fn warn_unreported(db: &RootDatabaseImpl, config: &ide::DiagnosticsConfig) {
-    if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch) {
+pub(super) fn warn_unreported(
+    db: &RootDatabaseImpl,
+    config: &ide::DiagnosticsConfig,
+    analyzed_files: &[(vfs::FileId, PathBuf)],
+    scope_active: bool,
+    only_externals: bool,
+) {
+    if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch) || only_externals {
         return;
     }
     // Extensions without analyzed BSL modules trigger their first metadata XML read here;
     // isolate transient file-read panics or cancellations so CLI output still completes.
-    let Ok(extensions) =
-        catch_unwind(AssertUnwindSafe(|| db.borrowed_objects(base_db::SourceRootId(0))))
-    else {
+    let Ok(extensions) = catch_unwind(AssertUnwindSafe(|| {
+        if !scope_active {
+            db.borrowed_objects(base_db::BSL_SOURCE_ROOT)
+        } else {
+            let targeted: BTreeSet<String> = analyzed_files
+                .iter()
+                .filter_map(|(_, path)| db.extension_name_for_path(path))
+                .collect();
+            targeted
+                .into_iter()
+                .filter_map(|name| {
+                    let borrowed =
+                        db.borrowed_objects_for_extension(&name, base_db::BSL_SOURCE_ROOT)?;
+                    Some((name, borrowed))
+                })
+                .collect()
+        }
+    })) else {
         eprintln!(
             "warning: borrowed objects could not be compared with the base configuration \
              (metadata sources changed or became unavailable during analysis)"
