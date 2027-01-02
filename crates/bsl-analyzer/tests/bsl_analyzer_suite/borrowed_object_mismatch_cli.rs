@@ -698,6 +698,16 @@ fn targeted_extension_without_modules_and_colliding_legacy_names_still_warn() {
         for with_inner_module in [false, true] {
             if with_inner_module {
                 write(&dir.path().join("ext/inner/Module.bsl"), CODE_TEXT);
+                // Full analysis must not assign `alias/inner/Module.bsl` as a carrier for `Outer`:
+                // `Outer` has no own modules and must report its mismatch via the CLI warning.
+                let (findings, stderr) = analyze(dir.path());
+                assert!(
+                    findings.is_empty()
+                        && stderr.contains("borrowed objects of extension 'Outer'")
+                        && stderr.contains("no module can carry a finding")
+                        && stderr.contains("Документ.Заявка.Реквизит.Сумма"),
+                    "{findings:?} {stderr}"
+                );
                 std::fs::remove_file(dir.path().join("ext/Documents/Заявка.xml")).unwrap();
             }
             let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))

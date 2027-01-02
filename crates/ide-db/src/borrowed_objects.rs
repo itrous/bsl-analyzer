@@ -670,7 +670,9 @@ fn relative_to(path: &Path, roots: &[PathBuf; 2]) -> Option<PathBuf> {
 }
 
 /// Readable project modules owned directly by this extension (excluding detached editor buffers
-/// and nested registered roots), by their path from its root.
+/// and nested registered roots), by their path from its root. `excluded_subroots` holds nested
+/// root paths relative to this extension's root or canonical root, so modules walked through a
+/// root symlink alias are excluded consistently with `owner_of_path_resolving_root_aliases`.
 fn extension_modules(
     db: &dyn RootDatabase,
     roots: &[PathBuf; 2],
@@ -684,11 +686,10 @@ fn extension_modules(
         .filter(|file| hir::is_bsl_source(files, *file))
         .filter_map(|file| {
             let path = files.path_for_file(&file)?;
-            let raw = path.as_path();
-            if excluded_subroots.iter().any(|sub| raw.starts_with(sub)) {
+            let relative = relative_to(path.as_path(), roots)?;
+            if excluded_subroots.iter().any(|sub| relative.starts_with(sub)) {
                 return None;
             }
-            let relative = relative_to(raw, roots)?;
             // Check `file_is_unread` only for modules inside this extension so the query does not
             // depend on LOW-durability revisions of unrelated base-configuration BSL files.
             (!db.file_is_unread(file)).then_some((relative, file))
@@ -862,18 +863,17 @@ impl RootDatabaseImpl {
             .collect::<Option<Vec<BaseLayer>>>()?;
         let root = snapshot.paths[index].1.clone();
         let canonical = snapshot.canonical_paths[index].clone();
+        let own_roots = [root.clone(), canonical.clone()];
         let mut excluded_subroots = Vec::new();
         for other in 0..snapshot.paths.len() {
             if other == index {
                 continue;
             }
             for candidate in [&snapshot.paths[other].1, &snapshot.canonical_paths[other]] {
-                if candidate != &root
-                    && candidate != &canonical
-                    && (candidate.starts_with(&root) || candidate.starts_with(&canonical))
-                    && !excluded_subroots.contains(candidate)
-                {
-                    excluded_subroots.push(candidate.clone());
+                if let Some(rel) = relative_to(candidate, &own_roots) {
+                    if !rel.as_os_str().is_empty() && !excluded_subroots.contains(&rel) {
+                        excluded_subroots.push(rel);
+                    }
                 }
             }
         }
