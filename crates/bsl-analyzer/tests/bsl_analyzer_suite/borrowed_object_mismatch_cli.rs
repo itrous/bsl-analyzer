@@ -485,19 +485,129 @@ fn unknown_object_belonging_warns_instead_of_reporting_missing() {
     let (findings, stderr) = analyze(dir.path());
     assert!(findings.is_empty(), "{findings:?}");
     assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+    assert!(!stderr.contains("their sources are missing"), "{stderr}");
 }
 
-#[cfg(unix)]
 #[test]
 fn colliding_case_files_in_one_layer_preserve_exact_match() {
     let dir = stdx::test_temp::tempdir().unwrap();
     project(dir.path(), OWNER, &complete());
+    let lower = dir.path().join("src/Documents/заявка.xml");
+    // Skip on case-insensitive file systems (e.g. default macOS APFS / Windows NTFS) where
+    // `заявка.xml` aliases `Заявка.xml` instead of creating a colliding sibling.
+    if lower.exists() {
+        return;
+    }
+    write(&lower, &descriptor(&node("Document", "заявка", 77, None, &complete())));
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?} {stderr}");
+}
+
+#[test]
+fn nameless_overlay_resolves_within_its_own_visibility() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let document = "<Document>Заявка</Document>";
+    write(&dir.path().join("lib/Configuration.xml"), &configuration(true, document));
+    let own = node("TabularSection", "Товары", 203, None, "");
     write(
-        &dir.path().join("src/Documents/заявка.xml"),
-        &descriptor(&node("Document", "заявка", 77, None, &complete())),
+        &dir.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, Some(Some(OWNER)), &own)),
+    );
+    write(&dir.path().join("a/Configuration.xml"), &configuration(true, document));
+    let added = node("TabularSection", "Товары", 303, Some(None), &attribute("Сумма", ATTRIBUTE));
+    write(
+        &dir.path().join("a/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 301, Some(Some(OWNER)), &added)),
+    );
+    let cols = node("Attribute", "Цена", 104, Some(Some(COLUMN)), "")
+        + &node("Attribute", "Сумма", 105, Some(Some(ATTRIBUTE)), "");
+    let ts = node("TabularSection", "Товары", 103, Some(None), &cols);
+    extension(dir.path(), &node("Document", "Заявка", 101, Some(Some(OWNER)), &ts));
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"A\", path = \"a\", scope = \"InfoBase\" },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"Библ\", \"A\"] },\n]\n",
     );
     let (findings, stderr) = analyze(dir.path());
     assert!(findings.is_empty(), "{findings:?} {stderr}");
+}
+
+#[test]
+fn targeted_extension_without_modules_and_colliding_legacy_names_still_warn() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    std::fs::remove_file(dir.path().join(OBJECT_MODULE)).unwrap();
+    write(&dir.path().join("src/CommonModules/Общий/Ext/Module.bsl"), CODE_TEXT);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .current_dir(dir.path())
+        .args([
+            "analyze",
+            "-s",
+            ".",
+            "--target",
+            "ext",
+            "--format",
+            "jsonl",
+            "--only-diagnostic",
+            CODE,
+        ])
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .expect("failed to run the analyzer");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no module can carry a finding")
+            && stderr.contains("Документ.Заявка.Реквизит.Сумма"),
+        "{stderr}"
+    );
+
+    // Colliding legacy extension directory basenames (A/Fix vs B/Fix): targeting the second
+    // extension (`B/Fix`, graph qualifier `Fix~1`) must still resolve its own warnings without
+    // picking up `A/Fix`.
+    let legacy = stdx::test_temp::tempdir().unwrap();
+    project(legacy.path(), OWNER, &complete());
+    std::fs::create_dir_all(legacy.path().join("A")).unwrap();
+    std::fs::create_dir_all(legacy.path().join("B")).unwrap();
+    write(
+        &legacy.path().join("A/Fix/Configuration.xml"),
+        &configuration(true, "<Document>Прочий</Document>"),
+    );
+    std::fs::rename(legacy.path().join("ext"), legacy.path().join("B/Fix")).unwrap();
+    std::fs::remove_file(legacy.path().join("B/Fix/Documents/Заявка.xml")).unwrap();
+    write(
+        &legacy.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\"A/Fix\", \"B/Fix\"]\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+        .current_dir(legacy.path())
+        .args([
+            "analyze",
+            "-s",
+            ".",
+            "--target",
+            "B/Fix",
+            "--format",
+            "jsonl",
+            "--only-diagnostic",
+            CODE,
+        ])
+        .env("BSL_LOG", "error")
+        .env_remove("ONEC_CONFIGURATIONS_ROOT")
+        .output()
+        .expect("failed to run the analyzer");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("were not compared")
+            && stderr.contains("Документ.Заявка")
+            && !stderr.contains("Документ.Прочий"),
+        "{stderr}"
+    );
 }
 
 #[test]

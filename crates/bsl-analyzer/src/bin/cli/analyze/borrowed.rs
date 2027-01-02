@@ -1,42 +1,42 @@
-use std::collections::BTreeSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 use ide_db::RootDatabaseImpl;
 
+use super::targets::TargetFilter;
+
 /// Names printed for one extension; the rest are counted.
 const LISTED: usize = 10;
 
-/// Name the borrowed objects the run says nothing about: their sources are not in the dump, or
-/// the extension has no module to carry the finding. Silence would read as "nothing is wrong".
+/// Name the borrowed objects the run says nothing about: their sources are not in the dump, their
+/// ownership could not be determined, or the extension has no module to carry the finding.
+/// Silence would read as "nothing is wrong".
 pub(super) fn warn_unreported(
     db: &RootDatabaseImpl,
     config: &ide::DiagnosticsConfig,
     analyzed_files: &[(vfs::FileId, PathBuf)],
-    scope_active: bool,
-    only_externals: bool,
+    target_filter: Option<&TargetFilter>,
+    has_scope: bool,
 ) {
-    if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch) || only_externals {
+    if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch)
+        || matches!(target_filter, Some(TargetFilter::OnlyExternals))
+    {
         return;
     }
     // Extensions without analyzed BSL modules trigger their first metadata XML read here;
     // isolate transient file-read panics or cancellations so CLI output still completes.
-    let Ok(extensions) = catch_unwind(AssertUnwindSafe(|| {
-        if !scope_active {
-            db.borrowed_objects(base_db::BSL_SOURCE_ROOT)
-        } else {
-            let targeted: BTreeSet<String> = analyzed_files
+    let Ok(extensions) = catch_unwind(AssertUnwindSafe(|| match (target_filter, has_scope) {
+        (None, false) => db.borrowed_objects(base_db::BSL_SOURCE_ROOT),
+        (_, true) => db.borrowed_objects_for_paths(
+            analyzed_files.iter().map(|(_, path)| path.as_path()),
+            base_db::BSL_SOURCE_ROOT,
+        ),
+        (Some(filter), false) => {
+            let paths = analyzed_files
                 .iter()
-                .filter_map(|(_, path)| db.extension_name_for_path(path))
-                .collect();
-            targeted
-                .into_iter()
-                .filter_map(|name| {
-                    let borrowed =
-                        db.borrowed_objects_for_extension(&name, base_db::BSL_SOURCE_ROOT)?;
-                    Some((name, borrowed))
-                })
-                .collect()
+                .map(|(_, path)| path.as_path())
+                .chain(filter.target_prefixes().iter().map(|(_, path)| path.as_path()));
+            db.borrowed_objects_for_paths(paths, base_db::BSL_SOURCE_ROOT)
         }
     })) else {
         eprintln!(
@@ -50,7 +50,7 @@ pub(super) fn warn_unreported(
         let without_module: Vec<&str> = without_module.map(|it| it.full_name.as_str()).collect();
         let unchecked: Vec<&str> = borrowed.unchecked.iter().map(String::as_str).collect();
         for (names, problem) in [
-            (unchecked, "were not compared with the base configuration, their sources are missing"),
+            (unchecked, "were not compared with the base configuration"),
             (without_module, "do not match the base configuration, no module can carry a finding"),
         ] {
             if names.is_empty() {

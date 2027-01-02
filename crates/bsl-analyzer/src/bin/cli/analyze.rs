@@ -1326,8 +1326,8 @@ fn analyze_salsa(
         suppressed_list.push(suppressed);
     }
 
+    borrowed::warn_unreported(&db, &config, &file_ids, target_filter.as_ref(), scope.is_some());
     let scope_active = scope.is_some() || narrowed_by_target;
-    borrowed::warn_unreported(&db, &config, &file_ids, scope_active, only_externals);
     let incomplete_files: Vec<_> = file_ids
         .iter()
         .zip(&completeness_list)

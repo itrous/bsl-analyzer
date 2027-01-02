@@ -35,6 +35,13 @@ impl TargetFilter {
             Self::OnlyExternals => has_non_external_roots,
         }
     }
+
+    pub(super) fn target_prefixes(&self) -> &[(usize, PathBuf)] {
+        match self {
+            Self::Paths(filter) => &filter.match_prefixes,
+            Self::OnlyExternals => &[],
+        }
+    }
 }
 
 /// Path-based filter selecting which files of the resolved project receive diagnostics

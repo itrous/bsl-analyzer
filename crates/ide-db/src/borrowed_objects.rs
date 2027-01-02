@@ -163,8 +163,9 @@ fn layer_files_index_query(
     Arc::new(LayerFilesIndex { by_key })
 }
 
-/// One configuration the extension borrows from: its objects and its descriptor.
-type BaseLayer = (MetadataListingInput, Option<FileId>);
+/// One configuration the extension borrows from: its objects, its descriptor, and the indices into
+/// `layers` that this layer itself can borrow from (base plus its own transitive dependencies).
+type BaseLayer = (MetadataListingInput, Option<FileId>, Vec<usize>);
 
 /// Top-level kinds covered by `MetadataListingInput::entries` and `common_modules`.
 ///
@@ -225,6 +226,9 @@ fn borrowed_objects_query(
             .and_then(|file| configuration_listed_objects_query(db, FileIdInput::new(db, file)))
     };
 
+    let layer_visible: Vec<&[usize]> =
+        layers.iter().map(|(_, _, visible)| visible.as_slice()).collect();
+
     let mut result = BorrowedObjects::default();
     let mut found = Vec::new();
     let mut seen_in_extension: FxHashSet<(MdoType, String)> = FxHashSet::default();
@@ -248,12 +252,12 @@ fn borrowed_objects_query(
 
         let mut declared = Vec::new();
         let mut incomplete = false;
-        for (layer_listing, layer_descriptor) in &layers {
+        for (layer_idx, (layer_listing, layer_descriptor, _)) in layers.iter().enumerate() {
             let files = layer_files_index_query(db, *layer_listing).lookup(kind, &borrowed.name);
             if !files.is_empty() {
                 for &file in files {
                     match read(file) {
-                        Some(decl) => declared.push(decl),
+                        Some(decl) => declared.push((layer_idx, decl)),
                         None => {
                             incomplete = true;
                             break;
@@ -275,15 +279,15 @@ fn borrowed_objects_query(
             continue;
         }
 
-        let named: Vec<&Declaration> = declared
+        let named: Vec<(usize, &Declaration)> = declared
             .iter()
-            .map(Arc::as_ref)
-            .filter(|base| stdx::case::eq_ignore_case(&base.name, &borrowed.name))
+            .filter(|(_, base)| stdx::case::eq_ignore_case(&base.name, &borrowed.name))
+            .map(|(layer_idx, base)| (*layer_idx, base.as_ref()))
             .collect();
         let renamed = named.is_empty().then(|| {
             declared
                 .iter()
-                .map(Arc::as_ref)
+                .map(|(_, base)| base.as_ref())
                 .find(|base| {
                     base.belonging == ObjectBelonging::Own
                         && borrowed.extends.is_some()
@@ -298,6 +302,7 @@ fn borrowed_objects_query(
         compare(
             &borrowed,
             &named,
+            &layer_visible,
             renamed,
             full_name.clone(),
             &mut problems,
@@ -356,26 +361,30 @@ fn borrowed_objects_query(
 /// children. Like the platform, a declaration that has no pair answers for its children.
 fn compare(
     borrowed: &Declaration,
-    declared: &[&Declaration],
+    declared: &[(usize, &Declaration)],
+    layer_visible: &[&[usize]],
     renamed_to: Option<&str>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
     unknown_belonging: &mut bool,
 ) {
-    if declared.iter().any(|base| base.belonging == ObjectBelonging::Unknown) {
+    if declared.iter().any(|(_, base)| base.belonging == ObjectBelonging::Unknown) {
         *unknown_belonging = true;
         return;
     }
-    let targets: Vec<&Declaration> =
-        declared.iter().copied().filter(|base| base.belonging == ObjectBelonging::Own).collect();
+    let targets: Vec<(usize, &Declaration)> = declared
+        .iter()
+        .copied()
+        .filter(|(_, base)| base.belonging == ObjectBelonging::Own)
+        .collect();
     if targets.is_empty() {
         let renamed_to = renamed_to.map(str::to_owned);
         problems.push((full_name, BorrowedObjectProblem::Missing { renamed_to }));
         return;
     }
-    let same_targets: Vec<&Declaration> = targets
+    let same_targets: Vec<(usize, &Declaration)> = targets
         .into_iter()
-        .filter(|base| match (borrowed.extends, base.uuid) {
+        .filter(|(_, base)| match (borrowed.extends, base.uuid) {
             (Some(recorded), Some(actual)) => recorded == actual,
             _ => true,
         })
@@ -385,13 +394,12 @@ fn compare(
         return;
     }
 
-    let targets_count = same_targets.len();
-    if targets_count == 1 {
+    if same_targets.len() == 1 {
         compare_against_target(
             borrowed,
             same_targets[0],
             declared,
-            targets_count,
+            layer_visible,
             full_name,
             problems,
             unknown_belonging,
@@ -409,7 +417,7 @@ fn compare(
             borrowed,
             target,
             declared,
-            targets_count,
+            layer_visible,
             full_name.clone(),
             &mut candidate_problems,
             &mut candidate_unknown,
@@ -432,9 +440,9 @@ fn compare(
 
 fn compare_against_target(
     borrowed: &Declaration,
-    target: &Declaration,
-    declared: &[&Declaration],
-    targets_count: usize,
+    (target_layer, target): (usize, &Declaration),
+    declared: &[(usize, &Declaration)],
+    layer_visible: &[&[usize]],
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
     unknown_belonging: &mut bool,
@@ -444,15 +452,29 @@ fn compare_against_target(
         problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
     }
 
-    let overlays = declared.iter().copied().filter(|candidate| {
+    // An `Adopted` overlay contributes children to `target` only when `target_layer` is visible to
+    // the overlay's own layer; without a recorded UUID, it resolves unambiguously only when
+    // `target` is the sole `Own` declaration of this name visible to that overlay layer.
+    let overlays = declared.iter().copied().filter(|&(ov_layer, candidate)| {
         candidate.belonging == ObjectBelonging::Adopted
+            && layer_visible[ov_layer].contains(&target_layer)
             && match (candidate.extends, target.uuid) {
                 (Some(ov), Some(tgt)) => ov == tgt,
-                (None, _) => targets_count == 1,
+                (None, _) => {
+                    declared
+                        .iter()
+                        .filter(|&&(decl_layer, decl)| {
+                            decl.belonging == ObjectBelonging::Own
+                                && layer_visible[ov_layer].contains(&decl_layer)
+                        })
+                        .count()
+                        == 1
+                }
                 _ => false,
             }
     });
-    let contributors: Vec<&Declaration> = std::iter::once(target).chain(overlays).collect();
+    let contributors: Vec<(usize, &Declaration)> =
+        std::iter::once((target_layer, target)).chain(overlays).collect();
 
     for (kind, child) in &borrowed.children {
         match child.belonging {
@@ -464,16 +486,18 @@ fn compare_against_target(
             ObjectBelonging::Adopted => {}
         }
         let siblings = || {
-            contributors
-                .iter()
-                .flat_map(|base| &base.children)
-                .filter(|(other, _)| other == kind)
-                .map(|(_, sibling)| sibling)
+            contributors.iter().flat_map(|&(layer_idx, base)| {
+                base.children
+                    .iter()
+                    .filter(|(other, _)| other == kind)
+                    .map(move |(_, sibling)| (layer_idx, sibling))
+            })
         };
         let named: Vec<_> = siblings()
-            .filter(|sibling| stdx::case::eq_ignore_case(&sibling.name, &child.name))
+            .filter(|(_, sibling)| stdx::case::eq_ignore_case(&sibling.name, &child.name))
             .collect();
         let renamed = siblings()
+            .map(|(_, sibling)| sibling)
             .find(|sibling| {
                 sibling.belonging == ObjectBelonging::Own
                     && child.extends.is_some()
@@ -481,7 +505,7 @@ fn compare_against_target(
             })
             .map(|sibling| sibling.name.as_str());
         let name = child_name(&full_name, *kind, &child.name);
-        compare(child, &named, renamed, name, problems, unknown_belonging);
+        compare(child, &named, layer_visible, renamed, name, problems, unknown_belonging);
         if *unknown_belonging {
             return;
         }
@@ -557,24 +581,44 @@ impl RootDatabaseImpl {
     /// The comparison for every extension of the project, by extension name.
     pub fn borrowed_objects(&self, modules: SourceRootId) -> Vec<(String, Arc<BorrowedObjects>)> {
         let snapshot = self.workspace_configs_snapshot();
-        (0..snapshot.paths.len())
+        self.borrowed_objects_for_indices(&snapshot, 0..snapshot.paths.len(), modules)
+    }
+
+    /// The comparison for extensions owning any of `paths`, in workspace configuration order.
+    pub fn borrowed_objects_for_paths<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        modules: SourceRootId,
+    ) -> Vec<(String, Arc<BorrowedObjects>)> {
+        let snapshot = self.workspace_configs_snapshot();
+        let mut selected = vec![false; snapshot.paths.len()];
+        for path in paths {
+            if let Some(index) = snapshot.owner_of_path(path) {
+                if snapshot.kinds.get(index) == Some(&RootKind::Extension) {
+                    selected[index] = true;
+                }
+            }
+        }
+        self.borrowed_objects_for_indices(
+            &snapshot,
+            (0..snapshot.paths.len()).filter(|&index| selected[index]),
+            modules,
+        )
+    }
+
+    fn borrowed_objects_for_indices(
+        &self,
+        snapshot: &WorkspaceConfigsSnapshot,
+        indices: impl IntoIterator<Item = usize>,
+        modules: SourceRootId,
+    ) -> Vec<(String, Arc<BorrowedObjects>)> {
+        indices
+            .into_iter()
             .filter_map(|index| {
                 let name = snapshot.paths[index].0.clone().unwrap_or_default();
                 Some((name, self.borrowed_objects_of(index, modules)?))
             })
             .collect()
-    }
-
-    /// The comparison for one named extension of the project, if registered.
-    pub fn borrowed_objects_for_extension(
-        &self,
-        extension_name: &str,
-        modules: SourceRootId,
-    ) -> Option<Arc<BorrowedObjects>> {
-        let snapshot = self.workspace_configs_snapshot();
-        let index =
-            snapshot.paths.iter().position(|(name, _)| name.as_deref() == Some(extension_name))?;
-        self.borrowed_objects_of(index, modules)
     }
 
     fn borrowed_objects_of(
@@ -591,12 +635,31 @@ impl RootDatabaseImpl {
         let base = snapshot.kinds.iter().position(|kind| *kind == RootKind::Base)?;
         let listing =
             |index: usize| self.metadata_listing(&snapshot.paths[index].1.to_string_lossy());
-        let layers = std::iter::once(base)
-            .chain(snapshot.closures[index].iter().copied())
-            .map(|layer| {
+        let layer_roots: Vec<usize> = std::iter::once(base)
+            .chain(snapshot.closures[index].iter().copied().filter(|&dep| dep != base))
+            .collect();
+        let layers = layer_roots
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, &root_idx)| {
+                let visible = if layer_idx == 0 {
+                    Vec::new()
+                } else {
+                    let dep_closure = &snapshot.closures[root_idx];
+                    layer_roots
+                        .iter()
+                        .enumerate()
+                        .filter(|&(other_layer, &other_root)| {
+                            other_layer != layer_idx
+                                && (other_layer == 0 || dep_closure.contains(&other_root))
+                        })
+                        .map(|(other_layer, _)| other_layer)
+                        .collect()
+                };
                 Some((
-                    listing(layer)?,
-                    self.configuration_descriptor(&snapshot, &snapshot.paths[layer].1),
+                    listing(root_idx)?,
+                    self.configuration_descriptor(&snapshot, &snapshot.paths[root_idx].1),
+                    visible,
                 ))
             })
             .collect::<Option<Vec<BaseLayer>>>()?;
