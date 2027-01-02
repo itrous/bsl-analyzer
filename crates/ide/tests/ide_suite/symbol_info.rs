@@ -1826,3 +1826,121 @@ fn a_method_card_lists_the_interceptors_of_every_annotation() {
         .is_some_and(|line| line.contains("&ИзменениеИКонтроль(\"Правка\")")));
     std::fs::remove_dir_all(temp_root).unwrap();
 }
+
+/// An `&ИзменениеИКонтроль` interceptor is published only when it actually applies to the
+/// target: compilation modes must overlap, conditional base overloads are all checked, and an
+/// extension cannot intercept another extension's added method outside its dependency chain.
+#[test]
+fn change_and_validate_site_requires_applicable_target() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(
+        FileId(3),
+        "#Если Сервер Тогда\n\
+         Процедура РазныеРежимы() Экспорт\nКонецПроцедуры\n\
+         Процедура Условная(А) Экспорт\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         #Если Клиент Тогда\n\
+         Процедура Условная(А, Б) Экспорт\nКонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(4),
+        "#Если Не Сервер Тогда\n\
+         &ИзменениеИКонтроль(\"РазныеРежимы\")\n\
+         Процедура р_РазныеРежимы()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         #Если Клиент Тогда\n\
+         &ИзменениеИКонтроль(\"Условная\")\n\
+         Процедура р_Условная(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         Процедура ТолькоА() Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        FileId(5),
+        "&ИзменениеИКонтроль(\"ТолькоА\")\n\
+         Процедура р_ТолькоА()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n",
+    );
+
+    let roles = |db: &RootDatabaseImpl, symbol: &str| -> Vec<String> {
+        by_name(db, symbol)
+            .expect("the method resolves")
+            .definitions
+            .into_iter()
+            .map(|site| site.role.as_str().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        roles(&db, "Справочник.Товары.РазныеРежимы"),
+        vec!["base"],
+        "disjoint #Если compilation modes must not publish a false instead site"
+    );
+    assert_eq!(
+        roles(&db, "Справочник.Товары.Условная"),
+        vec!["base", "instead"],
+        "matching second conditional declaration with overlapping mode must publish instead"
+    );
+    assert_eq!(
+        roles(&db, "Справочник.Товары.ТолькоА"),
+        vec!["base"],
+        "an extension outside the dependency chain cannot intercept another extension's method"
+    );
+
+    // Control: once РасширениеБ declares a dependency on РасширениеА, the same interceptor applies.
+    let mut snapshot = (*db.workspace_configs_snapshot()).clone();
+    snapshot.closures[2] = vec![1];
+    db.set_workspace_configs_snapshot(snapshot);
+    assert_eq!(
+        roles(&db, "Справочник.Товары.ТолькоА"),
+        vec!["base", "instead"],
+        "a dependent extension's interceptor of an earlier extension's added method applies"
+    );
+}
+
+/// Asking for a symbol card at a module variable's declaration must not attach interceptors of
+/// a same-named method in the same module.
+#[test]
+fn positional_variable_card_does_not_attach_same_named_method_interceptors() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(FileId(3), "Перем Правка;\nПроцедура Правка() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        FileId(4),
+        "&ИзменениеИКонтроль(\"Правка\")\n\
+         Процедура р_Правка()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n",
+    );
+
+    let var_card = symbol_info(
+        &db,
+        &SymbolInfoRequest {
+            symbol: None,
+            position: Some(SymbolPosition { file_id: FileId(3), line: 0, column: 6 }),
+            locale: ide::Locale::default(),
+            sections: SymbolInfoSections::all(),
+            workspace_root: None,
+        },
+    )
+    .expect("module variable resolves by position");
+    assert_eq!(var_card.kind, "module variable");
+    let var_roles: Vec<_> = var_card.definitions.iter().map(|d| d.role.as_str()).collect();
+    assert_eq!(var_roles, vec!["base"], "a variable cannot be intercepted: {var_card:?}");
+
+    // Control: the same-named method on the next line still lists its interceptor.
+    let method_card = symbol_info(
+        &db,
+        &SymbolInfoRequest {
+            symbol: None,
+            position: Some(SymbolPosition { file_id: FileId(3), line: 1, column: 10 }),
+            locale: ide::Locale::default(),
+            sections: SymbolInfoSections::all(),
+            workspace_root: None,
+        },
+    )
+    .expect("method resolves by position");
+    assert_eq!(method_card.kind, "method");
+    let method_roles: Vec<_> = method_card.definitions.iter().map(|d| d.role.as_str()).collect();
+    assert_eq!(
+        method_roles,
+        vec!["base", "instead"],
+        "control method keeps instead: {method_card:?}"
+    );
+}
