@@ -131,7 +131,7 @@ impl RootDatabaseImpl {
         }
         if let Some(probe) = &self.warm_probe {
             stats.unique = warmed.len();
-            stats.dirs = batch_cache.map_or_else(|| walked.len(), |cache| cache.len());
+            stats.dirs = batch_cache.map_or(walked.len(), |cache| cache.len());
             let mut samples = probe.samples.lock().unwrap();
             samples.push(stats);
         }
