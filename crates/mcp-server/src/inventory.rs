@@ -364,7 +364,7 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // A read waiting for a pooled graph handle to come back: bounded by the caller's wait.
     ("graph/snapshot.rs", "checkout_with_admission_wait", ".wait_timeout(", Waiting::Bounded),
     // The budget of a patch's SQL: a watchdog thread that interrupts the statement in flight.
-    ("graph_db.rs", "begin_body_patch", ".recv_timeout(", Waiting::Bounded),
+    ("graph_db/patch_transaction.rs", "begin_body_patch", ".recv_timeout(", Waiting::Bounded),
     // SQLite online backup's short retry within the incremental candidate's 60-second deadline.
     ("graph/build/patch.rs", "apply_patch_candidate_inner", "thread::sleep", Waiting::Bounded),
     // A replacement waits for the reads in flight, bounded by the installation wait.
