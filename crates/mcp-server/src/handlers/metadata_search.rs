@@ -389,7 +389,7 @@ impl McpServer {
             // tier then semantic tail).
             SearchCommand::SearchCode(params) => {
                 let query = params.query;
-                let limit = params.limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(params.limit)?;
                 let max_output_tokens = usize::MAX;
                 if self.state.diagnostics().worktree.is_some() {
                     let state = self.state.clone();
@@ -541,7 +541,7 @@ impl McpServer {
                 let baseline = self.state.reference_baseline_view();
                 let configured = baseline.configured;
                 let external = baseline.external;
-                let limit = limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(limit)?;
                 let max_output_tokens = usize::MAX;
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     let semantic_failure =

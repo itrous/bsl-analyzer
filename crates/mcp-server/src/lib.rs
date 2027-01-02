@@ -3925,7 +3925,7 @@ mod tool_descriptions {
             it (already bounded by `limit`), not the configuration-wide match count.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned platform-reference hits (default 10, max 50).
+              - limit: Cap on returned platform-reference hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query for the selected search action.
@@ -4027,7 +4027,7 @@ mod tool_descriptions {
             comparable within one response, meaningless across searches or backends.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned hits (default 10, max 50).
+              - limit: Cap on returned hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query.
@@ -5145,6 +5145,30 @@ mod platform_catalog_calls {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    /// "No results found" must mean that the index has none, so a search for zero hits is refused,
+    /// in every action that takes a limit and in both profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_zero_hits_is_refused() {
+        let workspace = workspace_server();
+        let reference = reference_server();
+        for action in ["search_code", "find_docs", "search_docs"] {
+            for (limit, refused) in [(json!(0), true), (json!(1), false), (json!(null), false)] {
+                let call = json!({"action": action, "query": "Массив", "limit": limit});
+                let params = serde_json::from_value(call.clone()).unwrap();
+                let mut answers =
+                    vec![workspace.workspace_search(Parameters(params), token()).await];
+                if action != "search_code" {
+                    let params = serde_json::from_value(call).unwrap();
+                    answers.push(reference.reference_search(Parameters(params), token()).await);
+                }
+                for answer in answers {
+                    let zero = answer.is_err_and(|e| e.message == "limit must be at least 1");
+                    assert_eq!(zero, refused, "{action} with limit {limit}");
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
