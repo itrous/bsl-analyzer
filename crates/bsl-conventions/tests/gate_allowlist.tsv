@@ -86,7 +86,7 @@ crates/mcp-server/src/contract.rs	form	1	вне-класса: вид узла г
 crates/mcp-server/src/graph_query.rs	form	5	вне-класса: вид узла графа
 crates/mcp-server/src/graph_pg_overlay.rs	form	1	вне-класса: вид узла графа
 crates/bsl-search/src/graph_baseline.rs	form	1	вне-класса: вид узла графа
-crates/mcp-server/src/lib.rs	form	5	вне-класса: имя source metadata action и его параметров
+crates/mcp-server/src/handlers/metadata_search.rs	form	5	вне-класса: имя source metadata action и его параметров
 crates/mcp-server/src/tools/graph.rs	form	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/diagnostics/snippet.rs	form	1	вне-класса: вид модуля-хоста в ответе snippet
 crates/hir-def/src/graph_index.rs	module	1	вне-класса: вид узла графа
@@ -98,7 +98,7 @@ crates/ide/src/symbol_info.rs	module	3	вне-класса: вид символ�
 crates/mcp-server/src/contract.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/graph_query.rs	module	10	вне-класса: вид узла графа
 crates/mcp-server/src/graph_pg_overlay.rs	module	5	вне-класса: вид узла графа
-crates/mcp-server/src/lib.rs	module	2	вне-класса: вид узла графа
+crates/mcp-server/src/handlers/live.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/graph.rs	module	2	вне-класса: вид узла графа
 crates/mcp-server/src/tools/location.rs	module	1	вне-класса: вид узла графа
 crates/mcp-server/src/tools/diagnostics/snippet.rs	module	3	вне-класса: значение параметра code_kind и ключ вида модуля-хоста в ответе snippet

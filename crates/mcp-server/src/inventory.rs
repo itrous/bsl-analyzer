@@ -42,21 +42,36 @@ fn production_source_keeps_what_follows_a_gated_enum_variant_of_a_real_source() 
 
 #[test]
 fn production_source_keeps_the_request_handlers_of_lib_rs() {
-    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("lib.rs is readable");
-    let production = production_source(&source);
-    for handler in ["async fn metadata(", "async fn graph(", "pub async fn serve_stdio("] {
+    let lib_source =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+            .expect("lib.rs is readable");
+    let lib_production = production_source(&lib_source);
+    for item in ["pub async fn serve_stdio(", "async fn call_tool("] {
+        assert!(
+            lib_production.contains(item),
+            "{item} is outside the gate: {} of {} lines survive",
+            lib_production.lines().count(),
+            lib_source.lines().count(),
+        );
+    }
+    assert!(
+        !lib_production.contains("mod resident_state_tests"),
+        "a test module is read as production"
+    );
+    for (relative, handler) in [
+        ("src/handlers/metadata_search.rs", "async fn metadata("),
+        ("src/handlers/code_intel.rs", "async fn graph("),
+    ] {
+        let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+            .expect("handler source is readable");
+        let production = production_source(&source);
         assert!(
             production.contains(handler),
-            "{handler} is outside the gate: {} of {} lines survive",
+            "{relative}: {handler} is outside the gate: {} of {} lines survive",
             production.lines().count(),
             source.lines().count(),
         );
     }
-    assert!(
-        !production.contains("mod resident_state_tests"),
-        "a test module is read as production"
-    );
 }
 
 #[test]
@@ -174,11 +189,16 @@ fn only_the_graph_module_opens_graph_databases() {
     }
 }
 
+fn is_request_path_source(relative: &str) -> bool {
+    relative == "lib.rs"
+        || relative == "params.rs"
+        || relative.starts_with("handlers/")
+        || relative.starts_with("tools/")
+}
+
 #[test]
 fn request_paths_do_not_call_lease_or_mutation_helpers() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let lib = root.join("lib.rs");
-    let tools = root.join("tools");
     let forbidden = [
         ".publish_short(",
         ".publish_checkpointed(",
@@ -191,9 +211,10 @@ fn request_paths_do_not_call_lease_or_mutation_helpers() {
         "snapshot_blocking(",
         "read_blocking(",
     ];
-    for path in
-        production_sources().into_iter().filter(|path| path == &lib || path.starts_with(&tools))
-    {
+    for path in production_sources().into_iter().filter(|path| {
+        let relative = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        is_request_path_source(&relative)
+    }) {
         let source = std::fs::read_to_string(&path).expect("Rust source is readable");
         let source = production_source(&source);
         for token in forbidden {
@@ -241,17 +262,19 @@ fn fn_body<'a>(source: &'a str, name: &str) -> &'a str {
     panic!("the body of {name} is not closed");
 }
 
-/// The gate above reads `lib.rs` and `tools/`; this proves it can still fail there. Without
-/// it a future truncation would make every assertion above vacuous and silent.
+/// The gate above reads `lib.rs`, `params.rs`, `handlers/` and `tools/`; this proves it can still
+/// fail there. Without it a future truncation would make every assertion above vacuous and silent.
 #[test]
 fn the_request_path_gate_fails_on_an_injected_lease_call() {
-    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
-        .expect("lib.rs is readable");
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers/metadata_search.rs"),
+    )
+    .expect("metadata_search.rs is readable");
     let mut lines: Vec<&str> = source.lines().collect();
     let handler = lines
         .iter()
         .position(|line| line.contains("async fn metadata("))
-        .expect("lib.rs serves a metadata handler");
+        .expect("metadata_search.rs serves a metadata handler");
     lines.insert(handler + 1, "        let _ = self.state.owns_caches();");
     let mutant = production_source(&lines.join("\n"));
     assert!(
@@ -959,8 +982,7 @@ fn no_request_path_holds_an_owner_wait() {
     }
     for (file, function, token, class) in WAITS {
         // `acquire.rs` is where both acquires are defined, so it holds one of each by design.
-        let request_path =
-            (*file == "lib.rs" || file.starts_with("tools/")) && *file != "tools/search/acquire.rs";
+        let request_path = is_request_path_source(file) && *file != "tools/search/acquire.rs";
         assert!(
             !(request_path && *class == Waiting::Owner),
             "{file}::{function} waits on {token} as a background owner, in a request path",
