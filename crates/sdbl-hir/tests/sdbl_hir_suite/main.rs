@@ -5,6 +5,7 @@ mod bidirectional_sdbl_gate;
 mod cast_member_type;
 mod clean_room_slice13_diagnostics;
 mod comment_invariance;
+mod derived_table_columns;
 mod derived_table_outer_alias;
 mod independent_hir_contracts;
 mod inline_extension_position;

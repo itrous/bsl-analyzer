@@ -1,6 +1,5 @@
 use crate::diagnostics::SdblDiagnostic;
-use crate::hir::{ExprHir, FieldHir, SelectHir};
-use stdx::case::CaseExt;
+use crate::hir::ExprHir;
 use syntax::ast::AstNode;
 
 use super::context::LoweringContext;
@@ -181,7 +180,7 @@ impl LoweringContext<'_> {
     pub(super) fn lower_index_by_clause(
         &mut self,
         query_node: &syntax::SyntaxNode,
-        select: &SelectHir,
+        outputs: &[crate::hir::FieldDef],
     ) {
         let Some(index_clause) =
             query_node.children().find(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY)
@@ -203,7 +202,7 @@ impl LoweringContext<'_> {
         );
 
         for child in index_clause.children() {
-            if let Some((column_ref, _)) = simple_selected_output_ref(&child, select) {
+            if let Some((column_ref, _)) = simple_selected_output_ref(&child, outputs) {
                 if let Some(token) =
                     column_ref.children_with_tokens().find_map(|it| it.into_token())
                 {
@@ -228,7 +227,7 @@ impl LoweringContext<'_> {
     /// that cannot reach the sources at all.
     pub(super) fn push_select_outputs_frame(
         &mut self,
-        select: &SelectHir,
+        fields: Vec<crate::hir::FieldDef>,
         opaque: bool,
         range: text_size::TextRange,
     ) {
@@ -239,16 +238,9 @@ impl LoweringContext<'_> {
             alias: None,
             metadata: Some(crate::hir::ResolvedTable::TempTable {
                 name: String::new(),
-                fields: select
-                    .fields
-                    .iter()
-                    .filter_map(|field| {
-                        field
-                            .alias_or_name()
-                            .map(|name| crate::hir::FieldDef::new(name.as_str(), field.ty.clone()))
-                    })
-                    .collect(),
+                fields,
                 field_model_complete: false,
+                schema_complete: false,
             }),
             is_virtual_table: false,
             virtual_table_params: Vec::new(),
@@ -263,7 +255,7 @@ impl LoweringContext<'_> {
     pub(super) fn lower_totals_by_clause(
         &mut self,
         query_node: &syntax::SyntaxNode,
-        select: &SelectHir,
+        outputs: &[crate::hir::FieldDef],
     ) {
         let Some(totals_clause) =
             query_node.children().find(|n| n.kind() == syntax::SyntaxKind::SDBL_TOTALS_BY)
@@ -273,7 +265,7 @@ impl LoweringContext<'_> {
 
         // `ИТОГИ` speaks of the result columns only: a bare name there is a select output, never
         // a source field.
-        self.push_select_outputs_frame(select, true, totals_clause.text_range());
+        self.push_select_outputs_frame(outputs.to_vec(), true, totals_clause.text_range());
 
         let mut after_by = false;
 
@@ -311,7 +303,8 @@ impl LoweringContext<'_> {
                 }
                 syntax::NodeOrToken::Node(node) if is_sdbl_clause_expr(&node) => {
                     if after_by {
-                        if let Some((column_ref, field)) = simple_selected_output_ref(&node, select)
+                        if let Some((column_ref, field)) =
+                            simple_selected_output_ref(&node, outputs)
                         {
                             if let Some(token) =
                                 column_ref.children_with_tokens().find_map(|it| it.into_token())
@@ -321,9 +314,9 @@ impl LoweringContext<'_> {
                                     crate::source_map::TokenCategory::FieldAlias,
                                 );
                             }
-                            if field.ty.is_unlimited_string() {
+                            if !field.provisional && field.ty.is_unlimited_string() {
                                 self.diagnostics.push(SdblDiagnostic::UnlimitedStringUsage {
-                                    field_name: field.alias_or_name().map(|name| name.to_string()),
+                                    field_name: Some(field.name.clone()),
                                     context:
                                         crate::diagnostics::UnlimitedStringUsageContext::TotalsBy,
                                     range: column_ref.text_range(),
@@ -410,8 +403,8 @@ fn is_sdbl_clause_expr(node: &syntax::SyntaxNode) -> bool {
 
 fn simple_selected_output_ref<'a>(
     node: &syntax::SyntaxNode,
-    select: &'a SelectHir,
-) -> Option<(syntax::SyntaxNode, &'a FieldHir)> {
+    outputs: &'a [crate::hir::FieldDef],
+) -> Option<(syntax::SyntaxNode, &'a crate::hir::FieldDef)> {
     let mut column_refs =
         node.descendants().filter(|child| child.kind() == syntax::SyntaxKind::SDBL_COLUMN_REF);
     let column_ref = column_refs.next()?;
@@ -434,11 +427,7 @@ fn simple_selected_output_ref<'a>(
         return None;
     }
 
-    let matched_field = select.fields.iter().find(|field| {
-        field
-            .alias_or_name()
-            .is_some_and(|output_name| output_name.fold_lower() == name.fold_lower())
-    })?;
+    let matched_field = outputs.iter().find(|field| field.matches_name(&name))?;
 
     Some((column_ref, matched_field))
 }

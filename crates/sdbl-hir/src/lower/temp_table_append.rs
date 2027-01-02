@@ -4,7 +4,7 @@ use text_size::TextRange;
 
 use super::context::LoweringContext;
 use super::expr::parse_compatibility_version;
-use super::temp_table_is_complete;
+use super::output_columns::output_columns;
 use super::union::expand_member_field_types;
 use crate::diagnostics::{SdblDiagnostic, TempTableAppendProblem};
 use crate::hir::SdblQuery;
@@ -61,7 +61,8 @@ impl LoweringContext<'_> {
         let Some(first_ast) = member_asts.first() else {
             return;
         };
-        if !temp_table_is_complete(&members[0].hir, first_ast) {
+        let (incoming_cols, incoming_complete) = output_columns(&members[0].hir, first_ast, false);
+        if !incoming_complete || incoming_cols.len() != members[0].hir.select.fields.len() {
             return;
         }
         let Some(target) = self.scope.find_temp_table(table_name.as_str()).cloned() else {
@@ -77,21 +78,23 @@ impl LoweringContext<'_> {
             .unwrap_or(members[append_idx].range);
         let mut matched_targets = vec![false; target.fields.len()];
         // Maps each positional output column of the first member to its matched target column.
-        let mut col_targets: Vec<Option<usize>> =
-            Vec::with_capacity(members[0].hir.select.fields.len());
+        let mut col_targets: Vec<Option<usize>> = Vec::with_capacity(incoming_cols.len());
 
         let mut first_diagnostics = Vec::new();
-        for field in &members[0].hir.select.fields {
-            let Some(name) = field.alias_or_name() else {
-                col_targets.push(None);
-                continue;
-            };
-            if let Some((idx, target_field)) = target
+        for (col, field) in incoming_cols.iter().zip(members[0].hir.select.fields.iter()) {
+            // Prefer an exact primary-name match over a bilingual secondary-name match so an
+            // incoming column like `Ссылка1`/`Ref` binds to target `Ссылка1` rather than colliding
+            // with an earlier target `Ссылка`/`Ref` or `КАК Ref`.
+            let matched = target
                 .fields
                 .iter()
                 .enumerate()
-                .find(|(_, tf)| stdx::case::eq_ignore_case(&tf.name, name.as_str()))
-            {
+                .find(|(_, tf)| tf.matches_name(&col.name))
+                .or_else(|| {
+                    let en = col.name_en.as_deref()?;
+                    target.fields.iter().enumerate().find(|(_, tf)| tf.matches_name(en))
+                });
+            if let Some((idx, target_field)) = matched {
                 if matched_targets[idx] {
                     col_targets.push(None);
                     first_diagnostics.push(SdblDiagnostic::TempTableAppendMismatch {
@@ -106,15 +109,15 @@ impl LoweringContext<'_> {
                 matched_targets[idx] = true;
                 col_targets.push(Some(idx));
                 if !target_field.ty.is_unknown_or_error()
-                    && !field.ty.is_unknown_or_error()
-                    && !is_assignable_to(&field.ty, &target_field.ty)
+                    && !col.ty.is_unknown_or_error()
+                    && !is_assignable_to(&col.ty, &target_field.ty)
                 {
                     first_diagnostics.push(SdblDiagnostic::TempTableAppendMismatch {
                         table_name: target.name.clone(),
                         problem: TempTableAppendProblem::TypeMismatch {
                             field_name: target_field.name.clone(),
                             expected: target_field.ty.clone(),
-                            actual: field.ty.clone(),
+                            actual: col.ty.clone(),
                         },
                         range: field.expr.range(),
                     });
@@ -123,7 +126,7 @@ impl LoweringContext<'_> {
                 col_targets.push(None);
                 first_diagnostics.push(SdblDiagnostic::TempTableAppendMismatch {
                     table_name: target.name.clone(),
-                    problem: TempTableAppendProblem::UnknownField { field_name: name.to_string() },
+                    problem: TempTableAppendProblem::UnknownField { field_name: col.name.clone() },
                     range: field.diagnostic_range,
                 });
             }

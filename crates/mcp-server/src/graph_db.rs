@@ -149,7 +149,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 50: what a `#Вставка` block of an extension method calls and reads is an edge of that method.
 // Older graphs lack those edges, and the `unresolved_calls` and `dynamic_calls` rows of such
 // blocks, for unchanged sources.
-pub(crate) const SCHEMA_VERSION: u32 = 50;
+// 51: subquery and temp-table columns use platform names, so field dereferences through them
+// produce `query_ref` edges that older graphs lack for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 51;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

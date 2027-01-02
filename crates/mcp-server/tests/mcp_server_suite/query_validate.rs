@@ -319,3 +319,24 @@ async fn the_unavailable_alias_follows_the_projects_configuration() {
     // The control: only the named rule went silent, so an empty list is not a dead tool.
     assert!(codes(&d).iter().any(|c| c == "JoinWithSubQuery"), "{d}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_the_nested_query_does_not_give_is_reported() {
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
+    stage(dir.path());
+    let client = client(dir.path()).await;
+    let renamed = "ВЫБРАТЬ Вл.Товар КАК Товар ИЗ (ВЫБРАТЬ Т.Ссылка КАК КодТовара \
+                   ИЗ Справочник.Товары КАК Т) КАК Вл";
+
+    let envelope = validate_until_semantic(&client, renamed).await;
+    let found = diagnostics_of(&envelope, "UnknownFieldInQuery");
+    assert_eq!(found.len(), 1, "{envelope}");
+    assert!(
+        found[0]["message"].as_str().is_some_and(|m| m.contains("Доступные поля: КодТовара")),
+        "{envelope}",
+    );
+
+    let restored = renamed.replace("КАК КодТовара", "КАК Товар");
+    let envelope = validate_until_semantic(&client, &restored).await;
+    assert!(diagnostics_of(&envelope, "UnknownFieldInQuery").is_empty(), "{envelope}");
+}

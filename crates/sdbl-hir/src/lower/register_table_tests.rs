@@ -984,7 +984,7 @@ mod nested_field_existence {
         lower_sdbl_to_hir(&ast, Some(config))
             .all_diagnostics()
             .filter_map(|diag| match diag {
-                SdblDiagnostic::UnknownField { table_name, field_name, range } => Some((
+                SdblDiagnostic::UnknownField { table_name, field_name, range, .. } => Some((
                     table_name.clone(),
                     field_name.clone(),
                     query[usize::from(range.start())..usize::from(range.end())].to_string(),

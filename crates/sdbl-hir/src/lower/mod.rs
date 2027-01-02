@@ -9,6 +9,7 @@ mod expr;
 mod from_clause;
 mod join_clause;
 mod missing_row;
+mod output_columns;
 mod query_checks;
 #[cfg(test)]
 mod query_source_checks_tests;
@@ -28,6 +29,7 @@ use syntax::Parse;
 
 use crate::hir::SdblHir;
 use crate::source_map::SdblSourceMap;
+use output_columns::output_columns_indexed;
 
 pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
@@ -136,11 +138,16 @@ fn lower_sdbl_to_hir_impl(
         let first_member = sdbl_queries.len();
         let mut member_asts = Vec::new();
 
+        let mut first_part_outputs: Option<(Vec<(usize, crate::hir::FieldDef)>, bool)> = None;
         if let Some(main_query) = subquery.main_query() {
             ctx.scope.push_frame();
 
-            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true);
-            ctx.lower_totals_by_clause(select_query.syntax(), &query_hir.select);
+            let mut query_hir = ctx.lower_query(&main_query, has_union_siblings, true, None, &[]);
+            let (main_outputs_indexed, names_known) =
+                output_columns_indexed(&query_hir, &main_query, !has_union_siblings);
+            let main_outputs: Vec<crate::hir::FieldDef> =
+                main_outputs_indexed.iter().map(|(_, f)| f.clone()).collect();
+            ctx.lower_totals_by_clause(select_query.syntax(), &main_outputs);
             // Диагностики, возникшие при лоуверинге ИТОГИ, иначе достанутся
             // следующему запросу пакета или потеряются на последнем.
             query_hir.diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
@@ -159,25 +166,26 @@ fn lower_sdbl_to_hir_impl(
 
             if let Some(ref temp_name) = query_hir.into_table {
                 if !query_hir.into_append {
-                    let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
-                    let schema_complete = temp_table_is_complete(&query_hir, &main_query);
-                    let temp_complete = ctx.resolver.is_some() && schema_complete;
+                    let temp_complete = ctx.resolver.is_some() && names_known;
 
                     tracing::debug!(
                         temp_table = %temp_name,
-                        fields_count = temp_fields.len(),
+                        fields_count = main_outputs.len(),
                         temp_complete,
-                        schema_complete,
+                        schema_complete = names_known,
                         "registering temporary table in scope for subsequent queries"
                     );
 
                     ctx.scope.add_temp_table_with_completeness(
                         temp_name.to_string(),
-                        temp_fields,
+                        main_outputs,
                         temp_complete,
-                        schema_complete,
+                        names_known,
                     );
                 }
+            }
+            if has_union_siblings {
+                first_part_outputs = Some((main_outputs_indexed, names_known));
             }
 
             member_asts.push(main_query);
@@ -224,7 +232,18 @@ fn lower_sdbl_to_hir_impl(
             if let Some(union_query) = union_clause.query() {
                 ctx.scope.push_frame();
 
-                let query_hir = ctx.lower_query(&union_query, true, false);
+                let prior: Vec<&crate::hir::SdblHir> = if has_trailing_output_clause(&union_query) {
+                    sdbl_queries[first_member..].iter().map(|q| &q.hir).collect()
+                } else {
+                    Vec::new()
+                };
+                let query_hir = ctx.lower_query(
+                    &union_query,
+                    true,
+                    false,
+                    first_part_outputs.as_ref().map(|(fields, _)| fields.as_slice()),
+                    &prior,
+                );
                 let range = union_query.syntax().text_range();
 
                 tracing::debug!(
@@ -252,9 +271,9 @@ fn lower_sdbl_to_hir_impl(
             sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
         }
 
-        // For a UNION query creating a temporary table, merge column types across union
-        // branches so subsequent queries see the union's composite type rather than only the
-        // first branch's type.
+        // For a UNION query creating a temporary table, keep the first branch's platform column
+        // names and merge column types across union branches so subsequent queries see the
+        // union's composite types.
         if sdbl_queries.len() > first_member + 1 {
             if let Some(into_member) = sdbl_queries[first_member..]
                 .iter()
@@ -263,10 +282,11 @@ fn lower_sdbl_to_hir_impl(
                 if let Some(ref temp_name) = into_member.hir.into_table {
                     let member_refs: Vec<&crate::hir::SdblHir> =
                         sdbl_queries[first_member..].iter().map(|q| &q.hir).collect();
-                    let merged_fields = union::merge_union_fields(&member_refs);
-                    let schema_complete = member_asts.first().is_some_and(|ast| {
-                        temp_table_is_complete(&sdbl_queries[first_member].hir, ast)
-                    });
+                    let (mut merged_indexed, schema_complete) =
+                        first_part_outputs.take().unwrap_or_default();
+                    union::apply_union_field_types(&member_refs, &mut merged_indexed);
+                    let merged_fields: Vec<crate::hir::FieldDef> =
+                        merged_indexed.into_iter().map(|(_, f)| f).collect();
                     let field_model_complete = ctx.resolver.is_some() && schema_complete;
                     ctx.scope.add_temp_table_with_completeness(
                         temp_name.to_string(),
@@ -319,69 +339,29 @@ fn lower_sdbl_to_hir_impl(
     crate::hir::SdblPackage { queries: sdbl_queries, parameter_sources, source_map: ctx.source_map }
 }
 
-/// The columns a `ПОМЕСТИТЬ` query leaves in its temporary table.
-///
-/// A column copied through a plain `Источник.Поле` keeps the declared type of that attribute and
-/// says so (`FieldDef::declared_type`), which is what lets a later query walk through the
-/// reference. `trust_types` is false when the table is a union: the same column of another part
-/// may be typed differently, and the first part alone would speak for all of them.
-fn temp_table_fields(hir: &SdblHir, trust_types: bool) -> Vec<crate::hir::FieldDef> {
-    hir.select
-        .fields
-        .iter()
-        .filter_map(|field| {
-            let name = field.alias_or_name()?;
-            let def = crate::hir::FieldDef::new(name.as_str(), field.ty.clone());
-            Some(if trust_types && copies_declared_attribute(hir, &field.expr) {
-                def.with_declared_type()
-            } else {
-                def
-            })
-        })
-        .collect()
-}
+/// Resolves a source binding name against `tables` with the same precedence as
+/// `Scope::add_table`: an explicit alias shadows an unaliased table's short name.
+/// Returns `None` if no source matches or multiple sources collide at the winning precedence.
+pub(super) fn resolve_unique_source_in<'a>(
+    tables: &[&'a crate::hir::TableRef],
+    name: &str,
+) -> Option<&'a crate::hir::TableRef> {
+    use stdx::case::CaseExt;
 
-/// True when the creating `SELECT` fully fixes the temporary table's column set: no `*`, no
-/// inline-table expansion, no parse error, no `{...}` DCS query extension, and every projected
-/// field has either an explicit alias or a bare column reference (not parenthesized or
-/// member-dereferenced).
-pub(super) fn temp_table_is_complete(hir: &SdblHir, main_query: &syntax::ast::SdblQuery) -> bool {
-    let query_node = main_query.syntax();
-    if hir.select.fields.is_empty()
-        || query_node.descendants().any(|n| {
-            matches!(n.kind(), syntax::SyntaxKind::ERROR | syntax::SyntaxKind::SDBL_QUERY_EXTENSION)
-        })
-    {
-        return false;
+    let wanted = name.fold_lower();
+    let mut explicit = tables
+        .iter()
+        .copied()
+        .filter(|t| t.alias.as_deref().is_some_and(|a| a.fold_lower() == wanted));
+    if let Some(first) = explicit.next() {
+        return explicit.next().is_none().then_some(first);
     }
-    let Some(fl) = main_query.field_list() else {
-        return false;
-    };
-    let ast_fields: Vec<_> = fl.fields().collect();
-    if ast_fields.len() != hir.select.fields.len() {
-        return false;
-    }
-    hir.select.fields.iter().zip(ast_fields.iter()).all(|(f, ast_field)| {
-        if f.is_asterisk
-            || f.has_parse_error
-            || matches!(f.expr, crate::hir::ExprHir::InlineTable { .. })
-        {
-            return false;
-        }
-        if f.alias.is_some() {
-            return true;
-        }
-        let Some(expr_node) = ast_field.expression() else {
-            return false;
-        };
-        let mut refs =
-            expr_node.descendants().filter(|n| n.kind() == syntax::SyntaxKind::SDBL_COLUMN_REF);
-        matches!(
-            (refs.next(), refs.next()),
-            (Some(col_ref), None)
-                if syntax::ast_utils::same_significant_tokens(&expr_node, &col_ref)
-        )
-    })
+    let mut implicit = tables
+        .iter()
+        .copied()
+        .filter(|t| t.alias.is_none() && t.binding_name().fold_lower() == wanted);
+    let first = implicit.next()?;
+    implicit.next().is_none().then_some(first)
 }
 
 /// Resolves a source binding name against `hir`'s `FROM` and `JOIN` tables with the same
@@ -391,28 +371,21 @@ pub(super) fn resolve_unique_source<'a>(
     hir: &'a SdblHir,
     name: &str,
 ) -> Option<&'a crate::hir::TableRef> {
-    use stdx::case::CaseExt;
-
-    let wanted = name.fold_lower();
-    let mut explicit =
-        hir.all_tables().filter(|t| t.alias.as_deref().is_some_and(|a| a.fold_lower() == wanted));
-    if let Some(first) = explicit.next() {
-        return explicit.next().is_none().then_some(first);
-    }
-    let mut implicit =
-        hir.all_tables().filter(|t| t.alias.is_none() && t.binding_name().fold_lower() == wanted);
-    let first = implicit.next()?;
-    implicit.next().is_none().then_some(first)
+    let tables: Vec<&crate::hir::TableRef> = hir.all_tables().collect();
+    resolve_unique_source_in(&tables, name)
 }
 
 /// Whether `expr` is `Источник.Поле` where the field is declared by the source: an attribute of
 /// a metadata table, or a column of an earlier temporary table that was itself copied so.
-fn copies_declared_attribute(hir: &SdblHir, expr: &crate::hir::ExprHir) -> bool {
+pub(super) fn copies_declared_attribute_in(
+    tables: &[&crate::hir::TableRef],
+    expr: &crate::hir::ExprHir,
+) -> bool {
     use crate::hir::{ExprHir, ResolvedTable};
 
     let ExprHir::ColumnRef { parts, .. } = expr else { return false };
     let [source, column] = parts.as_slice() else { return false };
-    let Some(table) = resolve_unique_source(hir, source.as_str()) else {
+    let Some(table) = resolve_unique_source_in(tables, source.as_str()) else {
         return false;
     };
     let Some(resolved) = table.metadata.as_ref() else { return false };
@@ -574,12 +547,19 @@ fn collect_parameter_sources(
     }
 }
 
+pub(super) fn has_trailing_output_clause(query: &syntax::ast::SdblQuery) -> bool {
+    query.order_by_clause().is_some()
+        || query.syntax().children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY)
+}
+
 impl LoweringContext<'_> {
     pub(crate) fn lower_query(
         &mut self,
         query: &syntax::ast::SdblQuery,
         has_union_siblings: bool,
         check_field_aliases: bool,
+        union_outputs: Option<&[(usize, crate::hir::FieldDef)]>,
+        prior_union_members: &[&SdblHir],
     ) -> SdblHir {
         let saved_empty_cond_vts = std::mem::take(&mut self.empty_condition_vt_ranges);
         self.record_keyword_by_text(
@@ -616,14 +596,9 @@ impl LoweringContext<'_> {
 
         let group_by = query.group_by_clause().map(|g| self.lower_group_by(&g));
 
-        let order_by = query.order_by_clause().map(|o| {
-            self.push_select_outputs_frame(&select, false, o.syntax().text_range());
-            let order_by = self.lower_order_by(&o);
-            self.scope.pop_frame();
-            order_by
-        });
-
-        self.lower_index_by_clause(query.syntax(), &select);
+        let has_index_by =
+            query.syntax().children().any(|n| n.kind() == syntax::SyntaxKind::SDBL_INDEX_BY);
+        let order_by_ast = query.order_by_clause();
 
         let (into_table, into_append) = match self.lower_into_clause(query.syntax()) {
             Some((name, is_append)) => (Some(name), is_append),
@@ -631,7 +606,7 @@ impl LoweringContext<'_> {
         };
 
         if let (Some(top_value), Some(range)) = (top, top_range) {
-            let has_order_by = order_by.is_some();
+            let has_order_by = order_by_ast.is_some();
             let has_where = where_clause.is_some();
 
             if has_union_siblings || !has_order_by {
@@ -658,11 +633,58 @@ impl LoweringContext<'_> {
             where_clause,
             group_by,
             having,
-            order_by,
+            order_by: None,
             unions: vec![],
             diagnostics: std::mem::take(&mut self.diagnostics),
             range,
         };
+
+        if order_by_ast.is_some() || has_index_by {
+            // The parser attaches a union's trailing `ORDER BY` / `INDEX BY` to the last branch,
+            // while the platform names the union's result columns from the first branch and merges
+            // each column's type across every branch.
+            let is_union_tail = union_outputs.is_some();
+            let trailing_outputs: Vec<crate::hir::FieldDef> = match union_outputs {
+                Some(first_outputs) => {
+                    let mut merged = first_outputs.to_vec();
+                    let mut members: Vec<&SdblHir> =
+                        Vec::with_capacity(prior_union_members.len() + 1);
+                    members.extend_from_slice(prior_union_members);
+                    members.push(&hir);
+                    union::apply_union_field_types(&members, &mut merged);
+                    merged.into_iter().map(|(_, f)| f).collect()
+                }
+                None => output_columns::output_columns(&hir, query, !has_union_siblings).0,
+            };
+
+            if let Some(o) = order_by_ast {
+                // A union's trailing `ORDER BY` speaks only of the union's output columns (never
+                // the last branch's local sources), so its outputs frame is opaque.
+                self.push_select_outputs_frame(
+                    trailing_outputs.clone(),
+                    is_union_tail,
+                    o.syntax().text_range(),
+                );
+                hir.order_by = Some(self.lower_order_by(&o));
+                self.scope.pop_frame();
+            }
+
+            if has_index_by {
+                if is_union_tail {
+                    self.push_select_outputs_frame(
+                        trailing_outputs.clone(),
+                        true,
+                        query.syntax().text_range(),
+                    );
+                    self.lower_index_by_clause(query.syntax(), &trailing_outputs);
+                    self.scope.pop_frame();
+                } else {
+                    self.lower_index_by_clause(query.syntax(), &trailing_outputs);
+                }
+            }
+
+            hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
+        }
 
         let empty_cond_vts =
             std::mem::replace(&mut self.empty_condition_vt_ranges, saved_empty_cond_vts);

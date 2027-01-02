@@ -11,6 +11,7 @@ use syntax::ast::AstNode;
 use text_size::TextRange;
 
 use super::context::LoweringContext;
+use super::output_columns::output_columns_indexed;
 
 impl LoweringContext<'_> {
     pub(super) fn lower_from_clause(
@@ -78,8 +79,9 @@ impl LoweringContext<'_> {
 
     pub(super) fn lower_data_source(&mut self, ds: &syntax::ast::SdblDataSource) -> TableRef {
         if let Some(subquery) = ds.subquery() {
-            let mut all_hirs = Vec::new();
-            let mut all_fields = Vec::new();
+            let mut all_hirs: Vec<Box<SdblHir>> = Vec::new();
+            let mut all_fields: Vec<(usize, FieldDef)> = Vec::new();
+            let mut names_known = false;
 
             let queries: Vec<_> = subquery.queries().collect();
             let has_union_siblings = queries.len() > 1;
@@ -87,20 +89,27 @@ impl LoweringContext<'_> {
             for (query_index, query) in queries.into_iter().enumerate() {
                 self.scope.push_derived_table_frame();
 
-                let nested_hir = self.lower_query(&query, has_union_siblings, query_index == 0);
+                let prior: Vec<&SdblHir> =
+                    if query_index > 0 && super::has_trailing_output_clause(&query) {
+                        all_hirs.iter().map(|hir| hir.as_ref()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                let union_outputs =
+                    if query_index == 0 { None } else { Some(all_fields.as_slice()) };
+                let nested_hir = self.lower_query(
+                    &query,
+                    has_union_siblings,
+                    query_index == 0,
+                    union_outputs,
+                    &prior,
+                );
 
                 self.scope.pop_frame();
 
-                if all_fields.is_empty() {
-                    all_fields = nested_hir
-                        .select
-                        .fields
-                        .iter()
-                        .filter_map(|f| {
-                            f.alias_or_name()
-                                .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                        })
-                        .collect();
+                // The first part alone names the columns of a union.
+                if query_index == 0 {
+                    (all_fields, names_known) = output_columns_indexed(&nested_hir, &query, false);
                 }
 
                 all_hirs.push(Box::new(nested_hir));
@@ -113,7 +122,7 @@ impl LoweringContext<'_> {
             let mismatches = {
                 let members: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
                 if members.len() > 1 {
-                    all_fields = super::union::merge_union_fields(&members);
+                    super::union::apply_union_field_types(&members, &mut all_fields);
                 }
                 self.union_field_count_mismatches(&members)
             };
@@ -129,8 +138,9 @@ impl LoweringContext<'_> {
                 alias: alias_name.clone(),
                 metadata: Some(crate::hir::ResolvedTable::TempTable {
                     name: alias_name.map(|a| a.to_string()).unwrap_or_default(),
-                    fields: all_fields,
-                    field_model_complete: false,
+                    fields: all_fields.into_iter().map(|(_, f)| f).collect(),
+                    field_model_complete: self.resolver.is_some() && names_known,
+                    schema_complete: names_known,
                 }),
                 is_virtual_table: false,
                 virtual_table_params: Vec::new(),
@@ -435,6 +445,7 @@ impl LoweringContext<'_> {
                         name: temp_table.name.clone(),
                         fields: temp_table.fields.clone(),
                         field_model_complete: temp_table.field_model_complete,
+                        schema_complete: temp_table.schema_complete,
                     }),
                 );
             }

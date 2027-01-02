@@ -83,14 +83,37 @@ impl LoweringContext<'_> {
                 if let Some(main_query) = subquery.main_query() {
                     let saved_diagnostics = std::mem::take(&mut self.diagnostics);
                     self.scope.push_frame();
-                    let mut main_hir = self.lower_query(&main_query, has_union_siblings, true);
+                    let mut main_hir =
+                        self.lower_query(&main_query, has_union_siblings, true, None, &[]);
                     self.scope.pop_frame();
 
-                    let mut union_entries = Vec::new();
+                    let union_outputs = has_union_siblings.then(|| {
+                        super::super::output_columns::output_columns_indexed(
+                            &main_hir,
+                            &main_query,
+                            false,
+                        )
+                        .0
+                    });
+                    let mut union_entries: Vec<(bool, text_size::TextRange, SdblHir)> = Vec::new();
                     for union_clause in subquery.union_clauses() {
                         if let Some(union_query) = union_clause.query() {
                             self.scope.push_frame();
-                            let union_hir = self.lower_query(&union_query, true, false);
+                            let prior: Vec<&SdblHir> =
+                                if super::super::has_trailing_output_clause(&union_query) {
+                                    std::iter::once(&main_hir)
+                                        .chain(union_entries.iter().map(|(_, _, hir)| hir))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            let union_hir = self.lower_query(
+                                &union_query,
+                                true,
+                                false,
+                                union_outputs.as_deref(),
+                                &prior,
+                            );
                             self.scope.pop_frame();
                             union_entries.push((
                                 union_clause.has_all(),
