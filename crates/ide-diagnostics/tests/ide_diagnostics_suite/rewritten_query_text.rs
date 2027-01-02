@@ -508,4 +508,36 @@ fn many_table_refs_in_large_sibling_query_do_not_exhaust_scan_budget() {
         "{REPLACE}\tШ = \"ВЫБРАТЬ 1 {long_comment}ИЗ Справочник.Справочник1 ДЛЯ ИЗМЕНЕНИЯ\";\n{absent_steps}\tВторой = Новый Запрос(Ш);\n",
     ));
     assert_eq!(unknown_field_count(&long_absent), 0);
+
+    let incomplete_where = r#"Процедура Тест()
+    Хвост = " = 1";
+    З = Новый Запрос("ВЫБРАТЬ 1 КАК Код ПОМЕСТИТЬ ВТ; ВЫБРАТЬ Т.Код ИЗ ВТ КАК Т ГДЕ Т.Код" + Хвост);
+    З.Выполнить();
+КонецПроцедуры"#;
+    assert!(!codes(incomplete_where).contains(&DiagnosticCode::QueryTypeMismatch));
+
+    let in_subquery_placeholder = r#"Функция Проба()
+    Текст = "ВЫБРАТЬ Т.Код ИЗ Справочник.Справочник1 КАК Т ГДЕ (Т.Код, Т.Наименование) В (ВЫБРАТЬ &Поля ИЗ Справочник.Справочник1 КАК С)";
+    Возврат Новый Запрос(СтрЗаменить(Текст, "&Поля", "С.Код, С.Наименование"));
+КонецФункции"#;
+    assert!(!codes(in_subquery_placeholder).contains(&DiagnosticCode::InSubqueryFieldCountMismatch));
+
+    let in_lhs_placeholder = r#"Функция Проба()
+    Текст = "ВЫБРАТЬ Т.Код ИЗ Справочник.Справочник1 КАК Т ГДЕ &Ключ В (ВЫБРАТЬ С.Код, С.Наименование ИЗ Справочник.Справочник1 КАК С)";
+    Возврат Новый Запрос(СтрЗаменить(Текст, "&Ключ", "(Т.Код, Т.Наименование)"));
+КонецФункции"#;
+    assert!(!codes(in_lhs_placeholder).contains(&DiagnosticCode::InSubqueryFieldCountMismatch));
+
+    let in_lhs_map_placeholder = r#"Функция Проба(Замены, Ключ)
+    Текст = "ВЫБРАТЬ Т.Код ИЗ Справочник.Справочник1 КАК Т ГДЕ &Ключ В (ВЫБРАТЬ С.Код, С.Наименование ИЗ Справочник.Справочник1 КАК С)";
+    Замены.Вставить("&Ключ", Ключ);
+    Возврат Новый Запрос(Текст);
+КонецФункции"#;
+    assert!(!codes(in_lhs_map_placeholder).contains(&DiagnosticCode::InSubqueryFieldCountMismatch));
+
+    let grouping_modified_copy = r#"Функция Проба()
+    Текст = "ВЫБРАТЬ 1 КАК Код ПОМЕСТИТЬ ВТ; ВЫБРАТЬ Т.Код КАК Код, КОЛИЧЕСТВО(*) КАК Всего ИЗ ВТ КАК Т";
+    Возврат Новый Запрос(СтрЗаменить(Текст, "Т.Код", "МАКСИМУМ(Т.Код)"));
+КонецФункции"#;
+    assert!(!codes(grouping_modified_copy).contains(&DiagnosticCode::QueryGroupingError));
 }

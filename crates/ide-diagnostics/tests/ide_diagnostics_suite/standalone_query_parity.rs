@@ -45,6 +45,31 @@ const CORPUS: &[(&str, &str)] = &[
         "missing-document-journal",
         "ВЫБРАТЬ Ж.Ссылка КАК Ссылка ИЗ ЖурналДокументов.НетТакогоЖурнала КАК Ж",
     ),
+    (
+        "temp-table-append-missing-column",
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Сумма ПОМЕСТИТЬ ВТ; ВЫБРАТЬ 3 КАК Код ДОБАВИТЬ ВТ",
+    ),
+    (
+        "in-subquery-field-count",
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Сумма ПОМЕСТИТЬ ВТ; \
+         ВЫБРАТЬ Т.Код КАК Код ИЗ ВТ КАК Т \
+         ГДЕ Т.Код В (ВЫБРАТЬ С.Код КАК Код, С.Сумма КАК Сумма ИЗ ВТ КАК С)",
+    ),
+    (
+        "grouping-error",
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Сумма ПОМЕСТИТЬ ВТ; \
+         ВЫБРАТЬ Т.Код КАК Код, СУММА(Т.Сумма) КАК Итог ИЗ ВТ КАК Т",
+    ),
+    (
+        "query-type-mismatch",
+        "ВЫБРАТЬ 1 КАК Код, 2 КАК Сумма ПОМЕСТИТЬ ВТ; \
+         ВЫБРАТЬ Т.Код КАК Код ИЗ ВТ КАК Т ГДЕ Т.Сумма",
+    ),
+    (
+        "unlimited-string-cast-in-max",
+        "ВЫБРАТЬ МАКСИМУМ(ВЫРАЗИТЬ(Т.Наименование КАК СТРОКА)) КАК Макс \
+         ИЗ Справочник.Справочник1 КАК Т",
+    ),
 ];
 
 fn embedded(query_body: &str) -> Vec<Diagnostic> {
@@ -135,6 +160,11 @@ fn the_corpus_covers_every_category() {
         ("missing-tabular-section", CORPUS[5].1, "QueryToMissingMetadata"),
         ("temporary-table-reference-field", CORPUS[6].1, "UnknownFieldInQuery"),
         ("missing-document-journal", CORPUS[7].1, "QueryToMissingMetadata"),
+        ("temp-table-append-missing-column", CORPUS[8].1, "QueryTempTableAppendMismatch"),
+        ("in-subquery-field-count", CORPUS[9].1, "InSubqueryFieldCountMismatch"),
+        ("grouping-error", CORPUS[10].1, "QueryGroupingError"),
+        ("query-type-mismatch", CORPUS[11].1, "QueryTypeMismatch"),
+        ("unlimited-string-cast-in-max", CORPUS[12].1, "UnlimitedLengthStringUsageInQuery"),
     ] {
         let codes = codes_for(query);
         assert!(

@@ -192,7 +192,7 @@ fn sdbl_function_min_version(name: &str) -> Option<((u32, u32, u32), &'static st
 
 /// Parses `Version8_3_17`, `Версия8_3_17`, or `8.3.17` into `(8, 3, 17)`.
 /// `DontUse` / `НеИспользовать` / `None` and unrecognized values return `None` (no restriction).
-fn parse_compatibility_version(mode: &str) -> Option<(u32, u32, u32)> {
+pub(in crate::lower) fn parse_compatibility_version(mode: &str) -> Option<(u32, u32, u32)> {
     let trimmed = mode.trim();
     if matches!(trimmed.fold_lower().as_str(), "dontuse" | "неиспользовать" | "none")
     {
