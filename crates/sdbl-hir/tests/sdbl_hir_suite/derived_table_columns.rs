@@ -541,3 +541,52 @@ fn union_order_by_and_reprojected_provisional_english_names_do_not_collide_with_
         pkg.source_map.tokens_by_category(sdbl_hir::TokenCategory::UnresolvedFieldName)
     );
 }
+
+#[test]
+fn union_derived_and_temp_tables_keep_platform_column_names_and_merged_types() {
+    // Union derived table: first branch names (`Ссылка`, `Ссылка1`, `Ref`, `Ref1`) stay intact
+    // while column types merge across branches (`Товары | Виды`).
+    let sub = "ВЫБРАТЬ П.Ссылка, П.Ссылка1, П.Ref, П.Ref1 \
+               ИЗ (ВЫБРАТЬ Т.Ссылка, Т.Ссылка ИЗ Справочник.Товары КАК Т \
+                   ОБЪЕДИНИТЬ ВСЕ \
+                   ВЫБРАТЬ Т.Вид, Т.Вид ИЗ Справочник.Товары КАК Т) КАК П";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(sub), Some(configuration()));
+    let meta = pkg.queries()[0].hir.from[0].metadata.as_ref().unwrap();
+    assert!(meta.field_model_complete());
+    assert_eq!(meta.fields()[0].name, "Ссылка");
+    assert_eq!(meta.fields()[0].name_en.as_deref(), Some("Ref"));
+    assert_eq!(meta.fields()[1].name, "Ссылка1");
+    assert_eq!(meta.fields()[1].name_en.as_deref(), Some("Ref1"));
+    assert!(
+        matches!(meta.fields()[0].ty, sdbl_hir::SdblType::Composite { ref types } if types.len() == 2),
+        "expected merged composite type for union column 0, got {:?}",
+        meta.fields()[0].ty
+    );
+    assert!(!pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::UnknownField { .. })));
+
+    // `ДОБАВИТЬ ВТ` matches platform-numbered and bilingual standard columns via `output_columns`.
+    let append_ok = "ВЫБРАТЬ Т.Ссылка, Т.Ссылка ПОМЕСТИТЬ ВТ ИЗ Справочник.Товары КАК Т;\n\
+                     ВЫБРАТЬ Т.Ref, Т.Ссылка ДОБАВИТЬ ВТ ИЗ Справочник.Товары КАК Т";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(append_ok), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(d, SdblDiagnostic::TempTableAppendMismatch { .. })),
+        "platform-numbered and bilingual ADD columns must match: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+
+    // Mismatched type in `ДОБАВИТЬ ВТ` on a bilingual standard column still reports TypeMismatch.
+    let append_bad_ty = "ВЫБРАТЬ Т.Ссылка ПОМЕСТИТЬ ВТ ИЗ Справочник.Товары КАК Т;\n\
+                         ВЫБРАТЬ 1 КАК Ref ДОБАВИТЬ ВТ";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(append_bad_ty), Some(configuration()));
+    assert!(
+        pkg.all_diagnostics().any(|d| matches!(
+            d,
+            SdblDiagnostic::TempTableAppendMismatch {
+                problem: sdbl_hir::TempTableAppendProblem::TypeMismatch { .. },
+                ..
+            }
+        )),
+        "type mismatch on bilingual ADD column must still report: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+}

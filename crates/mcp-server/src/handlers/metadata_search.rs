@@ -389,7 +389,7 @@ impl McpServer {
             // tier then semantic tail).
             SearchCommand::SearchCode(params) => {
                 let query = params.query;
-                let limit = params.limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(params.limit)?;
                 let max_output_tokens = usize::MAX;
                 if self.state.diagnostics().worktree.is_some() {
                     let state = self.state.clone();
@@ -508,6 +508,15 @@ impl McpServer {
                 .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?
             }
             command @ (SearchCommand::FindDocs { .. } | SearchCommand::SearchDocs { .. }) => {
+                let semantic = matches!(&command, SearchCommand::SearchDocs { .. });
+                let (query, limit, _max_output_tokens) = match command {
+                    SearchCommand::FindDocs { query, limit, max_output_tokens }
+                    | SearchCommand::SearchDocs { query, limit, max_output_tokens } => {
+                        (query, limit, max_output_tokens)
+                    }
+                    _ => unreachable!(),
+                };
+                let limit = tools::search::hit_limit(limit)?;
                 self.state.ensure_reference_loading();
                 let semantic_runtime = self.state.reference_semantic_runtime();
                 let semantic_failure =
@@ -528,20 +537,11 @@ impl McpServer {
                         Some(serde_json::json!({"reasonCode": reason_code})),
                     ));
                 }
-                let semantic = matches!(&command, SearchCommand::SearchDocs { .. });
-                let (query, limit, _max_output_tokens) = match command {
-                    SearchCommand::FindDocs { query, limit, max_output_tokens }
-                    | SearchCommand::SearchDocs { query, limit, max_output_tokens } => {
-                        (query, limit, max_output_tokens)
-                    }
-                    _ => unreachable!(),
-                };
                 let engine = self.state.reference_search_engine();
                 let platform = self.state.platform();
                 let baseline = self.state.reference_baseline_view();
                 let configured = baseline.configured;
                 let external = baseline.external;
-                let limit = limit.unwrap_or(10).min(50);
                 let max_output_tokens = usize::MAX;
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     let semantic_failure =

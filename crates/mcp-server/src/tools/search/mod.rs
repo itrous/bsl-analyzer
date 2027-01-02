@@ -23,7 +23,7 @@ pub(crate) use acquire::{try_acquire_engine, ACQUIRE_POLL};
 pub(crate) use acquire::{AdmittedEngine, OwnerLockRefused, OwnerWait};
 pub(crate) use call::search_call;
 pub(crate) use render::WorkspaceFacts;
-pub(crate) use types::MissingIndex;
+pub(crate) use types::{hit_limit, MissingIndex};
 pub(crate) use types::{
     lite_search_output_schema, reference_search_output_schema, search_output_schema,
 };

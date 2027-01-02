@@ -1316,7 +1316,7 @@ mod tests {
         );
     }
 
-    const MEMBER_NAMES: &str = "Процедура Тест()\n X = Перечисления.Kinds.Cash;\n Q = Новый Запрос(\"SELECT C.Caption AS A FROM Catalog.Customers AS C WHERE C.Caption = VALUE(Enum.Kinds.Cash) OR C.Caption = VALUE(Enum.Kinds.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption КАК A ИЗ Справочник.Customers КАК C ГДЕ C.Caption = ЗНАЧЕНИЕ(Перечисление.Kinds.Cash)\");\n Q = Новый Запрос(\"SELECT CAST(&P AS Catalog.Partners).Caption AS A FROM Catalog.Customers AS C WHERE CAST(&P AS Catalog.Partners).Caption = C.Caption\");\n Q = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(&P КАК Справочник.Partners).Caption КАК A ИЗ Справочник.Customers КАК C\");\n Q = Новый Запрос(\"SELECT (CAST(&P AS Catalog.Partners)).Caption AS A FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
+    const MEMBER_NAMES: &str = "Процедура Тест()\n X = Перечисления.Kinds.Cash;\n Q = Новый Запрос(\"SELECT C.Caption AS A FROM Catalog.Customers AS C WHERE &Kind = VALUE(Enum.Kinds.Cash) OR &Kind = VALUE(Enum.Kinds.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption КАК A ИЗ Справочник.Customers КАК C ГДЕ &Kind = ЗНАЧЕНИЕ(Перечисление.Kinds.Cash)\");\n Q = Новый Запрос(\"SELECT CAST(&P AS Catalog.Partners).Caption AS A FROM Catalog.Customers AS C WHERE CAST(&P AS Catalog.Partners).Caption = C.Caption\");\n Q = Новый Запрос(\"ВЫБРАТЬ ВЫРАЗИТЬ(&P КАК Справочник.Partners).Caption КАК A ИЗ Справочник.Customers КАК C\");\n Q = Новый Запрос(\"SELECT (CAST(&P AS Catalog.Partners)).Caption AS A FROM Catalog.Customers AS C\");\nКонецПроцедуры\n";
 
     fn database_with_enum(source: &str) -> RootDatabaseImpl {
         let mut db = database(source, "", "<ObjectBelonging>Own</ObjectBelonging>", "");

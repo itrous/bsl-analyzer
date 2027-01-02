@@ -81,11 +81,12 @@ impl LoweringContext<'_> {
                         None => operand,
                         Some(lhs) => {
                             let op = pending_op.take().unwrap_or(default_op);
+                            let ty = result_ty(op, lhs.ty(), operand.ty());
                             ExprHir::BinaryOp {
                                 lhs: Box::new(lhs),
                                 op,
                                 rhs: Box::new(operand),
-                                ty: result_ty(op),
+                                ty,
                                 range: node.text_range(),
                             }
                         }
@@ -164,9 +165,18 @@ fn binary_op_of(kind: syntax::SyntaxKind) -> Option<crate::hir::BinaryOp> {
     })
 }
 
-fn result_ty(op: crate::hir::BinaryOp) -> SdblType {
+fn result_ty(op: crate::hir::BinaryOp, lhs_ty: &SdblType, rhs_ty: &SdblType) -> SdblType {
     if op.is_comparison() || op.is_logical() {
         SdblType::Boolean
+    } else if op == crate::hir::BinaryOp::Add {
+        let is_str = |t: &SdblType| matches!(t.unwrap_aggregate(), SdblType::String { .. });
+        if is_str(lhs_ty) || is_str(rhs_ty) {
+            SdblType::string()
+        } else if lhs_ty.is_numeric() || rhs_ty.is_numeric() {
+            SdblType::number()
+        } else {
+            SdblType::Unknown
+        }
     } else if op.is_arithmetic() {
         SdblType::number()
     } else {
@@ -193,6 +203,7 @@ impl LoweringContext<'_> {
                         | syntax::SyntaxKind::SDBL_ADDITIVE_EXPR
                         | syntax::SyntaxKind::SDBL_MULTIPLICATIVE_EXPR
                         | syntax::SyntaxKind::SDBL_UNARY_EXPR
+                        | syntax::SyntaxKind::SDBL_CASE_EXPR
                         | syntax::SyntaxKind::SDBL_PARAMETER
                 )
             })

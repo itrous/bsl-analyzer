@@ -2,10 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{select, Receiver};
-use lsp_server::{Connection, Message, Notification, Request, Response};
+use lsp_server::{Connection, Message};
+#[cfg(test)]
+use lsp_server::{Notification, Request, Response};
+#[cfg(test)]
+use lsp_types::request::Shutdown;
 use lsp_types::{
-    notification::{Exit, Notification as _},
-    request::Shutdown,
     CodeActionProviderCapability, DiagnosticOptions, DiagnosticServerCapabilities,
     FoldingRangeProviderCapability, InitializeParams, SemanticTokensFullOptions,
     SemanticTokensOptions, SemanticTokensServerCapabilities, ServerCapabilities,
@@ -13,17 +15,57 @@ use lsp_types::{
     WorkDoneProgressOptions,
 };
 
+use crate::{global_state::GlobalState, locale::parse_lsp_locale, lsp::PositionEncoding};
+#[cfg(test)]
 use crate::{
     global_state::{
-        DispatchStamp, GlobalState, LatencyAttemptOutcome, RequestAttemptKey, RequestLifecyclePhase,
+        DispatchStamp, LatencyAttemptOutcome, RequestAttemptKey, RequestLifecyclePhase,
     },
-    handlers::{NotificationDispatcher, RequestDispatcher},
-    locale::parse_lsp_locale,
-    lsp::{PositionEncoding, Progress},
+    handlers::RequestDispatcher,
 };
 
+mod dispatch;
+mod idle_and_shared;
+mod latency_retry;
+mod loader;
+mod tasks;
 #[cfg(test)]
 mod worktree_tests;
+
+#[cfg(test)]
+pub(crate) use dispatch::{handle_notification, handle_request, handle_vfs_msg};
+pub(crate) use latency_retry::admit_pending_latency_retries;
+#[cfg(test)]
+pub(crate) use loader::process_watch_only;
+pub(crate) use loader::{
+    finish_metadata_rename, handle_loader_msg, replay_documents_opened_during_the_load,
+};
+pub(crate) use tasks::handle_task;
+
+use dispatch::handle_lsp_msg;
+#[cfg(test)]
+use idle_and_shared::{
+    answer_from_the_reloaded_baseline, apply_shared_project, idle_trim_kind, IdleTrimKind,
+    IDLE_TRIM_DEEP_TICKS,
+};
+use idle_and_shared::{
+    handle_idle_tick, refresh_diagnostics_baseline, refresh_shared_readiness, IDLE_TRIM_TICK,
+};
+#[cfg(test)]
+use latency_retry::{
+    finish_latency_request, handle_latency_request_finished, queue_latency_retry,
+    request_origin_matches, RetryQueueResult, RetryRefusal, MAX_LATENCY_ATTEMPTS,
+};
+#[cfg(test)]
+use loader::invalidate_diagnostics;
+use loader::{
+    flush_paused_config_reload, flush_paused_load_finish, flush_paused_metadata_rename_completion,
+    flush_paused_metadata_rename_rescan, flush_paused_metadata_substrate, flush_paused_rescan,
+    flush_paused_vfs_events, flush_paused_view_config, flush_paused_watch_only,
+    paused_work_pending,
+};
+#[cfg(test)]
+use tasks::{advance_plan_cursor, background_task_ref, WORKSPACE_BATCH_MAX_PROPAGATED_RETRIES};
 
 pub fn main_loop(connection: Connection) -> Result<()> {
     tracing::info!("BSL Analyzer LSP server starting");
@@ -437,6 +479,269 @@ pub fn extract_workspace_root(params: &InitializeParams) -> Option<PathBuf> {
     }
 }
 
+fn hold_shared_test_gate(variable: &str) {
+    if std::env::var_os("BSL_SHARED_BACKEND_MARKERS").is_none() {
+        return;
+    }
+    let Some(gate) = std::env::var_os(variable).map(PathBuf::from) else { return };
+    if std::fs::create_dir_all(&gate).is_err() {
+        return;
+    }
+    let entered = gate.join("entered");
+    let Ok(_marker) = std::fs::OpenOptions::new().write(true).create_new(true).open(entered) else {
+        return;
+    };
+    let release = gate.join("release");
+    // Held until the test that set the gate releases it, however long that takes on the
+    // machine running it; a gate never released is a hang the test runner reports.
+    while !release.is_file() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
+    loop {
+        crate::help_bootstrap::flush_paused_workspace_open(state);
+        flush_paused_load_finish(state)?;
+        flush_paused_vfs_events(state)?;
+        flush_paused_watch_only(state)?;
+        flush_paused_metadata_substrate(state);
+        flush_paused_config_reload(state)?;
+        flush_paused_rescan(state)?;
+        flush_paused_view_config(state);
+        flush_paused_metadata_rename_completion(state)?;
+        flush_paused_metadata_rename_rescan(state)?;
+        let task_receiver = if state.metadata_rename.committing() {
+            crossbeam_channel::never()
+        } else {
+            state.task_pool.receiver.clone()
+        };
+        let pause_poll = paused_work_pending(state);
+        let idle_tick =
+            if pause_poll { std::time::Duration::from_millis(250) } else { IDLE_TRIM_TICK };
+        select! {
+            recv(receiver) -> msg => {
+                state.note_loop_activity();
+                refresh_diagnostics_baseline(state);
+                handle_lsp_msg(state, msg?)?;
+            }
+
+            recv(&state.loader_receiver) -> msg => {
+                state.note_loop_activity();
+                refresh_diagnostics_baseline(state);
+                handle_loader_msg(state, msg?)?;
+            }
+
+            recv(&task_receiver) -> task => {
+                state.note_loop_activity();
+                refresh_diagnostics_baseline(state);
+                handle_task(state, task?)?;
+            }
+
+            recv(&state.metadata_rename.completion_receiver) -> completion => {
+                finish_metadata_rename(state, completion?)?;
+            }
+
+            default(idle_tick) => {
+                if !pause_poll {
+                    handle_idle_tick(state);
+                }
+            }
+        }
+
+        // Every wake services each ready source; a continuous request or task
+        // producer cannot starve the other source or the disk writer.
+        if !state.metadata_rename.committing() {
+            for task in state.task_pool.receiver.clone().try_iter().take(16) {
+                handle_task(state, task)?;
+            }
+        }
+        if let Ok(message) = state.loader_receiver.try_recv() {
+            handle_loader_msg(state, message)?;
+        }
+        for message in receiver.try_iter().take(16) {
+            handle_lsp_msg(state, message)?;
+        }
+
+        if state.shutdown_requested {
+            state.call_hierarchy_index.shutdown();
+            break;
+        }
+
+        if state.metadata_rename.committing() {
+            continue;
+        }
+
+        admit_pending_latency_retries(state)?;
+        state.schedule_shared_seed();
+        state.start_shared_metadata_warmup();
+        state.start_foreign_handler_bindings_priming();
+        if state.shared_seed_running {
+            hold_shared_test_gate("BSL_TEST_SHARED_LSP_EVENT_GATE");
+        }
+
+        // The capacity gate keeps this from spinning: a schedule that finds the
+        // pool still saturated would requeue the same URI, and the loop only
+        // re-runs on a genuine wake (a finished worker frees a slot and posts
+        // its result task).
+        state.release_parked_diagnostics(false);
+        if !state.pending_diagnostics_uris.is_empty() && state.task_pool.pool.has_capacity() {
+            for uri in std::mem::take(&mut state.pending_diagnostics_uris) {
+                crate::handlers::schedule_diagnostics(state, &uri);
+            }
+        }
+
+        // A queued analysis-scope (re)build starts as soon as a worker frees up;
+        // launched before the batch so the batch's own scope gate sees the newest
+        // loading state instead of sweeping under a stale filter.
+        state.maybe_spawn_scope_build();
+
+        // Launch the deferred whole-project diagnostics batch (Stream B) once a
+        // worker frees up. Interactive per-file scheduling above is drained first so
+        // the batch never contends ahead of the file the user is editing; its own
+        // guards make this a no-op unless a run is pending and the pool has capacity.
+        crate::handlers::spawn_workspace_batch(state);
+        state.spawn_pending_call_hierarchy_index_builds();
+    }
+
+    Ok(())
+}
+
+fn server_capabilities(
+    position_encoding: PositionEncoding,
+    workspace_diagnostics_scope: project_model::WorkspaceDiagnosticsScope,
+) -> ServerCapabilities {
+    let legend = crate::lsp::semantic_tokens_legend();
+
+    // Only advertise the pull diagnostic provider when the feature is enabled; when
+    // `Off` the field stays `None` and the server behaves exactly as before (push-only).
+    //
+    // `workspace_diagnostics: false` mirrors rust-analyzer: advertising it makes
+    // long-poll clients (Neovim) collapse to a single whole-workspace pull and stop
+    // pulling the open document, so first paint waits for the entire sweep instead of
+    // lighting up the edited file instantly. Whole-project coverage is delivered out of
+    // band as a deferred push batch; the open document is served live via
+    // `textDocument/diagnostic`. The `workspace/diagnostic` handler still answers an
+    // explicit request (e.g. VS Code's background channel), it is just not solicited.
+    let diagnostic_provider = workspace_diagnostics_scope.is_enabled().then(|| {
+        DiagnosticServerCapabilities::Options(DiagnosticOptions {
+            identifier: Some("bsl".to_string()),
+            inter_file_dependencies: true,
+            workspace_diagnostics: false,
+            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+        })
+    });
+
+    ServerCapabilities {
+        experimental: Some(serde_json::json!({"metadataRename": {
+            "protocolVersion": 1, "exclusiveSession": true, "requiresOwnReloadBuffering": true,
+            "previewMethod": "bsl/metadataRenamePreview", "commitMethod": "bsl/metadataRenameCommit",
+            "abortMethod": "bsl/metadataRenameAbort"
+        }})),
+        diagnostic_provider,
+
+        position_encoding: Some(position_encoding.as_lsp_kind()),
+
+        text_document_sync: Some(TextDocumentSyncCapability::Kind(
+            TextDocumentSyncKind::INCREMENTAL,
+        )),
+
+        definition_provider: Some(lsp_types::OneOf::Left(true)),
+        references_provider: Some(lsp_types::OneOf::Left(true)),
+
+        hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
+
+        completion_provider: Some(lsp_types::CompletionOptions {
+            resolve_provider: None,
+            trigger_characters: Some(vec![".".to_string()]),
+            all_commit_characters: None,
+            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+            completion_item: None,
+        }),
+
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+                legend,
+                range: None,
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+            },
+        )),
+
+        document_symbol_provider: Some(lsp_types::OneOf::Left(true)),
+
+        document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
+
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+
+        code_action_provider: Some(CodeActionProviderCapability::Options(
+            lsp_types::CodeActionOptions {
+                code_action_kinds: Some(vec![
+                    lsp_types::CodeActionKind::QUICKFIX,
+                    lsp_types::CodeActionKind::new(crate::lsp::to_proto::FIX_ALL_BSL),
+                    lsp_types::CodeActionKind::REFACTOR_REWRITE,
+                ]),
+                work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+                resolve_provider: None,
+            },
+        )),
+
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+        }),
+
+        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+
+        document_range_formatting_provider: Some(lsp_types::OneOf::Left(true)),
+
+        document_on_type_formatting_provider: Some(lsp_types::DocumentOnTypeFormattingOptions {
+            first_trigger_character: ";".to_string(),
+            more_trigger_character: Some(vec!["\n".to_string()]),
+        }),
+
+        rename_provider: Some(lsp_types::OneOf::Right(lsp_types::RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
+        })),
+
+        call_hierarchy_provider: Some(lsp_types::CallHierarchyServerCapability::Simple(true)),
+
+        inlay_hint_provider: Some(lsp_types::OneOf::Left(true)),
+
+        workspace_symbol_provider: Some(lsp_types::OneOf::Left(true)),
+
+        selection_range_provider: Some(lsp_types::SelectionRangeProviderCapability::Simple(true)),
+
+        type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
+
+        ..Default::default()
+    }
+}
+
+/// The build identity for `serverInfo`, only as a complete non-empty pair: a client that
+/// dates observations by it must not fall back on the version, which is the same all day.
+fn build_stamp(commit: Option<&str>, committed: Option<&str>) -> Option<serde_json::Value> {
+    match (commit, committed) {
+        (Some(commit), Some(committed)) if !commit.is_empty() && !committed.is_empty() => {
+            Some(serde_json::json!({ "commit": commit, "committed": committed }))
+        }
+        _ => None,
+    }
+}
+
+/// `lsp_types::ServerInfo` has no field for the stamp, so it is merged into the serialized value.
+fn stamp_server_info(initialize_value: &mut serde_json::Value, stamp: Option<serde_json::Value>) {
+    let Some(serde_json::Value::Object(stamp)) = stamp else { return };
+    let Some(server_info) =
+        initialize_value.get_mut("serverInfo").and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    server_info.extend(stamp);
+}
+
 #[cfg(test)]
 mod shared_backend_tests {
     use super::*;
@@ -606,3019 +911,6 @@ mod shared_backend_tests {
             assert!(receiver.try_recv().is_err());
         }
     }
-}
-
-fn hold_shared_test_gate(variable: &str) {
-    if std::env::var_os("BSL_SHARED_BACKEND_MARKERS").is_none() {
-        return;
-    }
-    let Some(gate) = std::env::var_os(variable).map(PathBuf::from) else { return };
-    if std::fs::create_dir_all(&gate).is_err() {
-        return;
-    }
-    let entered = gate.join("entered");
-    let Ok(_marker) = std::fs::OpenOptions::new().write(true).create_new(true).open(entered) else {
-        return;
-    };
-    let release = gate.join("release");
-    // Held until the test that set the gate releases it, however long that takes on the
-    // machine running it; a gate never released is a hang the test runner reports.
-    while !release.is_file() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-fn run_event_loop(state: &mut GlobalState, receiver: &Receiver<Message>) -> Result<()> {
-    loop {
-        crate::help_bootstrap::flush_paused_workspace_open(state);
-        flush_paused_load_finish(state)?;
-        flush_paused_vfs_events(state)?;
-        flush_paused_watch_only(state)?;
-        flush_paused_metadata_substrate(state);
-        flush_paused_config_reload(state)?;
-        flush_paused_rescan(state)?;
-        flush_paused_view_config(state);
-        flush_paused_metadata_rename_completion(state)?;
-        flush_paused_metadata_rename_rescan(state)?;
-        let task_receiver = if state.metadata_rename.committing() {
-            crossbeam_channel::never()
-        } else {
-            state.task_pool.receiver.clone()
-        };
-        let pause_poll = paused_work_pending(state);
-        let idle_tick =
-            if pause_poll { std::time::Duration::from_millis(250) } else { IDLE_TRIM_TICK };
-        select! {
-            recv(receiver) -> msg => {
-                state.note_loop_activity();
-                refresh_diagnostics_baseline(state);
-                handle_lsp_msg(state, msg?)?;
-            }
-
-            recv(&state.loader_receiver) -> msg => {
-                state.note_loop_activity();
-                refresh_diagnostics_baseline(state);
-                handle_loader_msg(state, msg?)?;
-            }
-
-            recv(&task_receiver) -> task => {
-                state.note_loop_activity();
-                refresh_diagnostics_baseline(state);
-                handle_task(state, task?)?;
-            }
-
-            recv(&state.metadata_rename.completion_receiver) -> completion => {
-                finish_metadata_rename(state, completion?)?;
-            }
-
-            default(idle_tick) => {
-                if !pause_poll {
-                    handle_idle_tick(state);
-                }
-            }
-        }
-
-        // Every wake services each ready source; a continuous request or task
-        // producer cannot starve the other source or the disk writer.
-        if !state.metadata_rename.committing() {
-            for task in state.task_pool.receiver.clone().try_iter().take(16) {
-                handle_task(state, task)?;
-            }
-        }
-        if let Ok(message) = state.loader_receiver.try_recv() {
-            handle_loader_msg(state, message)?;
-        }
-        for message in receiver.try_iter().take(16) {
-            handle_lsp_msg(state, message)?;
-        }
-
-        if state.shutdown_requested {
-            state.call_hierarchy_index.shutdown();
-            break;
-        }
-
-        if state.metadata_rename.committing() {
-            continue;
-        }
-
-        admit_pending_latency_retries(state)?;
-        state.schedule_shared_seed();
-        state.start_shared_metadata_warmup();
-        state.start_foreign_handler_bindings_priming();
-        if state.shared_seed_running {
-            hold_shared_test_gate("BSL_TEST_SHARED_LSP_EVENT_GATE");
-        }
-
-        // The capacity gate keeps this from spinning: a schedule that finds the
-        // pool still saturated would requeue the same URI, and the loop only
-        // re-runs on a genuine wake (a finished worker frees a slot and posts
-        // its result task).
-        state.release_parked_diagnostics(false);
-        if !state.pending_diagnostics_uris.is_empty() && state.task_pool.pool.has_capacity() {
-            for uri in std::mem::take(&mut state.pending_diagnostics_uris) {
-                crate::handlers::schedule_diagnostics(state, &uri);
-            }
-        }
-
-        // A queued analysis-scope (re)build starts as soon as a worker frees up;
-        // launched before the batch so the batch's own scope gate sees the newest
-        // loading state instead of sweeping under a stale filter.
-        state.maybe_spawn_scope_build();
-
-        // Launch the deferred whole-project diagnostics batch (Stream B) once a
-        // worker frees up. Interactive per-file scheduling above is drained first so
-        // the batch never contends ahead of the file the user is editing; its own
-        // guards make this a no-op unless a run is pending and the pool has capacity.
-        crate::handlers::spawn_workspace_batch(state);
-        state.spawn_pending_call_hierarchy_index_builds();
-    }
-
-    Ok(())
-}
-
-/// How long the event loop must stay silent before an idle tick fires. Salsa evicts
-/// beyond the LRU caps only at a revision boundary, so a session that loads, navigates
-/// cross-module and then sits without edits retains every touched file's memos — and
-/// jemalloc returns their pages only after they are actually freed. The tick is the
-/// only trim trigger outside edits and workspace-batch chunk boundaries.
-const IDLE_TRIM_TICK: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Consecutive idle ticks before the trim escalates from the interactive LRU profile
-/// to the deep sweep profile. The deep trim also evicts the open files' parse trees
-/// and lowered bodies — they re-derive cheaply on the next interaction, but not for
-/// free, so it waits until the session looks abandoned rather than merely paused.
-const IDLE_TRIM_DEEP_TICKS: u32 = 5;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdleTrimKind {
-    /// `enforce_lru` on the interactive caps: drops the cross-module navigation tail
-    /// beyond each query's cap, keeps the open files' working set.
-    Shallow,
-    /// `enforce_lru_deep`: one eviction pass on the small sweep caps, then the
-    /// interactive caps are restored — the resident set shrinks to a cold floor.
-    Deep,
-}
-
-/// Kill switch: `BSL_IDLE_TRIM=0` (or `off`) disables the idle trim entirely, leaving
-/// eviction to edits and workspace-batch boundaries as before.
-fn idle_trim_disabled() -> bool {
-    std::env::var("BSL_IDLE_TRIM").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
-}
-
-/// Opt-in live-session memory observability (`BSL_MEM_REPORT_IDLE=1`): print the
-/// salsa memory/event tables to stderr on the first tick of each idle period (the
-/// state the preceding editing burst left behind) and again right after an idle
-/// trim (what the trim reclaimed). Off by default — the tables are ~50 lines per
-/// snapshot and only useful while measuring a session.
-fn idle_mem_report_enabled() -> bool {
-    matches!(std::env::var("BSL_MEM_REPORT_IDLE").as_deref(), Ok("1"))
-}
-
-/// Memory budget in megabytes under which the idle trim is skipped, overridable via
-/// `BSL_IDLE_TRIM_MEM_BUDGET_MB`. The `0` default always trims: an idle server has
-/// nothing in flight to cancel, eviction beyond the caps is the point, and the cost
-/// is bounded re-derivation on the next interaction.
-fn idle_trim_mem_budget_mb() -> usize {
-    std::env::var("BSL_IDLE_TRIM_MEM_BUDGET_MB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
-/// Decide whether this idle tick trims, and how hard. `None` unless the workspace has
-/// loaded, no workspace-batch sweep is active (its chunks run between loop wakes and
-/// hold a db snapshot the trim would block on; the sweep also has its own trim
-/// schedule — a sweep parked on a disk change holds no snapshot and runs no schedule
-/// until the change is applied, which may be never, so it does not count), every interactive snapshot has drained, the process is over the idle
-/// budget, and the stage has not already run for this idle period. Pure so the
-/// schedule is testable with an injected budget signal.
-fn idle_trim_kind(state: &GlobalState, over_budget: bool) -> Option<IdleTrimKind> {
-    let batch_active = state.workspace_batch_in_flight
-        || (state.workspace_batch_plan.is_some()
-            && !crate::handlers::workspace_batch::workspace_batch_parked(state));
-    if !state.vfs_done
-        || batch_active
-        || !state.interactive_analysis_quiescent()
-        || !over_budget
-        || state.idle_ticks == 0
-    {
-        return None;
-    }
-    if state.idle_ticks >= IDLE_TRIM_DEEP_TICKS && !state.idle_deep_trimmed {
-        return Some(IdleTrimKind::Deep);
-    }
-    if !state.idle_shallow_trimmed {
-        return Some(IdleTrimKind::Shallow);
-    }
-    None
-}
-
-/// Take the baseline whatever comes next will be answered from, reloading it first when
-/// the ground moved under it.
-///
-/// The watcher is armed asynchronously, after the loader has already announced the load
-/// finished; a baseline write landing before that raises no event, and the snapshot the
-/// initial load produced would otherwise answer for the life of the process. Asking here
-/// puts the LSP server on the resident's discipline: the reading a load produced is
-/// compared with disk before anything is answered from it — and every branch of the loop
-/// answers, the loader's finalize by publishing the documents opened during the load.
-fn refresh_diagnostics_baseline(state: &mut GlobalState) {
-    if state.refresh_diagnostics_baseline() {
-        answer_from_the_reloaded_baseline(state);
-    }
-}
-
-/// The baseline in hand changed: everything answered from the old one is answered again.
-fn answer_from_the_reloaded_baseline(state: &mut GlobalState) {
-    state.reset_workspace_batch();
-    state.analysis_host.request_cancellation();
-    // Without an editor view, shared requests run on the owner's store, which the
-    // cancellation above cannot reach; a new request generation retries their answers.
-    if state.analysis_host.is_shared() {
-        state.shared_request_generation = state.shared_request_generation.wrapping_add(1);
-    }
-    let uris = state.opened_document_uris();
-    invalidate_diagnostics(state, &uris);
-    for uri in uris {
-        crate::handlers::notification::schedule_diagnostics(state, &uri);
-    }
-    state.mark_workspace_batch_dirty();
-    state.request_workspace_diagnostic_refresh();
-}
-
-/// Handle one idle tick: advance the idle clock and, when [`idle_trim_kind`] says so,
-/// trim the Salsa LRU, release this thread's shared green-node cache, and purge the
-/// allocator so the freed pages actually leave RSS instead of sitting in jemalloc's
-/// retention. Runs on the event-loop thread, which owns `&mut` to the database; the
-/// quiescence gate guarantees no live snapshot, so the exclusive borrow cannot block.
-fn handle_idle_tick(state: &mut GlobalState) {
-    if state.workspace_disk_gate().is_frozen() {
-        return;
-    }
-    state.idle_ticks = state.idle_ticks.saturating_add(1);
-
-    // Ref-only git movement (fetch/rebase/reset) produces no file events; the
-    // idle tick is the only place that notices it.
-    state.check_scope_ref_drift();
-
-    // Ahead of the trim kill-switch on purpose: measuring raw accumulation with
-    // `BSL_IDLE_TRIM=0` still needs the idle snapshot.
-    if idle_mem_report_enabled() && state.idle_ticks == 1 {
-        let db = state.analysis_host.raw_database_mut();
-        const LABEL: &str = "idle (first tick after activity)";
-        crate::mem_report::print_salsa_memory_report(db, LABEL);
-        crate::mem_report::print_salsa_event_report(db, LABEL);
-    }
-
-    idle_trim(state);
-
-    // A job parked on a disk change the watcher never delivered is retried at this cadence:
-    // nothing else would move the revision it waits on. Lifted after the trim, which a
-    // parked sweep does not hold back.
-    if let Some(plan) = state.workspace_batch_plan.as_mut() {
-        plan.parked_at = None;
-    }
-    state.shared_metadata_warm_parked_at = None;
-    state.foreign_bindings_priming.parked_at = None;
-    state.release_parked_diagnostics(true);
-}
-
-fn idle_trim(state: &mut GlobalState) {
-    if idle_trim_disabled() {
-        return;
-    }
-
-    let over_budget = crate::handlers::workspace_batch::over_mem_budget(idle_trim_mem_budget_mb());
-    let Some(kind) = idle_trim_kind(state, over_budget) else {
-        return;
-    };
-
-    state.analysis_host.enforce_lru(kind == IdleTrimKind::Deep);
-    syntax::clear_shared_node_cache();
-
-    if kind == IdleTrimKind::Deep {
-        // The green-node caches are thread-local and never evict, so the parse trees
-        // this thread's clear just released stay pinned by every task-pool worker
-        // that ever parsed — reach them through a pool broadcast. Detached jobs, so
-        // their completion does not read as loop activity and reset the idle clock.
-        // The workers clear asynchronously; pages they free after the purge below
-        // are returned by jemalloc's decay instead.
-        if let Err(err) = state.task_pool.try_broadcast(syntax::clear_shared_node_cache) {
-            tracing::debug!(?err, "idle trim: worker green-node cache clear skipped");
-        }
-        // The raw-spelling side of the NormName pool is an accelerator cache
-        // that grows with edit churn; dropping it never invalidates ids.
-        intern::trim_raw_cache();
-    }
-    profile::purge_allocator();
-
-    if idle_mem_report_enabled() {
-        let db = state.analysis_host.raw_database_mut();
-        let label = format!("idle post-trim ({kind:?})");
-        crate::mem_report::print_salsa_memory_report(db, &label);
-        crate::mem_report::print_salsa_event_report(db, &label);
-    }
-
-    state.idle_shallow_trimmed = true;
-    if kind == IdleTrimKind::Deep {
-        state.idle_deep_trimmed = true;
-    }
-    tracing::info!(?kind, idle_ticks = state.idle_ticks, "idle Salsa LRU trim");
-}
-
-fn handle_lsp_msg(state: &mut GlobalState, msg: Message) -> Result<()> {
-    match msg {
-        Message::Request(req) => {
-            if state.shutdown_requested {
-                tracing::warn!("Received request after shutdown: {}", req.method);
-                return Ok(());
-            }
-            handle_request(state, req)?;
-        }
-        Message::Notification(not) => {
-            handle_notification(state, not)?;
-        }
-        // The server's own requests (refreshes, progress creation) are fire-and-forget: a client
-        // that answers them is following the protocol, and only a refusal is worth a warning.
-        Message::Response(resp) => match &resp.error {
-            Some(error) => tracing::warn!(id = ?resp.id, ?error, "client refused a server request"),
-            None => tracing::debug!(id = ?resp.id, "client answered a server request"),
-        },
-    }
-    Ok(())
-}
-
-pub(crate) fn finish_metadata_rename(
-    state: &mut GlobalState,
-    completion: crate::metadata_rename::runtime::Completion,
-) -> Result<()> {
-    let needs_pause_wait = crate::metadata_rename::runtime::completion_needs_disk(&completion)
-        || state.metadata_rename.buffers_deferred;
-    if state.config_reload_paused() && needs_pause_wait {
-        state.pending_paused_metadata_rename_completion = Some(completion);
-        return Ok(());
-    }
-    finish_metadata_rename_now(state, completion)
-}
-
-fn finish_metadata_rename_now(
-    state: &mut GlobalState,
-    completion: crate::metadata_rename::runtime::Completion,
-) -> Result<()> {
-    crate::metadata_rename::runtime::finish(state, completion)?;
-    if std::mem::take(&mut state.metadata_rename.needs_rescan) {
-        if state.project_roots_paused() {
-            state.pending_paused_metadata_rename_rescan = true;
-        } else {
-            if std::mem::take(&mut state.pending_paused_rescan) {
-                state.prune_missing_closed_files();
-            }
-            if let Some(root) = state.workspace_root.clone() {
-                state.set_workspace_root(root)?;
-                state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn flush_paused_metadata_rename_completion(state: &mut GlobalState) -> Result<()> {
-    if state.pending_paused_metadata_rename_completion.is_none() || state.config_reload_paused() {
-        return Ok(());
-    }
-    if let Some(completion) = state.pending_paused_metadata_rename_completion.take() {
-        finish_metadata_rename_now(state, completion)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn handle_loader_msg(
-    state: &mut GlobalState,
-    mut msg: vfs::loader::Message,
-) -> Result<()> {
-    if state.metadata_rename.committing() {
-        state.metadata_rename.needs_rescan = true;
-        if matches!(msg, vfs::loader::Message::RescanRequired) {
-            state.pending_paused_rescan = true;
-        }
-        return Ok(());
-    }
-    let mut transaction_scan_finished = false;
-    if let Some(version) = state.metadata_rename.rescan_version {
-        msg = crate::metadata_rename::runtime::refresh_loader(msg);
-        if matches!(&msg, vfs::loader::Message::Progress {
-            n_done: vfs::loader::LoadingProgress::Finished, config_version, ..
-        } if *config_version == version)
-        {
-            transaction_scan_finished = true;
-        }
-    }
-    match msg {
-        vfs::loader::Message::Progress { n_total, n_done, config_version: _, dir: _ } => {
-            use vfs::loader::LoadingProgress;
-            match n_done {
-                LoadingProgress::Finished => {
-                    if state.project_roots_paused() {
-                        state.pending_paused_load_finish = Some(transaction_scan_finished);
-                        return Ok(());
-                    }
-                    finalize_vfs_load(state)?;
-                    // Deferred batches must be refreshed while the transaction's
-                    // rescan_version is still live, before publication finishes.
-                    flush_paused_vfs_events(state)?;
-                }
-                LoadingProgress::Scanning => {
-                    tracing::info!("VFS scanning workspace...");
-                    state.report_progress(
-                        "Loading",
-                        Progress::Begin,
-                        Some("Scanning workspace...".into()),
-                        None,
-                    );
-                }
-                LoadingProgress::Started => {
-                    tracing::info!("VFS loading started: {} files", n_total);
-                    state.report_progress(
-                        "Loading",
-                        Progress::Report,
-                        Some(format!("Loading {} files...", n_total)),
-                        Some(0.0),
-                    );
-                }
-                LoadingProgress::Progress(done) => {
-                    tracing::debug!(done, n_total, "VFS loading progress");
-                    let fraction = Progress::fraction(done, n_total);
-                    state.report_progress(
-                        "Loading",
-                        Progress::Report,
-                        Some(format!("{}/{}", done, n_total)),
-                        Some(fraction),
-                    );
-                }
-            }
-        }
-        vfs::loader::Message::Loaded { files } => {
-            if defer_loader_event(state, files.iter().map(|(path, _)| path)) {
-                state
-                    .pending_vfs_events
-                    .push(crate::global_state::PendingVfsEvent::Loader { changed: false, files });
-                return Ok(());
-            }
-            let count = files.len();
-            handle_vfs_msg(state, files, state.vfs_done)?;
-            tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
-        }
-        vfs::loader::Message::Changed { files } => {
-            if defer_loader_event(state, files.iter().map(|(path, _)| path)) {
-                state
-                    .pending_vfs_events
-                    .push(crate::global_state::PendingVfsEvent::Loader { changed: true, files });
-                return Ok(());
-            }
-            process_changed_files(state, files)?;
-        }
-        vfs::loader::Message::WatchOnly { files } => {
-            // A WatchOnly consumer refreshes metadata by reading the XML synchronously on
-            // the LSP loop. Under a source pause hold the batch until the paths open again.
-            if files.iter().any(|path| {
-                let plain: &std::path::Path = path.as_ref();
-                stdx::read_gate::is_paused(plain)
-            }) {
-                state.pending_paused_watch_only.extend(files);
-                return Ok(());
-            }
-            process_watch_only(state, files)?;
-        }
-        vfs::loader::Message::RemovedRecursive { paths } => {
-            if defer_loader_event(state, paths.iter()) {
-                state.pending_vfs_events.push(crate::global_state::PendingVfsEvent::Removed(paths));
-                return Ok(());
-            }
-            process_removed_recursive(state, paths);
-        }
-        vfs::loader::Message::RescanRequired => {
-            handle_rescan_required(state)?;
-        }
-    }
-    if transaction_scan_finished {
-        finish_metadata_rename_scan(state)?;
-    }
-    Ok(())
-}
-
-fn process_changed_files(
-    state: &mut GlobalState,
-    files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>,
-) -> Result<()> {
-    for (path, contents) in &files {
-        let path: &std::path::Path = path.as_ref();
-        if contents.is_none() && !path.exists() && project_model::is_bsl_source_path(path) {
-            let file_id = state.vfs.read().file_id(&vfs::VfsPath::new(path.to_path_buf()));
-            let mut invalidated_uris: Vec<_> = file_id
-                .into_iter()
-                .flat_map(|file_id| {
-                    state
-                        .open_file_uri_ids
-                        .iter()
-                        .filter(move |&(_, &open_file_id)| open_file_id == file_id)
-                        .map(|(uri, _)| uri.clone())
-                })
-                .collect();
-            if let Ok(uri) = lsp_types::Url::from_file_path(path) {
-                invalidated_uris.push(uri);
-            }
-            invalidated_uris.sort_unstable();
-            invalidated_uris.dedup();
-            for uri in invalidated_uris {
-                state.mem_docs.invalidate_identity(&uri);
-            }
-        }
-    }
-    let count = files.len();
-    handle_vfs_msg(state, files, state.vfs_done)?;
-    tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
-    Ok(())
-}
-
-fn defer_loader_event<'a>(
-    state: &GlobalState,
-    paths: impl Iterator<Item = &'a paths::AbsPathBuf>,
-) -> bool {
-    if state.pending_paused_load_finish.is_some() {
-        return true;
-    }
-    let paths: Vec<&paths::AbsPathBuf> = paths.collect();
-    if paths.iter().any(|path| {
-        let plain: &std::path::Path = path.as_ref();
-        stdx::read_gate::is_paused(plain)
-    }) {
-        return true;
-    }
-    // Only a path overlapping an already queued event needs ordering behind it; unrelated
-    // loader batches keep streaming while a paused batch waits for the finalize flush.
-    paths.iter().any(|path| {
-        let path: &std::path::Path = path.as_ref();
-        let overlaps = |other: &std::path::Path| path.starts_with(other) || other.starts_with(path);
-        state.pending_vfs_events.iter().any(|event| match event {
-            crate::global_state::PendingVfsEvent::Removed(old) => {
-                old.iter().any(|old| overlaps(old.as_ref()))
-            }
-            crate::global_state::PendingVfsEvent::Loader { files, .. } => {
-                files.iter().any(|(old, _)| overlaps(old.as_ref()))
-            }
-        })
-    })
-}
-
-/// Process queued loader events in their arrival order once the load finished. One paused
-/// event holds the queue so a later removal cannot overtake an earlier change (or the
-/// reverse) for the same tree.
-fn flush_paused_vfs_events(state: &mut GlobalState) -> Result<()> {
-    if !state.vfs_done || state.pending_vfs_events.is_empty() {
-        return Ok(());
-    }
-    let events = std::mem::take(&mut state.pending_vfs_events);
-    let mut retry = Vec::new();
-    let mut blocked = false;
-    for event in events {
-        if blocked {
-            retry.push(event);
-            continue;
-        }
-        match event {
-            crate::global_state::PendingVfsEvent::Removed(paths) => {
-                let ready = paths.iter().all(|path| {
-                    let plain: &std::path::Path = path.as_ref();
-                    !stdx::read_gate::is_paused(plain)
-                });
-                if ready {
-                    process_removed_recursive(state, paths);
-                } else {
-                    blocked = true;
-                    retry.push(crate::global_state::PendingVfsEvent::Removed(paths));
-                }
-            }
-            crate::global_state::PendingVfsEvent::Loader { changed, mut files } => {
-                let ready = files.iter().all(|(path, _)| {
-                    let plain: &std::path::Path = path.as_ref();
-                    !stdx::read_gate::is_paused(plain)
-                });
-                if !ready {
-                    blocked = true;
-                    retry.push(crate::global_state::PendingVfsEvent::Loader { changed, files });
-                    continue;
-                }
-                if state.metadata_rename.rescan_version.is_some() {
-                    let message = if changed {
-                        vfs::loader::Message::Changed { files }
-                    } else {
-                        vfs::loader::Message::Loaded { files }
-                    };
-                    files = match crate::metadata_rename::runtime::refresh_loader(message) {
-                        vfs::loader::Message::Changed { files }
-                        | vfs::loader::Message::Loaded { files } => files,
-                        _ => unreachable!("refresh_loader preserves loader batch variant"),
-                    };
-                }
-                if changed {
-                    process_changed_files(state, files)?;
-                } else {
-                    let count = files.len();
-                    handle_vfs_msg(state, files, state.vfs_done)?;
-                    tracing::debug!(count, vfs_done = state.vfs_done, "streamed VFS batch");
-                }
-            }
-        }
-    }
-    if !retry.is_empty() {
-        retry.extend(std::mem::take(&mut state.pending_vfs_events));
-        state.pending_vfs_events = retry;
-    }
-    Ok(())
-}
-
-#[allow(
-    dead_code,
-    reason = "standalone entry point kept for tests and callers that flush removal batches on their own"
-)]
-fn flush_paused_removed_recursive(state: &mut GlobalState) {
-    let _ = flush_paused_vfs_events(state);
-}
-
-fn flush_paused_metadata_substrate(state: &mut GlobalState) {
-    if state.pending_paused_metadata_substrate.is_empty() || state.project_roots_paused() {
-        return;
-    }
-    let paths = std::mem::take(&mut state.pending_paused_metadata_substrate);
-    if state.refresh_metadata_substrate(&paths) {
-        for uri in state.opened_document_uris() {
-            crate::handlers::notification::schedule_diagnostics(state, &uri);
-        }
-        state.request_semantic_tokens_refresh();
-    }
-}
-
-fn finish_metadata_rename_scan(state: &mut GlobalState) -> Result<()> {
-    state.metadata_rename.rescan_version = None;
-    crate::handlers::notification::replay_open_documents_after_disk_transaction(state)?;
-    if let Some(writer) = state.metadata_rename.writer.take() {
-        if let Err(error) = crate::metadata_rename::runtime::finish_publication(state, writer) {
-            if let Some(response) = state.metadata_rename.pending_response.take() {
-                state.respond(lsp_server::Response::new_err(
-                    response.id,
-                    lsp_server::ErrorCode::RequestFailed as i32,
-                    format!("recovery_required: {error}"),
-                ));
-            }
-        }
-    }
-    if let Some(response) = state.metadata_rename.pending_response.take() {
-        state.respond(response);
-    }
-    crate::handlers::notification::refresh_after_shared_catch_up(state);
-    Ok(())
-}
-
-/// Documents opened during the load had their dependency preload and diagnostics
-/// deferred, and their semantic tokens declined; replay all three now that
-/// `vfs_done` is set.
-pub(crate) fn replay_documents_opened_during_the_load(state: &mut GlobalState) {
-    for uri in state.mem_docs.uris() {
-        if let Ok(file_id) = state.vfs_file_for_url(&uri) {
-            crate::handlers::notification::preload_dependencies(state, file_id);
-        }
-        crate::handlers::notification::schedule_diagnostics(state, &uri);
-    }
-    state.request_semantic_tokens_refresh();
-}
-
-fn finalize_vfs_load(state: &mut GlobalState) -> Result<()> {
-    let finalize_start = std::time::Instant::now();
-    tracing::info!("VFS loading complete");
-
-    // Boot-phase memory breakdown. Source batches were drained
-    // into Salsa incrementally as they streamed, so the text
-    // high-water (`boot_peak_text_bytes`) stayed near one loader
-    // chunk and this final `process_changes` is a near no-op; the
-    // remaining resident growth is the metadata substrate.
-    let mb = |b: u64| b / (1024 * 1024);
-    let rss_peak = state.boot_peak_rss_bytes;
-    let text_high_water = state.boot_peak_text_bytes;
-
-    state.process_changes(true);
-    let rss_after_load = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-    // Refresh layout signature & colliding EDT filter right before publishing
-    // `BSL_SOURCE_ROOT` and bootstrapping the metadata substrate so markers that
-    // appeared during the initial scan take effect consistently across both.
-    if !state.project_roots_paused()
-        && (!state.root_layout_signature_changed() || !state.reload_project_config())
-    {
-        state.refresh_root_layout_signature();
-    }
-    let root_start = std::time::Instant::now();
-    state.init_source_root();
-    let root_elapsed = root_start.elapsed();
-    let bootstrap_start = std::time::Instant::now();
-    // Reopen the whole-config loader gate closed at
-    // `set_workspace_root`: the bootstrap and warm-up below run
-    // against the now-complete workspace, and the input flip
-    // invalidates anything resolved against the boot-window stub.
-    state.analysis_host.raw_database_mut().set_workspace_load_complete(true);
-    state.bootstrap_metadata_substrate();
-    let bootstrap_elapsed = bootstrap_start.elapsed();
-    let rss_after_substrate = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-    state.report_progress(
-        "Loading",
-        Progress::Report,
-        Some("Loading metadata...".into()),
-        Some(0.95),
-    );
-    let warm_start = std::time::Instant::now();
-    state.warm_metadata_cache();
-    let rss_steady = crate::smoke::read_rss_bytes().unwrap_or(0);
-
-    tracing::info!(
-        source_root_ms = root_elapsed.as_millis() as u64,
-        substrate_ms = bootstrap_elapsed.as_millis() as u64,
-        metadata_warm_ms = warm_start.elapsed().as_millis() as u64,
-        rss_after_substrate_mb = mb(rss_after_substrate),
-        rss_peak_mb = mb(rss_peak),
-        rss_after_load_mb = mb(rss_after_load),
-        rss_steady_mb = mb(rss_steady),
-        text_high_water_mb = mb(text_high_water),
-        metadata_resident_mb = mb(rss_steady.saturating_sub(rss_after_load)),
-        "boot memory profile: source text drained incrementally during load",
-    );
-
-    state.degraded_files_count = state.skipped_bsl.len();
-    let extra_violations = state.assert_total_vfs_invariant();
-    if extra_violations > 0 {
-        tracing::error!(
-            extra_violations,
-            "total-VFS invariant violated unexpectedly — B1/B2-A missed a path",
-        );
-    }
-    if state.degraded_files_count > 0 {
-        tracing::warn!(
-            degraded = state.degraded_files_count,
-            "{} BSL paths skipped (unreadable or non-UTF-8)",
-            state.degraded_files_count,
-        );
-    }
-
-    state.vfs_done = true;
-    state.report_progress("Loading", Progress::End, Some("Done".into()), Some(1.0));
-
-    // Started before the open documents are scheduled, so a form module
-    // opened right after the load does not build the fold on its own worker.
-    state.prime_foreign_handler_bindings();
-
-    replay_documents_opened_during_the_load(state);
-    // Diagnostics for closed files only become available now; nudge a pull-capable
-    // client to re-pull the open document (workspace pull stays unadvertised so a
-    // long-poll client does not stall the open file behind a whole-workspace sweep).
-    state.request_workspace_diagnostic_refresh();
-    // Whole-project coverage for closed files ships as a deferred push batch
-    // (Stream B), started off the critical path now that analysis is ready.
-    state.mark_workspace_batch_dirty();
-
-    tracing::info!(
-        elapsed_ms = finalize_start.elapsed().as_millis() as u64,
-        "vfs_done finalize complete (process_changes + init_source_root + warm_metadata)",
-    );
-    Ok(())
-}
-
-fn flush_paused_config_reload(state: &mut GlobalState) -> Result<()> {
-    if !state.pending_paused_config_reload {
-        return Ok(());
-    }
-    if state.config_reload_paused() || state.has_unreadable_source_root() {
-        return Ok(());
-    }
-    state.pending_paused_config_reload = false;
-    if state.reload_project_config() {
-        state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
-        state.reset_workspace_batch();
-        for uri in state.opened_document_uris() {
-            crate::handlers::notification::schedule_diagnostics(state, &uri);
-        }
-    }
-    Ok(())
-}
-
-fn handle_rescan_required(state: &mut GlobalState) -> Result<()> {
-    if state.config_reload_paused() || state.pending_paused_load_finish.is_some() {
-        state.pending_paused_rescan = true;
-        return Ok(());
-    }
-    run_rescan_required(state)
-}
-
-fn flush_paused_rescan(state: &mut GlobalState) -> Result<()> {
-    if !state.pending_paused_rescan
-        || state.config_reload_paused()
-        || state.pending_paused_load_finish.is_some()
-        || state.metadata_rename.committing()
-    {
-        return Ok(());
-    }
-    state.pending_paused_rescan = false;
-    run_rescan_required(state)
-}
-
-fn has_unloaded_non_utf8_project_config(state: &GlobalState) -> bool {
-    let Some(root) = state.workspace_root.as_deref() else { return false };
-    let vfs = state.vfs.read();
-    project_model::PROJECT_INPUT_FILE_NAMES.iter().any(|name| {
-        let cfg_path = root.join(name);
-        if !cfg_path.is_file() {
-            return false;
-        }
-        let already_in_vfs =
-            vfs.file_id(&vfs::VfsPath::new(&cfg_path)).is_some_and(|id| vfs.exists(id));
-        if already_in_vfs {
-            return false;
-        }
-        match stdx::read_gate::read_unless_paused(&cfg_path) {
-            Ok(Some(bytes)) => std::str::from_utf8(&bytes).is_err(),
-            Ok(None) => false,
-            Err(_) => true,
-        }
-    })
-}
-
-fn run_rescan_required(state: &mut GlobalState) -> Result<()> {
-    let version_before = state.vfs_progress_config_version;
-    let reload_attempts_before = state.config_reload_attempts;
-    let pruned = state.prune_missing_closed_files();
-    let config_reload_attempted = state.config_reload_attempts != reload_attempts_before;
-    let mut reloaded = state.vfs_progress_config_version != version_before;
-    if !reloaded {
-        if state.project.is_some() {
-            if !config_reload_attempted
-                && !state.has_unreadable_source_root()
-                && (state.pending_paused_config_reload
-                    || state.root_layout_signature_changed()
-                    || has_unloaded_non_utf8_project_config(state))
-            {
-                state.pending_paused_config_reload = false;
-                reloaded = state.reload_project_config();
-            }
-            if state.vfs_progress_config_version == version_before {
-                // Re-scan sources and config files under the active project. If
-                // `bsl-analyzer.toml` changed (valid or invalid), its `Loaded` batch
-                // triggers `reload_project_config()` exactly once without duplicate errors.
-                state.configure_loader();
-                reloaded = state.vfs_progress_config_version != version_before;
-            }
-        } else if !config_reload_attempted {
-            reloaded = state.reload_project_config();
-        }
-    }
-    if pruned || reloaded {
-        state.supersede_call_hierarchy_index(base_db::SourceRootId(0));
-        state.reset_workspace_batch();
-        for uri in state.opened_document_uris() {
-            crate::handlers::notification::schedule_diagnostics(state, &uri);
-        }
-    }
-    Ok(())
-}
-
-fn flush_paused_load_finish(state: &mut GlobalState) -> Result<()> {
-    if state.pending_paused_load_finish.is_none() || state.project_roots_paused() {
-        return Ok(());
-    }
-    let transaction_scan_finished = state.pending_paused_load_finish.take().unwrap_or(false);
-    finalize_vfs_load(state)?;
-    flush_paused_vfs_events(state)?;
-    if transaction_scan_finished {
-        finish_metadata_rename_scan(state)?;
-    }
-    Ok(())
-}
-
-fn flush_paused_metadata_rename_rescan(state: &mut GlobalState) -> Result<()> {
-    if !state.pending_paused_metadata_rename_rescan || state.project_roots_paused() {
-        return Ok(());
-    }
-    state.pending_paused_metadata_rename_rescan = false;
-    if std::mem::take(&mut state.pending_paused_rescan) {
-        state.prune_missing_closed_files();
-    }
-    if let Some(root) = state.workspace_root.clone() {
-        state.set_workspace_root(root)?;
-        state.metadata_rename.rescan_version = Some(state.vfs_progress_config_version);
-    }
-    Ok(())
-}
-
-fn flush_paused_watch_only(state: &mut GlobalState) -> Result<()> {
-    if state.pending_paused_watch_only.is_empty() {
-        return Ok(());
-    }
-    let pending = std::mem::take(&mut state.pending_paused_watch_only);
-    let (ready, mut retry): (Vec<_>, Vec<_>) = pending.into_iter().partition(|path| {
-        let plain: &std::path::Path = path.as_ref();
-        !stdx::read_gate::is_paused(plain)
-    });
-    if !ready.is_empty() {
-        process_watch_only(state, ready)?;
-    }
-    if !retry.is_empty() {
-        retry.extend(std::mem::take(&mut state.pending_paused_watch_only));
-        state.pending_paused_watch_only = retry;
-    }
-    Ok(())
-}
-
-pub(crate) fn process_watch_only(
-    state: &mut GlobalState,
-    files: Vec<paths::AbsPathBuf>,
-) -> Result<()> {
-    const VFS_WATCH_ONLY_BATCH: usize = 64;
-    // A batch the loader produced under the previous configuration can still
-    // arrive after a reload; the current exclusions decide.
-    let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
-    let baseline_paths = state.diagnostics_baseline.observation_paths();
-    let dependency_roots = state
-        .project
-        .as_ref()
-        .map(|project| project.semantic_dependency_roots())
-        .unwrap_or_default();
-    let workspace_root = state.workspace_root.clone();
-    let is_priority_ext_dir = |path: &std::path::Path| {
-        workspace_root.as_deref().is_some_and(|root| {
-            let Some(rel) = stdx::path_exclusion::strip_within(path, root) else {
-                return false;
-            };
-            let mut comps = rel.components().filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str(),
-                _ => None,
-            });
-            let (first, second, third) = (comps.next(), comps.next(), comps.next());
-            if third.is_some() {
-                return false;
-            }
-            if matches!(
-                (first, second),
-                (Some("cfe" | "epf" | "erf" | "Расширения"), None)
-                    | (Some("src"), Some("cfe" | "epf" | "erf"))
-            ) {
-                return true;
-            }
-            if !cfg!(any(windows, target_os = "macos")) {
-                return false;
-            }
-            match (first, second) {
-                (Some(a), None) => {
-                    a.eq_ignore_ascii_case("cfe")
-                        || a.eq_ignore_ascii_case("epf")
-                        || a.eq_ignore_ascii_case("erf")
-                        || stdx::case::eq_ignore_case(a, "Расширения")
-                }
-                (Some(a), Some(b)) => {
-                    a.eq_ignore_ascii_case("src")
-                        && (b.eq_ignore_ascii_case("cfe")
-                            || b.eq_ignore_ascii_case("epf")
-                            || b.eq_ignore_ascii_case("erf"))
-                }
-                _ => false,
-            }
-        })
-    };
-    let files: Vec<_> = files
-        .into_iter()
-        .filter(|path| {
-            is_priority_ext_dir(path.as_ref())
-                || !state.is_source_excluded(path.as_ref(), &mut resolved)
-        })
-        .filter(|path| {
-            let path: &std::path::Path = path.as_ref();
-            project_model::is_metadata_path(path)
-                || bsl_metadata::source_layout::is_vendor_support_path(path)
-                || is_priority_ext_dir(path)
-                || (project_model::is_bsl_source_path(path)
-                    && dependency_roots.iter().any(|root| path.starts_with(root)))
-                || baseline_paths.iter().any(|baseline| baseline == path)
-        })
-        .collect();
-    let count = files.len();
-    for chunk in files.chunks(VFS_WATCH_ONLY_BATCH) {
-        let mut vfs = state.vfs.write();
-        for path in chunk {
-            vfs.register_watch_only(vfs::VfsPath::new(path.as_path()));
-        }
-    }
-    // Metadata XML is watch-only (content not loaded into Salsa), so its
-    // edits arrive here, NOT through `process_changes`. After the initial
-    // scan these are live changes — e.g. a `git pull` touching XML —
-    // each of which invalidates the configuration of its owning root.
-    // Refresh open documents so their diagnostics reflect the new metadata.
-    if state.vfs_done {
-        let changed: Vec<std::path::PathBuf> = files
-            .iter()
-            .filter(|path| {
-                let path: &std::path::Path = path.as_ref();
-                !baseline_paths.iter().any(|baseline| baseline == path)
-            })
-            .map(|path| AsRef::<std::path::Path>::as_ref(path).to_path_buf())
-            .collect();
-        let baseline_changed = changed.len() != files.len() && state.reload_diagnostics_baseline();
-        if baseline_changed {
-            state.reset_workspace_batch();
-        }
-        // Per-MDO substrate: re-discover the affected roots and re-read only
-        // the changed/new XML, so resolve_metadata_object reflects the edit at
-        // MDO granularity (and a disk-backed file_text never reads stale bytes).
-        if baseline_changed || !changed.is_empty() {
-            state.analysis_host.request_cancellation();
-        }
-        if !changed.is_empty() {
-            state.refresh_metadata_substrate(&changed);
-            // Coarse path: load_configuration is still the authoritative consumer
-            // until the per-MDO resolvers are migrated, so keep bumping its root.
-            state
-                .analysis_host
-                .raw_database_mut()
-                .bump_config_for_paths(changed.iter().map(|p| p.as_path()));
-            let is_external_root_direct_xml = |path: &std::path::Path| {
-                state
-                    .project
-                    .as_ref()
-                    .is_some_and(|project| project.is_external_root_competing_xml(path))
-            };
-            if changed.iter().any(|path| {
-                bsl_metadata::source_layout::is_configuration_descriptor_path(path)
-                    || bsl_metadata::source_layout::is_vendor_support_path(path)
-                    || bsl_metadata::source_layout::is_edt_project_manifest_path(path)
-                    || bsl_metadata::external_object::is_edt_external_descriptor_path(path)
-                    || is_external_root_direct_xml(path)
-                    || is_priority_ext_dir(path)
-            }) {
-                if state.config_reload_paused() {
-                    // Any paused project root could block descriptor reads or
-                    // project reload on the event loop; defer until unpaused.
-                    state.pending_paused_config_reload = true;
-                } else if state.root_layout_signature_changed() {
-                    state.reload_project_config();
-                } else {
-                    state.apply_configuration_xml_settings();
-                    crate::features_state::apply_vendor_support_to_db(
-                        state.analysis_host.raw_database_mut(),
-                        state.project.as_ref(),
-                    );
-                    state.rederive_diagnostics_ordinary_app_support();
-                }
-            }
-            state.supersede_call_hierarchy_index(base_db::BSL_SOURCE_ROOT);
-        }
-        if baseline_changed || !changed.is_empty() {
-            let uris = state.opened_document_uris();
-            if baseline_changed {
-                invalidate_diagnostics(state, &uris);
-            }
-            for uri in uris {
-                crate::handlers::notification::schedule_diagnostics(state, &uri);
-            }
-            // The cancellation above dropped in-flight semantic-tokens requests.
-            state.request_semantic_tokens_refresh();
-        }
-        if baseline_changed {
-            state.mark_workspace_batch_dirty();
-            state.request_workspace_diagnostic_refresh();
-        }
-    }
-    tracing::debug!(count, vfs_done = state.vfs_done, "registered WatchOnly batch",);
-    Ok(())
-}
-
-fn process_removed_recursive(state: &mut GlobalState, paths: Vec<paths::AbsPathBuf>) {
-    // A removed directory subtree (a watch backend reported only the
-    // directory, not each child). Expand it against the file set and
-    // tombstone descendants; ignore during the initial scan.
-    if !state.vfs_done {
-        return;
-    }
-    let n = paths.len();
-    let bsl_removed = state.remove_directories(&paths);
-    // A removed subtree can also drop metadata MDOs; re-discovering the
-    // owning roots tombstones them from the per-MDO listings.
-    let removed: Vec<std::path::PathBuf> =
-        paths.iter().map(|p| AsRef::<std::path::Path>::as_ref(p).to_path_buf()).collect();
-    let meta_changed = state.refresh_metadata_substrate(&removed);
-    if state.config_reload_paused() {
-        state.pending_paused_config_reload = true;
-    } else if state.root_layout_signature_changed() {
-        state.reload_project_config();
-    } else if meta_changed {
-        state.apply_configuration_xml_settings();
-        crate::features_state::apply_vendor_support_to_db(
-            state.analysis_host.raw_database_mut(),
-            state.project.as_ref(),
-        );
-        state.rederive_diagnostics_ordinary_app_support();
-    }
-    if bsl_removed || meta_changed {
-        for uri in state.opened_document_uris() {
-            crate::handlers::notification::schedule_diagnostics(state, &uri);
-        }
-        state.request_semantic_tokens_refresh();
-    }
-    tracing::info!(removed_paths = n, "processed removed directory subtree");
-}
-
-fn flush_paused_view_config(state: &mut GlobalState) {
-    if !state.pending_paused_view_config || state.project_roots_paused() {
-        return;
-    }
-    state.pending_paused_view_config = false;
-    state.refresh_root_layout_signature();
-    state.update_diagnostics_config();
-    state.update_features_config();
-}
-
-fn paused_work_pending(state: &GlobalState) -> bool {
-    state.pending_paused_workspace_open.is_some()
-        || state.pending_paused_exclusions_refresh
-        || !state.pending_paused_watch_only.is_empty()
-        || (state.pending_paused_config_reload && !state.has_unreadable_source_root())
-        || (state.pending_paused_rescan && !state.metadata_rename.committing())
-        || state.pending_paused_view_config
-        || state.pending_paused_load_finish.is_some()
-        || state.pending_paused_metadata_rename_rescan
-        || state.pending_paused_metadata_rename_completion.is_some()
-        || !state.pending_vfs_events.is_empty()
-        || !state.pending_paused_metadata_substrate.is_empty()
-        || (state.scope_build_queued && (state.project_roots_paused() || state.scope_build_paused))
-}
-
-fn invalidate_diagnostics(state: &mut GlobalState, uris: &[lsp_types::Url]) {
-    for uri in uris {
-        if let Some(token) = state.diagnostics_tokens.remove(uri) {
-            token.cancel();
-        }
-        *state.diagnostics_generation.entry(uri.clone()).or_default() += 1;
-    }
-}
-
-fn refresh_shared_readiness(state: &mut GlobalState) -> bool {
-    let first_ready_generation = state.shared_owner_generation.is_none();
-    let readiness = state.analysis_host.owner().map(|owner| owner.readiness());
-    match readiness {
-        Some(mcp_server::WorkspaceReadiness::Ready { generation }) => {
-            state.shared_configuration_error = None;
-            if state.shared_owner_generation != Some(generation) {
-                state.shared_owner_generation = Some(generation);
-                state.mark_shared_view_changed();
-            }
-            state.ensure_shared_view();
-            if let Some(view) = state.analysis_host.view() {
-                state.shared_seed_queued =
-                    !(state.shared_view_seeded && view.generation() == generation);
-            }
-            state.vfs_done = state.shared_view_seeded
-                && (!state.analysis_host.is_worktree()
-                    || state
-                        .analysis_host
-                        .view()
-                        .is_some_and(|view| view.generation() == generation));
-        }
-        Some(mcp_server::WorkspaceReadiness::Frozen { generation, error }) => {
-            if state.shared_configuration_error.as_ref() != Some(&error) {
-                state.show_error_message(error.clone());
-                state.shared_configuration_error = Some(error);
-            }
-            state.shared_owner_generation = Some(generation);
-            state.ensure_shared_view();
-            state.shared_seed_queued = !state.shared_view_seeded
-                || state.analysis_host.view().is_some_and(|view| view.generation() != generation);
-            state.vfs_done = state.shared_view_seeded;
-        }
-        Some(mcp_server::WorkspaceReadiness::RejectedScope(message)) => {
-            if !state.project_rejected {
-                state.show_error_message(message);
-            }
-            state.project_rejected = true;
-            state.vfs_done = false;
-            state.shared_seed_queued = false;
-        }
-        Some(mcp_server::WorkspaceReadiness::Failed(message)) => {
-            if state.analysis_host.is_worktree() {
-                state.shutdown_requested = true;
-            }
-            state.show_error_message(message);
-            state.vfs_done = false;
-            state.shared_seed_queued = false;
-        }
-        _ => state.vfs_done = false,
-    }
-    first_ready_generation && state.vfs_done && state.shared_owner_generation.is_some()
-}
-
-/// Adopt the project the owner accepted, and bring the open documents in line with its
-/// exclusions: the ones it now covers leave the view, the ones it no longer covers return.
-fn apply_shared_project(
-    state: &mut GlobalState,
-    root: std::path::PathBuf,
-    project: project_model::Project,
-) {
-    let first_project = state.project.is_none();
-    state.adopt_shared_project(root, project);
-    crate::handlers::notification::forget_lifted_client_named(state);
-    if first_project {
-        crate::handlers::notification::name_documents_opened_before_the_first_project(state);
-    }
-    let excluded: Vec<_> = state
-        .opened_document_uris()
-        .into_iter()
-        .filter(|uri| crate::handlers::notification::is_excluded_document(state, uri))
-        .collect();
-    for uri in excluded {
-        if let Ok(file_id) = crate::lsp::file_id(state, &uri) {
-            if let Some(view) = state.analysis_host.view_mut() {
-                view.close(file_id);
-            }
-            state.open_files.remove(&file_id);
-        }
-        crate::handlers::notification::withdraw_document_diagnostics(state, &uri);
-    }
-    readmit_shared_documents(state);
-    state.sync_detached_sources();
-}
-
-/// Put back into the view the open documents the exclusions no longer cover, with the
-/// editor's buffer as their text: one taken out by an earlier exclusion and one opened while
-/// it was in force alike. Only didOpen otherwise puts a document into the view.
-fn readmit_shared_documents(state: &mut GlobalState) {
-    for uri in state.opened_document_uris() {
-        if crate::handlers::notification::is_excluded_document(state, &uri) {
-            continue;
-        }
-        if state.open_file_uri_ids.get(&uri).is_some_and(|id| state.open_files.contains(id)) {
-            continue;
-        }
-        let Some(text) = state.mem_docs.get(&uri) else { continue };
-        match state.vfs_file_for_url(&uri) {
-            Ok(file_id) => {
-                crate::handlers::notification::open_shared_document(state, &uri, file_id, &text)
-            }
-            Err(error) => {
-                tracing::warn!(%uri, %error, "cannot readmit a no longer excluded document")
-            }
-        }
-    }
-}
-
-/// Whether a real panic in the store could have reached a job dispatched at `dispatched`.
-fn panic_in_store_since(state: &GlobalState, dispatched: DispatchStamp) -> bool {
-    crate::panic_watch::panicked_in(state.analysis_host.raw_database(), dispatched.revision)
-}
-
-pub(crate) fn handle_task(state: &mut GlobalState, task: crate::global_state::Task) -> Result<()> {
-    use crate::global_state::Task;
-
-    match task {
-        Task::PlatformHelpLoaded { workspace_root, initial_exclusions } => {
-            crate::help_bootstrap::open_workspace(state, workspace_root, initial_exclusions);
-        }
-        Task::DiskReadCompleted { epoch, task, cancelled } => {
-            let read = state.try_disk_read().ok();
-            let current_view = matches!(&*task, Task::SharedWorkspaceSeedReady { .. })
-                || state.analysis_host.view().is_none_or(|view| {
-                    state.analysis_host.accepts_worktree_generation(view.generation())
-                });
-            if current_view
-                && read.as_ref().is_some_and(|read| read.epoch() == epoch && read.is_current())
-            {
-                return handle_task(state, *task);
-            }
-            match &*cancelled {
-                Task::SharedMetadataWarmed { .. } => {
-                    state.shared_metadata_warm_in_flight = false;
-                    state.shared_metadata_warm_pending = true;
-                    state.shared_metadata_warm_parked_at = None;
-                    return Ok(());
-                }
-                Task::ForeignHandlerBindingsPrimed { .. } => {
-                    state.foreign_bindings_priming.in_flight = false;
-                    state.foreign_bindings_priming.pending = true;
-                    state.foreign_bindings_priming.parked_at = None;
-                    return Ok(());
-                }
-                Task::WorkspaceBatchChunk { .. } => {
-                    state.workspace_batch_in_flight = false;
-                    state.workspace_batch_token = None;
-                    return Ok(());
-                }
-                Task::SharedWorkspaceSeedReady { .. } => {
-                    // A cancelled seed releases the one-per-session slot even when its
-                    // epoch was already replaced: the replacement view still owes a seed.
-                    *state.shared_seed_snapshot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    state.shared_seed_running = false;
-                    state.shared_seed_queued = true;
-                    return Ok(());
-                }
-                Task::AnalysisScopeReady { generation, .. } => {
-                    state.abort_scope_build(*generation);
-                    return Ok(());
-                }
-                Task::CallHierarchyIndexSuperseded { source_root, generation, .. }
-                    if state.call_hierarchy_index.is_building(*source_root, *generation)
-                        || state
-                            .call_hierarchy_index
-                            .is_ready_generation(*source_root, *generation) =>
-                {
-                    state.supersede_call_hierarchy_index(*source_root);
-                }
-                _ => {}
-            }
-            return handle_task(state, *cancelled);
-        }
-        Task::SharedWorkspaceChanged { generation } => {
-            state.shared_generation_pending.store(false, std::sync::atomic::Ordering::Release);
-            tracing::debug!(generation, "shared disk workspace generation changed");
-            if let (Some(owner), Some(root)) =
-                (state.analysis_host.owner().cloned(), state.workspace_root.clone())
-            {
-                if let mcp_server::WorkspaceRead::Ready(project) = owner.project() {
-                    apply_shared_project(state, root, project);
-                }
-            }
-            let changed = state.shared_view_seeded && state.analysis_host.catch_up();
-            if changed {
-                state.shared_view_seeded = true;
-            }
-            // A new owner generation is a disk change, possibly a checkout that moved the
-            // git state the vendor-diff scope was computed against.
-            state.request_scope_rebuild();
-            state.maybe_spawn_scope_build();
-            let first_ready_generation = refresh_shared_readiness(state);
-            if changed && state.vfs_done {
-                crate::handlers::notification::refresh_after_shared_catch_up(state);
-            } else if first_ready_generation {
-                state.request_semantic_tokens_refresh();
-            }
-        }
-        Task::SharedWorkspaceSeedReady { epoch } => {
-            state.shared_seed_running = false;
-            let prepared = {
-                state
-                    .shared_seed_snapshot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-            };
-            if epoch == state.shared_view_epoch {
-                let mut published = false;
-                let owner_had_no_snapshot = prepared.is_none();
-                if let Some((prepared_epoch, view)) = prepared {
-                    if prepared_epoch == epoch
-                        && state.analysis_host.accepts_worktree_generation(view.generation())
-                    {
-                        state.analysis_host.request_cancellation();
-                        if let Some(current) = state.analysis_host.view_mut() {
-                            if current.replace_from_prepared(view) {
-                                published = true;
-                                state.shared_view_seeded = true;
-                                state.mark_shared_view_changed();
-                                if std::env::var_os("BSL_SHARED_BACKEND_MARKERS").is_some() {
-                                    tracing::info!(
-                                        target: "bsl_analyzer::shared_backend",
-                                        event = "lsp_editor_view_seed_published",
-                                        epoch,
-                                        "shared LSP editor view seed published"
-                                    );
-                                }
-                            }
-                        }
-                        state.apply_view_configs_or_defer();
-                    }
-                }
-                if state.shared_view_seeded {
-                    state.analysis_host.catch_up();
-                }
-                let superseded_by_wake = state.shared_seed_queued;
-                refresh_shared_readiness(state);
-                // A frozen owner — kept on its last good configuration while a broken one
-                // is in place — can have no snapshot to give while it reloads. Asking again
-                // at once would start a seed thread on every turn of the loop; its next
-                // publication asks instead. Preserve a wake that arrived while this empty
-                // seed was in flight so a newly published frozen snapshot is not lost.
-                let frozen = state.analysis_host.owner().is_some_and(|owner| {
-                    matches!(owner.readiness(), mcp_server::WorkspaceReadiness::Frozen { .. })
-                });
-                if owner_had_no_snapshot
-                    && frozen
-                    && !state.shared_view_seeded
-                    && !superseded_by_wake
-                {
-                    state.shared_seed_queued = false;
-                }
-                // A shared session has no loader, so its seed stands where the standalone
-                // load's end stands: the priming starts before the documents are scheduled.
-                // After the settings and the catch-up above, as the warm-up below is.
-                if published && state.vfs_done {
-                    state.prime_foreign_handler_bindings();
-                }
-                if state.vfs_done {
-                    for uri in state.opened_document_uris() {
-                        crate::handlers::schedule_diagnostics(state, &uri);
-                    }
-                    state.request_semantic_tokens_refresh();
-                }
-                // After the settings and the catch-up above: each is a write to the new
-                // storage and would cancel a warm-up already running.
-                if published {
-                    state.warm_shared_view_metadata();
-                }
-            }
-        }
-        Task::DiagnosticsReady { uri, diagnostics, version, generation, completed_at } => {
-            let current = state.diagnostics_generation.get(&uri).copied().unwrap_or(0);
-            // The latest schedule has finished, so its token no longer marks work in flight.
-            if generation == current {
-                state.diagnostics_tokens.remove(&uri);
-            }
-            // Publish only the latest schedule for this uri (`== current`) and only
-            // while it is still open — a result that finished after the document was
-            // closed must not be published for a closed file.
-            if generation == current && state.mem_docs.get_version(&uri) == Some(version) {
-                let publish_delay_ms = completed_at.elapsed().as_millis() as u64;
-                let diagnostic_count = diagnostics.len();
-                let allocated_mb = profile::memory_usage().allocated.megabytes();
-                tracing::info!(
-                    %uri,
-                    generation,
-                    publish_delay_ms,
-                    diagnostic_count,
-                    allocated_mb,
-                    "publishing diagnostics",
-                );
-                let params = lsp_types::PublishDiagnosticsParams {
-                    uri,
-                    diagnostics,
-                    version: Some(version),
-                };
-                let notification =
-                    Notification::new("textDocument/publishDiagnostics".to_string(), params);
-                state.sender.send(notification.into())?;
-            } else {
-                tracing::debug!(generation, current, "discarding stale diagnostics");
-            }
-        }
-        Task::DiagnosticsIncomplete { uri, reason, version, generation, completed_at } => {
-            let is_current = state.diagnostics_generation.get(&uri) == Some(&generation)
-                && state.mem_docs.get_version(&uri) == Some(version);
-            if is_current {
-                state.diagnostics_tokens.remove(&uri);
-            }
-            if is_current {
-                tracing::warn!(
-                    %uri,
-                    ?reason,
-                    elapsed_ms = completed_at.elapsed().as_millis() as u64,
-                    "not publishing incomplete diagnostics; preserving the last complete result",
-                );
-                let params = lsp_types::LogMessageParams {
-                    typ: lsp_types::MessageType::WARNING,
-                    message: format!(
-                        "Diagnostics for {uri} are incomplete ({reason:?}); preserving the last complete result"
-                    ),
-                };
-                let notification = Notification::new("window/logMessage".to_string(), params);
-                state.sender.send(notification.into())?;
-            }
-        }
-        Task::DiagnosticsCancelled { uri, version, generation, kind, dispatched, completed_at } => {
-            tracing::debug!(
-                generation,
-                ?kind,
-                publish_delay_ms = completed_at.elapsed().as_millis() as u64,
-                "diagnostics cancelled",
-            );
-            if state.diagnostics_generation.get(&uri) == Some(&generation) {
-                state.diagnostics_tokens.remove(&uri);
-            }
-            // Batch LRU writes can cancel the latest open-buffer diagnostics too. So can a
-            // write that unwinds whoever owns a query this job waits on, the fold's priming
-            // among them: the waiter gets `PropagatedPanic` whatever unwound the owner, and
-            // only the panic stamp tells that from a real panic, which must not be retried.
-            let retried = match kind {
-                salsa::Cancelled::PendingWrite | salsa::Cancelled::Local => true,
-                salsa::Cancelled::PropagatedPanic => !panic_in_store_since(state, dispatched),
-                _ => false,
-            };
-            if retried
-                && state.diagnostics_generation.get(&uri) == Some(&generation)
-                && state.mem_docs.get_version(&uri) == Some(version)
-            {
-                // A pending write from a closed file read from disk that drifted from its
-                // revision, with no write since, would unwind a re-dispatch now the same
-                // way, and so would a waiter's unwind behind it. It waits for the revision
-                // to move or for an idle tick. An LRU eviction cuts the same way without a
-                // drift and is retried at once.
-                let now = DispatchStamp::of(state.analysis_host.raw_database());
-                if !matches!(kind, salsa::Cancelled::Local) && now.drifted_since(dispatched) {
-                    state.parked_diagnostics.insert(uri, now.revision);
-                } else {
-                    state.enqueue_pending_diagnostics(uri);
-                }
-            }
-        }
-        Task::SharedMetadataWarmed { cancelled, local } => {
-            tracing::debug!(cancelled, "shared editor storage metadata warm-up ended");
-            state.shared_metadata_warm_in_flight = false;
-            // What it had parsed before the write stays memoised, so another run continues
-            // from there. A cut by a disk read that drifted from its revision, with no write
-            // since and other than the loop's own local cancel, unwinds another run the same
-            // way until the change is applied, so it waits for the revision to move (or for
-            // an idle tick) instead of restarting at once.
-            if cancelled {
-                state.shared_metadata_warm_pending = true;
-                let now = state.dispatch_stamp();
-                if !local
-                    && state.shared_metadata_warm_started.is_some_and(|s| now.drifted_since(s))
-                {
-                    state.shared_metadata_warm_parked_at = Some(now.revision);
-                }
-            }
-            state.start_shared_metadata_warmup();
-        }
-        Task::ForeignHandlerBindingsPrimed { cut } => {
-            state.foreign_bindings_priming.in_flight = false;
-            // What it computed before the cut stays memoised, so another run continues from
-            // there, and the document whose open or edit cut it can read the fold sooner. A
-            // cut by a disk read that drifted from its revision, with no write since and
-            // other than the loop's own local cancel, unwinds another run the same way, so
-            // it waits for the revision to move (or for an idle tick). After a real panic
-            // the first form module meets it at its own boundary.
-            let started = state.foreign_bindings_priming.started;
-            let again = match &cut {
-                Some(salsa::Cancelled::PropagatedPanic) => {
-                    started.is_some_and(|started| !panic_in_store_since(state, started))
-                }
-                Some(salsa::Cancelled::PendingWrite | salsa::Cancelled::Local) => true,
-                _ => false,
-            };
-            if again {
-                state.foreign_bindings_priming.pending = true;
-                let now = state.dispatch_stamp();
-                if !matches!(cut, Some(salsa::Cancelled::Local))
-                    && started.is_some_and(|started| now.drifted_since(started))
-                {
-                    state.foreign_bindings_priming.parked_at = Some(now.revision);
-                }
-            }
-            state.start_foreign_handler_bindings_priming();
-        }
-        Task::DependenciesPreloaded { file_id, count } => {
-            tracing::debug!(file_id = file_id.0, count, "dependencies preloaded");
-            state.preload_tokens.remove(&file_id);
-            state.preload_external_tokens.remove(&file_id);
-        }
-        Task::LatencyRequestFinished { key, outcome } => {
-            handle_latency_request_finished(state, key, outcome)?;
-        }
-        Task::PreloadExternalFiles { files } => {
-            use salsa::Database as _;
-            if files.is_empty() {
-                return Ok(());
-            }
-            // Cache warming only — when the pool is saturated, skip it rather
-            // than park the event loop in the bounded job queue.
-            if !state.task_pool.pool.has_capacity() {
-                tracing::debug!("task pool saturated; external preload skipped");
-                return Ok(());
-            }
-            let Ok(disk_read) = state.prepare_disk_read() else { return Ok(()) };
-            // Queued before a reload may have excluded some of them: an excluded file is
-            // not warmed, whatever id it still carries.
-            let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
-            let files: Vec<_> = files
-                .into_iter()
-                .filter(|&file_id| !state.is_file_id_excluded(file_id, &mut resolved))
-                .collect();
-            if files.is_empty() {
-                return Ok(());
-            }
-            let file_count = files.len();
-            let file_ids: Vec<u32> = files.iter().map(|f| f.0).collect();
-            tracing::debug!(?file_ids, "preloading external files from semantic highlighting");
-
-            let analysis = state.analysis_host.analysis();
-            disk_read.register_cancel(analysis.database().cancellation_token());
-            let task = analysis.warm_caches_task(&files);
-            disk_read.register_cancel(task.cancellation_token());
-            let first_file = files[0];
-
-            if let Some(prev) = state.preload_external_tokens.remove(&first_file) {
-                prev.cancel();
-            }
-            state.preload_external_tokens.insert(first_file, task.cancellation_token());
-
-            let analysis_guard = state.note_analysis_spawned();
-            let spawned = state.task_pool.pool.try_spawn(move || {
-                let _disk_read = disk_read;
-                let _analysis_guard = analysis_guard;
-                let count = match salsa::Cancelled::catch(std::panic::AssertUnwindSafe(|| {
-                    task.run()
-                })) {
-                    Ok(count) => {
-                        tracing::debug!(count = file_count, "external files preloaded");
-                        count
-                    }
-                    Err(_) => {
-                        tracing::debug!(file_id = first_file.0, "external file preload cancelled");
-                        0
-                    }
-                };
-                Task::DependenciesPreloaded { file_id: first_file, count }
-            });
-            if spawned.is_err() {
-                // Unreachable after the capacity check above; a skipped warm-up
-                // costs only latency.
-                tracing::debug!(
-                    file_id = first_file.0,
-                    "task pool rejected external preload job; skipped"
-                );
-                state.preload_external_tokens.remove(&first_file);
-            }
-        }
-        Task::AnalysisProgressTick { epoch } => {
-            state.handle_analysis_progress_tick(epoch);
-        }
-        Task::AnalysisJobFinished => {
-            state.note_analysis_finished();
-        }
-        Task::DiagnosticsBaselineRecheck { hold } => {
-            if state.recheck_diagnostics_baseline(hold) {
-                answer_from_the_reloaded_baseline(state);
-            }
-        }
-        Task::AnalysisScopeReady { generation, result, identity } => {
-            state.handle_analysis_scope_ready(generation, result, identity);
-        }
-        Task::WorkspaceBatchChunk { generation, outcome } => {
-            apply_workspace_batch_completion(state, generation, outcome)?;
-        }
-        Task::CallHierarchyIndexBuilt { source_root, generation, index } => {
-            if !state.call_hierarchy_index.is_ready_generation(source_root, generation)
-                && !state.call_hierarchy_index.publish(source_root, generation, index)
-            {
-                tracing::debug!(?source_root, generation, "discarding stale call hierarchy index");
-            }
-        }
-        Task::CallHierarchyIndexFailed { source_root, generation, reason } => {
-            if !state.call_hierarchy_index.fail(source_root, generation, reason) {
-                tracing::debug!(
-                    ?source_root,
-                    generation,
-                    "discarding stale call hierarchy failure"
-                );
-            }
-        }
-        Task::CallHierarchyIndexSuperseded { source_root, generation, reason } => {
-            tracing::debug!(?source_root, generation, reason, "call hierarchy index superseded");
-            if state.call_hierarchy_index.finish_superseded(source_root, generation) {
-                state.schedule_call_hierarchy_index_build(source_root);
-            }
-        }
-        Task::CallHierarchyIndexBuildRequested { source_root, generation } => {
-            if state.call_hierarchy_index.is_prepared(source_root, generation) {
-                tracing::debug!(
-                    ?source_root,
-                    generation,
-                    "scheduling prepared call hierarchy index"
-                );
-                state.schedule_call_hierarchy_index_build(source_root);
-            } else {
-                tracing::debug!(
-                    ?source_root,
-                    generation,
-                    "discarding stale call hierarchy prepare"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn background_task_ref(task: &crate::global_state::Task) -> &crate::global_state::Task {
-    match task {
-        crate::global_state::Task::DiskReadCompleted { task, .. } => background_task_ref(task),
-        task => task,
-    }
-}
-
-const MAX_LATENCY_ATTEMPTS: u8 = 3;
-
-fn handle_latency_request_finished(
-    state: &mut GlobalState,
-    key: RequestAttemptKey,
-    mut outcome: LatencyAttemptOutcome,
-) -> Result<()> {
-    let Some(lifecycle) = state.request_lifecycles.get(&key.id) else {
-        tracing::debug!(request_id = ?key.id, generation = key.generation, attempt = key.attempt, "discarding completion without a live request");
-        return Ok(());
-    };
-    if lifecycle.generation != key.generation
-        || lifecycle.attempt != key.attempt
-        || lifecycle.phase != RequestLifecyclePhase::Running
-    {
-        tracing::debug!(
-            request_id = ?key.id,
-            generation = key.generation,
-            attempt = key.attempt,
-            "discarding stale latency completion"
-        );
-        return Ok(());
-    }
-
-    if state.request_token_owners.get(&key.id) == Some(&key) {
-        state.request_token_owners.remove(&key.id);
-        state.request_tokens.remove(&key.id);
-    }
-
-    let client_cancelled = lifecycle.client_cancelled;
-    let method = lifecycle.method.clone();
-    if client_cancelled {
-        finish_latency_request(
-            state,
-            &key,
-            Response::new_err(
-                key.id.clone(),
-                lsp_server::ErrorCode::RequestCanceled as i32,
-                "request cancelled".to_string(),
-            ),
-        );
-        return Ok(());
-    }
-
-    if matches!(&outcome, LatencyAttemptOutcome::Response(response) if response.error.is_none()) {
-        if let Some(&(generation, revision)) = state.shared_request_stamps.get(&key.id) {
-            if let Some(owner) = state.analysis_host.owner() {
-                if let Err(message) = owner.validate_worktree_read() {
-                    let response =
-                        Response::new_err(key.id.clone(), worktree_error_code(&message), message);
-                    finish_latency_request(state, &key, response);
-                    return Ok(());
-                }
-            }
-            if generation != state.shared_request_generation
-                || state.analysis_host.view().is_some_and(|view| {
-                    !state.analysis_host.accepts_worktree_generation(view.generation())
-                })
-            {
-                outcome = LatencyAttemptOutcome::Cancelled {
-                    kind: salsa::Cancelled::PendingWrite,
-                    revision,
-                };
-            }
-        }
-    }
-
-    let response = match outcome {
-        LatencyAttemptOutcome::Response(response) => response,
-        LatencyAttemptOutcome::Cancelled { kind: salsa::Cancelled::Local, .. } => {
-            Response::new_err(
-                key.id.clone(),
-                lsp_server::ErrorCode::RequestCanceled as i32,
-                "request cancelled".to_string(),
-            )
-        }
-        LatencyAttemptOutcome::Cancelled { kind: salsa::Cancelled::PendingWrite, revision } => {
-            let current_revision = state.analysis_host.request_revision();
-            match queue_latency_retry(
-                state,
-                &key,
-                &method,
-                "pending-write",
-                revision,
-                current_revision,
-                false,
-            ) {
-                RetryQueueResult::Queued => return Ok(()),
-                RetryQueueResult::Refused(refusal) => Response::new_err(
-                    key.id.clone(),
-                    lsp_server::ErrorCode::ContentModified as i32,
-                    refusal.message().to_string(),
-                ),
-            }
-        }
-        LatencyAttemptOutcome::Panicked { revision } => {
-            tracing::error!(request_id = ?key.id, method, attempt = key.attempt,
-                revision = ?revision, "propagated LSP unwind followed a real panic");
-            Response::new_err(
-                key.id.clone(),
-                lsp_server::ErrorCode::InternalError as i32,
-                "internal handler panic".to_string(),
-            )
-        }
-        LatencyAttemptOutcome::Cancelled { kind: salsa::Cancelled::PropagatedPanic, revision } => {
-            let current_revision = state.analysis_host.request_revision();
-            match queue_latency_retry(
-                state,
-                &key,
-                &method,
-                "propagated-after-write",
-                revision,
-                current_revision,
-                true,
-            ) {
-                RetryQueueResult::Queued => return Ok(()),
-                RetryQueueResult::Refused(refusal) => Response::new_err(
-                    key.id.clone(),
-                    lsp_server::ErrorCode::ContentModified as i32,
-                    refusal.message().to_string(),
-                ),
-            }
-        }
-        LatencyAttemptOutcome::Cancelled { .. } => Response::new_err(
-            key.id.clone(),
-            lsp_server::ErrorCode::RequestCanceled as i32,
-            "request cancelled".to_string(),
-        ),
-    };
-    finish_latency_request(state, &key, response);
-    Ok(())
-}
-
-fn request_origin_matches(
-    state: &GlobalState,
-    origin: &crate::global_state::RequestOriginGuard,
-) -> bool {
-    let Ok(uri_path) = origin.uri.to_file_path() else {
-        return false;
-    };
-    let Some(project) = state.project.as_ref() else {
-        return false;
-    };
-    let current_source_roots = project.source_roots();
-    let open_file_path = state
-        .open_file_uri_ids
-        .get(&origin.uri)
-        .filter(|file_id| state.open_files.contains(file_id))
-        .and_then(|file_id| {
-            let vfs = state.vfs.read();
-            (file_id.0 < vfs.num_file_ids())
-                .then(|| vfs.file_path(*file_id).as_path().to_path_buf())
-        });
-    let path =
-        crate::workspace::canonicalize_shared_path(open_file_path.as_deref().unwrap_or(&uri_path));
-    let source_eligible = project_model::is_bsl_source_path(&path)
-        && current_source_roots
-            .iter()
-            .any(|root| path.starts_with(crate::workspace::canonicalize_shared_path(root)))
-        && (state.client_named_excluded.contains(&origin.uri)
-            || !project.is_source_excluded(&uri_path));
-    state.mem_docs.identity(&origin.uri) == Some(origin.identity)
-        && state.workspace_root == origin.workspace_root
-        && current_source_roots == origin.source_roots
-        && source_eligible
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryRefusal {
-    MissingOwner,
-    StaleOwner,
-    ClientCancelled,
-    PolicyDisabled,
-    RequestUnavailable,
-    AttemptLimit,
-    /// No open document was captured when the request arrived, so there is nothing
-    /// that proves the original position still means the same thing.
-    UntrackedOrigin,
-    InvalidOrigin,
-    NoNewRevision,
-}
-
-impl RetryRefusal {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::MissingOwner => "missing-owner",
-            Self::StaleOwner => "stale-owner",
-            Self::ClientCancelled => "client-cancelled",
-            Self::PolicyDisabled => "policy-disabled",
-            Self::RequestUnavailable => "request-unavailable",
-            Self::AttemptLimit => "attempt-limit-exhausted",
-            Self::UntrackedOrigin => "untracked-origin",
-            Self::InvalidOrigin => "invalid-origin",
-            Self::NoNewRevision => "no-new-revision",
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::AttemptLimit => "content modified: retry limit exhausted",
-            Self::UntrackedOrigin => "content modified: document is not open in the project",
-            Self::InvalidOrigin => "content modified: document origin changed",
-            Self::PolicyDisabled => "content modified: automatic retry is not permitted",
-            Self::NoNewRevision => "content modified: no newer workspace revision",
-            Self::ClientCancelled => "request cancelled",
-            Self::MissingOwner | Self::StaleOwner => "content modified: request ownership changed",
-            Self::RequestUnavailable => "content modified: original request is unavailable",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryQueueResult {
-    Queued,
-    Refused(RetryRefusal),
-}
-
-fn queue_latency_retry(
-    state: &mut GlobalState,
-    key: &RequestAttemptKey,
-    method: &str,
-    reason: &str,
-    old_revision: salsa::Revision,
-    current_revision: salsa::Revision,
-    requires_new_revision: bool,
-) -> RetryQueueResult {
-    let Some(lifecycle) = state.request_lifecycles.get(&key.id) else {
-        tracing::info!(request_id = ?key.id, method, attempt = key.attempt, reason, refusal = "missing-owner", old_revision = ?old_revision, current_revision = ?current_revision, "latency retry refused");
-        return RetryQueueResult::Refused(RetryRefusal::MissingOwner);
-    };
-    let origin_matches =
-        lifecycle.origin.as_ref().map(|origin| request_origin_matches(state, origin));
-    let refusal = if lifecycle.generation != key.generation
-        || lifecycle.attempt != key.attempt
-        || lifecycle.phase != RequestLifecyclePhase::Running
-    {
-        Some(RetryRefusal::StaleOwner)
-    } else if lifecycle.client_cancelled {
-        Some(RetryRefusal::ClientCancelled)
-    } else if !lifecycle.retry_eligible {
-        Some(RetryRefusal::PolicyDisabled)
-    } else if lifecycle.request.is_none() {
-        Some(RetryRefusal::RequestUnavailable)
-    } else if lifecycle.attempt >= MAX_LATENCY_ATTEMPTS {
-        Some(RetryRefusal::AttemptLimit)
-    } else if origin_matches.is_none() {
-        Some(RetryRefusal::UntrackedOrigin)
-    } else if origin_matches == Some(false) {
-        Some(RetryRefusal::InvalidOrigin)
-    } else if requires_new_revision && current_revision <= old_revision {
-        Some(RetryRefusal::NoNewRevision)
-    } else {
-        None
-    };
-    if let Some(refusal) = refusal {
-        tracing::info!(request_id = ?key.id, method, attempt = key.attempt, reason, refusal = refusal.as_str(), old_revision = ?old_revision, current_revision = ?current_revision, "latency retry refused");
-        return RetryQueueResult::Refused(refusal);
-    }
-
-    let attempt = key.attempt + 1;
-    let lifecycle = state.request_lifecycles.get_mut(&key.id).expect("checked above");
-    lifecycle.attempt = attempt;
-    lifecycle.phase = RequestLifecyclePhase::RetryQueued;
-    lifecycle.retry_origin_revision = Some(old_revision);
-    let retry = RequestAttemptKey { id: key.id.clone(), generation: key.generation, attempt };
-    state.pending_latency_retries.push_back(retry);
-    tracing::info!(
-        request_id = ?key.id,
-        method,
-        attempt,
-        reason,
-        old_revision = ?old_revision,
-        current_revision = ?current_revision,
-        "queued fresh LSP request attempt"
-    );
-    RetryQueueResult::Queued
-}
-
-fn finish_latency_request(state: &mut GlobalState, key: &RequestAttemptKey, response: Response) {
-    if close_latency_lifecycle(state, key) {
-        state.respond(response);
-    }
-}
-
-/// Retire the lifecycle of `key`'s attempt, or report that the attempt is no longer the
-/// current one and its terminal response is stale.
-fn close_latency_lifecycle(state: &mut GlobalState, key: &RequestAttemptKey) -> bool {
-    let current = state.request_lifecycles.get(&key.id).is_some_and(|lifecycle| {
-        lifecycle.generation == key.generation && lifecycle.attempt == key.attempt
-    });
-    if !current {
-        tracing::debug!(request_id = ?key.id, generation = key.generation, attempt = key.attempt, "discarding stale terminal response");
-        return false;
-    }
-
-    state
-        .pending_latency_retries
-        .retain(|pending| pending.id != key.id || pending.generation != key.generation);
-    state.request_lifecycles.remove(&key.id);
-    state.shared_request_stamps.remove(&key.id);
-    if state
-        .request_token_owners
-        .get(&key.id)
-        .is_some_and(|owner| owner.generation == key.generation)
-    {
-        state.request_token_owners.remove(&key.id);
-        state.request_tokens.remove(&key.id);
-    }
-    if state.active_workspace_diagnostic.as_ref() == Some(&key.id) {
-        state.active_workspace_diagnostic = None;
-    }
-    tracing::info!(
-        request_id = ?key.id,
-        generation = key.generation,
-        attempt = key.attempt,
-        "finalized LSP request"
-    );
-    true
-}
-
-pub(crate) fn admit_pending_latency_retries(state: &mut GlobalState) -> Result<()> {
-    while state.task_pool.pool.has_capacity() {
-        let Some(key) = state.pending_latency_retries.pop_front() else {
-            break;
-        };
-        let Some(lifecycle) = state.request_lifecycles.get(&key.id) else {
-            continue;
-        };
-        if lifecycle.generation != key.generation
-            || lifecycle.attempt != key.attempt
-            || lifecycle.phase != RequestLifecyclePhase::RetryQueued
-        {
-            continue;
-        }
-        let client_cancelled = lifecycle.client_cancelled;
-        let origin_matches =
-            lifecycle.origin.as_ref().is_some_and(|origin| request_origin_matches(state, origin));
-        let old_revision = lifecycle.retry_origin_revision;
-        let request = lifecycle.request.clone();
-        let method = lifecycle.method.clone();
-        if client_cancelled {
-            finish_latency_request(
-                state,
-                &key,
-                Response::new_err(
-                    key.id.clone(),
-                    lsp_server::ErrorCode::RequestCanceled as i32,
-                    "request cancelled".to_string(),
-                ),
-            );
-            continue;
-        }
-        if !origin_matches {
-            let current_revision = state.analysis_host.request_revision();
-            let refusal = RetryRefusal::InvalidOrigin;
-            tracing::info!(
-                request_id = ?key.id,
-                method,
-                attempt = key.attempt,
-                reason = "origin-changed-before-admission",
-                refusal = refusal.as_str(),
-                old_revision = ?old_revision.unwrap_or(current_revision),
-                current_revision = ?current_revision,
-                "latency retry refused"
-            );
-            finish_latency_request(
-                state,
-                &key,
-                Response::new_err(
-                    key.id.clone(),
-                    lsp_server::ErrorCode::ContentModified as i32,
-                    refusal.message().to_string(),
-                ),
-            );
-            continue;
-        }
-        let request = request.expect("eligible retry retains request");
-        tracing::info!(
-            request_id = ?key.id,
-            method,
-            attempt = key.attempt,
-            "admitting fresh LSP request attempt"
-        );
-        state.retry_dispatch = Some(key.clone());
-        if let Err(error) = handle_request(state, request) {
-            state.retry_dispatch = None;
-            tracing::warn!(request_id = ?key.id, attempt = key.attempt, ?error, "retry dispatch failed");
-            finish_latency_request(
-                state,
-                &key,
-                Response::new_err(
-                    key.id.clone(),
-                    lsp_server::ErrorCode::ContentModified as i32,
-                    "content modified".to_string(),
-                ),
-            );
-        } else if state.retry_dispatch.take().is_some() {
-            // The dispatcher answered without admitting the attempt (declined while loading
-            // or busy), so only its lifecycle is left to close.
-            close_latency_lifecycle(state, &key);
-        }
-    }
-    Ok(())
-}
-
-/// Chunks the batch may leave un-trimmed while over the memory budget with interactive
-/// analysis in flight, before forcing a trim anyway — so resident memory stays bounded
-/// even under sustained load. Boundaries under budget do not count: skipping their trim
-/// is the intended steady state, not a deferral.
-const WORKSPACE_BATCH_FORCE_TRIM_CHUNKS: u32 = 2;
-
-/// How many times a chunk may unwind on `PropagatedPanic` before it is skipped. A
-/// transient edit-cancellation cascade clears within a retry or two once the edit settles;
-/// a genuine deterministic panic keeps unwinding and is skipped once the budget is spent,
-/// rather than looping forever.
-const WORKSPACE_BATCH_MAX_PROPAGATED_RETRIES: u32 = 3;
-
-/// Handle one chunk of the deferred whole-project batch (Stream B) completing on a
-/// worker. On a computed chunk: publish its diffed diagnostics and advance the sweep. On
-/// a cancellation: keep the plan and retry the same chunk. On a deterministic failure:
-/// skip the chunk. See [`WorkspaceBatchOutcome`].
-fn apply_workspace_batch_completion(
-    state: &mut GlobalState,
-    generation: u64,
-    outcome: crate::global_state::WorkspaceBatchOutcome,
-) -> Result<()> {
-    use crate::global_state::WorkspaceBatchOutcome;
-
-    // The chunk worker has returned, so its snapshot is dropped and the singleton
-    // in-flight flag/token are free again — clear them regardless of the outcome so the
-    // batch never wedges.
-    state.workspace_batch_in_flight = false;
-    state.workspace_batch_token = None;
-
-    // Drop a chunk from a superseded sweep (a reset bumped the generation): the plan is
-    // already gone or replaced, so there is nothing to advance and applying it could
-    // republish diagnostics the new configuration no longer includes.
-    if generation != state.workspace_batch_generation || state.workspace_batch_plan.is_none() {
-        return Ok(());
-    }
-
-    match outcome {
-        // A concurrent edit cancelled this chunk, or a file changed on disk under analysis
-        // (`PendingWrite`). Keep the plan and cursor; the bottom-of-loop dispatch retries
-        // the SAME chunk once the edit settles. Salsa memoization resumes it cheaply. A cut
-        // by a disk read that drifted from its revision, with no write since, would unwind a
-        // re-dispatch now the same way, so the chunk is parked until the revision moves (the
-        // change applied) or an idle tick lifts it. Never skipped: its files are owed
-        // diagnostics of the text on disk.
-        WorkspaceBatchOutcome::Cancelled => {
-            let now = state.dispatch_stamp();
-            let plan = state.workspace_batch_plan.as_mut().expect("plan present after gate");
-            if now.drifted_since(plan.dispatched) {
-                plan.parked_at = Some(now.revision);
-            }
-            Ok(())
-        }
-        // Ambiguous under parallelism: a transient edit-cancellation cascade (retry) or a
-        // real deterministic panic in a shared query (skip). Disambiguate by budget — retry
-        // a few times, and if it keeps unwinding treat it as deterministic and skip. A claim
-        // owner that unwound on a disk read that drifted from its revision, with no write
-        // since, is met again by a re-dispatch at once: the chunk is parked like any drifted
-        // cut, and the budget still counts.
-        WorkspaceBatchOutcome::Propagated { from_claim } => {
-            let now = state.dispatch_stamp();
-            let over_budget = {
-                let plan = state.workspace_batch_plan.as_mut().expect("plan present after gate");
-                plan.chunk_retries += 1;
-                if from_claim && now.drifted_since(plan.dispatched) {
-                    plan.parked_at = Some(now.revision);
-                }
-                plan.chunk_retries > WORKSPACE_BATCH_MAX_PROPAGATED_RETRIES
-            };
-            if over_budget {
-                tracing::warn!(
-                    "workspace batch chunk exceeded propagated-panic retry budget; skipping"
-                );
-                skip_workspace_batch_chunk(state)
-            } else {
-                Ok(())
-            }
-        }
-        // A deterministic panic: skip the chunk rather than retry it forever. Its files
-        // are marked covered first, so finalize keeps their last diagnostics until the
-        // next full sweep instead of reading the skip as "left scope".
-        WorkspaceBatchOutcome::Failed => skip_workspace_batch_chunk(state),
-        WorkspaceBatchOutcome::Computed(items) => {
-            apply_workspace_batch_chunk(state, generation, items)?;
-            advance_workspace_batch(state)
-        }
-    }
-}
-
-/// Advance the sweep past a completed (or skipped) chunk: move the cursor, trim the Salsa
-/// LRU + parser caches when the process is over the sweep's memory budget (deferred
-/// while interactive analysis is in flight — the trim cancels those requests — but
-/// forced periodically and always on finish), and finalize when the file set is
-/// exhausted. The final trim runs once on the shrunk sweep LRU profile, leaving a lean
-/// post-sweep resident set.
-fn advance_workspace_batch(state: &mut GlobalState) -> Result<()> {
-    // `enforce_lru` cancels any in-flight interactive request exactly like an edit and
-    // blocks until their snapshots drop, so only trim when no interactive analysis is in
-    // flight — unless the sweep just finished (final cleanup) or too many over-budget
-    // chunks have gone un-trimmed (memory valve). Computed before the mutable plan
-    // borrow below.
-    let quiescent = state.interactive_analysis_quiescent();
-    let over_budget = {
-        let plan = state.workspace_batch_plan.as_ref().expect("plan present after gate");
-        crate::handlers::workspace_batch::over_mem_budget(plan.mem_budget_mb)
-    };
-
-    let (finished, do_trim) = {
-        let plan = state.workspace_batch_plan.as_mut().expect("plan present after gate");
-        advance_plan_cursor(plan, over_budget, quiescent)
-    };
-
-    if do_trim {
-        // The worker's snapshot is dropped (its return value is the task just handled),
-        // so the exclusive `&mut db` borrow is free. Salsa only trims at a revision
-        // boundary, so without this a whole-corpus sweep accumulates every file's memos
-        // and OOMs (the budget upstream decides *whether* memory needs releasing; this
-        // block is *how*). Also release the parser's thread-local green-node cache on
-        // this thread (the worker released its own before returning).
-        if finished {
-            // Deep final trim: the sweep's parse trees and lowered bodies are pure
-            // batch working set nothing will read again, so this leaves a lean
-            // post-sweep resident set instead of a full interactive window of dead
-            // files. Mid-sweep trims deliberately stay on the interactive caps:
-            // running the whole sweep on the shrunk profile was measured to cost
-            // several percent of wall time (each trim evicts hot shared parses that
-            // the next chunk re-derives) for only a marginal peak reduction.
-            state.analysis_host.enforce_lru(true);
-        } else {
-            state.analysis_host.enforce_lru(false);
-        }
-        syntax::clear_shared_node_cache();
-    }
-
-    if finished {
-        let (files, elapsed_ms) = {
-            let plan = state.workspace_batch_plan.as_ref().expect("plan present");
-            (plan.file_ids.len(), plan.started_at.elapsed().as_millis() as u64)
-        };
-        finalize_workspace_batch(state)?;
-        state.workspace_batch_plan = None;
-        tracing::info!(files, elapsed_ms, "workspace diagnostics batch complete");
-    }
-
-    Ok(())
-}
-
-/// Move the sweep cursor past one completed (or skipped) chunk and decide whether this
-/// boundary trims: always on finish (final cleanup), otherwise only while over the
-/// memory budget — immediately when interactive analysis is quiescent, else once the
-/// deferral valve fills. Boundaries under budget skip the trim by design (the retained
-/// memos accelerate later chunks) and reset the valve rather than counting toward it.
-/// Pure state transition on the plan, so the scheduling matrix is testable with an
-/// injected budget/quiescence signal.
-fn advance_plan_cursor(
-    plan: &mut crate::global_state::WorkspaceBatchPlan,
-    over_budget: bool,
-    quiescent: bool,
-) -> (bool, bool) {
-    plan.next_chunk += 1;
-    plan.chunk_retries = 0;
-    if over_budget {
-        plan.chunks_since_trim += 1;
-    } else {
-        plan.chunks_since_trim = 0;
-    }
-    let finished = plan.next_chunk >= plan.num_chunks;
-    let do_trim = finished
-        || (over_budget
-            && (quiescent || plan.chunks_since_trim >= WORKSPACE_BATCH_FORCE_TRIM_CHUNKS));
-    if do_trim {
-        plan.chunks_since_trim = 0;
-    }
-    (finished, do_trim)
-}
-
-/// Mark the files of the chunk the cursor still points at as covered, then advance.
-/// A skip never computed a report, but the files are still in the frozen plan, so
-/// they did not leave scope: recording them stops finalize from clearing diagnostics
-/// the previous sweep published. A file absent from the plan is not recorded and is
-/// still cleared.
-fn skip_workspace_batch_chunk(state: &mut GlobalState) -> Result<()> {
-    let covered = {
-        let plan = state.workspace_batch_plan.as_ref().expect("plan present after gate");
-        let start = plan.next_chunk * plan.chunk_size;
-        let end = (start + plan.chunk_size).min(plan.file_ids.len());
-        plan.file_ids[start..end]
-            .iter()
-            .filter_map(|file_id| plan.file_paths.url_for_file_id(*file_id).ok())
-            .collect::<Vec<_>>()
-    };
-    state.batch_reported.extend(covered);
-    advance_workspace_batch(state)
-}
-
-/// Reconcile a fully completed sweep: a pushed file this sweep neither reported nor
-/// covered by a skipped chunk is gone from scope (deleted or the scope narrowed), so
-/// clear its stale diagnostics. A skipped chunk stays covered, so its last diagnostics
-/// survive until a later sweep reports the file. Then reset the reported-set.
-fn finalize_workspace_batch(state: &mut GlobalState) -> Result<()> {
-    let stale: Vec<lsp_types::Url> = state
-        .batch_pushed
-        .keys()
-        .filter(|uri| !state.batch_reported.contains(*uri))
-        .cloned()
-        .collect();
-    for uri in stale {
-        state.batch_pushed.remove(&uri);
-        let params =
-            lsp_types::PublishDiagnosticsParams { uri, diagnostics: vec![], version: None };
-        let notification = Notification::new("textDocument/publishDiagnostics".to_string(), params);
-        state.sender.send(notification.into())?;
-    }
-    state.batch_reported.clear();
-    Ok(())
-}
-
-/// Apply one chunk of the deferred whole-project batch (Stream B) on the event-loop
-/// thread, where `mem_docs` and `batch_pushed` are authoritative. A file opened since
-/// the batch started is skipped (the interactive stream owns it); otherwise the file is
-/// pushed only when its diagnostics hash changed, and cleared when it went clean.
-fn apply_workspace_batch_chunk(
-    state: &mut GlobalState,
-    generation: u64,
-    items: Vec<crate::global_state::WorkspaceBatchItem>,
-) -> Result<()> {
-    // Drop a chunk from a superseded sweep (a reset or a newer batch bumped the
-    // generation): applying it could republish diagnostics the current configuration
-    // no longer includes.
-    if generation != state.workspace_batch_generation {
-        return Ok(());
-    }
-    for item in items {
-        // Record every file this sweep reported, so the completion reconcile can clear
-        // entries that vanished from scope (deleted / scope narrowed) between sweeps.
-        state.batch_reported.insert(item.uri.clone());
-        if let Some(reason) = item.incomplete_reason {
-            tracing::warn!(
-                uri = %item.uri,
-                ?reason,
-                "workspace batch is incomplete; preserving the last complete diagnostics",
-            );
-            let params = lsp_types::LogMessageParams {
-                typ: lsp_types::MessageType::WARNING,
-                message: format!(
-                    "Workspace diagnostics for {} are incomplete ({reason:?}); preserving the last complete result",
-                    item.uri
-                ),
-            };
-            let notification = Notification::new("window/logMessage".to_string(), params);
-            state.sender.send(notification.into())?;
-            continue;
-        }
-
-        // Handoff: a file opened mid-batch is served live by the interactive stream,
-        // so the batch does not push it (that would double-report). The URI was
-        // recorded above, which stops finalize from clearing a push the interactive
-        // stream still owns; `handle_did_open` clears that push itself.
-        let opened_file_id = crate::lsp::file_id(state, &item.uri).ok();
-        if state.mem_docs.contains(&item.uri)
-            || opened_file_id.is_some_and(|file_id| state.open_files.contains(&file_id))
-        {
-            continue;
-        }
-
-        if item.diagnostics.is_empty() {
-            // Publish an empty report only to clear a file that previously had some;
-            // never spam clean files that never carried batch diagnostics.
-            if state.batch_pushed.remove(&item.uri).is_some() {
-                let params = lsp_types::PublishDiagnosticsParams {
-                    uri: item.uri,
-                    diagnostics: vec![],
-                    version: None,
-                };
-                let notification =
-                    Notification::new("textDocument/publishDiagnostics".to_string(), params);
-                state.sender.send(notification.into())?;
-            }
-            continue;
-        }
-
-        // Diff-push: republish only when the diagnostics hash moved since the last batch.
-        if state
-            .batch_pushed
-            .get(&item.uri)
-            .is_some_and(|pushed| pushed.result_id == item.result_id)
-        {
-            continue;
-        }
-        state.batch_pushed.insert(
-            item.uri.clone(),
-            crate::global_state::BatchPush { result_id: item.result_id, file_id: opened_file_id },
-        );
-        let params = lsp_types::PublishDiagnosticsParams {
-            uri: item.uri,
-            diagnostics: item.diagnostics,
-            version: None,
-        };
-        let notification = Notification::new("textDocument/publishDiagnostics".to_string(), params);
-        state.sender.send(notification.into())?;
-    }
-    Ok(())
-}
-
-pub(crate) fn handle_vfs_msg(
-    state: &mut GlobalState,
-    files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>,
-    sync_to_salsa: bool,
-) -> Result<()> {
-    use std::sync::Arc;
-
-    const VFS_WRITE_MINI_BATCH: usize = 16;
-
-    let colliding_edt = state.colliding_edt_filter();
-    let mut accepted = Vec::with_capacity(files.len());
-    let mut evicted_colliding: Vec<(paths::AbsPathBuf, vfs::VfsPath)> = Vec::new();
-    let mut protected_updates: Vec<(vfs::VfsPath, Option<ide_host_core::BatchTextSource>)> =
-        Vec::new();
-    let mut resolved = stdx::path_exclusion::ResolvedDirs::default();
-    let mut had_bytes: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for (path, contents) in files {
-        let std_path: &std::path::Path = path.as_ref();
-        // A never-saved document closed during a pause left its overlay as fallback: a
-        // loader deletion report must not remove it. Real disk-backed closings are not
-        // suppressed, so a genuine watcher deletion still tombstones the file.
-        if contents.is_none()
-            && state
-                .pending_closed_rekeys
-                .iter()
-                .any(|(_, pending, preserve)| *preserve && pending == std_path)
-        {
-            continue;
-        }
-        if contents.is_some() {
-            had_bytes.insert(std_path.to_path_buf());
-        }
-        // Decided by the current exclusions, not by the configuration the loader was
-        // running under when it produced the batch: a reload may have narrowed it since.
-        if state.is_source_excluded(std_path, &mut resolved) {
-            continue;
-        }
-        let vfs_path = vfs::VfsPath::new(std_path);
-
-        // An open editor buffer is authoritative for unsaved content, so a
-        // disk-sourced change here must not clobber its overlay.
-        if state.is_open_document_path(std_path, &vfs_path) {
-            continue;
-        }
-
-        let is_bsl = project_model::is_bsl_source_path(std_path);
-        if is_bsl && colliding_edt.is_colliding_resolved(std_path) {
-            // If this path was previously admitted (e.g. a symlink alias that used
-            // to point at a free BSL file and was retargeted to a colliding EDT body),
-            // emit a removal so it leaves VFS and `BSL_SOURCE_ROOT` without marking
-            // it as an unreadable `skipped_bsl` file. Non-VFS `ProtectedBinary`/
-            // `Unreadable` entries must be removed directly via `protected_updates`.
-            let (in_vfs, unread_in_root) = {
-                use base_db::SourceDatabase as _;
-                let vfs = state.vfs.read();
-                match vfs.file_id(&vfs_path) {
-                    Some(fid) if vfs.exists(fid) => (true, false),
-                    Some(fid) => {
-                        let db = state.analysis_host.raw_database();
-                        let in_root = db.file_is_unread(fid)
-                            && db
-                                .source_root_input(base_db::BSL_SOURCE_ROOT)
-                                .root(db)
-                                .file_set()
-                                .path_for_file(&fid)
-                                .is_some();
-                        (false, in_root)
-                    }
-                    None => (false, false),
-                }
-            };
-            if in_vfs {
-                evicted_colliding.push((path, vfs_path));
-            } else if unread_in_root {
-                if state.skipped_bsl.remove(&path) {
-                    state.degraded_files_count = state.skipped_bsl.len();
-                }
-                protected_updates.push((vfs_path, None));
-            }
-            continue;
-        }
-        if is_bsl
-            && contents
-                .as_deref()
-                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes)
-        {
-            // Password-protected 1C V8 binary module (e.g. EDT protected `Module.bsl`):
-            // not a degraded/unreadable text file. Drop any stale VFS text and register it
-            // directly in Salsa as `ProtectedBinary` after VFS drain.
-            if state.skipped_bsl.remove(&path) {
-                state.degraded_files_count = state.skipped_bsl.len();
-            }
-            if state.vfs.read().file_id(&vfs_path).is_some() {
-                evicted_colliding.push((path, vfs_path.clone()));
-            }
-            protected_updates
-                .push((vfs_path, Some(ide_host_core::BatchTextSource::ProtectedBinary)));
-            continue;
-        }
-        accepted.push(((path, vfs_path, is_bsl), contents));
-    }
-
-    let decoded = crate::loader_decode::decode_files(accepted, !sync_to_salsa);
-    let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> =
-        Vec::with_capacity(decoded.len() + evicted_colliding.len());
-    for (path, vfs_path) in evicted_colliding {
-        if state.skipped_bsl.remove(&path) {
-            state.degraded_files_count = state.skipped_bsl.len();
-        }
-        converted.push((vfs_path, None));
-    }
-    for ((path, vfs_path, is_bsl), contents_str) in decoded {
-        let decoded_path: &std::path::Path = path.as_ref();
-        // Unreadable bytes for a closed document preserve its overlay, as an ordinary
-        // didClose does; an actual deletion (no bytes) is only suppressed above for an
-        // unsaved overlay.
-        if contents_str.is_none()
-            && had_bytes.contains(decoded_path)
-            && state.pending_closed_rekeys.iter().any(|(_, pending, _)| pending == decoded_path)
-        {
-            continue;
-        }
-        if is_bsl {
-            if contents_str.is_none() {
-                use base_db::SourceDatabase as _;
-                let (was_protected, was_unreadable_in_root) =
-                    state.vfs.read().file_id(&vfs_path).map_or((false, false), |fid| {
-                        let db = state.analysis_host.raw_database();
-                        let protected = db.file_is_protected(fid);
-                        let unreadable_in_root =
-                            db.try_file_revision_input(fid).is_some_and(|rev| rev.unreadable(db))
-                                && db
-                                    .source_root_input(base_db::BSL_SOURCE_ROOT)
-                                    .root(db)
-                                    .file_set()
-                                    .path_for_file(&fid)
-                                    .is_some();
-                        (protected, unreadable_in_root)
-                    });
-                if was_protected {
-                    let next = had_bytes
-                        .contains(decoded_path)
-                        .then_some(ide_host_core::BatchTextSource::Unreadable);
-                    protected_updates.push((vfs_path.clone(), next));
-                } else if was_unreadable_in_root && !had_bytes.contains(decoded_path) {
-                    protected_updates.push((vfs_path.clone(), None));
-                }
-            }
-            let mutated = if contents_str.is_some() {
-                state.skipped_bsl.remove(&path)
-            } else if state.skipped_bsl.insert(path.clone()) {
-                tracing::warn!(
-                    path = %path,
-                    "BSL file unreadable by VFS; recorded as skipped",
-                );
-                true
-            } else {
-                false
-            };
-            if mutated {
-                state.degraded_files_count = state.skipped_bsl.len();
-            }
-        }
-
-        converted.push((vfs_path, contents_str));
-    }
-
-    for chunk in converted.chunks(VFS_WRITE_MINI_BATCH) {
-        let mut vfs = state.vfs.write();
-        for (vfs_path, contents_str) in chunk {
-            vfs.set_file_contents(vfs_path.clone(), contents_str.clone());
-        }
-    }
-
-    let apply_protected_updates = |state: &mut GlobalState, refresh_substrate: bool| -> bool {
-        if protected_updates.is_empty() {
-            return false;
-        }
-        let mut changes = Vec::with_capacity(protected_updates.len());
-        let mut touched_paths = Vec::with_capacity(protected_updates.len());
-        {
-            let mut vfs = state.vfs.write();
-            for (vfs_path, source) in protected_updates {
-                touched_paths.push(vfs_path.as_path().to_path_buf());
-                match source {
-                    Some(source) => {
-                        let file_id = vfs.alloc_file_id(vfs_path.clone());
-                        changes.push(ide_host_core::SourceBatchChange::Upsert {
-                            file_id,
-                            path: vfs_path,
-                            source: Some(source),
-                        });
-                    }
-                    None => {
-                        if let Some(file_id) = vfs.file_id(&vfs_path) {
-                            changes.push(ide_host_core::SourceBatchChange::Remove { file_id });
-                        }
-                    }
-                }
-            }
-        }
-        let effects = ide_host_core::apply_source_batch(
-            state.analysis_host.raw_database_mut(),
-            base_db::BSL_SOURCE_ROOT,
-            changes,
-        );
-        let changed = effects.bsl_source_changed || effects.file_set_changed;
-        if refresh_substrate && changed {
-            if state.project_roots_paused() {
-                state.pending_paused_metadata_substrate.extend(touched_paths);
-            } else {
-                state.refresh_metadata_substrate(&touched_paths);
-            }
-        }
-        changed
-    };
-
-    if !sync_to_salsa {
-        // Sample the streaming high-water BEFORE draining: this batch's text was
-        // just written to the VFS and prior batches have already drained, so the
-        // pending text is ~one loader chunk and RSS is at its per-batch peak.
-        let (_pending_files, pending_text_bytes) = state.vfs.read().pending_change_bytes();
-        state.boot_peak_text_bytes = state.boot_peak_text_bytes.max(pending_text_bytes as u64);
-        if let Some(rss) = crate::smoke::read_rss_bytes() {
-            state.boot_peak_rss_bytes = state.boot_peak_rss_bytes.max(rss);
-            tracing::debug!(
-                rss_mb = rss / (1024 * 1024),
-                pending_text_mb = pending_text_bytes / (1024 * 1024),
-                "boot load: batch buffered, draining to Salsa"
-            );
-        }
-
-        // Boot phase: drain THIS batch into Salsa now, suppressing the
-        // metadata/config reload (the post-load `init_source_root` +
-        // `bootstrap_metadata_substrate` rebuild the source root and metadata
-        // substrate once). Closed files are recorded by content revision and
-        // their text dropped, so the whole corpus never piles up as resident
-        // text in `Vfs::changes` — draining per batch keeps the load-time text
-        // high-water at ~one chunk instead of the entire corpus held until a
-        // single end-of-load flush.
-        state.process_changes(true);
-        apply_protected_updates(state, false);
-        return Ok(());
-    }
-
-    let outcome = state.process_changes(false);
-    let protected_changed = apply_protected_updates(state, true);
-    // External (non-open) file changes — e.g. a `git pull` touching modules or
-    // metadata — invalidate the Salsa cache but do not by themselves re-publish
-    // diagnostics for documents the editor already has open. Reschedule those so
-    // their diagnostics reflect the new disk state. Open files are filtered out of
-    // this batch above (their editor buffer is authoritative), so this fires only
-    // for genuine external changes, not for saves of open buffers.
-    // A config reload may have changed or disabled the workspace-diagnostics scope. Tear
-    // down the batch's published state first — this clears stale pushes even when the new
-    // scope is `off`, where `mark_workspace_batch_dirty` below would no-op and leave them
-    // lingering — then re-arm below if the feature is still enabled. Mirrors the save path.
-    if outcome.config_file_changed || outcome.diagnostics_baseline_changed {
-        state.reset_workspace_batch();
-    }
-
-    if outcome.config_file_changed || outcome.affects_open_documents || protected_changed {
-        tracing::info!(
-            config_file_changed = outcome.config_file_changed,
-            "external change: scheduling diagnostics refresh for all open documents"
-        );
-        for uri in state.opened_document_uris() {
-            crate::handlers::notification::schedule_diagnostics(state, &uri);
-        }
-        // A `.bsl`/metadata change on disk (e.g. `git pull`) can alter diagnostics for
-        // closed in-scope files too; re-arm the deferred batch so its coverage — not
-        // just open documents — reflects the new disk state.
-        state.mark_workspace_batch_dirty();
-        // The same external batch may be a checkout/pull that moved the git state
-        // the vendor-diff scope was computed against.
-        state.request_scope_rebuild();
-        if outcome.diagnostics_baseline_changed {
-            state.request_workspace_diagnostic_refresh();
-        }
-        // Semantic-tokens requests issued during the reindex were declined or
-        // cancelled; ask the client to pull them again, as the initial-load
-        // finalize does.
-        state.request_semantic_tokens_refresh();
-    }
-
-    Ok(())
-}
-
-fn worktree_error_code(message: &str) -> i32 {
-    if message == mcp_server::worktree::LOADING {
-        lsp_server::ErrorCode::ContentModified as i32
-    } else {
-        lsp_server::ErrorCode::RequestFailed as i32
-    }
-}
-
-/// Check the requested URI before an open-file ID or a filesystem alias can
-/// resolve it. A detached tab is read exclusively from its supplied buffer.
-fn validate_worktree_request(state: &GlobalState, request: &Request) -> Result<(), String> {
-    use lsp_types::request::Request as _;
-    let Some(owner) = state.analysis_host.owner() else {
-        return Ok(());
-    };
-    if request.method == Shutdown::METHOD {
-        return Ok(());
-    }
-    owner.validate_worktree_read()?;
-    if !owner.is_worktree() {
-        return Ok(());
-    }
-    let uri =
-        request.params.pointer("/textDocument/uri").or_else(|| request.params.pointer("/item/uri"));
-    if let Some(uri) =
-        uri.and_then(|uri| uri.as_str()).and_then(|uri| lsp_types::Url::parse(uri).ok())
-    {
-        if let Ok(path) = uri.to_file_path() {
-            if !state.mem_docs.contains(&uri) && !owner.permits_worktree_document(&path)? {
-                return Err("Document is outside the saved worktree".to_owned());
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn handle_request(state: &mut GlobalState, req: Request) -> Result<()> {
-    use lsp_types::request::{
-        CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
-        CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
-        DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, GotoTypeDefinition,
-        HoverRequest, InlayHintRequest, OnTypeFormatting, PrepareRenameRequest, RangeFormatting,
-        References, Rename, Request as _, SelectionRangeRequest, SemanticTokensFullRequest,
-        SignatureHelpRequest, WorkspaceDiagnosticRequest, WorkspaceSymbolRequest,
-    };
-
-    tracing::info!("INCOMING REQUEST: method={} id={:?}", req.method, req.id);
-
-    if let Err(message) = validate_worktree_request(state, &req) {
-        let code = worktree_error_code(&message);
-        state.respond(Response::new_err(req.id, code, message));
-        return Ok(());
-    }
-
-    if crate::metadata_rename::runtime::is_request(&req.method) {
-        return crate::metadata_rename::runtime::handle_request(state, req);
-    }
-    if state.workspace_disk_gate().is_frozen() && req.method != "shutdown" {
-        state.respond(lsp_server::Response::new_err(
-            req.id,
-            lsp_server::ErrorCode::RequestFailed as i32,
-            "metadata rename commit is in progress".into(),
-        ));
-        return Ok(());
-    }
-
-    // A whole-workspace sweep can run for minutes; keep at most one in-flight so several do not
-    // monopolize the shared latency pool and starve interactive requests. A newer sweep cancels
-    // the previous one's token, which unwinds it (via Salsa) and frees its worker.
-    let workspace_diagnostic_id =
-        (req.method == WorkspaceDiagnosticRequest::METHOD).then(|| req.id.clone());
-    if workspace_diagnostic_id.is_some() {
-        if let Some(prev) = state.active_workspace_diagnostic.take() {
-            if let Some(token) = state.request_tokens.get(&prev) {
-                tracing::info!(prev_id = ?prev, "superseding previous workspace/diagnostic sweep");
-                token.cancel();
-            }
-        }
-    }
-
-    if state.vfs_done && req.method == CallHierarchyPrepare::METHOD {
-        state.call_hierarchy_index.ensure();
-    }
-
-    RequestDispatcher { req: Some(req), global_state: state }
-        .on_sync_mut::<Shutdown>(|state, ()| {
-            if !crate::metadata_rename::runtime::request_shutdown(state) {
-                state.shutdown_requested = true;
-            }
-            Ok(())
-        })
-        .on_retryable_latency::<GotoDefinition>(crate::handlers::handle_goto_definition)
-        .on_retryable_latency::<GotoTypeDefinition>(crate::handlers::handle_type_definition)
-        .on_latency::<References>(crate::handlers::handle_find_references)
-        .on_latency::<PrepareRenameRequest>(crate::handlers::handle_prepare_rename)
-        .on_latency::<Rename>(crate::handlers::handle_rename)
-        .on_latency::<CallHierarchyPrepare>(crate::handlers::handle_prepare_call_hierarchy)
-        .on_waiting_latency::<CallHierarchyIncomingCalls>(
-            crate::handlers::handle_call_hierarchy_incoming,
-        )
-        .on_latency::<CallHierarchyOutgoingCalls>(crate::handlers::handle_call_hierarchy_outgoing)
-        .on_latency::<InlayHintRequest>(crate::handlers::handle_inlay_hint)
-        .on_latency::<WorkspaceSymbolRequest>(crate::handlers::handle_workspace_symbol)
-        .on_syntax_latency::<SelectionRangeRequest>(crate::handlers::handle_selection_range)
-        .on_latency::<DocumentHighlightRequest>(crate::handlers::handle_document_highlight)
-        .on_syntax_latency::<FoldingRangeRequest>(crate::handlers::handle_folding_range)
-        .on_retryable_latency::<HoverRequest>(crate::handlers::handle_hover)
-        .on_retryable_latency::<Completion>(crate::handlers::handle_completion)
-        .on_latency::<SemanticTokensFullRequest>(crate::handlers::handle_semantic_tokens_full)
-        .on_syntax_latency::<DocumentSymbolRequest>(crate::handlers::handle_document_symbol)
-        .on_latency::<CodeActionRequest>(crate::handlers::handle_code_action)
-        .on_latency::<DocumentDiagnosticRequest>(crate::handlers::handle_document_diagnostic)
-        .on_latency::<WorkspaceDiagnosticRequest>(crate::handlers::handle_workspace_diagnostic)
-        .on_latency::<SignatureHelpRequest>(crate::handlers::handle_signature_help)
-        .on_sync::<Formatting>(crate::handlers::handle_formatting)
-        .on_sync::<RangeFormatting>(crate::handlers::handle_range_formatting)
-        .on_sync::<OnTypeFormatting>(crate::handlers::handle_on_type_formatting)
-        .finish();
-
-    // Record the now-dispatched sweep as the active one (its token was registered by
-    // `on_latency`), so the next sweep can supersede it. A declined request leaves a stale id
-    // whose token lookup simply misses — harmless.
-    if let Some(id) = workspace_diagnostic_id {
-        state.active_workspace_diagnostic = Some(id);
-    }
-
-    Ok(())
-}
-
-pub(crate) fn handle_notification(state: &mut GlobalState, not: Notification) -> Result<()> {
-    use lsp_types::notification::{
-        Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument,
-        DidOpenTextDocument, DidSaveTextDocument,
-    };
-
-    crate::metadata_rename::runtime::observe_notification(state, &not);
-    let observed = matches!(
-        not.method.as_str(),
-        "textDocument/didOpen"
-            | "textDocument/didChange"
-            | "textDocument/didSave"
-            | "textDocument/didClose"
-    )
-    .then(|| {
-        not.params
-            .pointer("/textDocument/uri")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|uri| lsp_types::Url::parse(uri).ok())
-            .map(|uri| (not.method.clone(), uri))
-    })
-    .flatten();
-    if not.method == Exit::METHOD {
-        tracing::info!("Received exit notification");
-        if !crate::metadata_rename::runtime::request_shutdown(state) {
-            state.shutdown_requested = true;
-        }
-        return Ok(());
-    }
-
-    NotificationDispatcher { not: Some(not), global_state: state }
-        .on_sync_mut::<DidOpenTextDocument>(crate::handlers::handle_did_open)?
-        .on_sync_mut::<DidChangeTextDocument>(crate::handlers::handle_did_change)?
-        .on_sync_mut::<DidCloseTextDocument>(crate::handlers::handle_did_close)?
-        .on_sync_mut::<DidSaveTextDocument>(crate::handlers::handle_did_save)?
-        .on_sync_mut::<DidChangeWatchedFiles>(crate::handlers::handle_did_change_watched_files)?
-        .on_sync_mut::<Cancel>(crate::handlers::handle_cancel)?
-        .finish();
-
-    if let Some((method, uri)) = observed {
-        crate::metadata_rename::runtime::observe_document_change(state, &method, &uri);
-    }
-
-    Ok(())
-}
-
-fn server_capabilities(
-    position_encoding: PositionEncoding,
-    workspace_diagnostics_scope: project_model::WorkspaceDiagnosticsScope,
-) -> ServerCapabilities {
-    let legend = crate::lsp::semantic_tokens_legend();
-
-    // Only advertise the pull diagnostic provider when the feature is enabled; when
-    // `Off` the field stays `None` and the server behaves exactly as before (push-only).
-    //
-    // `workspace_diagnostics: false` mirrors rust-analyzer: advertising it makes
-    // long-poll clients (Neovim) collapse to a single whole-workspace pull and stop
-    // pulling the open document, so first paint waits for the entire sweep instead of
-    // lighting up the edited file instantly. Whole-project coverage is delivered out of
-    // band as a deferred push batch; the open document is served live via
-    // `textDocument/diagnostic`. The `workspace/diagnostic` handler still answers an
-    // explicit request (e.g. VS Code's background channel), it is just not solicited.
-    let diagnostic_provider = workspace_diagnostics_scope.is_enabled().then(|| {
-        DiagnosticServerCapabilities::Options(DiagnosticOptions {
-            identifier: Some("bsl".to_string()),
-            inter_file_dependencies: true,
-            workspace_diagnostics: false,
-            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-        })
-    });
-
-    ServerCapabilities {
-        experimental: Some(serde_json::json!({"metadataRename": {
-            "protocolVersion": 1, "exclusiveSession": true, "requiresOwnReloadBuffering": true,
-            "previewMethod": "bsl/metadataRenamePreview", "commitMethod": "bsl/metadataRenameCommit",
-            "abortMethod": "bsl/metadataRenameAbort"
-        }})),
-        diagnostic_provider,
-
-        position_encoding: Some(position_encoding.as_lsp_kind()),
-
-        text_document_sync: Some(TextDocumentSyncCapability::Kind(
-            TextDocumentSyncKind::INCREMENTAL,
-        )),
-
-        definition_provider: Some(lsp_types::OneOf::Left(true)),
-        references_provider: Some(lsp_types::OneOf::Left(true)),
-
-        hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
-
-        completion_provider: Some(lsp_types::CompletionOptions {
-            resolve_provider: None,
-            trigger_characters: Some(vec![".".to_string()]),
-            all_commit_characters: None,
-            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-            completion_item: None,
-        }),
-
-        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
-            SemanticTokensOptions {
-                work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-                legend,
-                range: None,
-                full: Some(SemanticTokensFullOptions::Bool(true)),
-            },
-        )),
-
-        document_symbol_provider: Some(lsp_types::OneOf::Left(true)),
-
-        document_highlight_provider: Some(lsp_types::OneOf::Left(true)),
-
-        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
-
-        code_action_provider: Some(CodeActionProviderCapability::Options(
-            lsp_types::CodeActionOptions {
-                code_action_kinds: Some(vec![
-                    lsp_types::CodeActionKind::QUICKFIX,
-                    lsp_types::CodeActionKind::new(crate::lsp::to_proto::FIX_ALL_BSL),
-                    lsp_types::CodeActionKind::REFACTOR_REWRITE,
-                ]),
-                work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-                resolve_provider: None,
-            },
-        )),
-
-        signature_help_provider: Some(SignatureHelpOptions {
-            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
-            retrigger_characters: Some(vec![",".to_string()]),
-            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-        }),
-
-        document_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-
-        document_range_formatting_provider: Some(lsp_types::OneOf::Left(true)),
-
-        document_on_type_formatting_provider: Some(lsp_types::DocumentOnTypeFormattingOptions {
-            first_trigger_character: ";".to_string(),
-            more_trigger_character: Some(vec!["\n".to_string()]),
-        }),
-
-        rename_provider: Some(lsp_types::OneOf::Right(lsp_types::RenameOptions {
-            prepare_provider: Some(true),
-            work_done_progress_options: WorkDoneProgressOptions { work_done_progress: None },
-        })),
-
-        call_hierarchy_provider: Some(lsp_types::CallHierarchyServerCapability::Simple(true)),
-
-        inlay_hint_provider: Some(lsp_types::OneOf::Left(true)),
-
-        workspace_symbol_provider: Some(lsp_types::OneOf::Left(true)),
-
-        selection_range_provider: Some(lsp_types::SelectionRangeProviderCapability::Simple(true)),
-
-        type_definition_provider: Some(lsp_types::TypeDefinitionProviderCapability::Simple(true)),
-
-        ..Default::default()
-    }
-}
-
-/// The build identity for `serverInfo`, only as a complete non-empty pair: a client that
-/// dates observations by it must not fall back on the version, which is the same all day.
-fn build_stamp(commit: Option<&str>, committed: Option<&str>) -> Option<serde_json::Value> {
-    match (commit, committed) {
-        (Some(commit), Some(committed)) if !commit.is_empty() && !committed.is_empty() => {
-            Some(serde_json::json!({ "commit": commit, "committed": committed }))
-        }
-        _ => None,
-    }
-}
-
-/// `lsp_types::ServerInfo` has no field for the stamp, so it is merged into the serialized value.
-fn stamp_server_info(initialize_value: &mut serde_json::Value, stamp: Option<serde_json::Value>) {
-    let Some(serde_json::Value::Object(stamp)) = stamp else { return };
-    let Some(server_info) =
-        initialize_value.get_mut("serverInfo").and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    server_info.extend(stamp);
 }
 
 #[cfg(test)]

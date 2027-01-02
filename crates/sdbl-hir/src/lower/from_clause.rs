@@ -110,6 +110,9 @@ impl LoweringContext<'_> {
 
             let mismatches = {
                 let members: Vec<&SdblHir> = all_hirs.iter().map(|hir| hir.as_ref()).collect();
+                if members.len() > 1 {
+                    super::union::apply_union_field_types(&members, &mut all_fields);
+                }
                 self.union_field_count_mismatches(&members)
             };
             for (index, diagnostic) in mismatches {

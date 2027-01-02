@@ -89,7 +89,7 @@ impl McpServer {
     /// platform API documentation by keyword or meaning. For project code search use the
     /// workspace profile's `search`; for one platform member's signature use `syntax_help`.
     /// Actions: `find_docs` / `search_docs` — doc search (`query` required; `limit` default 10,
-    /// max 50); `list_platform` — exact built-in entity listing; `status` — index readiness.
+    /// minimum 1, max 50); `list_platform` — exact built-in entity listing; `status` — index readiness.
     /// While the index warms up a doc search returns a retry
     /// envelope. Hits arrive twice: a listing for people in the text block, and the same hits
     /// in `structuredContent` — `{schema_version, hits: [{rank, score, path, line_start,
@@ -151,6 +151,15 @@ impl McpServer {
                 .map_err(|e| McpError::internal_error(format!("Task error: {e}"), None))?
             }
             command @ (SearchCommand::FindDocs { .. } | SearchCommand::SearchDocs { .. }) => {
+                let semantic = matches!(&command, SearchCommand::SearchDocs { .. });
+                let (query, limit, _max_output_tokens) = match command {
+                    SearchCommand::FindDocs { query, limit, max_output_tokens }
+                    | SearchCommand::SearchDocs { query, limit, max_output_tokens } => {
+                        (query, limit, max_output_tokens)
+                    }
+                    _ => unreachable!(),
+                };
+                let limit = tools::search::hit_limit(limit)?;
                 let semantic_runtime = self.state.reference_semantic_runtime();
                 let semantic_failure =
                     semantic_runtime.lock().ok().and_then(|state| state.embedding_failure());
@@ -170,15 +179,6 @@ impl McpServer {
                         Some(serde_json::json!({"reasonCode": reason_code})),
                     ));
                 }
-                let semantic = matches!(&command, SearchCommand::SearchDocs { .. });
-                let (query, limit, _max_output_tokens) = match command {
-                    SearchCommand::FindDocs { query, limit, max_output_tokens }
-                    | SearchCommand::SearchDocs { query, limit, max_output_tokens } => {
-                        (query, limit, max_output_tokens)
-                    }
-                    _ => unreachable!(),
-                };
-                let limit = limit.unwrap_or(10).min(50);
                 let max_output_tokens = usize::MAX;
                 let engine = self.state.search_engine().clone();
                 let platform = self.state.platform();

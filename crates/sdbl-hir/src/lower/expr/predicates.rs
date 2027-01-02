@@ -141,6 +141,7 @@ impl LoweringContext<'_> {
         SdblHir {
             select: SelectHir { fields: Vec::new(), distinct: false, top: None },
             into_table: None,
+            into_append: false,
             from: Vec::new(),
             joins: Vec::new(),
             has_unlowered_joins: false,

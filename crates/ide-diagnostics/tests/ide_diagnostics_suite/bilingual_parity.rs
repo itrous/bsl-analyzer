@@ -544,6 +544,22 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "SDBL union shape diagnostic; counts columns, no BSL identifier lookup",
     ),
     (
+        DiagnosticCode::InSubqueryFieldCountMismatch,
+        "SDBL IN-subquery arity diagnostic; RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryGroupingError,
+        "SDBL grouping and aggregate placement diagnostic; RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryTempTableAppendMismatch,
+        "SDBL temp-table ADD schema and compatibility diagnostic; RU/EN coverage lives in the handler tests",
+    ),
+    (
+        DiagnosticCode::QueryTypeMismatch,
+        "SDBL expression type diagnostic; RU/EN coverage lives in the handler tests",
+    ),
+    (
         DiagnosticCode::UnknownPredefinedValueInQuery,
         "SDBL value-name diagnostic; requires configuration metadata fixture",
     ),
@@ -1115,7 +1131,7 @@ EndFunction"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 275, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 279, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

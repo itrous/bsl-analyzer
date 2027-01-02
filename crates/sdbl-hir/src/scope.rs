@@ -1,4 +1,6 @@
+mod grouping;
 mod metadata_references;
+pub(crate) use grouping::table_matches_full_path_prefix;
 use std::sync::Arc;
 use stdx::case::CaseExt;
 
@@ -80,9 +82,13 @@ pub struct TempTableDef {
 
     pub fields: Vec<FieldDef>,
 
-    /// True when the `ПОМЕСТИТЬ` query's select list fully determines every column name
-    /// (no `*`, no parse errors, no `{...}` query extensions, and every field is named).
+    /// True when the `ПОМЕСТИТЬ` query's select list fully determines every column name AND
+    /// metadata resolution is active (guards `UnknownFieldInQuery` on temp tables).
     pub field_model_complete: bool,
+
+    /// True when the creating `ПОМЕСТИТЬ` query's select list structurally fixes all column names
+    /// (independent of whether a metadata resolver is attached).
+    pub schema_complete: bool,
 }
 
 impl<'a> Scope<'a> {
@@ -181,7 +187,7 @@ impl<'a> Scope<'a> {
     }
 
     pub fn add_temp_table(&mut self, name: String, fields: Vec<FieldDef>) {
-        self.add_temp_table_with_completeness(name, fields, false);
+        self.add_temp_table_with_completeness(name, fields, false, false);
     }
 
     pub(crate) fn add_temp_table_with_completeness(
@@ -189,11 +195,20 @@ impl<'a> Scope<'a> {
         name: String,
         fields: Vec<FieldDef>,
         field_model_complete: bool,
+        schema_complete: bool,
     ) {
         if let Some(frame) = self.frames.last_mut() {
             let key = name.fold_lower();
-            tracing::debug!(name = %name, fields = fields.len(), field_model_complete, "Adding temporary table to scope");
-            frame.temp_tables.insert(key, TempTableDef { name, fields, field_model_complete });
+            tracing::debug!(
+                name = %name,
+                fields = fields.len(),
+                field_model_complete,
+                schema_complete,
+                "Adding temporary table to scope"
+            );
+            frame
+                .temp_tables
+                .insert(key, TempTableDef { name, fields, field_model_complete, schema_complete });
         }
     }
 
@@ -383,7 +398,14 @@ impl<'a> Scope<'a> {
             if let Some(ty) = found_type.or(provisional_type) {
                 return ty;
             }
-            if frame.opaque {
+            // If an inner query frame contains a source whose column set cannot be enumerated
+            // (e.g. a derived table with `SELECT D.*` or an unresolved metadata table), an
+            // unlisted bare column may belong to that inner source and shadow outer frames; do
+            // not attribute an outer frame's concrete type to it. Closed derived tables (such
+            // as `(SELECT 1 AS K) AS D`) and complete temporary tables remain transparent.
+            let has_unenumerable_source =
+                !frame.outputs && frame.tables.values().any(|t| !self.table_has_closed_fields(t));
+            if frame.opaque || has_unenumerable_source {
                 break;
             }
         }
@@ -636,7 +658,8 @@ impl<'a> Scope<'a> {
                 "resolving nested field"
             );
 
-            let Some(field) = current_fields.iter().find(|f| f.matches_name(field_name)) else {
+            let mut matching = current_fields.iter().filter(|f| f.matches_name(field_name));
+            let Some(first) = matching.next() else {
                 tracing::debug!(
                     field = %field_name,
                     available_fields_count = current_fields.len(),
@@ -645,13 +668,20 @@ impl<'a> Scope<'a> {
                 return SdblType::Unknown;
             };
 
+            current_type = match matching.next() {
+                None => first.ty.clone(),
+                Some(second) => SdblType::merge_union(
+                    [first.ty.clone(), second.ty.clone()]
+                        .into_iter()
+                        .chain(matching.map(|f| f.ty.clone())),
+                ),
+            };
+
             tracing::debug!(
                 field = %field_name,
-                field_type = ?field.ty,
+                field_type = ?current_type,
                 "found field"
             );
-
-            current_type = field.ty.clone();
 
             // The navigation `match` below only prepares `current_fields` for the
             // next hop. On the terminal field there is no next hop: return its
@@ -845,11 +875,11 @@ impl<'a> Scope<'a> {
         types: &[SdblType],
         resolving: &mut FxHashSet<String>,
     ) -> Option<Vec<FieldDef>> {
-        let mut all_fields = Vec::new();
-        let mut seen_names = std::collections::HashSet::new();
+        let mut all_fields: Vec<FieldDef> = Vec::new();
+        let mut seen_indices: FxHashMap<(String, Option<String>), usize> = FxHashMap::default();
 
         for ty in types {
-            let fields = match ty {
+            let fields = match ty.unwrap_aggregate() {
                 SdblType::Ref(mdo_ref) => self.resolve_ref_fields(mdo_ref),
                 SdblType::DefinedType { name, underlying_type } => {
                     self.resolve_defined_type_fields_in(name, underlying_type, resolving)
@@ -857,7 +887,12 @@ impl<'a> Scope<'a> {
                 _ => None,
             };
             for field in fields.into_iter().flatten() {
-                if seen_names.insert(field.name.fold_lower()) {
+                let key = (field.name.fold_lower(), field.name_en.as_ref().map(|n| n.fold_lower()));
+                if let Some(&idx) = seen_indices.get(&key) {
+                    let prev = std::mem::replace(&mut all_fields[idx].ty, SdblType::Unknown);
+                    all_fields[idx].ty = SdblType::merge_union([prev, field.ty]);
+                } else {
+                    seen_indices.insert(key, all_fields.len());
                     all_fields.push(field);
                 }
             }
