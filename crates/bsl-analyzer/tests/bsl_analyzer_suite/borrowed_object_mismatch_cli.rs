@@ -569,6 +569,35 @@ fn nameless_overlay_resolves_within_its_own_visibility() {
     let (findings, stderr) = analyze(disambig.path());
     assert!(findings.is_empty() && !stderr.contains("were not compared"), "{findings:?} {stderr}");
 
+    // Two same-UUID parent documents (base without `Цена`, lib with `Цена`) sharing `A`'s explicit
+    // parent overlay and nameless child overlay: evaluating the base parent first must not poison
+    // child overlay resolution when evaluating the lib parent.
+    let same_parent_uuid = stdx::test_temp::tempdir().unwrap();
+    project(same_parent_uuid.path(), OWNER, &section(""));
+    write(&same_parent_uuid.path().join("lib/Configuration.xml"), &configuration(true, document));
+    write(
+        &same_parent_uuid.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", OWNER, None, &section(&attribute("Цена", COLUMN)))),
+    );
+    write(&same_parent_uuid.path().join("a/Configuration.xml"), &configuration(true, document));
+    write(
+        &same_parent_uuid.path().join("a/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 301, Some(Some(OWNER)), &disambig_overlay)),
+    );
+    extension(
+        same_parent_uuid.path(),
+        &node("Document", "Заявка", 101, Some(Some(OWNER)), &ts_explicit),
+    );
+    write(
+        &same_parent_uuid.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"A\", path = \"a\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"A\"] },\n]\n",
+    );
+    let (findings, stderr) = analyze(same_parent_uuid.path());
+    assert!(findings.is_empty() && !stderr.contains("were not compared"), "{findings:?} {stderr}");
+
     // When `A` sees two equally matching `Товары` (genuinely ambiguous nameless overlay) and
     // declares `Сумма`, report unchecked rather than a false `Missing` for `Сумма`.
     let ambig = stdx::test_temp::tempdir().unwrap();
@@ -601,6 +630,21 @@ fn nameless_overlay_resolves_within_its_own_visibility() {
     write(
         &ambig.path().join("a/Documents/Заявка.xml"),
         &descriptor(&node("Document", "Заявка", 301, Some(Some(OWNER)), &unrelated)),
+    );
+    let (findings, stderr) = analyze(ambig.path());
+    assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
+    assert!(findings[0].1.contains("ТабличнаяЧасть.Товары.Реквизит.Сумма"), "{findings:?}");
+    assert!(!stderr.contains("were not compared"), "{stderr}");
+
+    // Same at the document level: an ambiguous document overlay borrowing `Товары` and adding only
+    // `Вес` must not mask the missing nested attribute `Сумма`.
+    write(
+        &ambig.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, None, &own)),
+    );
+    write(
+        &ambig.path().join("a/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 301, Some(None), &unrelated)),
     );
     let (findings, stderr) = analyze(ambig.path());
     assert_eq!(findings.len(), 1, "{findings:?} {stderr}");
@@ -681,6 +725,40 @@ fn targeted_extension_without_modules_and_colliding_legacy_names_still_warn() {
                  (with_inner_module={with_inner_module}): {stderr}"
             );
         }
+
+        // A file-scoped run (`--changed-files`) where the nested module is itself a symlink to a
+        // file inside the enclosing extension must still keep ownership on `Inner` rather than
+        // warning about `Outer`.
+        std::fs::remove_file(dir.path().join("ext/inner/Module.bsl")).unwrap();
+        write(&dir.path().join("ext/Shared.bsl"), CODE_TEXT);
+        std::os::unix::fs::symlink("../Shared.bsl", dir.path().join("ext/inner/Module.bsl"))
+            .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+            .current_dir(dir.path())
+            .args([
+                "analyze",
+                "-s",
+                ".",
+                "--target",
+                "ext/inner",
+                "--incremental",
+                "--changed-files",
+                "ext/inner/Module.bsl",
+                "--format",
+                "jsonl",
+                "--only-diagnostic",
+                CODE,
+            ])
+            .env("BSL_LOG", "error")
+            .env_remove("ONEC_CONFIGURATIONS_ROOT")
+            .output()
+            .expect("failed to run the analyzer");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("borrowed objects of extension 'Outer'"),
+            "symlinked nested module should not pull enclosing root into warnings: {stderr}"
+        );
     }
 
     // Colliding legacy extension directory basenames (A/Fix vs B/Fix): targeting the second

@@ -299,14 +299,10 @@ fn borrowed_objects_query(
 
         let mut problems = Vec::new();
         let mut unknown_belonging = false;
-        let mut ctx = CompareCtx {
-            layer_visible: &layer_visible,
-            nameless_overlay_target: FxHashMap::default(),
-        };
         compare(
             &borrowed,
             &named,
-            &mut ctx,
+            &layer_visible,
             renamed,
             full_name.clone(),
             &mut problems,
@@ -361,7 +357,9 @@ enum OverlayTarget {
     Ambiguous,
 }
 
-struct CompareCtx<'a> {
+/// Resolution context scoped to one `declared` slice (so child comparisons under distinct
+/// candidate parent targets never share memoized overlay resolutions).
+struct SliceOverlayCtx<'a> {
     layer_visible: &'a [&'a [usize]],
     nameless_overlay_target: FxHashMap<(usize, usize), OverlayTarget>,
 }
@@ -377,7 +375,7 @@ struct CompareCtx<'a> {
 fn compare(
     borrowed: &Declaration,
     declared: &[(usize, &Declaration)],
-    ctx: &mut CompareCtx<'_>,
+    layer_visible: &[&[usize]],
     renamed_to: Option<&str>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
@@ -409,12 +407,14 @@ fn compare(
         return;
     }
 
+    let mut ctx = SliceOverlayCtx { layer_visible, nameless_overlay_target: FxHashMap::default() };
+
     if same_targets.len() == 1 {
         compare_against_target(
             borrowed,
             same_targets[0],
             declared,
-            ctx,
+            &mut ctx,
             full_name,
             problems,
             unknown_belonging,
@@ -432,7 +432,7 @@ fn compare(
             borrowed,
             target,
             declared,
-            ctx,
+            &mut ctx,
             full_name.clone(),
             &mut candidate_problems,
             &mut candidate_unknown,
@@ -463,7 +463,7 @@ enum OverlayMatch {
 fn resolve_nameless_overlay(
     (ov_layer, candidate): (usize, &Declaration),
     declared: &[(usize, &Declaration)],
-    ctx: &mut CompareCtx<'_>,
+    ctx: &mut SliceOverlayCtx<'_>,
 ) -> OverlayTarget {
     let key = (ov_layer, std::ptr::from_ref(candidate) as usize);
     if let Some(&cached) = ctx.nameless_overlay_target.get(&key) {
@@ -525,7 +525,7 @@ fn overlay_matches_target(
     (ov_layer, candidate): (usize, &Declaration),
     (target_layer, target): (usize, &Declaration),
     declared: &[(usize, &Declaration)],
-    ctx: &mut CompareCtx<'_>,
+    ctx: &mut SliceOverlayCtx<'_>,
 ) -> OverlayMatch {
     match (candidate.extends, target.uuid) {
         (Some(ov), Some(tgt)) => {
@@ -548,11 +548,21 @@ fn overlay_matches_target(
     }
 }
 
-fn overlay_declares_child(overlay: &Declaration, kind: ChildKind, child: &Declaration) -> bool {
+/// Whether `overlay` declares any non-adopted descendant (directly or nested inside an adopted
+/// container) whose full name matches any failing declaration in `problems`.
+fn overlay_may_provide_problem(
+    overlay: &Declaration,
+    owner_name: &str,
+    problems: &[(String, BorrowedObjectProblem)],
+) -> bool {
     overlay.children.iter().any(|(ov_kind, ov_child)| {
-        *ov_kind == kind
-            && (stdx::case::eq_ignore_case(&ov_child.name, &child.name)
-                || (child.extends.is_some() && ov_child.uuid == child.extends))
+        let ov_full = child_name(owner_name, *ov_kind, &ov_child.name);
+        if ov_child.belonging != ObjectBelonging::Adopted
+            && problems.iter().any(|(prob_name, _)| stdx::case::eq_ignore_case(prob_name, &ov_full))
+        {
+            return true;
+        }
+        overlay_may_provide_problem(ov_child, &ov_full, problems)
     })
 }
 
@@ -560,7 +570,7 @@ fn compare_against_target(
     borrowed: &Declaration,
     (target_layer, target): (usize, &Declaration),
     declared: &[(usize, &Declaration)],
-    ctx: &mut CompareCtx<'_>,
+    ctx: &mut SliceOverlayCtx<'_>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
     unknown_belonging: &mut bool,
@@ -620,12 +630,22 @@ fn compare_against_target(
             .map(|sibling| sibling.name.as_str());
         let name = child_name(&full_name, *kind, &child.name);
         let mut child_problems = Vec::new();
-        compare(child, &named, ctx, renamed, name, &mut child_problems, unknown_belonging);
+        compare(
+            child,
+            &named,
+            ctx.layer_visible,
+            renamed,
+            name,
+            &mut child_problems,
+            unknown_belonging,
+        );
         if *unknown_belonging {
             return;
         }
         if !child_problems.is_empty()
-            && ambiguous_overlays.iter().any(|ov| overlay_declares_child(ov, *kind, child))
+            && ambiguous_overlays
+                .iter()
+                .any(|ov| overlay_may_provide_problem(ov, &full_name, &child_problems))
         {
             *unknown_belonging = true;
             return;
@@ -706,17 +726,32 @@ impl RootDatabaseImpl {
         self.borrowed_objects_for_indices(&snapshot, 0..snapshot.paths.len(), modules)
     }
 
-    /// The comparison for extensions owning any of `paths`, in workspace configuration order.
+    /// The comparison for extensions owning any of `paths` (optionally intersected with
+    /// `allowed_roots`), in workspace configuration order.
     pub fn borrowed_objects_for_paths<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a Path>,
+        allowed_roots: Option<&[PathBuf]>,
         modules: SourceRootId,
     ) -> Vec<(String, Arc<BorrowedObjects>)> {
         let snapshot = self.workspace_configs_snapshot();
+        let allowed = allowed_roots.map(|roots| {
+            let mut mask = vec![false; snapshot.paths.len()];
+            for root in roots {
+                if let Some(index) = snapshot.owner_of_path(root) {
+                    if snapshot.kinds.get(index) == Some(&RootKind::Extension) {
+                        mask[index] = true;
+                    }
+                }
+            }
+            mask
+        });
         let mut selected = vec![false; snapshot.paths.len()];
         for path in paths {
             if let Some(index) = snapshot.owner_of_path(path) {
-                if snapshot.kinds.get(index) == Some(&RootKind::Extension) {
+                if snapshot.kinds.get(index) == Some(&RootKind::Extension)
+                    && allowed.as_ref().is_none_or(|mask| mask[index])
+                {
                     selected[index] = true;
                 }
             }
@@ -867,24 +902,21 @@ mod tests {
         let declared: Vec<_> = leaf_decls.iter().enumerate().collect();
         let vis: Vec<Vec<usize>> = (0..27).map(|i| (0..i).collect()).collect();
         let layers: Vec<_> = vis.iter().map(Vec::as_slice).collect();
-        let mut ctx =
-            CompareCtx { layer_visible: &layers, nameless_overlay_target: FxHashMap::default() };
         let mut problems = Vec::new();
         let mut unknown = false;
         compare(
             &attr("Цена", ObjectBelonging::Adopted, None, Some(id1)),
             &declared,
-            &mut ctx,
+            &layers,
             None,
             "Цена".into(),
             &mut problems,
             &mut unknown,
         );
         assert!(problems.is_empty() && !unknown);
-        assert!(ctx.nameless_overlay_target.is_empty());
 
         // Non-leaf chain with borrowed child across 25 nameless Adopted overlays:
-        // each overlay resolves at most once via `nameless_overlay_target`.
+        // each overlay resolves at most once via `SliceOverlayCtx::nameless_overlay_target`.
         let mut nonleaf_decls = vec![
             parent(
                 "Товары",
@@ -911,8 +943,10 @@ mod tests {
             )
         }));
         let declared: Vec<_> = nonleaf_decls.iter().enumerate().collect();
-        let mut ctx =
-            CompareCtx { layer_visible: &layers, nameless_overlay_target: FxHashMap::default() };
+        let mut ctx = SliceOverlayCtx {
+            layer_visible: &layers,
+            nameless_overlay_target: FxHashMap::default(),
+        };
         let borrowed = parent(
             "Товары",
             ObjectBelonging::Adopted,
@@ -920,7 +954,15 @@ mod tests {
             Some(id1),
             vec![(ChildKind::Attribute, attr("Цена", ObjectBelonging::Adopted, None, Some(id1)))],
         );
-        compare(&borrowed, &declared, &mut ctx, None, "Товары".into(), &mut problems, &mut unknown);
+        compare_against_target(
+            &borrowed,
+            declared[0],
+            &declared,
+            &mut ctx,
+            "Товары".into(),
+            &mut problems,
+            &mut unknown,
+        );
         assert!(problems.is_empty() && !unknown);
         assert_eq!(ctx.nameless_overlay_target.len(), 25);
     }

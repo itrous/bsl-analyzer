@@ -29,18 +29,14 @@ pub(super) fn warn_unreported(
         (None, false) => db.borrowed_objects(base_db::BSL_SOURCE_ROOT),
         (Some(filter), false) => db.borrowed_objects_for_paths(
             filter.targeted_roots().iter().map(PathBuf::as_path),
+            None,
             base_db::BSL_SOURCE_ROOT,
         ),
-        (_, true) => {
-            let resolved: Vec<PathBuf> = analyzed_files
-                .iter()
-                .map(|(_, path)| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
-                .collect();
-            db.borrowed_objects_for_paths(
-                resolved.iter().map(PathBuf::as_path),
-                base_db::BSL_SOURCE_ROOT,
-            )
-        }
+        (target_filter, true) => db.borrowed_objects_for_paths(
+            analyzed_files.iter().map(|(_, path)| path.as_path()),
+            target_filter.map(TargetFilter::targeted_roots),
+            base_db::BSL_SOURCE_ROOT,
+        ),
     })) else {
         eprintln!(
             "warning: borrowed objects could not be compared with the base configuration \
