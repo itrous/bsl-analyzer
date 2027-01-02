@@ -552,6 +552,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "SDBL function vocabulary check; the message names the misspelled function by design",
     ),
     (
+        DiagnosticCode::IncompatibleOperandTypeInQuery,
+        "SDBL operand types; RU/EN coverage lives in the sdbl-hir tests",
+    ),
+    (
         DiagnosticCode::ChainedInPredicateInQuery,
         "SDBL predicate structure; RU/EN coverage lives in the handler tests",
     ),
@@ -1115,7 +1119,7 @@ EndFunction"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 275, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 276, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

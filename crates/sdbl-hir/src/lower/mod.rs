@@ -9,6 +9,7 @@ mod expr;
 mod from_clause;
 mod join_clause;
 mod missing_row;
+mod operand_types;
 mod query_checks;
 #[cfg(test)]
 mod query_source_checks_tests;

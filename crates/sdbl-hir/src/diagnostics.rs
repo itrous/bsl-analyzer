@@ -224,6 +224,17 @@ pub enum SdblDiagnostic {
     UnlimitedStringUsage {
         field_name: Option<String>,
         context: UnlimitedStringUsageContext,
+        /// The types of both sides of a comparison, left first.
+        compared: Option<(SdblType, SdblType)>,
+        range: TextRange,
+    },
+
+    /// An operand of `ПОДОБНО` that can never be a string. The platform rejects the query with
+    /// «Неверные параметры "ПОДОБНО"».
+    LikeOperandNotString {
+        operand: LikeOperand,
+        value_ty: SdblType,
+        pattern_ty: SdblType,
         range: TextRange,
     },
 
@@ -322,6 +333,47 @@ pub enum UnlimitedStringUsageContext {
     OrderBy,
     Distinct,
     TotalsBy,
+    Aggregate(AggregateFunction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Count,
+}
+
+impl AggregateFunction {
+    pub(crate) fn of(function: &crate::hir::FunctionKind) -> Option<Self> {
+        use crate::hir::FunctionKind;
+        Some(match function {
+            FunctionKind::Sum => Self::Sum,
+            FunctionKind::Avg => Self::Avg,
+            FunctionKind::Min => Self::Min,
+            FunctionKind::Max => Self::Max,
+            FunctionKind::Count => Self::Count,
+            _ => return None,
+        })
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Sum => "в агрегатной функции СУММА",
+            Self::Avg => "в агрегатной функции СРЕДНЕЕ",
+            Self::Min => "в агрегатной функции МИНИМУМ",
+            Self::Max => "в агрегатной функции МАКСИМУМ",
+            Self::Count => "в агрегатной функции КОЛИЧЕСТВО",
+        }
+    }
+}
+
+/// Which operand of `ПОДОБНО` a finding is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeOperand {
+    Value,
+    Pattern,
 }
 
 impl UnlimitedStringUsageContext {
@@ -334,7 +386,13 @@ impl UnlimitedStringUsageContext {
             Self::OrderBy => "в предложении УПОРЯДОЧИТЬ ПО",
             Self::Distinct => "в выборке с ключевым словом РАЗЛИЧНЫЕ",
             Self::TotalsBy => "в предложении ИТОГИ ПО",
+            Self::Aggregate(function) => function.describe(),
         }
+    }
+
+    /// No aggregate of numbers takes a string of any length.
+    fn accepts_limited_string(self) -> bool {
+        !matches!(self, Self::Aggregate(AggregateFunction::Sum | AggregateFunction::Avg))
     }
 }
 
@@ -589,15 +647,32 @@ impl SdblDiagnostic {
             Self::SelectTopWithoutOrderBy { .. } => {
                 "Измените запрос, добавив сортировку".to_string()
             }
-            Self::UnlimitedStringUsage { field_name, context, .. } => {
+            Self::UnlimitedStringUsage { field_name, context, compared, .. } => {
                 let subject = match field_name {
                     Some(name) => format!("Поле неограниченной длины \"{}\"", name),
                     None => "Значение типа \"строка неограниченной длины\"".to_string(),
                 };
+                let types = compared.as_ref().map_or_else(String::new, |(lhs, rhs)| {
+                    format!(" (слева {}, справа {})", operand_type(lhs), operand_type(rhs))
+                });
+                let advice = if context.accepts_limited_string() {
+                    ". Приведите значение к ограниченной длине: ВЫРАЗИТЬ(... КАК СТРОКА(N)), \
+                     символы после N будут отброшены"
+                } else {
+                    ""
+                };
+                format!("{subject} нельзя использовать {}{types}{advice}", context.describe())
+            }
+            Self::LikeOperandNotString { operand, value_ty, pattern_ty, .. } => {
+                let subject = match operand {
+                    LikeOperand::Value => "Значение слева от ПОДОБНО",
+                    LikeOperand::Pattern => "Шаблон ПОДОБНО",
+                };
                 format!(
-                    "{} нельзя использовать {}. Приведите значение к ограниченной длине: ВЫРАЗИТЬ(... КАК СТРОКА(N))",
-                    subject,
-                    context.describe()
+                    "{subject} не может быть строкой (слева {}, шаблон {}): платформа отклонит \
+                     запрос с ошибкой «Неверные параметры \"ПОДОБНО\"»",
+                    operand_type(value_ty),
+                    operand_type(pattern_ty)
                 )
             }
             Self::ParameterSourceForbiddenClause { parameter_name, clause, .. } => {
@@ -653,6 +728,7 @@ impl SdblDiagnostic {
             Self::LikeUsage { range, .. } => *range,
             Self::SelectTopWithoutOrderBy { range, .. } => *range,
             Self::UnlimitedStringUsage { range, .. } => *range,
+            Self::LikeOperandNotString { range, .. } => *range,
             Self::ParameterSourceForbiddenClause { range, .. } => *range,
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
@@ -700,6 +776,7 @@ impl SdblDiagnostic {
             Self::LikeUsage { kind: LikeUsageKind::Incorrect, .. } => true,
             Self::SelectTopWithoutOrderBy { .. } => false,
             Self::UnlimitedStringUsage { .. } => true,
+            Self::LikeOperandNotString { .. } => true,
             Self::ParameterSourceForbiddenClause { .. } => true,
             Self::RegisterTotalsFromMainTable { .. } => false,
             Self::TempTableWithoutIndex { .. } => false,
@@ -707,6 +784,19 @@ impl SdblDiagnostic {
             Self::ForUpdateUnderManagedLocks { .. } => false,
             Self::ChainedInPredicate { .. } => true,
         }
+    }
+}
+
+fn operand_type(ty: &SdblType) -> String {
+    match ty {
+        ty if ty.is_unlimited_string() => "строка неограниченной длины".to_string(),
+        ty if ty.is_unknown_or_error() => "тип не определён".to_string(),
+        SdblType::Aggregate(inner) => operand_type(inner),
+        SdblType::Composite { types } => {
+            let arms: Vec<String> = types.iter().map(operand_type).collect();
+            format!("составной тип ({})", arms.join(", "))
+        }
+        ty => ty.to_string(),
     }
 }
 

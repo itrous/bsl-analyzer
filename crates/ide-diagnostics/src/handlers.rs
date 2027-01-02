@@ -106,6 +106,7 @@ pub mod if_else_duplicated_code_block;
 pub mod if_else_duplicated_condition;
 pub mod if_else_if_ends_with_else;
 pub mod implicit_database_read_in_cycle;
+pub mod incompatible_operand_type_in_query;
 pub mod incorrect_line_break;
 pub mod incorrect_use_like_in_query;
 pub mod incorrect_use_of_bsp_str_template;
@@ -610,6 +611,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
             Some(&unknown_predefined_value_in_query::METADATA)
         }
         DiagnosticCode::UnknownQueryFunction => Some(&unknown_query_function::METADATA),
+        DiagnosticCode::IncompatibleOperandTypeInQuery => {
+            Some(&incompatible_operand_type_in_query::METADATA)
+        }
         DiagnosticCode::InvalidVirtualTableParameters => {
             Some(&invalid_virtual_table_parameters::METADATA)
         }

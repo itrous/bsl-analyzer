@@ -1,6 +1,6 @@
 use super::context::LoweringContext;
 use super::missing_row::{AliasMatch, MissingRowConditions, QueryFacts};
-use crate::diagnostics::{SdblDiagnostic, UnprotectedFieldRef};
+use crate::diagnostics::{AggregateFunction, SdblDiagnostic, UnprotectedFieldRef};
 use crate::hir::{
     BinaryOp, ExprHir, FunctionKind, InValues, JoinHir, JoinType, Name, SdblHir, TableRef, UnaryOp,
     WhenClause,
@@ -784,8 +784,9 @@ impl LoweringContext<'_> {
         match expr {
             ExprHir::BinaryOp { lhs, op, rhs, .. } => {
                 if op.is_comparison() {
-                    self.flag_unlimited_string(lhs, Ctx::Comparison);
-                    self.flag_unlimited_string(rhs, Ctx::Comparison);
+                    let compared = (lhs.ty().clone(), rhs.ty().clone());
+                    self.push_unlimited_string(lhs, Ctx::Comparison, Some(compared.clone()));
+                    self.push_unlimited_string(rhs, Ctx::Comparison, Some(compared));
                 }
                 self.check_expr_for_unlimited_string(lhs);
                 self.check_expr_for_unlimited_string(rhs);
@@ -795,8 +796,12 @@ impl LoweringContext<'_> {
                 self.check_expr_for_unlimited_string(inner);
             }
 
-            ExprHir::FunctionCall { args, .. } => {
+            ExprHir::FunctionCall { function, args, .. } => {
+                let aggregate = AggregateFunction::of(function);
                 for arg in args {
+                    if let Some(aggregate) = aggregate {
+                        self.flag_unlimited_string(arg, Ctx::Aggregate(aggregate));
+                    }
                     self.check_expr_for_unlimited_string(arg);
                 }
             }
@@ -825,6 +830,8 @@ impl LoweringContext<'_> {
                             self.flag_unlimited_string(elem, Ctx::In);
                         }
                     }
+                    _ if matches!(values, crate::hir::InValues::Subquery(_))
+                        && self.unlimited_only_by_cast(inner) => {}
                     _ => self.flag_unlimited_string(inner, Ctx::In),
                 }
                 self.check_expr_for_unlimited_string(inner);
@@ -883,7 +890,16 @@ impl LoweringContext<'_> {
         expr: &ExprHir,
         context: crate::diagnostics::UnlimitedStringUsageContext,
     ) {
-        if !expr.ty().is_unlimited_string() {
+        self.push_unlimited_string(expr, context, None);
+    }
+
+    fn push_unlimited_string(
+        &mut self,
+        expr: &ExprHir,
+        context: crate::diagnostics::UnlimitedStringUsageContext,
+        compared: Option<(SdblType, SdblType)>,
+    ) {
+        if !expr.ty().is_unlimited_string() || is_rejected_aggregate(expr) {
             return;
         }
 
@@ -897,9 +913,16 @@ impl LoweringContext<'_> {
         self.diagnostics.push(SdblDiagnostic::UnlimitedStringUsage {
             field_name,
             context,
+            compared,
             range: expr.range(),
         });
     }
+}
+
+/// `МИНИМУМ` and `МАКСИМУМ` keep the type of the argument, which is reported on its own.
+fn is_rejected_aggregate(expr: &ExprHir) -> bool {
+    matches!(expr, ExprHir::FunctionCall { function, .. }
+        if AggregateFunction::of(function).is_some())
 }
 
 #[derive(Clone, Copy)]

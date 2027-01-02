@@ -3125,7 +3125,7 @@ fn unlimited_string_aggregate_in_having() {
         "ВЫБРАТЬ Т.Номер ИЗ Справочник.Лог КАК Т СГРУППИРОВАТЬ ПО Т.Номер \
          ИМЕЮЩИЕ МАКСИМУМ(Т.Описание) <> \"\"",
     );
-    assert_eq!(contexts, vec![Ctx::Comparison]);
+    assert_eq!(contexts, vec![Ctx::Aggregate(crate::diagnostics::AggregateFunction::Max)]);
 }
 
 #[test]

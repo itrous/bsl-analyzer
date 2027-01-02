@@ -458,6 +458,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
             | D::DuplicateAlias { .. }
             | D::UnavailableAlias { .. }
             | D::UnlimitedStringUsage { .. }
+            | D::LikeOperandNotString { .. }
             | D::TypeMismatch { .. }
             | D::InvalidArgumentCount { .. }
             | D::InvalidVirtualTableParameters { .. }
