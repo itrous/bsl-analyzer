@@ -16,6 +16,8 @@ mod query_source_checks_tests;
 mod register_table_tests;
 mod register_tables;
 mod select_fields;
+mod semantic_checks;
+mod temp_table_append;
 #[cfg(test)]
 mod tests;
 mod union;
@@ -156,22 +158,26 @@ fn lower_sdbl_to_hir_impl(
             ctx.scope.pop_frame();
 
             if let Some(ref temp_name) = query_hir.into_table {
-                let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
-                let temp_complete =
-                    ctx.resolver.is_some() && temp_table_is_complete(&query_hir, &main_query);
+                if !query_hir.into_append {
+                    let temp_fields = temp_table_fields(&query_hir, !has_union_siblings);
+                    let schema_complete = temp_table_is_complete(&query_hir, &main_query);
+                    let temp_complete = ctx.resolver.is_some() && schema_complete;
 
-                tracing::debug!(
-                    temp_table = %temp_name,
-                    fields_count = temp_fields.len(),
-                    temp_complete,
-                    "registering temporary table in scope for subsequent queries"
-                );
+                    tracing::debug!(
+                        temp_table = %temp_name,
+                        fields_count = temp_fields.len(),
+                        temp_complete,
+                        schema_complete,
+                        "registering temporary table in scope for subsequent queries"
+                    );
 
-                ctx.scope.add_temp_table_with_completeness(
-                    temp_name.to_string(),
-                    temp_fields,
-                    temp_complete,
-                );
+                    ctx.scope.add_temp_table_with_completeness(
+                        temp_name.to_string(),
+                        temp_fields,
+                        temp_complete,
+                        schema_complete,
+                    );
+                }
             }
 
             member_asts.push(main_query);
@@ -232,22 +238,6 @@ fn lower_sdbl_to_hir_impl(
 
                 ctx.scope.pop_frame();
 
-                if let Some(ref temp_name) = query_hir.into_table {
-                    let temp_fields = temp_table_fields(&query_hir, false);
-
-                    tracing::debug!(
-                        temp_table = %temp_name,
-                        fields_count = temp_fields.len(),
-                        "registering temporary table in scope for subsequent queries"
-                    );
-
-                    ctx.scope.add_temp_table_with_completeness(
-                        temp_name.to_string(),
-                        temp_fields,
-                        false,
-                    );
-                }
-
                 member_asts.push(union_query);
                 sdbl_queries.push(crate::hir::SdblQuery { hir: query_hir, range });
             }
@@ -262,7 +252,34 @@ fn lower_sdbl_to_hir_impl(
             sdbl_queries[first_member + index].hir.diagnostics.push(diagnostic);
         }
 
+        // For a UNION query creating a temporary table, merge column types across union
+        // branches so subsequent queries see the union's composite type rather than only the
+        // first branch's type.
+        if sdbl_queries.len() > first_member + 1 {
+            if let Some(into_member) = sdbl_queries[first_member..]
+                .iter()
+                .find(|q| q.hir.into_table.is_some() && !q.hir.into_append)
+            {
+                if let Some(ref temp_name) = into_member.hir.into_table {
+                    let member_refs: Vec<&crate::hir::SdblHir> =
+                        sdbl_queries[first_member..].iter().map(|q| &q.hir).collect();
+                    let merged_fields = union::merge_union_fields(&member_refs);
+                    let schema_complete = member_asts.first().is_some_and(|ast| {
+                        temp_table_is_complete(&sdbl_queries[first_member].hir, ast)
+                    });
+                    let field_model_complete = ctx.resolver.is_some() && schema_complete;
+                    ctx.scope.add_temp_table_with_completeness(
+                        temp_name.to_string(),
+                        merged_fields,
+                        field_model_complete,
+                        schema_complete,
+                    );
+                }
+            }
+        }
+
         if !ctx.graph_only {
+            ctx.check_statement_temp_table_append(&member_asts, &mut sdbl_queries[first_member..]);
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
             if let Some(first) = sdbl_queries.get_mut(first_member) {
                 first
@@ -328,7 +345,7 @@ fn temp_table_fields(hir: &SdblHir, trust_types: bool) -> Vec<crate::hir::FieldD
 /// inline-table expansion, no parse error, no `{...}` DCS query extension, and every projected
 /// field has either an explicit alias or a bare column reference (not parenthesized or
 /// member-dereferenced).
-fn temp_table_is_complete(hir: &SdblHir, main_query: &syntax::ast::SdblQuery) -> bool {
+pub(super) fn temp_table_is_complete(hir: &SdblHir, main_query: &syntax::ast::SdblQuery) -> bool {
     let query_node = main_query.syntax();
     if hir.select.fields.is_empty()
         || query_node.descendants().any(|n| {
@@ -478,7 +495,7 @@ fn check_statement_into_rules(
     let has_index_by = member_asts
         .iter()
         .any(|ast| ast.syntax().children().any(|n| n.kind() == SyntaxKind::SDBL_INDEX_BY));
-    if !has_index_by {
+    if !has_index_by && !members[into_member_idx].hir.into_append {
         let has_unbounded = member_asts.iter().zip(members.iter()).any(|(ast, member)| {
             member.hir.select.top.is_none()
                 && !ast.syntax().children().any(|n| {
@@ -608,7 +625,10 @@ impl LoweringContext<'_> {
 
         self.lower_index_by_clause(query.syntax(), &select);
 
-        let into_table = self.lower_into_clause(query.syntax());
+        let (into_table, into_append) = match self.lower_into_clause(query.syntax()) {
+            Some((name, is_append)) => (Some(name), is_append),
+            None => (None, false),
+        };
 
         if let (Some(top_value), Some(range)) = (top, top_range) {
             let has_order_by = order_by.is_some();
@@ -631,6 +651,7 @@ impl LoweringContext<'_> {
         let mut hir = SdblHir {
             select,
             into_table,
+            into_append,
             from,
             joins,
             has_unlowered_joins,
@@ -669,6 +690,8 @@ impl LoweringContext<'_> {
 
             self.check_complex_subqueries_in_vt_params(&hir);
 
+            self.check_query_semantics(&hir, query);
+
             hir.diagnostics.extend(std::mem::take(&mut self.diagnostics));
         }
 
@@ -678,18 +701,36 @@ impl LoweringContext<'_> {
     pub(super) fn lower_into_clause(
         &mut self,
         query_node: &syntax::SyntaxNode,
-    ) -> Option<crate::hir::Name> {
+    ) -> Option<(crate::hir::Name, bool)> {
         use syntax::SyntaxKind;
 
         let into_clause =
             query_node.children().find(|n| n.kind() == SyntaxKind::SDBL_INTO_CLAUSE)?;
 
-        self.record_keyword_by_text(
-            &into_clause,
-            "INTO",
-            "ПОМЕСТИТЬ",
-            crate::source_map::TokenCategory::ClauseKeyword,
-        );
+        let is_append = into_clause
+            .children_with_tokens()
+            .filter_map(|el| el.into_token())
+            .find(|t| t.kind() == SyntaxKind::IDENT)
+            .is_some_and(|t| {
+                stdx::case::eq_ignore_case(t.text(), "ADD")
+                    || stdx::case::eq_ignore_case(t.text(), "ДОБАВИТЬ")
+            });
+
+        if is_append {
+            self.record_keyword_by_text(
+                &into_clause,
+                "ADD",
+                "ДОБАВИТЬ",
+                crate::source_map::TokenCategory::ClauseKeyword,
+            );
+        } else {
+            self.record_keyword_by_text(
+                &into_clause,
+                "INTO",
+                "ПОМЕСТИТЬ",
+                crate::source_map::TokenCategory::ClauseKeyword,
+            );
+        }
 
         let temp_table_node =
             into_clause.children().find(|n| n.kind() == SyntaxKind::SDBL_TEMP_TABLE_NAME)?;
@@ -701,8 +742,8 @@ impl LoweringContext<'_> {
                 .map(|t| t.text().to_string())
         })?;
 
-        tracing::debug!(table_name = %table_name, "Extracted INTO clause temporary table name");
+        tracing::debug!(table_name = %table_name, is_append, "Extracted INTO/ADD clause temporary table name");
 
-        Some(crate::hir::Name::from(table_name))
+        Some((crate::hir::Name::from(table_name), is_append))
     }
 }

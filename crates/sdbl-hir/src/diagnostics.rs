@@ -78,6 +78,30 @@ pub enum SdblDiagnostic {
         range: TextRange,
     },
 
+    /// `expr В (ВЫБРАТЬ ...)` where the subquery selects a different number of columns than
+    /// the number of operands on the left-hand side of `IN`/`В`.
+    InSubqueryFieldCountMismatch {
+        expected: usize,
+        actual: usize,
+        parameters: Arc<[Name]>,
+        range: TextRange,
+    },
+
+    /// `ДОБАВИТЬ <ВТ>` / `ADD <TT>` problem: unsupported in compatibility mode `< 8.3.25`,
+    /// missing or unknown target column, or incompatible column type.
+    TempTableAppendMismatch {
+        table_name: String,
+        problem: TempTableAppendProblem,
+        range: TextRange,
+    },
+
+    /// Grouping / aggregate placement error: aggregate function inside `WHERE` / `JOIN ON`,
+    /// or non-aggregated column reference not listed in `GROUP BY`.
+    GroupingError {
+        kind: GroupingErrorKind,
+        range: TextRange,
+    },
+
     AmbiguousColumnRef {
         column_name: String,
         possible_tables: Vec<String>,
@@ -322,20 +346,38 @@ pub enum UnlimitedStringUsageContext {
     OrderBy,
     Distinct,
     TotalsBy,
+    Aggregate(&'static str),
 }
 
 impl UnlimitedStringUsageContext {
-    fn describe(self) -> &'static str {
+    fn describe(self) -> String {
         match self {
-            Self::Comparison => "в операции сравнения",
-            Self::In => "в операторе В",
-            Self::Between => "в операторе МЕЖДУ",
-            Self::GroupBy => "в предложении СГРУППИРОВАТЬ ПО",
-            Self::OrderBy => "в предложении УПОРЯДОЧИТЬ ПО",
-            Self::Distinct => "в выборке с ключевым словом РАЗЛИЧНЫЕ",
-            Self::TotalsBy => "в предложении ИТОГИ ПО",
+            Self::Comparison => "в операции сравнения".to_string(),
+            Self::In => "в операторе В".to_string(),
+            Self::Between => "в операторе МЕЖДУ".to_string(),
+            Self::GroupBy => "в предложении СГРУППИРОВАТЬ ПО".to_string(),
+            Self::OrderBy => "в предложении УПОРЯДОЧИТЬ ПО".to_string(),
+            Self::Distinct => "в выборке с ключевым словом РАЗЛИЧНЫЕ".to_string(),
+            Self::TotalsBy => "в предложении ИТОГИ ПО".to_string(),
+            Self::Aggregate(func) => format!("в агрегатной функции {func}"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempTableAppendProblem {
+    UnavailableInCompatibilityMode { available_since: &'static str },
+    MissingField { field_name: String },
+    UnknownField { field_name: String },
+    DuplicateField { field_name: String },
+    TypeMismatch { field_name: String, expected: SdblType, actual: SdblType },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupingErrorKind {
+    AggregateInWhere { function_name: String },
+    AggregateInJoinOn { function_name: String },
+    FieldNotInGroupBy { field_name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +428,60 @@ pub fn query_condition_without_index_message(missing_dimension: &str) -> String 
     format!(
         "Условие в параметрах виртуальной таблицы не опирается на индекс: поля условия должны быть начальными и идти подряд в порядке измерений регистра. Пропущено измерение «{missing_dimension}»"
     )
+}
+
+pub fn format_ru_type(ty: &SdblType) -> String {
+    match ty.unwrap_aggregate() {
+        SdblType::Composite { types } if types.len() > 1 => {
+            types.iter().map(format_ru_type).collect::<Vec<_>>().join(" | ")
+        }
+        other => other.display_name(stdx::Locale::Ru),
+    }
+}
+
+pub fn in_subquery_field_count_mismatch_message(expected: usize, actual: usize) -> String {
+    format!(
+        "Несовпадение числа полей в операторе В: слева {expected}, подзапрос возвращает {actual}"
+    )
+}
+
+pub fn temp_table_append_mismatch_message(
+    table_name: &str,
+    problem: &TempTableAppendProblem,
+) -> String {
+    match problem {
+        TempTableAppendProblem::UnavailableInCompatibilityMode { available_since } => format!(
+            "Оператор ДОБАВИТЬ во временную таблицу \"{table_name}\" недоступен в текущем режиме совместимости (доступен с версии {available_since})"
+        ),
+        TempTableAppendProblem::MissingField { field_name } => format!(
+            "Не заполнены все поля временной таблицы \"{table_name}\": отсутствует поле \"{field_name}\""
+        ),
+        TempTableAppendProblem::UnknownField { field_name } => format!(
+            "Поле \"{field_name}\" отсутствует во временной таблице \"{table_name}\""
+        ),
+        TempTableAppendProblem::DuplicateField { field_name } => format!(
+            "Поле \"{field_name}\" указано повторно при добавлении во временную таблицу \"{table_name}\""
+        ),
+        TempTableAppendProblem::TypeMismatch { field_name, expected, actual } => format!(
+            "Несоответствие типов при добавлении во временную таблицу \"{table_name}\" в поле \"{field_name}\": ожидается {}, получен {}",
+            format_ru_type(expected),
+            format_ru_type(actual),
+        ),
+    }
+}
+
+pub fn grouping_error_message(kind: &GroupingErrorKind) -> String {
+    match kind {
+        GroupingErrorKind::AggregateInWhere { function_name } => format!(
+            "Агрегатная функция «{function_name}» не допускается в секции ГДЕ: перенесите условие в секцию ИМЕЮЩИЕ"
+        ),
+        GroupingErrorKind::AggregateInJoinOn { function_name } => {
+            format!("Агрегатная функция «{function_name}» не допускается в условии соединения ПО")
+        }
+        GroupingErrorKind::FieldNotInGroupBy { field_name } => format!(
+            "Поле \"{field_name}\" не входит в группу СГРУППИРОВАТЬ ПО и не используется в агрегатной функции"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +549,13 @@ impl SdblDiagnostic {
             Self::UnionFieldCountMismatch { expected, actual, .. } => {
                 union_field_count_mismatch_message(*expected, *actual)
             }
+            Self::InSubqueryFieldCountMismatch { expected, actual, .. } => {
+                in_subquery_field_count_mismatch_message(*expected, *actual)
+            }
+            Self::TempTableAppendMismatch { table_name, problem, .. } => {
+                temp_table_append_mismatch_message(table_name, problem)
+            }
+            Self::GroupingError { kind, .. } => grouping_error_message(kind),
             Self::UnknownPredefinedValue { object_name, value_name, is_enum, .. } => {
                 unknown_predefined_value_message(object_name, value_name, *is_enum)
             }
@@ -472,7 +575,9 @@ impl SdblDiagnostic {
             Self::TypeMismatch { expected, actual, context, .. } => {
                 format!(
                     "Несоответствие типов в {}: ожидается {}, получен {}",
-                    context, expected, actual
+                    context,
+                    format_ru_type(expected),
+                    format_ru_type(actual)
                 )
             }
             Self::UnknownFunction { function_name, available_since: Some(since), .. } => {
@@ -627,6 +732,9 @@ impl SdblDiagnostic {
             Self::UnknownField { range, .. } => *range,
             Self::UnknownSource { range, .. } => *range,
             Self::UnionFieldCountMismatch { range, .. } => *range,
+            Self::InSubqueryFieldCountMismatch { range, .. } => *range,
+            Self::TempTableAppendMismatch { range, .. } => *range,
+            Self::GroupingError { range, .. } => *range,
             Self::UnknownPredefinedValue { range, .. } => *range,
             Self::AmbiguousColumnRef { range, .. } => *range,
             Self::AmbiguousQualifiedHead { range, .. } => *range,
@@ -668,6 +776,9 @@ impl SdblDiagnostic {
             Self::UnknownField { .. } => true,
             Self::UnknownSource { .. } => true,
             Self::UnionFieldCountMismatch { .. } => true,
+            Self::InSubqueryFieldCountMismatch { .. } => true,
+            Self::TempTableAppendMismatch { .. } => true,
+            Self::GroupingError { .. } => true,
             Self::UnknownPredefinedValue { .. } => true,
             Self::InvalidVirtualTableParameters { .. } => true,
             Self::AmbiguousColumnRef { .. } => true,

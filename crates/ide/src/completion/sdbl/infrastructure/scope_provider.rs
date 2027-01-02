@@ -136,6 +136,9 @@ impl ScopeProvider for DbScopeProvider<'_> {
             }
 
             if let Some(ref temp_name) = prev_query.hir.into_table {
+                if prev_query.hir.into_append {
+                    continue;
+                }
                 for (field_idx, field) in prev_query.hir.select.fields.iter().enumerate() {
                     tracing::info!(
                         field_idx = field_idx,

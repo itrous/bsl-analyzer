@@ -88,6 +88,7 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UnavailableAliasInQuery,
     DiagnosticCode::FieldsFromJoinsWithoutIsNull,
     DiagnosticCode::FullOuterJoinQuery,
+    DiagnosticCode::InSubqueryFieldCountMismatch,
     DiagnosticCode::IncorrectUseLikeInQuery,
     DiagnosticCode::InvalidVirtualTableParameters,
     DiagnosticCode::JoinWithSubQuery,
@@ -98,12 +99,15 @@ const SDBL_HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::QueryComplexSubqueryInVirtualTableParameters,
     DiagnosticCode::QueryConditionWithoutIndex,
     DiagnosticCode::QueryForUpdateUnderManagedLocks,
+    DiagnosticCode::QueryGroupingError,
     DiagnosticCode::QueryNestedFieldsByDot,
     DiagnosticCode::QueryOrderByDocumentDate,
     DiagnosticCode::QueryParameterSourceForbiddenClause,
     DiagnosticCode::QueryRegisterTotalsFromMainTable,
+    DiagnosticCode::QueryTempTableAppendMismatch,
     DiagnosticCode::QueryTempTableWithoutIndex,
     DiagnosticCode::QueryToMissingMetadata,
+    DiagnosticCode::QueryTypeMismatch,
     DiagnosticCode::UnknownFieldInQuery,
     DiagnosticCode::UnionFieldCountMismatch,
     DiagnosticCode::UnknownPredefinedValueInQuery,
@@ -476,6 +480,10 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::fields_from_joins_without_is_null::dispatch,
     ),
     (DiagnosticCode::FullOuterJoinQuery, handlers::full_outer_join_query::dispatch),
+    (
+        DiagnosticCode::InSubqueryFieldCountMismatch,
+        handlers::in_subquery_field_count_mismatch::dispatch,
+    ),
     (DiagnosticCode::IncorrectUseLikeInQuery, handlers::incorrect_use_like_in_query::dispatch),
     (
         DiagnosticCode::InvalidVirtualTableParameters,
@@ -501,6 +509,7 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         DiagnosticCode::QueryForUpdateUnderManagedLocks,
         handlers::query_for_update_under_managed_locks::dispatch,
     ),
+    (DiagnosticCode::QueryGroupingError, handlers::query_grouping_error::dispatch),
     (DiagnosticCode::QueryNestedFieldsByDot, handlers::query_nested_fields_by_dot::dispatch),
     (DiagnosticCode::QueryOrderByDocumentDate, handlers::query_order_by_document_date::dispatch),
     (
@@ -512,10 +521,15 @@ pub(crate) const SDBL_DISPATCH: &[(DiagnosticCode, crate::sdbl_utils::SdblDispat
         handlers::query_register_totals_from_main_table::dispatch,
     ),
     (
+        DiagnosticCode::QueryTempTableAppendMismatch,
+        handlers::query_temp_table_append_mismatch::dispatch,
+    ),
+    (
         DiagnosticCode::QueryTempTableWithoutIndex,
         handlers::query_temp_table_without_index::dispatch,
     ),
     (DiagnosticCode::QueryToMissingMetadata, handlers::query_to_missing_metadata::dispatch),
+    (DiagnosticCode::QueryTypeMismatch, handlers::query_type_mismatch::dispatch),
     (DiagnosticCode::UnknownFieldInQuery, handlers::unknown_field_in_query::dispatch),
     (DiagnosticCode::UnionFieldCountMismatch, handlers::union_field_count_mismatch::dispatch),
     (
