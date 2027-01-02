@@ -6,7 +6,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError};
 
 use crate::graph::GraphStatus;
 use crate::params::{
-    require, GraphParams, ReferencesParams, SymbolInfoParams, SymbolMemberKindFilter,
+    given_name, require, GraphParams, ReferencesParams, SymbolInfoParams, SymbolMemberKindFilter,
 };
 use crate::tools::resident::FailureAnswer;
 use crate::{
@@ -491,7 +491,7 @@ impl McpServer {
         let max_output_tokens =
             p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
         let member_kind = p.member_kind.map(SymbolMemberKindFilter::as_str);
-        let member_name = p.member_name.clone();
+        let member_name = given_name(p.member_name.as_deref()).map(str::to_owned);
         let symbol = p.symbol.clone();
         let root_id = p.root_id.clone();
         let path = p.path.clone();

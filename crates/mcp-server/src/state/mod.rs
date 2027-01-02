@@ -1310,7 +1310,8 @@ impl SharedState {
         self.onec_connection_named(name).map(|(_, connection)| connection)
     }
 
-    /// Resolves a named connection, or selects the sole configured connection when omitted.
+    /// Resolves a named connection, or selects the sole configured connection when omitted. A
+    /// blank name is an omitted one for every tool that takes it.
     ///
     /// The legacy default HTTP client is selected when present; otherwise an omitted name
     /// requires exactly one named connection.
@@ -1318,7 +1319,7 @@ impl SharedState {
         &self,
         name: Option<&str>,
     ) -> Result<(String, OnecConnection), String> {
-        if let Some(name) = name {
+        if let Some(name) = crate::params::given_name(name) {
             return self
                 .onec_connections
                 .get(name)
@@ -1982,6 +1983,22 @@ mod onec_connection_tests {
             OnecConnection::new(OnecClient::new("http://localhost/only", "", ""), false),
         );
         assert!(!state.onec_connection(None).unwrap().allow_execute());
+    }
+
+    #[test]
+    fn a_blank_connection_name_is_an_omitted_one() {
+        let mut state = SharedState::shared(bsl_platform::ProcessPlatform::instance());
+        let client = |url| OnecConnection::new(OnecClient::new(url, "", ""), false);
+        state.add_onec_connection("first".into(), client("http://localhost/first"));
+        for blank in ["", "  "] {
+            assert_eq!(state.onec_connection_named(Some(blank)).unwrap().0, "first");
+        }
+        state.add_onec_connection("second".into(), client("http://localhost/second"));
+        for omitted in [None, Some("")] {
+            let refusal = state.onec_connection(omitted).err().expect("two to choose from");
+            assert_eq!(refusal, "1C connection is required. Available: first, second");
+        }
+        assert!(state.onec_connection(Some("third")).err().unwrap().contains("'third'"));
     }
 }
 

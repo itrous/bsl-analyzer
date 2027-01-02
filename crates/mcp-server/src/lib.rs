@@ -1112,6 +1112,24 @@ mod surface_guards {
         }
     }
 
+    /// Naming a connection moves `mode=auto` to the live infobase; a blank one names none.
+    #[tokio::test]
+    async fn a_blank_connection_leaves_metadata_on_the_sources() {
+        let server = McpServer::new(
+            McpProfile::Workspace,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        );
+        for (connection, live) in [("", false), ("  ", false), ("absent", true)] {
+            let call = serde_json::json!({"action": "info", "connection": connection});
+            let params = serde_json::from_value::<MetadataParams>(call).unwrap();
+            let token = tokio_util::sync::CancellationToken::new();
+            let answer =
+                server.metadata(Parameters(params), token, tasks::TaskCapable(false)).await;
+            let refused = answer.is_err_and(|e| e.message.contains("unavailable in infobase mode"));
+            assert_eq!(refused, live, "{connection:?}");
+        }
+    }
+
     #[test]
     fn metadata_schema_describes_source_only_info_and_exact_account_code() {
         let schema = tool_input_schema(McpProfile::Workspace, "metadata");
@@ -4536,6 +4554,40 @@ mod rescan_hatch_consultations {
         state.shutdown();
     }
 
+    /// A card with no members says the object has none, so a blank filter must not empty it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_member_name_keeps_every_member() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bsl-metadata/fixtures/designer");
+        std::fs::create_dir_all(dir.path().join("Catalogs")).unwrap();
+        for file in ["Configuration.xml", "Catalogs/Справочник1.xml"] {
+            std::fs::copy(fixture.join(file), dir.path().join(file)).unwrap();
+        }
+        let state = SharedState::workspace_with_manual_hub(dir.path().to_path_buf()).unwrap();
+        state.diagnostics().ensure_loading();
+        crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
+        let server = McpServer::new(McpProfile::Workspace, state);
+
+        let mut shown = Vec::new();
+        for member_name in [None, Some(""), Some("  "), Some("реквизит1"), Some("НетТакого")]
+        {
+            let mut params = symbol_params("Справочник.Справочник1");
+            params.0.member_name = member_name.map(str::to_owned);
+            let response = server.symbol_info(params, token(), tasks::TaskCapable(false)).await;
+            let Ok(rmcp::model::CallToolResponse::Complete(card)) = response else {
+                panic!("the card is inline without task capability")
+            };
+            let card = card.structured_content.unwrap();
+            shown.push(card["members"].as_array().map_or(0, Vec::len));
+        }
+        let [unset, empty, spaces, one, none] = shown[..] else { unreachable!() };
+        assert!(unset > 1, "the catalog has members: {unset}");
+        assert_eq!((empty, spaces), (unset, unset));
+        assert_eq!((one, none), (1, 0), "a name still selects");
+        server.shutdown();
+    }
+
     /// An absent card for a request made BY NAME is a candidate; a name that resolved is
     /// not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5310,6 +5362,21 @@ mod platform_catalog_calls {
 
         workspace.shutdown();
         reference.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_owner_type_is_an_unset_one() {
+        let server = reference_server();
+        let help = |type_name: Value| {
+            server.syntax_help(Parameters(json!({"name": "Сообщить", "type_name": type_name})))
+        };
+        let unset = help(Value::Null).await.unwrap();
+        assert_ne!(body(&unset)["status"], "not_found", "{}", body(&unset));
+        for blank in ["", "  "] {
+            assert_eq!(wire(&help(json!(blank)).await.unwrap()), wire(&unset), "{blank:?}");
+        }
+        let unknown = help(json!("НетТакогоТипа")).await.unwrap();
+        assert_eq!(body(&unknown)["unresolved"], "type_name");
     }
 
     /// A fresh single-thread runtime has no blocking threads until a call asks for one, and a

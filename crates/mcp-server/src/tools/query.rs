@@ -122,7 +122,7 @@ fn validate_parameters(
     // An empty string is "not named", not a connection whose name is empty: tool-calling
     // clients routinely send `""` for an unset optional string, and reading it literally would
     // refuse a request that omitting the field would have served.
-    match connection.filter(|name| !name.is_empty()) {
+    match crate::params::given_name(connection) {
         Some(name) => {
             let selected =
                 state.onec_connection(Some(name)).map_err(|e| McpError::invalid_params(e, None))?;
@@ -542,10 +542,8 @@ pub async fn execute_query(
         ));
     }
 
-    // Same reading of an empty name as `validate`: `connection` is one parameter of one tool,
-    // and two actions must not disagree about what an unset value means.
     let selected = state
-        .onec_connection(connection.filter(|name| !name.is_empty()))
+        .onec_connection(connection)
         .map_err(|e| McpError::invalid_params(e, Some(json!({"phase": "admission"}))))?;
     let client = selected.http_client().ok_or_else(|| {
         McpError::invalid_params(
@@ -838,8 +836,10 @@ mod tests {
         let named = validate_parameters(&state, "ВЫБРАТЬ 1", None, Some("exec"));
         assert!(named.is_err(), "a named connection that cannot run the platform check is refused");
 
-        let unnamed = validate_parameters(&state, "ВЫБРАТЬ 1", None, None);
-        assert_eq!(unnamed.unwrap(), None, "an unnamed request just has no platform block");
+        for blank in [None, Some(""), Some("  ")] {
+            let unnamed = validate_parameters(&state, "ВЫБРАТЬ 1", None, blank);
+            assert_eq!(unnamed.unwrap(), None, "an unnamed request just has no platform block");
+        }
     }
 
     #[test]
