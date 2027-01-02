@@ -52,7 +52,8 @@ pub(crate) struct LegacySearchQueryParams {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     pub(crate) query: String,
-    /// Cap on returned hits (default 10, max 50).
+    /// Cap on returned hits (default 10, minimum 1, max 50).
+    #[schemars(range(min = 1))]
     pub(crate) limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for the text listing and the structured hits
     /// together; over-budget results are trimmed to fit with `budget_exhausted: true` (default
@@ -71,7 +72,8 @@ pub(crate) struct DocsSearchParams {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     pub(crate) query: String,
-    /// Cap on returned platform-reference hits (default 10, max 50).
+    /// Cap on returned platform-reference hits (default 10, minimum 1, max 50).
+    #[schemars(range(min = 1))]
     pub(crate) limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for text and structured content together.
     pub(crate) max_output_tokens: Option<usize>,

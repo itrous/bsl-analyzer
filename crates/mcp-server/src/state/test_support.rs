@@ -110,6 +110,19 @@ pub(crate) fn payload_workspace_reference_state(
     state
 }
 
+/// Reference fixture already in `Failed`, with no filesystem cache or background worker.
+pub(crate) fn payload_failed_reference_state(
+    reason_code: &str,
+    message: &str,
+) -> super::SharedState {
+    let state = payload_reference_state(None, super::SemanticRuntimeStatus::Disabled);
+    *state.reference_search.lifecycle.lock().unwrap() = super::ReferenceSearchLifecycle::Failed {
+        message: message.to_owned(),
+        reason_code: reason_code.to_owned(),
+    };
+    state
+}
+
 /// Exercise the production MCP background owner with an explicit fixture configuration.
 pub(crate) fn payload_start_embed(
     state: &super::SharedState,

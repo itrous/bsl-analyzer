@@ -493,6 +493,15 @@ pub(super) fn direct_search_max_window(limit: usize) -> usize {
     )
 }
 
+/// How many hits a search returns: 10 unless asked, 50 at most. Zero is refused: the answer to it
+/// would be "No results found" about a query that has them.
+pub(crate) fn hit_limit(requested: Option<usize>) -> Result<usize, McpError> {
+    match requested {
+        Some(0) => Err(McpError::invalid_params("limit must be at least 1", None)),
+        requested => Ok(requested.unwrap_or(10).min(50)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +694,17 @@ mod tests {
         let reason = SemanticUnavailable::EmbeddingFailed(failure);
         assert_eq!(reason.embedding_failure(), Some(failure));
         assert_eq!(reason.note(), "semantic skipped: embedding failed");
+    }
+
+    #[test]
+    fn hit_limit_defaults_clamps_and_refuses_zero() {
+        assert_eq!(hit_limit(None).unwrap(), 10);
+        assert_eq!(hit_limit(Some(1)).unwrap(), 1);
+        assert_eq!(hit_limit(Some(50)).unwrap(), 50);
+        assert_eq!(hit_limit(Some(51)).unwrap(), 50);
+        let err = hit_limit(Some(0)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(err.message, "limit must be at least 1");
     }
 
     #[test]
