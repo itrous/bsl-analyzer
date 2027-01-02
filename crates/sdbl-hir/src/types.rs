@@ -93,12 +93,9 @@ impl SdblType {
             AttributeType::Ref { mdo_type, name } => {
                 Self::Ref(MdoRef { mdo_type: *mdo_type, name: name.clone() })
             }
-            // Still modelled as the chart reference it used to be: the query-field verdicts
-            // must not move until a rule decides to treat the value's composition as unknown.
-            AttributeType::CharacteristicValue { name } => Self::Ref(MdoRef {
-                mdo_type: MdoType::ChartOfCharacteristicTypes,
-                name: name.clone(),
-            }),
+            // A characteristic value holds any value allowed by the chart (primitive or
+            // reference), never the chart item reference itself.
+            AttributeType::CharacteristicValue { .. } => Self::Unknown,
             AttributeType::AnyRef => Self::AnyRef,
             AttributeType::AnyObjectRef { mdo_type } => Self::AnyObjectRef { mdo_type: *mdo_type },
             AttributeType::Uuid => Self::Uuid,
@@ -206,7 +203,34 @@ impl SdblType {
         match self.unwrap_aggregate() {
             Self::String { length: Some(0) } => true,
             Self::DefinedType { underlying_type: Some(inner), .. } => inner.is_unlimited_string(),
+            Self::Composite { types } => types.iter().any(Self::is_unlimited_string),
             _ => false,
+        }
+    }
+
+    /// Case-insensitive structural equality (treating `Catalog.Items` and `Catalog.items`,
+    /// or `DefinedType.Foo` and `DefinedType.foo`, as the same type).
+    pub fn eq_ignore_case(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ref(a), Self::Ref(b)) => {
+                a.mdo_type == b.mdo_type && stdx::case::eq_ignore_case(&a.name, &b.name)
+            }
+            (
+                Self::DefinedType { name: na, underlying_type: ua },
+                Self::DefinedType { name: nb, underlying_type: ub },
+            ) => {
+                stdx::case::eq_ignore_case(na, nb)
+                    && match (ua, ub) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => x.eq_ignore_case(y),
+                        _ => false,
+                    }
+            }
+            (Self::Aggregate(a), Self::Aggregate(b)) => a.eq_ignore_case(b),
+            (Self::Composite { types: ta }, Self::Composite { types: tb }) => {
+                ta.len() == tb.len() && ta.iter().zip(tb.iter()).all(|(x, y)| x.eq_ignore_case(y))
+            }
+            _ => self == other,
         }
     }
 
@@ -217,6 +241,49 @@ impl SdblType {
         }
     }
 
+    /// Merges types across branches (e.g. `UNION` columns or composite-reference attributes)
+    /// into a flat, deduplicated `SdblType`, unwrapping `Aggregate` and nested `Composite`
+    /// layers and degrading to `Unknown` when any branch is unknown or the set exceeds the cap.
+    pub fn merge_union(types: impl IntoIterator<Item = Self>) -> Self {
+        const MAX_COMPOSITE_UNION_TYPES: usize = 16;
+
+        fn push_flat(ty: SdblType, out: &mut Vec<SdblType>) -> bool {
+            match ty {
+                SdblType::Unknown | SdblType::Error => false,
+                SdblType::Aggregate(inner) => push_flat(*inner, out),
+                SdblType::Composite { types } => {
+                    for inner in types {
+                        if !push_flat(inner, out) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                other => {
+                    if !out.iter().any(|existing| existing.eq_ignore_case(&other)) {
+                        if out.len() >= MAX_COMPOSITE_UNION_TYPES {
+                            return false;
+                        }
+                        out.push(other);
+                    }
+                    true
+                }
+            }
+        }
+
+        let mut flat = Vec::new();
+        for ty in types {
+            if !push_flat(ty, &mut flat) {
+                return Self::Unknown;
+            }
+        }
+        match flat.len() {
+            0 => Self::Unknown,
+            1 => flat.into_iter().next().unwrap_or(Self::Unknown),
+            _ => Self::Composite { types: flat },
+        }
+    }
+
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         use SdblType::*;
 
@@ -224,7 +291,10 @@ impl SdblType {
             (Unknown, _) | (_, Unknown) => true,
             (Error, _) | (_, Error) => true,
 
-            (DefinedType { .. }, _) | (_, DefinedType { .. }) => true,
+            (DefinedType { underlying_type: Some(a), .. }, other) => a.is_compatible_with(other),
+            (other, DefinedType { underlying_type: Some(b), .. }) => other.is_compatible_with(b),
+            (DefinedType { underlying_type: None, .. }, _)
+            | (_, DefinedType { underlying_type: None, .. }) => true,
 
             (Boolean, Boolean) => true,
             (String { .. }, String { .. }) => true,
@@ -247,8 +317,24 @@ impl SdblType {
             (ValueStorage, ValueStorage) => true,
             (ValueTable, ValueTable) => true,
 
-            (Composite { types }, other) => types.iter().any(|t| t.is_compatible_with(other)),
-            (other, Composite { types }) => types.iter().any(|t| other.is_compatible_with(t)),
+            (Composite { types }, other) => {
+                let mut non_null =
+                    types.iter().filter(|t| !matches!(t.unwrap_aggregate(), Null)).peekable();
+                if non_null.peek().is_none() {
+                    true
+                } else {
+                    non_null.any(|t| t.is_compatible_with(other))
+                }
+            }
+            (other, Composite { types }) => {
+                let mut non_null =
+                    types.iter().filter(|t| !matches!(t.unwrap_aggregate(), Null)).peekable();
+                if non_null.peek().is_none() {
+                    true
+                } else {
+                    non_null.any(|t| other.is_compatible_with(t))
+                }
+            }
 
             _ => false,
         }

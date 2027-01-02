@@ -135,6 +135,9 @@ impl LoweringContext<'_> {
     ///
     /// A nested query is checked by its own lowering, so it is not walked again here.
     pub(super) fn check_nested_fields_by_dot(&mut self, hir: &SdblHir) {
+        if self.resolver.is_none() {
+            return;
+        }
         for field in &hir.select.fields {
             self.report_dotted_paths(&field.expr, PathStart::SourceAlias);
         }
@@ -795,7 +798,17 @@ impl LoweringContext<'_> {
                 self.check_expr_for_unlimited_string(inner);
             }
 
-            ExprHir::FunctionCall { args, .. } => {
+            ExprHir::FunctionCall { function, args, .. } => {
+                let agg_label = match function {
+                    crate::hir::FunctionKind::Max => Some("МАКСИМУМ"),
+                    crate::hir::FunctionKind::Min => Some("МИНИМУМ"),
+                    crate::hir::FunctionKind::Sum => Some("СУММА"),
+                    crate::hir::FunctionKind::Avg => Some("СРЕДНЕЕ"),
+                    _ => None,
+                };
+                if let (Some(label), Some(arg)) = (agg_label, args.first()) {
+                    self.flag_unlimited_string(arg, Ctx::Aggregate(label));
+                }
                 for arg in args {
                     self.check_expr_for_unlimited_string(arg);
                 }

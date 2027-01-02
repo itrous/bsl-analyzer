@@ -15,12 +15,14 @@ pub use attribute_read::AttributeRead;
 pub use context_detector::{detect_context, is_mdo_type, parse_nested_column_ref};
 pub use diagnostics::{
     ambiguous_qualified_head_message, complex_subquery_in_vt_params_message,
+    grouping_error_message, in_subquery_field_count_mismatch_message,
     invalid_virtual_table_parameters_message, parameter_source_forbidden_clause_message,
     query_condition_without_index_message, query_order_by_document_date_message,
-    register_totals_from_main_table_message, temp_table_without_index_message,
-    union_field_count_mismatch_message, unknown_predefined_value_message, unknown_source_message,
-    ComplexSubqueryReason, ForbiddenParameterSourceClause, LikeUsageKind, SdblDiagnostic,
-    VirtualTableParameterProblem, CHAINED_IN_PREDICATE_MESSAGE,
+    register_totals_from_main_table_message, temp_table_append_mismatch_message,
+    temp_table_without_index_message, union_field_count_mismatch_message,
+    unknown_predefined_value_message, unknown_source_message, ComplexSubqueryReason,
+    ForbiddenParameterSourceClause, GroupingErrorKind, LikeUsageKind, SdblDiagnostic,
+    TempTableAppendProblem, VirtualTableParameterProblem, CHAINED_IN_PREDICATE_MESSAGE,
     FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE, SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{

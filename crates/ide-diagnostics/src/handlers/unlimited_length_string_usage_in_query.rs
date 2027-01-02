@@ -211,4 +211,66 @@ mod tests {
             expect![[r#""#]],
         );
     }
+
+    #[test]
+    fn positive_cast_to_unlimited_string_in_comparison() {
+        let config = DiagnosticsConfig::all_enabled();
+        let query = "ВЫБРАТЬ ПЕРВЫЕ 1\n\
+            \tТовары.Ссылка КАК Товар\n\
+            ИЗ\n\
+            \tСправочник.Номенклатура КАК Товары\n\
+            ГДЕ\n\
+            \t(ВЫРАЗИТЬ(Товары.Наименование КАК СТРОКА)) = Товары.Наименование";
+        let diags: Vec<_> = crate::standalone_query::validate_query_text(&config, None, query)
+            .into_iter()
+            .filter(|d| d.code == crate::DiagnosticCode::UnlimitedLengthStringUsageInQuery)
+            .collect();
+        assert_eq!(diags.len(), 1, "expected 1 diagnostic, got {diags:?}");
+        assert!(diags[0].message.contains("сравнения"), "unexpected message: {}", diags[0].message);
+    }
+
+    #[test]
+    fn negative_nested_cast_to_bounded_string_in_comparison() {
+        let config = DiagnosticsConfig::all_enabled();
+        let query = "ВЫБРАТЬ ПЕРВЫЕ 1\n\
+            \tТовары.Ссылка КАК Товар\n\
+            ИЗ\n\
+            \tСправочник.Номенклатура КАК Товары\n\
+            ГДЕ\n\
+            \t(ВЫРАЗИТЬ(ВЫРАЗИТЬ(Товары.Наименование КАК СТРОКА) КАК СТРОКА(80))) = Товары.Наименование";
+        let diags: Vec<_> = crate::standalone_query::validate_query_text(&config, None, query)
+            .into_iter()
+            .filter(|d| d.code == crate::DiagnosticCode::UnlimitedLengthStringUsageInQuery)
+            .collect();
+        assert!(diags.is_empty(), "expected no diagnostics, got {diags:?}");
+    }
+
+    #[test]
+    fn positive_cast_to_unlimited_string_in_max() {
+        let config = DiagnosticsConfig::all_enabled();
+        let query = "ВЫБРАТЬ\n\
+            \tМАКСИМУМ(ВЫРАЗИТЬ(Товары.Наименование КАК СТРОКА)) КАК Максимум\n\
+            ИЗ\n\
+            \tСправочник.Номенклатура КАК Товары";
+        let diags: Vec<_> = crate::standalone_query::validate_query_text(&config, None, query)
+            .into_iter()
+            .filter(|d| d.code == crate::DiagnosticCode::UnlimitedLengthStringUsageInQuery)
+            .collect();
+        assert_eq!(diags.len(), 1, "expected 1 diagnostic, got {diags:?}");
+        assert!(diags[0].message.contains("МАКСИМУМ"), "unexpected message: {}", diags[0].message);
+    }
+
+    #[test]
+    fn negative_max_of_number_ok() {
+        let config = DiagnosticsConfig::all_enabled();
+        let query = "ВЫБРАТЬ\n\
+            \tМАКСИМУМ(1) КАК Максимум\n\
+            ИЗ\n\
+            \tСправочник.Номенклатура КАК Товары";
+        let diags: Vec<_> = crate::standalone_query::validate_query_text(&config, None, query)
+            .into_iter()
+            .filter(|d| d.code == crate::DiagnosticCode::UnlimitedLengthStringUsageInQuery)
+            .collect();
+        assert!(diags.is_empty(), "expected no diagnostics, got {diags:?}");
+    }
 }
