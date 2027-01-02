@@ -160,6 +160,48 @@ fn a_method_called_from_an_insertion_is_not_unused() {
 }
 
 #[test]
+fn set_action_in_insertion_marks_handler_used() {
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let main_root = temp.path().join("src/cf");
+    let ext_root = temp.path().join("src/cfe/X");
+    std::fs::create_dir_all(&main_root).unwrap();
+    std::fs::create_dir_all(&ext_root).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(
+        vec![(None, main_root.clone()), (Some("X".to_string()), ext_root.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+
+    let main_file = FileId(0);
+    let ext_file = FileId(1);
+    let mut file_set = FileSet::default();
+    let rel = "Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl";
+    file_set.insert(main_file, VfsPath::new(main_root.join(rel).to_string_lossy().as_ref()));
+    file_set.insert(ext_file, VfsPath::new(ext_root.join(rel).to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(main_file, SourceRootId(0));
+    db.set_file_source_root(ext_file, SourceRootId(0));
+    db.set_file_text(main_file, "&НаКлиенте\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры\n");
+    db.set_file_text(
+        ext_file,
+        "&НаКлиенте\n&ИзменениеИКонтроль(\"ПриОткрытии\")\nПроцедура Расш1_ПриОткрытии(Отказ)\n\
+         #Вставка\n\tЭлементы.Поле.УстановитьДействие(\"ПриИзменении\", \"ОбработчикВставки\");\n#КонецВставки\n\
+         КонецПроцедуры\n\
+         &НаКлиенте\nПроцедура ОбработчикВставки(Элемент)\nКонецПроцедуры\n",
+    );
+
+    let analysis = Analysis::from_database(db);
+    let unused: Vec<String> = analysis
+        .diagnostics(ext_file, &DiagnosticsConfig::all_enabled())
+        .into_iter()
+        .filter(|diagnostic| diagnostic.code == ide::DiagnosticCode::UnusedLocalMethod)
+        .map(|diagnostic| diagnostic.message)
+        .collect();
+    assert!(unused.is_empty(), "handler bound by SetAction in #Вставка must be used: {unused:?}");
+}
+
+#[test]
 fn weaving_interceptor_signature_mismatch_is_reported() {
     let fx = setup_with(SIG_BASE, SIG_EXT_BAD);
     let diags = fx.analysis.diagnostics(fx.ext_file, &DiagnosticsConfig::all_enabled());

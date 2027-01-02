@@ -134,7 +134,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
 
     /// The body of a method that inserts code. The method's own lowering has no expression
     /// for a name in the insertion, and misses the locals assigned there.
-    fn body_with_inserted_code(
+    pub(super) fn body_with_inserted_code(
         &self,
         token: &syntax::SyntaxToken,
     ) -> Option<(DefWithBodyId, &hir_def::Body, hir_def::body::SourceMapAt<'_>)> {

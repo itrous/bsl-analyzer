@@ -218,4 +218,100 @@ fn rename_and_highlight_reach_into_an_insertion() {
             ]
         );
     }
+
+    // Triggering prepare_rename and rename from inside `#Вставка` matches triggering from the
+    // declaration, while `#Удаление` is not renameable.
+    assert_eq!(analysis.prepare_rename(EXTENSION, read).unwrap().current_name, "Счётчик");
+    let mut from_insert: Vec<u32> = analysis
+        .rename(EXTENSION, read, "Итог")
+        .expect("rename from inside insertion")
+        .iter()
+        .map(|edit| edit.range.start().into())
+        .collect();
+    from_insert.sort_unstable();
+    assert_eq!(from_insert, [declared, written, read]);
+    assert!(analysis.prepare_rename(EXTENSION, _deleted).is_none());
+    assert!(analysis.rename(EXTENSION, _deleted, "Итог").is_err());
+}
+
+#[test]
+fn prepare_rename_and_rename_work_on_qualified_call_inside_insertion() {
+    let db = db_with_extension(CHANGED);
+    let call_offset = CHANGED.find("Курс(2)").unwrap() as u32;
+    let deleted_offset = CHANGED.find("Курс(3)").unwrap() as u32;
+    let analysis = Analysis::from_database(db);
+    assert_eq!(analysis.prepare_rename(EXTENSION, call_offset).unwrap().current_name, "Курс");
+    assert!(analysis.prepare_rename(EXTENSION, deleted_offset).is_none());
+    let edits = analysis.rename(EXTENSION, call_offset, "НовыйКурс").unwrap();
+    assert!(edits
+        .iter()
+        .any(|edit| edit.file_id == EXTENSION && u32::from(edit.range.start()) == call_offset));
+    assert!(!edits
+        .iter()
+        .any(|edit| edit.file_id == EXTENSION && u32::from(edit.range.start()) == deleted_offset));
+}
+
+#[test]
+fn deletion_only_method_excludes_deleted_names_from_references_and_rename() {
+    let source = "\
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Правка()
+    #Удаление
+    Своя();
+    #КонецУдаления
+КонецПроцедуры
+Процедура Своя()
+КонецПроцедуры
+";
+    let db = db_with_extension(source);
+    assert!(extension_hits(
+        &db,
+        ReferenceAnchor::Position { file_id: EXTENSION, line: 6, column: 11 }
+    )
+    .is_empty());
+
+    let deleted_offset = source.find("Своя();").unwrap() as u32;
+    let decl_offset = source.rfind("Своя").unwrap() as u32;
+    let analysis = Analysis::from_database(db);
+    assert!(analysis.prepare_rename(EXTENSION, deleted_offset).is_none());
+    let edits = analysis.rename(EXTENSION, decl_offset, "Новая").unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(u32::from(edits[0].range.start()), decl_offset);
+}
+
+#[test]
+fn parameters_and_explicit_locals_stay_unified_across_insertion_boundary() {
+    let source = "\
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Правка(Сумма)
+    Перем Лок;
+    Лок = Сумма;
+    #Вставка
+    Сообщить(Сумма + Лок);
+    #КонецВставки
+КонецПроцедуры
+";
+    let analysis = Analysis::from_database(db_with_extension(source));
+    for name in ["Сумма", "Лок"] {
+        let offsets: Vec<u32> = source.match_indices(name).map(|(at, _)| at as u32).collect();
+        let [decl, outside, inside] = offsets[..] else { panic!("{name}: {offsets:?}") };
+        for cursor in [decl, inside] {
+            let mut renamed: Vec<u32> = analysis
+                .rename(EXTENSION, cursor, "НовоеИмя")
+                .expect("parameter or explicit local is renameable")
+                .iter()
+                .map(|edit| edit.range.start().into())
+                .collect();
+            renamed.sort_unstable();
+            assert_eq!(renamed, [decl, outside, inside], "{name} from {cursor}");
+
+            let mut highlighted: Vec<u32> = analysis
+                .document_highlights(EXTENSION, cursor)
+                .iter()
+                .map(|h| h.range.start().into())
+                .collect();
+            highlighted.sort_unstable();
+            assert_eq!(highlighted, [decl, outside, inside], "{name} highlights from {cursor}");
+        }
+    }
 }

@@ -32,7 +32,15 @@ pub struct InsertedCode {
 }
 
 fn inserted_code_heap(code: &Option<Arc<InsertedCode>>) -> usize {
-    code.as_ref().map_or(0, |code| code.bodies.estimated_heap())
+    code.as_ref().map_or(0, |code| {
+        code.parse.heap_bytes()
+            + std::mem::size_of_val(code.parse.errors())
+            + code.bodies.estimated_heap()
+    })
+}
+
+pub(crate) fn set_lru_capacity(db: &mut dyn DefDatabase, capacity: usize) {
+    inserted_code_query::set_lru_capacity(db, capacity);
 }
 
 #[salsa::tracked(lru = 64, heap_size = inserted_code_heap, returns(ref))]
@@ -87,6 +95,9 @@ pub(crate) fn apply_inserted_code(
     summary: &mut ModuleCallSummary,
 ) {
     let Some(code) = inserted_code(db, module.file_id) else { return };
+    if code.bodies.is_empty() {
+        return;
+    }
     let inserted = extract_call_summary_with_cancellation(
         item_tree,
         &code.bodies,
@@ -102,4 +113,32 @@ pub(crate) fn apply_inserted_code(
     summary.call_edges.extend(inserted.call_edges);
     summary.idle_handler_regs.retain(|reg| kept(reg.caller));
     summary.idle_handler_regs.extend(inserted.idle_handler_regs);
+    summary.set_action_regs.retain(|reg| kept(reg.caller));
+    summary.set_action_regs.extend(inserted.set_action_regs);
+    summary.binds_computed_callback |= inserted.binds_computed_callback;
+    if !inserted.name_literal_refs.is_empty() {
+        summary.name_literal_refs.extend(inserted.name_literal_refs);
+        summary.name_literal_refs.sort_unstable();
+        summary.name_literal_refs.dedup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inserted_code_heap_counts_parse_and_bodies() {
+        let source = "&ИзменениеИКонтроль(\"М\")\nПроцедура Р_М()\n\
+                      #Вставка\nА();\n#КонецВставки\nКонецПроцедуры\n";
+        let parse = parser::parse_with_shared_cache(source);
+        let scopes = ModuleItemScopes::collect(&parse.syntax_node());
+        let bodies = ModuleBodies::assemble(std::iter::empty(), scopes, None);
+        let expected =
+            parse.heap_bytes() + std::mem::size_of_val(parse.errors()) + bodies.estimated_heap();
+        let entry = Some(Arc::new(InsertedCode { parse, bodies }));
+        assert_eq!(inserted_code_heap(&entry), expected);
+        assert!(inserted_code_heap(&entry) > 0);
+        assert_eq!(inserted_code_heap(&None), 0);
+    }
 }

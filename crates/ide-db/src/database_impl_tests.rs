@@ -7537,6 +7537,33 @@ fn inserted_code_edges_follow_an_edit_of_the_extension() {
     }
 }
 
+/// A non-inserting method wrapped in `#Если` keeps its own compilation scope when
+/// `apply_inserted_code` checks manager-collection shadows for an inserting method.
+#[test]
+fn inserted_code_preserves_env_scopes_of_non_inserting_methods() {
+    let extension = "\
+#Если ТонкийКлиент Тогда
+Процедура Справочники()
+КонецПроцедуры
+#КонецЕсли
+#Если Сервер Тогда
+&ИзменениеИКонтроль(\"Правка\")
+Процедура Р_Правка()
+    М = Справочники.Склады;
+    #Вставка
+    X = 1;
+    #КонецВставки
+КонецПроцедуры
+#КонецЕсли
+";
+    let (_temp, db) = extension_of_common_module(extension);
+    let edges = extension_edges(&db);
+    assert!(
+        edges.iter().any(|edge| edge.contains("ManagerAccess объект Склады")),
+        "client-only Справочники() must not shadow server manager access: {edges:?}"
+    );
+}
+
 /// Proof of the weaving inference fallback: a `&Вместо` interceptor in an extension
 /// module calls a base-module function `БазХелпер` (which returns 1) and assigns its
 /// result. Inferred via `infer_weaving` the call resolves through the base sibling

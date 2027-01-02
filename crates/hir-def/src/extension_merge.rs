@@ -276,11 +276,12 @@ pub fn strip_directives(body: &SyntaxNode) -> (String, Vec<Segment>) {
 /// the markers and the `#Удаление` blocks become spaces of the same length, line breaks
 /// stay, and so does the inserted code. Every position therefore still addresses the
 /// extension source. Comes with the ranges of the methods that insert code; `None` when no
-/// method does.
+/// method has directives to blank.
 pub(crate) fn blank_directives(root: &SyntaxNode) -> Option<(String, Vec<TextRange>)> {
     let source = root.text().to_string();
     let mut text = String::with_capacity(source.len());
     let mut inserting = Vec::new();
+    let mut changed = false;
     for method in root
         .descendants()
         .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
@@ -289,11 +290,20 @@ pub(crate) fn blank_directives(root: &SyntaxNode) -> Option<(String, Vec<TextRan
         let Some(body) = method.children().find(|n| n.kind() == SyntaxKind::STMT_LIST) else {
             continue;
         };
-        let (_, kept) = strip_directives(&body);
-        if kept.iter().all(|run| run.origin == Origin::Copied) {
+        // A recovered CST can nest a method inside `#Если` within an outer method's body;
+        // once the outer body has been processed, its nested descendants are already emitted.
+        if usize::from(body.text_range().start()) < text.len() {
             continue;
         }
-        inserting.push(method.text_range());
+        let (stripped, kept) = strip_directives(&body);
+        let has_inserted = kept.iter().any(|run| run.origin == Origin::Inserted);
+        if !has_inserted && stripped.len() == usize::from(body.text_range().len()) {
+            continue;
+        }
+        changed = true;
+        if has_inserted {
+            inserting.push(method.text_range());
+        }
         text.push_str(&source[text.len()..usize::from(body.text_range().start())]);
         for run in kept {
             blank_up_to(&mut text, &source, run.ext.start());
@@ -301,7 +311,7 @@ pub(crate) fn blank_directives(root: &SyntaxNode) -> Option<(String, Vec<TextRan
         }
         blank_up_to(&mut text, &source, body.text_range().end());
     }
-    if inserting.is_empty() {
+    if !changed {
         return None;
     }
     text.push_str(&source[text.len()..]);
@@ -386,13 +396,25 @@ mod tests {
     }
 
     #[test]
+    fn deletion_only_directives_are_blanked_without_inserting_methods() {
+        let source = "&ИзменениеИКонтроль(\"М\")\nПроцедура Расш_М()\n\
+                      \t#Удаление\n\tА();\n\t#КонецУдаления\n\
+                      \tОсталось();\nКонецПроцедуры\n";
+        let root = parser::parse(source).syntax_node();
+        let (text, inserting) = blank_directives(&root).expect("deletion directives are blanked");
+        assert!(inserting.is_empty());
+        assert_eq!(text.len(), source.len());
+        assert!(!text.contains('#') && !text.contains("А();"));
+        assert_eq!(text.find("Осталось();"), source.find("Осталось();"));
+    }
+
+    #[test]
     fn directives_without_inserted_code_are_not_blanked() {
         let body = |annotation: &str, body: &str| {
             format!("{annotation}\nПроцедура Расш_М()\n{body}\nКонецПроцедуры\n")
         };
         let insertion = "#Вставка\nА();\n#КонецВставки";
         for source in [
-            body("&ИзменениеИКонтроль(\"М\")", "#Удаление\nА();\n#КонецУдаления"),
             body("&ИзменениеИКонтроль(\"М\")", "А();"),
             // Unbalanced markers: nothing says where the insertion ends.
             body("&ИзменениеИКонтроль(\"М\")", "#Вставка\nА();"),
@@ -402,6 +424,19 @@ mod tests {
         ] {
             assert_eq!(blank_directives(&parser::parse(&source).syntax_node()), None, "{source}");
         }
+    }
+
+    #[test]
+    fn nested_change_and_validate_methods_do_not_panic() {
+        let source = "&ИзменениеИКонтроль(\"А\")\nПроцедура Р_А()\n\
+                      #Вставка\nА();\n#КонецВставки\n\
+                      #Если Сервер Тогда\n\
+                      &ИзменениеИКонтроль(\"Б\")\nПроцедура Р_Б()\n\
+                      #Вставка\nБ();\n#КонецВставки\n\
+                      КонецПроцедуры\n#КонецЕсли\nКонецПроцедуры\n";
+        let root = parser::parse(source).syntax_node();
+        let (text, _) = blank_directives(&root).expect("outer method inserts code");
+        assert_eq!(text.len(), source.len());
     }
 
     #[test]

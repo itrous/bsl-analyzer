@@ -1013,8 +1013,12 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut binds_computed_callback = false;
 
     let module_var_scopes = module_bodies.module_var_scopes();
-    let (module_manager_scopes, form_manager_scopes) =
-        merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
+    let (module_manager_scopes, form_manager_scopes) = merge_implicit_manager_shadows(
+        module_var_scopes,
+        item_tree,
+        module_bodies,
+        module_metadata,
+    );
     let (module_member_scopes, form_member_scopes) =
         field_callee::merge_implicit_member_shadows(module_var_scopes, module_metadata);
     let is_form_module =
@@ -3059,7 +3063,7 @@ type VarScopeMap = FxHashMap<NormName, crate::common_module_ref::EnvScope>;
 /// Borrows `module_var_scopes` with zero allocation when no member shares a collection name.
 fn merge_implicit_manager_shadows<'a>(
     module_var_scopes: &'a VarScopeMap,
-    local_methods: &[MethodSummary],
+    item_tree: &ItemTree,
     module_bodies: &ModuleBodies,
     module_metadata: Option<&crate::ModuleMetadata>,
 ) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
@@ -3074,8 +3078,12 @@ fn merge_implicit_manager_shadows<'a>(
             record_into(module_scopes.to_mut(), name, env);
         }
     };
-    for method in local_methods {
-        record(method.name.as_str(), module_bodies.method_env_scope(method.local_id));
+    for item in item_tree.methods() {
+        record(
+            item.name().as_str(),
+            module_bodies
+                .method_env_scope_at(crate::MethodOffset::new(item.source_range().start())),
+        );
     }
     let Some(meta) = module_metadata else {
         return (module_scopes, None);

@@ -656,38 +656,79 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
 
     fn symbol_for_body_local(&self, token: &syntax::SyntaxToken) -> Option<SemanticSymbol> {
         let file_id = self.file_id;
-        let (owner, body, source_map) = self.body_for_token(token)?;
         let name = Name::new(token.text());
         let name_lower = name.as_str().fold_lower();
+        let folded = fold_lower_per_char(token.text());
+        let raw_body = self.body_for_token(token);
 
-        if let Some(binding_id) =
-            self.owner_bindings(owner, body).get(&fold_lower_per_char(token.text())).copied()
-        {
-            let binding = body.binding(binding_id);
-            let range = source_map.binding_range(binding_id)?;
-            let is_param = body.params().any(|param_id| param_id == binding_id);
-            let kind =
-                if is_param { SemanticSymbolKind::Parameter } else { SemanticSymbolKind::Variable };
-            let ty = if self.binding_types {
-                crate::infer_owner(self.db(), file_id, owner).type_id_of_binding(binding_id)
-            } else {
-                None
-            };
-            return Some(SemanticSymbol {
-                key: SemanticSymbolKey::BodyLocal { file_id, owner, name_lower },
-                name: binding.name.clone(),
-                kind,
-                definition: None,
-                declaration: Some(SymbolDeclaration {
-                    file_id,
-                    range,
+        if let Some((owner, body, source_map)) = &raw_body {
+            if let Some(binding_id) = self.owner_bindings(*owner, body).get(&folded).copied() {
+                let binding = body.binding(binding_id);
+                let range = source_map.binding_range(binding_id)?;
+                let is_param = body.params().any(|param_id| param_id == binding_id);
+                let kind = if is_param {
+                    SemanticSymbolKind::Parameter
+                } else {
+                    SemanticSymbolKind::Variable
+                };
+                let ty = if self.binding_types {
+                    crate::infer_owner(self.db(), file_id, *owner).type_id_of_binding(binding_id)
+                } else {
+                    None
+                };
+                return Some(SemanticSymbol {
+                    key: SemanticSymbolKey::BodyLocal { file_id, owner: *owner, name_lower },
                     name: binding.name.clone(),
                     kind,
-                }),
-                ty,
-            });
+                    definition: None,
+                    declaration: Some(SymbolDeclaration {
+                        file_id,
+                        range,
+                        name: binding.name.clone(),
+                        kind,
+                    }),
+                    ty,
+                });
+            }
         }
 
+        // Explicit parameters and `Перем` bindings referenced inside `#Вставка` (or declared
+        // there) are absent from the raw method lowering; resolve them from the inserted body
+        // with the same `BodyLocal` key and without passing inserted `BindingId`s to raw inference.
+        if let Some((owner, body, source_map)) = self.body_with_inserted_code(token) {
+            let range = token.text_range();
+            if source_map.expr_at_range(range).is_some()
+                || source_map.binding_at_range(range).is_some()
+            {
+                if let Some((binding_id, binding)) = body
+                    .bindings_iter()
+                    .find(|(_, binding)| fold_lower_per_char(binding.name.as_str()) == folded)
+                {
+                    let decl_range = source_map.binding_range(binding_id)?;
+                    let is_param = body.params().any(|param_id| param_id == binding_id);
+                    let kind = if is_param {
+                        SemanticSymbolKind::Parameter
+                    } else {
+                        SemanticSymbolKind::Variable
+                    };
+                    return Some(SemanticSymbol {
+                        key: SemanticSymbolKey::BodyLocal { file_id, owner, name_lower },
+                        name: binding.name.clone(),
+                        kind,
+                        definition: None,
+                        declaration: Some(SymbolDeclaration {
+                            file_id,
+                            range: decl_range,
+                            name: binding.name.clone(),
+                            kind,
+                        }),
+                        ty: None,
+                    });
+                }
+            }
+        }
+
+        let (owner, _, source_map) = raw_body?;
         let occurrence_expr = source_map.expr_at_range(token.text_range())?;
         let routed = crate::infer_owner(self.db(), file_id, owner);
         let implicit = routed.implicit_locals().get(&name_lower)?;

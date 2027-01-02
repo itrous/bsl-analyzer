@@ -297,6 +297,7 @@ pub fn set_lowering_lru_sweep_mode(db: &mut dyn crate::ConfigsDatabase, sweep: b
     module_call_summary_query::set_lru_capacity(db, file_wide_cap);
     resolved_module_summary_query::set_lru_capacity(db, file_wide_cap);
     crate::effective_module::set_lru_capacities(db, file_wide_cap, file_cap, sdbl_file_cap);
+    crate::inserted_code::set_lru_capacity(db, sdbl_file_cap);
     crate::sdbl_cache::set_sdbl_lru_capacities(db, method_cap, file_cap, sdbl_file_cap);
     crate::conditional_tree::set_lru_capacity(db, file_wide_cap);
     crate::region_tree::set_lru_capacity(db, file_wide_cap);
@@ -349,6 +350,7 @@ pub fn file_foreign_handler_bindings_query<'db>(
 
     let module_id = ModuleId::new(file_id);
     let item_tree = db.item_tree_ref(file_id);
+    let inserted = inserted_code(db, file_id);
     let mut bindings = Vec::new();
     let mut outside_methods = offsets.clone();
     for item in item_tree.methods() {
@@ -357,6 +359,10 @@ pub fn file_foreign_handler_bindings_query<'db>(
             continue;
         }
         outside_methods.retain(|&offset| !range.contains(offset.into()));
+        if let Some(body) = inserted.and_then(|code| code.bodies.body(item.key())) {
+            crate::call_graph::collect_foreign_handler_bindings(body, &mut bindings);
+            continue;
+        }
         let input = crate::MethodIdInput::new(
             db,
             crate::MethodId { module: module_id, local_id: item.key() },
