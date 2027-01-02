@@ -16,8 +16,8 @@ use hir::execution_env::EnvFlags;
 use hir::{
     compute_execution_context, execution_environment_at, kernel_type_label, method_return_type,
     root_metadata_object_type, root_metadata_ref_type, root_object_manager_type, DefDatabase,
-    Definition, ExecutionContext, HirDatabase, HirFieldOrigin, ManagerType, MethodId, ModuleId,
-    Name, Semantics, Type as HirType,
+    Definition, ExecutionContext, FileSymbolCtx, HirDatabase, HirFieldOrigin, ManagerType,
+    MethodId, ModuleId, Name, Type as HirType,
 };
 use ide_db::base_db::{Locale, RootQueryDb, SourceDatabase, SourceRootId};
 use ide_db::{
@@ -282,7 +282,8 @@ pub const SYMBOL_KINDS: &[&str] = &[
 pub enum DefinitionRole {
     /// The declaration the configuration itself carries, or the only one there is.
     Base,
-    /// `&Вместо` — replaces the base body, which then runs only via `ПродолжитьВызов`.
+    /// `&Вместо` — replaces the base body, which then runs only via `ПродолжитьВызов` — or
+    /// `&ИзменениеИКонтроль`, whose edited copy of the base body runs in its place.
     Instead,
     /// `&Перед` — runs before the base body.
     Before,
@@ -1103,8 +1104,11 @@ fn resolve_position(
     let root = parse.syntax_node();
     let token = root.token_at_offset(offset).right_biased()?;
 
-    let sema = Semantics::new(db);
-    let def = sema.resolve_name_to_definition(pos.file_id, &token)?;
+    let ctx = FileSymbolCtx::new(db, pos.file_id);
+    let def = ctx
+        .declared_method_at_token(&token)
+        .map(Definition::Method)
+        .or_else(|| ctx.resolve_name_to_definition(&token))?;
 
     let name = def.name(db).map(|n| n.as_str().to_string()).unwrap_or_else(|| token.text().into());
     let kind = kind_for_definition(&def);
@@ -1153,8 +1157,18 @@ fn resolve_position(
             );
             // The same method, reached by position instead of by name, is the same method:
             // without this the card a client gets depends on how it addressed the symbol.
-            if let Some(name) = def.name(db) {
-                card.definitions.extend(weaving_sites(db, &name, module.file_id));
+            // Only methods can be intercepted; a same-named module variable keeps only its
+            // own declaration, and a conditional method keeps only interceptors targeting
+            // its own declaration.
+            if let Definition::Method(method_id) = def {
+                if let Some(name) = def.name(db) {
+                    card.definitions.extend(weaving_sites(
+                        db,
+                        &name,
+                        module.file_id,
+                        Some(method_id),
+                    ));
+                }
             }
         } else {
             // Locals and parameters have no method-level source range, but their POSITION is
@@ -1233,6 +1247,7 @@ fn card_from_method_sig(
                 db,
                 &Name::new(&sig.name_russian),
                 method_id.module.file_id,
+                None,
             ));
         }
     }
@@ -1397,81 +1412,37 @@ fn root_label(db: &RootDatabaseImpl, file: FileId) -> Option<String> {
     db.config_root_rank_and_label(file).and_then(|(_, label)| label)
 }
 
-/// Every interceptor an extension weaves onto `method` of a common module.
+/// Every interceptor an extension weaves onto `method` of `base_file`, projected from
+/// the `ide-db` applicability query in config-root rank order.
 ///
-/// Ordered by config-root rank, so a client reads the sites in the order their roots stack
-/// rather than in whatever order the paths happened to sort. The base declaration is not
-/// among them — it is the site the card already carries.
+/// The base declaration is not among them — it is the site the card already carries.
 fn weaving_sites(
     db: &RootDatabaseImpl,
     method: &Name,
     base_file: FileId,
+    target_method: Option<MethodId>,
 ) -> Vec<SymbolDefinitionSite> {
-    let module_index = db.module_index(CONFIG_SOURCE_ROOT);
-    // Asked of the file, not of the module's kind. Weaving happens between two BODIES of one
-    // module, and an extension can weave onto an object module or a manager exactly as it
-    // weaves onto a common one — a collector that knows only common modules answers a card
-    // for a catalog's `ПриЗаписи` with the base body alone and calls that the whole truth.
-    let mut bodies = module_index.sibling_bodies(base_file);
-    bodies.sort_by_key(|&file| {
-        db.config_root_rank_and_label(file).map(|(rank, _)| rank).unwrap_or(usize::MAX)
-    });
-
-    // The base method itself, so an annotation that cannot apply to it is not published as
-    // though it ran. 1C does not allow `&Перед` / `&После` on an extended FUNCTION, and the
-    // effective-exports calculation drops such an interceptor; a card that keeps it tells a
-    // client that code runs around this function when none does.
-    //
-    // A signature MISMATCH is deliberately not filtered here. That one is a mistake in the
-    // configuration rather than an inapplicable annotation, and a card that shows the site is
-    // more useful than one that silently omits it.
-    let base_symbols = db.symbol_tree(ModuleId::new(base_file));
-    let base_symbol = base_symbols.find_method(method);
-
-    let mut sites = Vec::new();
-    for file in bodies {
-        let parse = db.parse(file);
-        let symbols = db.symbol_tree(ModuleId::new(file));
-        let label = db.config_root_rank_and_label(file).and_then(|(_, label)| label);
-        for candidate in symbols.methods() {
-            let Some(node) = candidate.syntax_node(&parse) else {
-                continue;
-            };
-            let Some(interception) = hir::interceptor_target(&node) else {
-                continue;
-            };
-            if !name_eq(&interception.target, method.as_str()) {
-                continue;
-            }
-            // The one predicate the effective-exports calculation uses, not a subset of it:
-            // an interceptor that does not run is not a place where anything happens, and a
-            // card publishing it says code runs around this method when none does.
-            if let Some(base) = base_symbol {
-                if !hir::interception_effective(interception.kind, candidate, base) {
-                    continue;
-                }
-            }
-            let role = match interception.kind {
+    ide_db::method_interception_sites(db, base_file, method, target_method)
+        .into_iter()
+        .filter_map(|site| {
+            let role = match site.kind {
                 hir::InterceptionKind::Around => DefinitionRole::Instead,
                 hir::InterceptionKind::Before => DefinitionRole::Before,
                 hir::InterceptionKind::After => DefinitionRole::After,
             };
-            let Some(definition) = def_from_file_line(
+            let definition = def_from_file_line(
                 db,
-                file,
-                candidate.source_range.start(),
+                site.file_id,
+                site.method.source_range.start(),
                 DefinitionRanges {
-                    name: Some(candidate.name_range),
-                    enclosing: Some(candidate.source_range),
+                    name: Some(site.method.name_range),
+                    enclosing: Some(site.method.source_range),
                 },
                 true,
-            ) else {
-                continue;
-            };
-            sites.push(SymbolDefinitionSite { definition, role, source_extension: label.clone() });
-        }
-    }
-    sites
+            )?;
+            Some(SymbolDefinitionSite { definition, role, source_extension: site.source_extension })
+        })
+        .collect()
 }
 
 fn def_for_method(db: &RootDatabaseImpl, method_id: MethodId) -> Option<SymbolDefinition> {

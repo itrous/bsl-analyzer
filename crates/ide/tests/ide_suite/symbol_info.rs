@@ -1764,3 +1764,272 @@ fn a_declaration_line_is_published_without_its_trailing_whitespace() {
     // so the assertion above is about the trailing run and not about the reader at large.
     assert_eq!(snippet("МойМодуль.БезХвоста"), "Функция БезХвоста(А) Экспорт");
 }
+
+/// Every body an extension puts in place of a method or around it is a declaration of that
+/// method, whichever annotation puts it there. An annotation that names another method adds none.
+#[test]
+fn a_method_card_lists_the_interceptors_of_every_annotation() {
+    let temp_root = stdx::test_temp::unique_dir("bsl-analyzer-method-interceptors");
+    let (base, extension) = (temp_root.join("base"), temp_root.join("extension"));
+    let mut db = RootDatabaseImpl::new();
+    let mut file_set = FileSet::new();
+    for (file, root) in [(FileId(0), &base), (FileId(1), &extension)] {
+        file_set.insert(file, VfsPath::from(root.join("CommonModules/Общий/Ext/Module.bsl")));
+    }
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(FileId(0), SourceRootId(0));
+    db.set_file_source_root(FileId(1), SourceRootId(0));
+    db.set_file_text(
+        FileId(0),
+        "Процедура Правка(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Замена(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Обёртка(А) Экспорт\nКонецПроцедуры\n\
+         Процедура Своя(А) Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        FileId(1),
+        "&ИзменениеИКонтроль(\"Правка\")\nПроцедура р_Правка(А)\n#Вставка\nА = 1;\n\
+         #КонецВставки\nКонецПроцедуры\n\
+         &Вместо(\"Замена\")\nПроцедура р_Замена(А)\nКонецПроцедуры\n\
+         &Перед(\"Обёртка\")\nПроцедура р_Перед(А)\nКонецПроцедуры\n\
+         &После(\"Обёртка\")\nПроцедура р_После(А)\nКонецПроцедуры\n\
+         &ИзменениеИКонтроль(\"Своя\")\nПроцедура р_Своя()\nКонецПроцедуры\n",
+    );
+    db.set_all_config_paths(
+        vec![(None, base.clone()), (Some("Расширение".to_string()), extension.clone())],
+        Some(bsl_metadata::ExtensionScope::InfoBase),
+    );
+    let sites = |method: &str| -> Vec<(&str, Option<String>, Option<String>)> {
+        by_name(&db, &format!("Общий.{method}"))
+            .expect("the method resolves")
+            .definitions
+            .into_iter()
+            .map(|site| (site.role.as_str(), site.source_extension, site.definition.snippet))
+            .collect()
+    };
+    let own = Some("Расширение".to_string());
+
+    for (method, expected) in [
+        ("Правка", vec![("base", None), ("instead", own.clone())]),
+        ("Замена", vec![("base", None), ("instead", own.clone())]),
+        ("Обёртка", vec![("base", None), ("before", own.clone()), ("after", own.clone())]),
+        // Its parameters differ from the base method's, so the extension does not apply it.
+        ("Своя", vec![("base", None)]),
+    ] {
+        let found = sites(method);
+        let places: Vec<_> = found.iter().map(|(role, from, _)| (*role, from.clone())).collect();
+        assert_eq!(places, expected, "{method}: {found:?}");
+    }
+    assert!(sites("Правка")[1]
+        .2
+        .as_deref()
+        .is_some_and(|line| line.contains("&ИзменениеИКонтроль(\"Правка\")")));
+    std::fs::remove_dir_all(temp_root).unwrap();
+}
+
+/// An `&ИзменениеИКонтроль` interceptor is published only when it actually applies to the
+/// target: compilation modes must overlap, conditional base overloads are all checked, and an
+/// extension cannot intercept another extension's added method outside its dependency chain.
+#[test]
+fn change_and_validate_site_requires_applicable_target() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(
+        FileId(3),
+        "#Если Сервер Тогда\n\
+         Процедура РазныеРежимы() Экспорт\nКонецПроцедуры\n\
+         Процедура Условная(А) Экспорт\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         #Если Клиент Тогда\n\
+         Процедура Условная(А, Б) Экспорт\nКонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(4),
+        "#Если Не Сервер Тогда\n\
+         &ИзменениеИКонтроль(\"РазныеРежимы\")\n\
+         Процедура р_РазныеРежимы()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         #Если Клиент Тогда\n\
+         &ИзменениеИКонтроль(\"Условная\")\n\
+         Процедура р_Условная(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n\
+         Процедура ТолькоА() Экспорт\nКонецПроцедуры\n",
+    );
+    db.set_file_text(
+        FileId(5),
+        "&ИзменениеИКонтроль(\"ТолькоА\")\n\
+         Процедура р_ТолькоА()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n",
+    );
+
+    let roles = |db: &RootDatabaseImpl, symbol: &str| -> Vec<String> {
+        by_name(db, symbol)
+            .expect("the method resolves")
+            .definitions
+            .into_iter()
+            .map(|site| site.role.as_str().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        roles(&db, "Справочник.Товары.РазныеРежимы"),
+        vec!["base"],
+        "disjoint #Если compilation modes must not publish a false instead site"
+    );
+    assert_eq!(
+        roles(&db, "Справочник.Товары.Условная"),
+        vec!["base", "instead"],
+        "matching second conditional declaration with overlapping mode must publish instead"
+    );
+    assert_eq!(
+        roles(&db, "Справочник.Товары.ТолькоА"),
+        vec!["base"],
+        "an extension outside the dependency chain cannot intercept another extension's method"
+    );
+
+    // Control: once РасширениеБ declares a dependency on РасширениеА, the same interceptor applies.
+    let mut snapshot = (*db.workspace_configs_snapshot()).clone();
+    snapshot.closures[2] = vec![1];
+    db.set_workspace_configs_snapshot(snapshot);
+    assert_eq!(
+        roles(&db, "Справочник.Товары.ТолькоА"),
+        vec!["base", "instead"],
+        "a dependent extension's interceptor of an earlier extension's added method applies"
+    );
+}
+
+/// Asking for a symbol card at a module variable's declaration must not attach interceptors of
+/// a same-named method in the same module.
+#[test]
+fn positional_variable_card_does_not_attach_same_named_method_interceptors() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(FileId(3), "Перем Правка;\nПроцедура Правка() Экспорт\nКонецПроцедуры\n");
+    db.set_file_text(
+        FileId(4),
+        "&ИзменениеИКонтроль(\"Правка\")\n\
+         Процедура р_Правка()\n#Вставка\nА = 1;\n#КонецВставки\nКонецПроцедуры\n",
+    );
+
+    let var_card = symbol_info(
+        &db,
+        &SymbolInfoRequest {
+            symbol: None,
+            position: Some(SymbolPosition { file_id: FileId(3), line: 0, column: 6 }),
+            locale: ide::Locale::default(),
+            sections: SymbolInfoSections::all(),
+            workspace_root: None,
+        },
+    )
+    .expect("module variable resolves by position");
+    assert_eq!(var_card.kind, "module variable");
+    let var_roles: Vec<_> = var_card.definitions.iter().map(|d| d.role.as_str()).collect();
+    assert_eq!(var_roles, vec!["base"], "a variable cannot be intercepted: {var_card:?}");
+
+    // Control: the same-named method on the next line still lists its interceptor.
+    let method_card = symbol_info(
+        &db,
+        &SymbolInfoRequest {
+            symbol: None,
+            position: Some(SymbolPosition { file_id: FileId(3), line: 1, column: 10 }),
+            locale: ide::Locale::default(),
+            sections: SymbolInfoSections::all(),
+            workspace_root: None,
+        },
+    )
+    .expect("method resolves by position");
+    assert_eq!(method_card.kind, "method");
+    let method_roles: Vec<_> = method_card.definitions.iter().map(|d| d.role.as_str()).collect();
+    assert_eq!(
+        method_roles,
+        vec!["base", "instead"],
+        "control method keeps instead: {method_card:?}"
+    );
+}
+
+/// Positional resolution on one conditional branch of a method must not attach interceptors
+/// that apply only to a sibling conditional branch of the same name.
+#[test]
+fn positional_conditional_method_card_matches_its_own_declaration() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(
+        FileId(3),
+        "#Если Сервер Тогда\n\
+         Функция Правка()\n\
+         Возврат 1;\n\
+         КонецФункции\n\
+         #Иначе\n\
+         Процедура Правка() Экспорт\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(4),
+        "#Если Не Сервер Тогда\n\
+         &Перед(\"Правка\")\n\
+         Процедура р_Перед()\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+
+    let roles_at =
+        |db: &RootDatabaseImpl, file_id: FileId, line: u32, column: u32| -> Vec<String> {
+            symbol_info(
+                db,
+                &SymbolInfoRequest {
+                    symbol: None,
+                    position: Some(SymbolPosition { file_id, line, column }),
+                    locale: ide::Locale::default(),
+                    sections: SymbolInfoSections::all(),
+                    workspace_root: None,
+                },
+            )
+            .expect("method resolves by position")
+            .definitions
+            .into_iter()
+            .map(|d| d.role.as_str().to_string())
+            .collect()
+        };
+
+    assert_eq!(
+        roles_at(&db, FileId(3), 1, 8),
+        vec!["base"],
+        "private server function must not inherit the client procedure's &Перед site"
+    );
+    assert_eq!(
+        roles_at(&db, FileId(3), 5, 10),
+        vec!["base", "before"],
+        "control: exported non-server procedure keeps its &Перед site"
+    );
+
+    // Same isolation for conditional methods added by an earlier extension.
+    let mut snapshot = (*db.workspace_configs_snapshot()).clone();
+    snapshot.closures[2] = vec![1];
+    db.set_workspace_configs_snapshot(snapshot);
+    db.set_file_text(
+        FileId(4),
+        "#Если Сервер Тогда\n\
+         Процедура Добавленная(А) Экспорт\n\
+         КонецПроцедуры\n\
+         #Иначе\n\
+         Процедура Добавленная(А, Б) Экспорт\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(5),
+        "#Если Не Сервер Тогда\n\
+         &ИзменениеИКонтроль(\"Добавленная\")\n\
+         Процедура р_Добавленная(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+
+    assert_eq!(
+        roles_at(&db, FileId(4), 1, 10),
+        vec!["base"],
+        "first conditional added branch must not inherit second branch's &ИзменениеИКонтроль site"
+    );
+    assert_eq!(
+        roles_at(&db, FileId(4), 4, 10),
+        vec!["base", "instead"],
+        "control: second conditional added branch keeps its &ИзменениеИКонтроль site"
+    );
+}
