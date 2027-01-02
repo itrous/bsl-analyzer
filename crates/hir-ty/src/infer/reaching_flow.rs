@@ -240,11 +240,15 @@ impl<'db> InferenceContext<'db> {
         if self.module_variables_suspended {
             return ty;
         }
-        if matches!(self.db.lookup_type(ty), TypeKind::Structure(_)) {
+        if crate::structure_returns::is_structure_or_structure_union(self.db, ty) {
             let key = name.as_str().fold_lower();
-            if let Some(rich) =
-                crate::structure_keys::materialize(self.db, &self.structure_shapes, &key, ty)
-            {
+            if let Some(rich) = crate::structure_keys::materialize(
+                self.db,
+                &self.structure_shapes,
+                &key,
+                ty,
+                |callee, method| self.confirms_returned_structure_callee(callee, method),
+            ) {
                 return rich;
             }
         }

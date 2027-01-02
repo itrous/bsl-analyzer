@@ -281,3 +281,115 @@ fn an_extension_that_replaces_the_function_is_not_judged_by_its_base_text() {
     let found = only_unresolved(diagnostics);
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn a_by_value_call_still_opens_a_returned_structure() {
+    let helper =
+        "\nПроцедура Дополнить(Знач Д)\n    Д.Вставить(\"ПутьОбработки\", 1);\nКонецПроцедуры\n";
+    let caller_case = format!(
+        "{}{helper}",
+        module(
+            RETURNS_PATH,
+            "    Ответ = Сведения();\n    Дополнить(Ответ);\n    Возврат Ответ.ПутьОбработки;"
+        )
+    );
+    assert_silent(&caller_case);
+
+    let callee_case = format!(
+        "{}{helper}",
+        module("    Д = Новый Структура(\"Путь\");\n    Дополнить(Д);\n    Возврат Д;", DIRECT,)
+    );
+    assert_silent(&callee_case);
+
+    let callee_through_local = format!(
+        "{}{helper}",
+        module(
+            "    Д = Новый Структура(\"Путь\");\n    Дополнить(Д);\n    Возврат Д;",
+            THROUGH_LOCAL,
+        )
+    );
+    assert_silent(&callee_through_local);
+}
+
+#[test]
+fn a_by_reference_caller_parameter_is_not_a_private_structure() {
+    let code = "Функция Сведения()\n    Возврат Новый Структура(\"Путь\");\nКонецФункции\n\n\
+                Функция Проверить(Ответ, ДругоеИмя)\n    Ответ = Сведения();\n    \
+                ДругоеИмя.Вставить(\"Имя\", 1);\n    Возврат Ответ.Имя;\nКонецФункции\n\n\
+                Процедура Тест()\n    Д = Неопределено;\n    Х = Проверить(Д, Д);\nКонецПроцедуры\n";
+    assert_silent(code);
+}
+
+#[test]
+fn an_exported_application_variable_is_not_a_private_structure() {
+    let form_path = "CommonForms/Форма/Ext/Form/Module.bsl";
+    let form_src = "&НаКлиенте\nФункция Сведения()\n    ГлобКэш = Новый Структура(\"Путь\");\n    \
+                    Возврат ГлобКэш;\nКонецФункции\n\n&НаКлиенте\nПроцедура Тест()\n    \
+                    Ответ = Сведения();\n    ГлобКэш.Вставить(\"Имя\", 1);\n    \
+                    Х = Ответ.Имя;\n    У = Сведения().Имя;\nКонецПроцедуры\n";
+    let found = only_unresolved(crate::test_utils::check_config_files(
+        &[
+            (
+                "Configuration.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><Configuration uuid="00000000-0000-0000-0000-000000000000"><Properties><Name>Тест</Name></Properties><ChildObjects><CommonForm>Форма</CommonForm></ChildObjects></Configuration></MetaDataObject>"#,
+            ),
+            ("Ext/ManagedApplicationModule.bsl", "Перем ГлобКэш Экспорт;\n"),
+            (
+                "CommonForms/Форма.xml",
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10"><CommonForm uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Форма</Name><FormType>Managed</FormType></Properties></CommonForm></MetaDataObject>"#,
+            ),
+            (
+                "CommonForms/Форма/Ext/Form.xml",
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.10"/>"#,
+            ),
+            (form_path, form_src),
+        ],
+        form_path,
+    ));
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn local_callee_resolution_respects_preprocessor_and_variable_namespaces() {
+    let mut builder = test_fixture::CfeFixtureBuilder::new("");
+    builder.add_base_module_global(
+        "Глобальный",
+        "Функция Сведения() Экспорт\n    Возврат Новый Структура(\"Имя\", 1);\nКонецФункции\n",
+    );
+    let src = "#Если Клиент Тогда\nФункция Сведения()\n    Возврат Новый Структура(\"Путь\");\n\
+               КонецФункции\n#КонецЕсли\n#Если Сервер Тогда\nПроцедура Тест() Экспорт\n    \
+               Ответ = Сведения();\n    Х = Ответ.Имя;\n    У = Сведения().Имя;\nКонецПроцедуры\n#КонецЕсли\n";
+    let found = only_unresolved(crate::test_utils::check_with_cfe(src, builder.build()));
+    assert!(found.is_empty(), "{found:?}");
+
+    // A local variable of the same name never hides a bare method call in BSL.
+    let same_name_var = module(
+        RETURNS_PATH,
+        "    Сведения = 1;\n    Ответ = Сведения();\n    Возврат Ответ.ПутьОбработки;",
+    );
+    assert_reported(&same_name_var);
+}
+
+#[test]
+fn an_insert_after_an_early_return_keeps_the_callee_silent() {
+    let callee = "    Д = Новый Структура(\"Путь\");\n    Если Условие Тогда\n        \
+                  Возврат Д;\n    КонецЕсли;\n    Д.Вставить(\"Имя\", 1);\n    Возврат Д;";
+    assert_silent(&module(callee, DIRECT));
+    assert_silent(&module(callee, THROUGH_LOCAL));
+}
+
+#[test]
+fn a_later_insert_does_not_overwrite_an_earlier_nested_field_read() {
+    let callee = "    Возврат Новый Структура(\"Путь\", Новый Структура(\"Имя\", 1));";
+    let body = "    Ответ = Сведения();\n    Х = Ответ.Путь.Имя;\n    \
+                Ответ.Вставить(\"Путь\", Новый Структура(\"Код\", 2));\n    Возврат Х;";
+    assert_silent(&module(callee, body));
+}
+
+#[test]
+fn a_union_of_structures_with_the_same_keys_is_still_checked() {
+    let callee = "    Д = Новый Структура(\"Путь\", 1);\n    Если Условие Тогда\n        \
+                  Возврат Д;\n    КонецЕсли;\n    Возврат Новый Структура(\"Путь\", 2);";
+    assert_reported(&module(callee, DIRECT));
+    assert_reported(&module(callee, THROUGH_LOCAL));
+}

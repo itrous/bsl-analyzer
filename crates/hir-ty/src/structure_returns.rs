@@ -27,7 +27,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::HirDatabase;
 use crate::structure_keys::{
-    body_constructs_structure, collect_structure_shapes, constructor_shape_of, is_loop_variable,
+    body_constructs_structure, collect_structure_shapes, constructor_shape_of, loop_variables,
     SeedRoots, StructureShape,
 };
 use crate::structure_param_keys::{projection_heap, structure_param_keys_query, Forwarder};
@@ -67,14 +67,14 @@ pub fn returned_structure_query<'db>(
         return None;
     }
 
-    let mut locals = None;
+    let mut local_check = None;
     let mut keys: Option<Vec<String>> = None;
     for value in returned {
         let names: Vec<String> = match body.expr_idx(value) {
             Expr::Path(name) => {
-                let shapes = locals.get_or_insert_with(|| returned_shapes(db, mid, body));
-                let shape = shapes.get(&name.as_str().fold_lower())?;
-                if !shape.is_closed() || !is_body_local(db, mid, &decl, body, name) {
+                let check = local_check.get_or_insert_with(|| LocalReturnCheck::new(db, mid, body));
+                let shape = check.shapes.get(&name.as_str().fold_lower())?;
+                if !shape.is_closed() || !check.is_body_local(db, &decl, name) {
                     return None;
                 }
                 shape.key_names().map(str::to_string).collect()
@@ -123,42 +123,58 @@ fn returned_values(body: &Body) -> Option<Vec<ExprIdx>> {
     (!values.is_empty()).then_some(values)
 }
 
-fn returned_shapes(
-    db: &dyn HirDatabase,
-    mid: MethodId,
-    body: &Body,
-) -> FxHashMap<String, StructureShape> {
-    let resolver = Resolver::with_builtins_and_workspace(mid.module);
-    let summarize =
-        |callee: MethodId| structure_param_keys_query(db, MethodIdInput::new(db, callee)).clone();
-    let body_env = crate::method_environment::effective_method_env(db, mid, &db.env_options());
-    let forwarder = Forwarder::new(db, &resolver, mid.module, body, body_env, &summarize);
-    collect_structure_shapes(body, SeedRoots::ReturnedLiterals, Some(&forwarder))
+struct LocalReturnCheck {
+    resolver: Resolver,
+    body_env: hir_def::execution_env::EnvFlags,
+    shapes: FxHashMap<String, StructureShape>,
+    loop_vars: FxHashSet<String>,
+    app_export_vars: FxHashSet<String>,
 }
 
-/// Whether the structure under `name` is reachable only through the returned value. The caller's
-/// argument, a module variable or a form member keeps a second name for it.
-fn is_body_local(
-    db: &dyn HirDatabase,
-    mid: MethodId,
-    decl: &MethodDecl,
-    body: &Body,
-    name: &Name,
-) -> bool {
-    if decl.params.iter().any(|p| !p.is_val && eq_ignore_case(p.name.as_str(), name.as_str()))
-        || is_loop_variable(body, &name.as_str().fold_lower())
-        || crate::infer::is_self_name(&name.as_str().fold_lower())
-    {
-        return false;
+impl LocalReturnCheck {
+    fn new(db: &dyn HirDatabase, mid: MethodId, body: &Body) -> Self {
+        let resolver = Resolver::with_builtins_and_workspace(mid.module);
+        let body_env = crate::method_environment::effective_method_env(db, mid, &db.env_options());
+        let summarize = |callee: MethodId| {
+            structure_param_keys_query(db, MethodIdInput::new(db, callee)).clone()
+        };
+        let forwarder = Forwarder::new(db, &resolver, mid.module, body, body_env, &summarize);
+        let shapes = collect_structure_shapes(body, SeedRoots::ReturnedLiterals, Some(&forwarder));
+        let loop_vars = loop_variables(body);
+        // Exported variables live in application/external-connection modules, not common modules.
+        let app_export_vars = resolver
+            .application_module_exports(db)
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                matches!(entry.definition, GlobalExportDefinition::Variable(_))
+                    .then(|| entry.name.as_str().fold_lower())
+            })
+            .collect();
+        Self { resolver, body_env, shapes, loop_vars, app_export_vars }
     }
-    let resolver = Resolver::with_builtins_and_workspace(mid.module);
-    let body_env = crate::method_environment::effective_method_env(db, mid, &db.env_options());
-    crate::platform_global_lookup::bare_global_name_claim(db, &resolver, None, name, body_env)
+
+    /// Whether the structure under `name` is reachable only through the returned value. The
+    /// caller's argument, a module/application variable or a form member keeps a second name for
+    /// it.
+    fn is_body_local(&self, db: &dyn HirDatabase, decl: &MethodDecl, name: &Name) -> bool {
+        let lower = name.as_str().fold_lower();
+        if decl.params.iter().any(|p| !p.is_val && eq_ignore_case(p.name.as_str(), name.as_str()))
+            || self.loop_vars.contains(&lower)
+            || crate::infer::is_self_name(&lower)
+            || self.app_export_vars.contains(&lower)
+        {
+            return false;
+        }
+        crate::platform_global_lookup::bare_global_name_claim(
+            db,
+            &self.resolver,
+            None,
+            name,
+            self.body_env,
+        )
         .is_none()
-        && !resolver.global_common_module_exports(db).entries.iter().any(|entry| {
-            matches!(entry.definition, GlobalExportDefinition::Variable(_))
-                && eq_ignore_case(entry.name.as_str(), name.as_str())
-        })
+    }
 }
 
 /// The proven keys of the function a bare call of `name` reaches in `module`.
@@ -166,9 +182,10 @@ pub(crate) fn returned_structure_named<'db>(
     db: &'db dyn HirDatabase,
     module: ModuleId,
     name: &Name,
-) -> Option<&'db Arc<Projection>> {
+) -> Option<(MethodId, &'db Arc<Projection>)> {
     let method = db.interface_method_named(module, name)?;
-    returned_structure_query(db, MethodIdInput::new(db, method.id)).as_ref()
+    let keys = returned_structure_query(db, MethodIdInput::new(db, method.id)).as_ref()?;
+    Some((method.id, keys))
 }
 
 /// Whether the body reads a member of a local that takes a proven structure from a function of
@@ -204,29 +221,94 @@ pub(crate) fn body_reads_returned_structure(
     })
 }
 
+/// Whether `ty` is a `Structure` or a non-empty union whose arms are all `Structure`.
+pub(crate) fn is_structure_or_structure_union(db: &dyn HirDatabase, ty: TypeId) -> bool {
+    match db.lookup_type(ty) {
+        TypeKind::Structure(_) => true,
+        TypeKind::Union(arms) => {
+            !arms.is_empty()
+                && arms.iter().all(|arm| matches!(db.lookup_type(*arm), TypeKind::Structure(_)))
+        }
+        _ => false,
+    }
+}
+
 /// `known`, the type a call's result already has, closed over the proven `keys`. Everything known
-/// of the fields stays as it is; a key `known` has and the proof lacks leaves the set open.
-pub(crate) fn close_over_keys(
+/// of the fields stays as it is; keys added from the proof carry `Unknown` so flow-insensitive
+/// writes later in the body never overwrite earlier nested field types. A key `known` has and the
+/// proof lacks leaves the set open.
+pub(crate) fn close_over_key_names<'a>(
     db: &dyn HirDatabase,
     known: TypeId,
-    keys: &Projection,
+    keys: impl IntoIterator<Item = &'a str>,
 ) -> Option<TypeId> {
-    let TypeKind::Structure(facet) = db.lookup_type(known) else { return None };
-    let proven = |name: &str| keys.fields.iter().any(|key| eq_ignore_case(&key.name, name));
-    let mut fields: Vec<ProjectionField> =
-        facet.fields.as_ref().map_or_else(Vec::new, |projection| projection.fields.to_vec());
-    if !fields.iter().all(|field| proven(&field.name))
-        || !facet.keys.iter().flat_map(|names| names.iter()).all(|name| proven(name))
-    {
+    let key_list: Vec<&'a str> = keys.into_iter().collect();
+    if key_list.is_empty() {
         return None;
     }
-    for key in keys.fields.iter() {
-        if !fields.iter().any(|field| eq_ignore_case(&field.name, &key.name)) {
-            fields.push(key.clone());
+    let proven = |name: &str| key_list.iter().any(|key| eq_ignore_case(key, name));
+
+    let arms: Vec<&bsl_types::facet::StructureFacet> = match db.lookup_type(known) {
+        TypeKind::Structure(facet) => vec![facet],
+        TypeKind::Union(arms) if !arms.is_empty() => {
+            let mut facets = Vec::with_capacity(arms.len());
+            for &arm in arms.iter() {
+                let TypeKind::Structure(facet) = db.lookup_type(arm) else { return None };
+                facets.push(facet);
+            }
+            facets
+        }
+        _ => return None,
+    };
+
+    for facet in &arms {
+        let fields_ok = facet
+            .fields
+            .as_ref()
+            .is_none_or(|projection| projection.fields.iter().all(|field| proven(&field.name)));
+        let keys_ok = facet.keys.iter().flat_map(|names| names.iter()).all(|name| proven(name));
+        if !fields_ok || !keys_ok {
+            return None;
         }
     }
-    let origin =
-        facet.fields.as_ref().map_or(ProjectionOrigin::StructureLiteral, |known| known.origin);
+
+    let unknown = db.unknown();
+    let (fields, origin, type_origin) = if let [facet] = arms.as_slice() {
+        let mut fields: Vec<ProjectionField> =
+            facet.fields.as_ref().map_or_else(Vec::new, |projection| projection.fields.to_vec());
+        for &key in &key_list {
+            if !fields.iter().any(|field| eq_ignore_case(&field.name, key)) {
+                fields.push(ProjectionField::new(
+                    key.to_string(),
+                    unknown,
+                    ProjectionFieldSource::StructureLiteral,
+                ));
+            }
+        }
+        let origin =
+            facet.fields.as_ref().map_or(ProjectionOrigin::StructureLiteral, |known| known.origin);
+        (fields, origin, facet.origin.unwrap_or(TypeOrigin::BslLiteral))
+    } else {
+        let fields: Vec<ProjectionField> = key_list
+            .iter()
+            .map(|&key| {
+                let arm_tys: Option<Vec<TypeId>> = arms
+                    .iter()
+                    .map(|facet| {
+                        crate::structure_keys::structure_projection_field(facet, key)
+                            .filter(|&ty| ty != unknown)
+                    })
+                    .collect();
+                let ty = match arm_tys {
+                    Some(tys) => db.union(tys),
+                    None => unknown,
+                };
+                ProjectionField::new(key.to_string(), ty, ProjectionFieldSource::StructureLiteral)
+            })
+            .collect();
+        (fields, ProjectionOrigin::StructureLiteral, TypeOrigin::BslLiteral)
+    };
+
     let projection = Arc::new(Projection::new(fields.into(), origin, None));
-    Some(db.structure_typed_closed(projection, facet.origin.unwrap_or(TypeOrigin::BslLiteral)))
+    Some(db.structure_typed_closed(projection, type_origin))
 }

@@ -244,17 +244,18 @@ impl<'a> Forwarder<'a> {
     }
 
     /// The complete key set a bare call of this module's own function hands over, if proven.
+    /// Confirmed against `user_call_targets` at materialisation, so variable names never hide a
+    /// method call and unreachable `#Если` declarations are rejected.
     pub(crate) fn returned_structure(
         &self,
         body: &Body,
         call: &Expr,
-    ) -> Option<&'a Arc<Projection>> {
+    ) -> Option<(cfg_types::ExprId, MethodId, &'a Arc<Projection>)> {
         let Expr::Call { callee, .. } = call else { return None };
         let Expr::Path(name) = body.expr_idx(*callee) else { return None };
-        if self.shadowing_locals.contains(&name.as_str().fold_lower()) {
-            return None;
-        }
-        crate::structure_returns::returned_structure_named(self.db, self.module, name)
+        let (method, keys) =
+            crate::structure_returns::returned_structure_named(self.db, self.module, name)?;
+        Some((cfg_types::IdConversion::from_idx(*callee), method, keys))
     }
 
     /// Разрешается ли вызов в метод конфигурации. Только это и отличает переопределённое

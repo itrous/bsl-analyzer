@@ -151,8 +151,9 @@ impl<'db> InferenceContext<'db> {
         self.local_symbols.is_none() && self.weaving_base.is_none()
     }
 
-    /// A module variable or a form member outlives the assignment: other code may add keys to the
-    /// structure it holds, so the function's return says nothing of the keys at a later read.
+    /// A module variable, a form member, or a by-reference parameter outlives the assignment or
+    /// may alias another name: other code may add keys to the structure it holds, so the
+    /// function's return says nothing of the keys at a later read.
     fn drop_returned_structures_owned_outside_body(&mut self) {
         let returned: Vec<String> = self
             .structure_shapes
@@ -161,10 +162,45 @@ impl<'db> InferenceContext<'db> {
             .map(|(name, _)| name.clone())
             .collect();
         for name in returned {
-            if self.owned_outside_body(&Name::new(&name)) {
+            if self.owned_outside_body(&Name::new(&name))
+                || super::text_flow::is_non_val_param(&self.body, &name)
+            {
                 self.structure_shapes.remove(&name);
             }
         }
+    }
+
+    /// The single method of this module that `callee` resolved to in an ordinary body, when its
+    /// declaration compiles in every mode reachable here (otherwise another compilation mode may
+    /// dispatch the bare name to a global export instead).
+    fn local_returned_structure_callee(&self, callee: ExprId) -> Option<hir_def::MethodId> {
+        if !self.infers_ordinary_body() {
+            return None;
+        }
+        let [method] = self.user_call_targets.get(&callee)?.as_slice() else {
+            return None;
+        };
+        if method.module.file_id != self.context_file_id {
+            return None;
+        }
+        let decl = self.db.interface_method(*method)?;
+        if decl.preproc_contradiction {
+            return None;
+        }
+        let [def_sf, def_st] = decl.preproc_modes.definite;
+        let covers = self.possible_server_false.without(def_sf).is_empty()
+            && self.possible_server_true.without(def_st).is_empty()
+            && (self.possible_mobile & !decl.preproc_modes.definite_mobile) == 0;
+        covers.then_some(*method)
+    }
+
+    /// Whether `callee` actually resolved to `expected` in this body's compilation environment.
+    pub(super) fn confirms_returned_structure_callee(
+        &self,
+        callee: ExprId,
+        expected: hir_def::MethodId,
+    ) -> bool {
+        self.local_returned_structure_callee(callee) == Some(expected)
     }
 
     /// The closed type of the structure `receiver` is, when it is a direct call of this module's
@@ -177,18 +213,17 @@ impl<'db> InferenceContext<'db> {
         field: &Name,
     ) -> Option<TypeId> {
         let Expr::Call { callee, .. } = self.body.expr(receiver) else { return None };
-        if !self.infers_ordinary_body() || !matches!(self.body.expr_idx(*callee), Expr::Path(_)) {
+        if !matches!(self.body.expr_idx(*callee), Expr::Path(_)) {
             return None;
         }
-        let [method] = self.user_call_targets.get(&ExprId::from_idx(*callee))?.as_slice() else {
-            return None;
-        };
-        if method.module.file_id != self.context_file_id {
-            return None;
-        }
-        let input = MethodIdInput::new(self.db, *method);
+        let method = self.local_returned_structure_callee(ExprId::from_idx(*callee))?;
+        let input = MethodIdInput::new(self.db, method);
         let keys = crate::structure_returns::returned_structure_query(self.db, input).as_ref()?;
-        let closed = crate::structure_returns::close_over_keys(self.db, receiver_ty, keys)?;
+        let closed = crate::structure_returns::close_over_key_names(
+            self.db,
+            receiver_ty,
+            keys.fields.iter().map(|f| f.name.as_str()),
+        )?;
         let TypeKind::Structure(facet) = self.db.lookup_type(closed) else { return None };
         crate::structure_keys::structure_projection_field(facet, field.as_str())
             .is_none()
@@ -200,7 +235,8 @@ impl<'db> InferenceContext<'db> {
         let Expr::Path(name) = self.body.expr(receiver) else { return false };
         self.structure_shapes
             .get(&name.as_str().fold_lower())
-            .is_some_and(crate::structure_keys::StructureShape::is_returned_by_call)
+            .and_then(crate::structure_keys::StructureShape::returned_by_callee)
+            .is_some_and(|(callee, method)| self.confirms_returned_structure_callee(callee, method))
     }
 
     /// Collects the body's literal-key map facts and keeps constructor answers only for roots
