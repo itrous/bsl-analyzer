@@ -198,6 +198,7 @@ pub enum DiagnosticCode {
     ProtectedModule,
     RedundantAccessToObject,
     SameMetadataObjectAndChildNames,
+    BorrowedObjectMismatch,
     ScheduledJobHandler,
     ServerCallsInFormEvents,
     ServerSideExportFormMethod,

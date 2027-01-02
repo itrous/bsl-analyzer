@@ -463,6 +463,10 @@ impl RootDatabase for RootDatabaseImpl {
         RootDatabaseImpl::visible_roots_for_file(self, file_id)
     }
 
+    fn borrowed_objects_for_file(&self, file_id: FileId) -> Option<Arc<crate::BorrowedObjects>> {
+        RootDatabaseImpl::borrowed_objects_for_file(self, file_id)
+    }
+
     fn indexed_metadata_reference_file_id(
         &self,
         config_root: &str,

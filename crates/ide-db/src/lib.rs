@@ -6,6 +6,7 @@ pub use vfs;
 
 pub mod batch_executor;
 pub(crate) mod body_shared_sets;
+mod borrowed_objects;
 pub mod database;
 pub mod effective_exports;
 pub mod effects;
@@ -25,6 +26,7 @@ pub(crate) mod vfs_helpers;
 
 pub use batch_executor::{map_in_order_largest_first, RayonBatchExecutor};
 pub use body_shared_sets::FormBodySharedSets;
+pub use borrowed_objects::{BorrowedObjectMismatch, BorrowedObjectProblem, BorrowedObjects};
 pub use database::METHOD_KEYED_QUERY_FAMILIES;
 pub use hir::SdblHirEntries;
 // Named by `RootDatabase::resolve_common_module_files` / `AnalysisProvider`, so every
