@@ -27,16 +27,19 @@ pub(super) fn warn_unreported(
     // isolate transient file-read panics or cancellations so CLI output still completes.
     let Ok(extensions) = catch_unwind(AssertUnwindSafe(|| match (target_filter, has_scope) {
         (None, false) => db.borrowed_objects(base_db::BSL_SOURCE_ROOT),
-        (_, true) => db.borrowed_objects_for_paths(
-            analyzed_files.iter().map(|(_, path)| path.as_path()),
+        (Some(filter), false) => db.borrowed_objects_for_paths(
+            filter.targeted_roots().iter().map(PathBuf::as_path),
             base_db::BSL_SOURCE_ROOT,
         ),
-        (Some(filter), false) => {
-            let paths = analyzed_files
+        (_, true) => {
+            let resolved: Vec<PathBuf> = analyzed_files
                 .iter()
-                .map(|(_, path)| path.as_path())
-                .chain(filter.targeted_roots().iter().map(PathBuf::as_path));
-            db.borrowed_objects_for_paths(paths, base_db::BSL_SOURCE_ROOT)
+                .map(|(_, path)| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+                .collect();
+            db.borrowed_objects_for_paths(
+                resolved.iter().map(PathBuf::as_path),
+                base_db::BSL_SOURCE_ROOT,
+            )
         }
     })) else {
         eprintln!(

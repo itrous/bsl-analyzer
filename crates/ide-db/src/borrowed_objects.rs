@@ -299,10 +299,14 @@ fn borrowed_objects_query(
 
         let mut problems = Vec::new();
         let mut unknown_belonging = false;
+        let mut ctx = CompareCtx {
+            layer_visible: &layer_visible,
+            nameless_overlay_target: FxHashMap::default(),
+        };
         compare(
             &borrowed,
             &named,
-            &layer_visible,
+            &mut ctx,
             renamed,
             full_name.clone(),
             &mut problems,
@@ -351,6 +355,17 @@ fn borrowed_objects_query(
     Arc::new(result)
 }
 
+#[derive(Clone, Copy)]
+enum OverlayTarget {
+    Unique(usize, usize),
+    Ambiguous,
+}
+
+struct CompareCtx<'a> {
+    layer_visible: &'a [&'a [usize]],
+    nameless_overlay_target: FxHashMap<(usize, usize), OverlayTarget>,
+}
+
 /// Compare one borrowed declaration with the declarations of the same case-insensitive name across
 /// the base configuration and dependency extensions, then its children with theirs.
 ///
@@ -362,7 +377,7 @@ fn borrowed_objects_query(
 fn compare(
     borrowed: &Declaration,
     declared: &[(usize, &Declaration)],
-    layer_visible: &[&[usize]],
+    ctx: &mut CompareCtx<'_>,
     renamed_to: Option<&str>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
@@ -399,7 +414,7 @@ fn compare(
             borrowed,
             same_targets[0],
             declared,
-            layer_visible,
+            ctx,
             full_name,
             problems,
             unknown_belonging,
@@ -417,7 +432,7 @@ fn compare(
             borrowed,
             target,
             declared,
-            layer_visible,
+            ctx,
             full_name.clone(),
             &mut candidate_problems,
             &mut candidate_unknown,
@@ -438,17 +453,79 @@ fn compare(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayMatch {
     Attach,
     Skip,
     Ambiguous,
 }
 
+fn resolve_nameless_overlay(
+    (ov_layer, candidate): (usize, &Declaration),
+    declared: &[(usize, &Declaration)],
+    ctx: &mut CompareCtx<'_>,
+) -> OverlayTarget {
+    let key = (ov_layer, std::ptr::from_ref(candidate) as usize);
+    if let Some(&cached) = ctx.nameless_overlay_target.get(&key) {
+        return cached;
+    }
+    let visible_to_overlay = ctx.layer_visible[ov_layer];
+    let visible_own: Vec<(usize, &Declaration)> = declared
+        .iter()
+        .copied()
+        .filter(|&(decl_layer, decl)| {
+            decl.belonging == ObjectBelonging::Own && visible_to_overlay.contains(&decl_layer)
+        })
+        .collect();
+    let resolved = if visible_own.len() == 1 {
+        OverlayTarget::Unique(visible_own[0].0, std::ptr::from_ref(visible_own[0].1) as usize)
+    } else {
+        // When the overlay omitted `ExtendedConfigurationObject` and its own layer sees
+        // multiple same-named `Own` declarations, resolve it once against its own visible
+        // layers: attach only if it uniquely matches one target, and otherwise mark ambiguous.
+        let visible_declared: Vec<(usize, &Declaration)> = declared
+            .iter()
+            .copied()
+            .filter(|&(decl_layer, _)| visible_to_overlay.contains(&decl_layer))
+            .collect();
+        let mut unique_match: Option<(usize, usize)> = None;
+        let mut clean_matches = 0usize;
+        let mut indeterminate = false;
+        for &(vis_layer, vis_decl) in &visible_own {
+            let mut problems = Vec::new();
+            let mut unknown = false;
+            compare_against_target(
+                candidate,
+                (vis_layer, vis_decl),
+                &visible_declared,
+                ctx,
+                String::new(),
+                &mut problems,
+                &mut unknown,
+            );
+            if unknown {
+                indeterminate = true;
+                break;
+            }
+            if problems.is_empty() {
+                clean_matches += 1;
+                unique_match = Some((vis_layer, std::ptr::from_ref(vis_decl) as usize));
+            }
+        }
+        match (indeterminate, clean_matches, unique_match) {
+            (false, 1, Some((layer, ptr))) => OverlayTarget::Unique(layer, ptr),
+            _ => OverlayTarget::Ambiguous,
+        }
+    };
+    ctx.nameless_overlay_target.insert(key, resolved);
+    resolved
+}
+
 fn overlay_matches_target(
     (ov_layer, candidate): (usize, &Declaration),
     (target_layer, target): (usize, &Declaration),
     declared: &[(usize, &Declaration)],
-    layer_visible: &[&[usize]],
+    ctx: &mut CompareCtx<'_>,
 ) -> OverlayMatch {
     match (candidate.extends, target.uuid) {
         (Some(ov), Some(tgt)) => {
@@ -459,71 +536,31 @@ fn overlay_matches_target(
             }
         }
         (Some(_), None) => OverlayMatch::Skip,
-        (None, _) => {
-            let visible_to_overlay = layer_visible[ov_layer];
-            let visible_own: Vec<(usize, &Declaration)> = declared
-                .iter()
-                .copied()
-                .filter(|&(decl_layer, decl)| {
-                    decl.belonging == ObjectBelonging::Own
-                        && visible_to_overlay.contains(&decl_layer)
-                })
-                .collect();
-            if visible_own.len() == 1 {
-                return OverlayMatch::Attach;
+        (None, _) => match resolve_nameless_overlay((ov_layer, candidate), declared, ctx) {
+            OverlayTarget::Unique(layer, ptr)
+                if layer == target_layer && ptr == std::ptr::from_ref(target) as usize =>
+            {
+                OverlayMatch::Attach
             }
-            // When the overlay omitted `ExtendedConfigurationObject` and its own layer sees
-            // multiple same-named `Own` declarations, resolve it against its own visible layers:
-            // attach only if it uniquely matches `target`, skip if it uniquely matches another
-            // visible target, and treat genuinely indeterminate overlays as ambiguous rather than
-            // fabricating `Missing` for children they may provide.
-            let visible_declared: Vec<(usize, &Declaration)> = declared
-                .iter()
-                .copied()
-                .filter(|&(decl_layer, _)| visible_to_overlay.contains(&decl_layer))
-                .collect();
-            let mut matched_target = false;
-            let mut clean_matches = 0usize;
-            for &(vis_layer, vis_decl) in &visible_own {
-                let mut problems = Vec::new();
-                let mut unknown = false;
-                compare_against_target(
-                    candidate,
-                    (vis_layer, vis_decl),
-                    &visible_declared,
-                    layer_visible,
-                    String::new(),
-                    &mut problems,
-                    &mut unknown,
-                );
-                if unknown {
-                    return OverlayMatch::Ambiguous;
-                }
-                if problems.is_empty() {
-                    clean_matches += 1;
-                    if vis_layer == target_layer && std::ptr::eq(vis_decl, target) {
-                        matched_target = true;
-                    }
-                }
-            }
-            if clean_matches == 1 {
-                if matched_target {
-                    OverlayMatch::Attach
-                } else {
-                    OverlayMatch::Skip
-                }
-            } else {
-                OverlayMatch::Ambiguous
-            }
-        }
+            OverlayTarget::Unique(_, _) => OverlayMatch::Skip,
+            OverlayTarget::Ambiguous => OverlayMatch::Ambiguous,
+        },
     }
+}
+
+fn overlay_declares_child(overlay: &Declaration, kind: ChildKind, child: &Declaration) -> bool {
+    overlay.children.iter().any(|(ov_kind, ov_child)| {
+        *ov_kind == kind
+            && (stdx::case::eq_ignore_case(&ov_child.name, &child.name)
+                || (child.extends.is_some() && ov_child.uuid == child.extends))
+    })
 }
 
 fn compare_against_target(
     borrowed: &Declaration,
     (target_layer, target): (usize, &Declaration),
     declared: &[(usize, &Declaration)],
-    layer_visible: &[&[usize]],
+    ctx: &mut CompareCtx<'_>,
     full_name: String,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
     unknown_belonging: &mut bool,
@@ -533,29 +570,23 @@ fn compare_against_target(
         problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
     }
 
-    let has_borrowed_children =
-        borrowed.children.iter().any(|(_, child)| child.belonging != ObjectBelonging::Own);
+    if !borrowed.children.iter().any(|(_, child)| child.belonging != ObjectBelonging::Own) {
+        return;
+    }
+
     let mut contributors: Vec<(usize, &Declaration)> = vec![(target_layer, target)];
+    let mut ambiguous_overlays: Vec<&Declaration> = Vec::new();
     for &(ov_layer, candidate) in declared {
         if candidate.belonging != ObjectBelonging::Adopted
-            || !layer_visible[ov_layer].contains(&target_layer)
+            || candidate.children.is_empty()
+            || !ctx.layer_visible[ov_layer].contains(&target_layer)
         {
             continue;
         }
-        match overlay_matches_target(
-            (ov_layer, candidate),
-            (target_layer, target),
-            declared,
-            layer_visible,
-        ) {
+        match overlay_matches_target((ov_layer, candidate), (target_layer, target), declared, ctx) {
             OverlayMatch::Attach => contributors.push((ov_layer, candidate)),
             OverlayMatch::Skip => {}
-            OverlayMatch::Ambiguous => {
-                if has_borrowed_children && !candidate.children.is_empty() {
-                    *unknown_belonging = true;
-                    return;
-                }
-            }
+            OverlayMatch::Ambiguous => ambiguous_overlays.push(candidate),
         }
     }
 
@@ -588,10 +619,18 @@ fn compare_against_target(
             })
             .map(|sibling| sibling.name.as_str());
         let name = child_name(&full_name, *kind, &child.name);
-        compare(child, &named, layer_visible, renamed, name, problems, unknown_belonging);
+        let mut child_problems = Vec::new();
+        compare(child, &named, ctx, renamed, name, &mut child_problems, unknown_belonging);
         if *unknown_belonging {
             return;
         }
+        if !child_problems.is_empty()
+            && ambiguous_overlays.iter().any(|ov| overlay_declares_child(ov, *kind, child))
+        {
+            *unknown_belonging = true;
+            return;
+        }
+        problems.extend(child_problems);
     }
 }
 
@@ -793,5 +832,96 @@ impl RootDatabaseImpl {
                     })
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_nameless_overlay_chain_stays_polynomial() {
+        let id1 = bsl_metadata::Uuid::from_u128(1);
+        let id2 = bsl_metadata::Uuid::from_u128(2);
+        let attr = |name: &str, belonging, uuid, extends| Declaration {
+            name: name.into(),
+            uuid,
+            belonging,
+            extends,
+            children: Vec::new(),
+        };
+        let parent = |name: &str, belonging, uuid, extends, children| Declaration {
+            name: name.into(),
+            uuid,
+            belonging,
+            extends,
+            children,
+        };
+
+        // Leaf chain: 2 Own + 25 nameless Adopted overlays.
+        let mut leaf_decls = vec![
+            attr("Цена", ObjectBelonging::Own, Some(id1), None),
+            attr("Цена", ObjectBelonging::Own, Some(id2), None),
+        ];
+        leaf_decls.extend((2..27).map(|_| attr("Цена", ObjectBelonging::Adopted, None, None)));
+        let declared: Vec<_> = leaf_decls.iter().enumerate().collect();
+        let vis: Vec<Vec<usize>> = (0..27).map(|i| (0..i).collect()).collect();
+        let layers: Vec<_> = vis.iter().map(Vec::as_slice).collect();
+        let mut ctx =
+            CompareCtx { layer_visible: &layers, nameless_overlay_target: FxHashMap::default() };
+        let mut problems = Vec::new();
+        let mut unknown = false;
+        compare(
+            &attr("Цена", ObjectBelonging::Adopted, None, Some(id1)),
+            &declared,
+            &mut ctx,
+            None,
+            "Цена".into(),
+            &mut problems,
+            &mut unknown,
+        );
+        assert!(problems.is_empty() && !unknown);
+        assert!(ctx.nameless_overlay_target.is_empty());
+
+        // Non-leaf chain with borrowed child across 25 nameless Adopted overlays:
+        // each overlay resolves at most once via `nameless_overlay_target`.
+        let mut nonleaf_decls = vec![
+            parent(
+                "Товары",
+                ObjectBelonging::Own,
+                Some(id1),
+                None,
+                vec![(ChildKind::Attribute, attr("Цена", ObjectBelonging::Own, Some(id1), None))],
+            ),
+            parent("Товары", ObjectBelonging::Own, Some(id2), None, Vec::new()),
+        ];
+        nonleaf_decls.extend((2..27).map(|i| {
+            parent(
+                "Товары",
+                ObjectBelonging::Adopted,
+                None,
+                None,
+                vec![
+                    (ChildKind::Attribute, attr("Цена", ObjectBelonging::Adopted, None, Some(id1))),
+                    (
+                        ChildKind::Attribute,
+                        attr(&format!("Доп{i}"), ObjectBelonging::Own, None, None),
+                    ),
+                ],
+            )
+        }));
+        let declared: Vec<_> = nonleaf_decls.iter().enumerate().collect();
+        let mut ctx =
+            CompareCtx { layer_visible: &layers, nameless_overlay_target: FxHashMap::default() };
+        let borrowed = parent(
+            "Товары",
+            ObjectBelonging::Adopted,
+            None,
+            Some(id1),
+            vec![(ChildKind::Attribute, attr("Цена", ObjectBelonging::Adopted, None, Some(id1)))],
+        );
+        compare(&borrowed, &declared, &mut ctx, None, "Товары".into(), &mut problems, &mut unknown);
+        assert!(problems.is_empty() && !unknown);
+        assert_eq!(ctx.nameless_overlay_target.len(), 25);
     }
 }
