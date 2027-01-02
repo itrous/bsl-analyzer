@@ -46,7 +46,6 @@ crates/hir-ty/src/notify_array.rs	1100
 crates/hir-ty/src/notify_targets.rs	2300
 crates/hir-ty/src/query_text_dataflow.rs	2650
 crates/hir-ty/src/value_origin.rs	1100
-crates/ide-db/src/database.rs	5150
 crates/ide-db/src/metadata.rs	3823
 crates/ide-db/src/queries.rs	1250
 crates/ide-diagnostics/src/sdbl_utils.rs	1150
