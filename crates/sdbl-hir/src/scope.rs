@@ -305,12 +305,17 @@ impl<'a> Scope<'a> {
                     .find_map(|frame| frame.tables.get(&key))
                     .is_some_and(|table| table.metadata.is_some())
             }
-            None => self
-                .frames
-                .iter()
-                .filter(|frame| !frame.outputs)
-                .flat_map(|frame| frame.tables.values())
-                .any(|table| table.metadata.is_some()),
+            None => {
+                for frame in self.frames.iter().rev() {
+                    if !frame.outputs && frame.tables.values().any(|t| t.metadata.is_some()) {
+                        return true;
+                    }
+                    if frame.opaque {
+                        break;
+                    }
+                }
+                false
+            }
         }
     }
 
@@ -478,11 +483,16 @@ impl<'a> Scope<'a> {
             return None;
         }
 
-        for table in self.all_tables() {
-            if let Some(ref resolved) = table.metadata {
-                if let Some(field) = resolved.find_field(column_name) {
-                    return Some(field);
+        for frame in self.frames.iter().rev() {
+            for table in frame.tables.values() {
+                if let Some(ref resolved) = table.metadata {
+                    if let Some(field) = resolved.find_field(column_name) {
+                        return Some(field);
+                    }
                 }
+            }
+            if frame.opaque {
+                break;
             }
         }
 

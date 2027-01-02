@@ -523,4 +523,21 @@ fn union_order_by_and_reprojected_provisional_english_names_do_not_collide_with_
         "reprojected provisional bilingual column must keep Ref in outputs: {:?}",
         pkg.all_diagnostics().collect::<Vec<_>>()
     );
+
+    // Open first branch (`Д.*`) with metadata: `УПОРЯДОЧИТЬ ПО Ключ` must not be highlighted as
+    // `UnresolvedFieldName` by peeking behind the opaque union outputs frame at the last branch.
+    let union_open_highlight =
+        "ВЫБРАТЬ Д.* ИЗ (ВЫБРАТЬ Т.Вид КАК Ключ ИЗ Справочник.Товары КАК Т) КАК Д \
+                                ОБЪЕДИНИТЬ ВСЕ \
+                                ВЫБРАТЬ Т.Вид КАК Ключ ИЗ Справочник.Товары КАК Т \
+                                УПОРЯДОЧИТЬ ПО Ключ";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_open_highlight), Some(configuration()));
+    assert!(
+        !pkg.source_map
+            .tokens_by_category(sdbl_hir::TokenCategory::UnresolvedFieldName)
+            .iter()
+            .any(|t| t.text.as_str() == "Ключ"),
+        "union ORDER BY must not mark Ключ as UnresolvedFieldName: {:?}",
+        pkg.source_map.tokens_by_category(sdbl_hir::TokenCategory::UnresolvedFieldName)
+    );
 }
