@@ -243,7 +243,7 @@ impl<'db> InferenceContext<'db> {
         if matches!(self.db.lookup_type(ty), TypeKind::Structure(_)) {
             let key = name.as_str().fold_lower();
             if let Some(rich) =
-                crate::structure_keys::materialize(self.db, &self.structure_shapes, &key)
+                crate::structure_keys::materialize(self.db, &self.structure_shapes, &key, ty)
             {
                 return rich;
             }

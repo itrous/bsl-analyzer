@@ -72,9 +72,30 @@ pub(crate) struct StructureShape {
     /// Keys in first-seen order; de-duplicated last-wins on value by case-insensitive name.
     fields: Vec<StructField>,
     invalidated: bool,
+    /// The root took the result of a call, and the flow already types that value: the shape only
+    /// adds the proof that the key set is complete.
+    returned_by_call: bool,
 }
 
 impl StructureShape {
+    /// The shape of a local that took a call's result with exactly these keys.
+    fn returned_by_call(keys: &Projection) -> Self {
+        let fields = keys
+            .fields
+            .iter()
+            .map(|f| StructField { name: f.name.clone(), source: ValueSource::Resolved(f.ty) })
+            .collect();
+        Self { fields, invalidated: false, returned_by_call: true }
+    }
+
+    pub(crate) fn is_returned_by_call(&self) -> bool {
+        self.returned_by_call
+    }
+
+    pub(crate) fn key_names(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().map(|f| f.name.as_str())
+    }
+
     pub(crate) fn upsert(&mut self, name: &str, source: ValueSource) {
         if let Some(existing) = self.fields.iter_mut().find(|f| eq_ignore_case(&f.name, name)) {
             existing.source = source;
@@ -101,7 +122,7 @@ impl StructureShape {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         !self.invalidated && !self.fields.is_empty()
     }
 }
@@ -111,6 +132,9 @@ impl StructureShape {
 pub(crate) enum SeedRoots<'a> {
     /// Stage 1: roots are locals assigned a `Новый Структура` literal in this body.
     NewLiterals,
+    /// The same roots, collected for what the body returns: `Возврат С` hands the structure over
+    /// as the body left it, so it does not open the shape.
+    ReturnedLiterals,
     /// Stage 2: roots are the (by-reference) parameter names — pre-tracked even though they are not
     /// constructed here; only `.Вставить` and forwarding contribute their keys.
     ParamNames(&'a [String]),
@@ -153,9 +177,9 @@ pub(crate) fn collect_structure_shapes(
             Stmt::Assign { target, value } => {
                 invalidate_expression_escapes(body, &mut shapes, *target, forwarder, false);
                 invalidate_expression_escapes(body, &mut shapes, *value, forwarder, true);
-                // Seed: `Local = Новый Структура(...)` — Stage-1 (`NewLiterals`) only; a constructor
+                // Seed: `Local = Новый Структура(...)` — never for `ParamNames`: a constructor
                 // assignment to a parameter is a reassignment that breaks aliasing (handled below).
-                if matches!(seed_roots, SeedRoots::NewLiterals) {
+                if !matches!(seed_roots, SeedRoots::ParamNames(_)) {
                     // Правая часть читается ДО того, как имя получит новое значение:
                     // `С = Новый Структура("А", С.Б)` — это чтение прежнего `С`.
                     record_used_names_in_expr(body, *value, &mut used_before_seed);
@@ -165,7 +189,11 @@ pub(crate) fn collect_structure_shapes(
                         {
                             let key = name.as_str().fold_lower();
                             if let Some(existing) = shapes.get_mut(&key) {
-                                existing.merge(shape);
+                                if existing.returned_by_call {
+                                    *existing = shape;
+                                } else {
+                                    existing.merge(shape);
+                                }
                                 existing.invalidate();
                             } else {
                                 if conditionally_executed || used_before_seed.contains(&key) {
@@ -183,6 +211,25 @@ pub(crate) fn collect_structure_shapes(
                 // before the reassignment completes, so fold BEFORE freezing the root below.
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, body.expr_idx(*value));
+                }
+
+                // Seed: `Local = Функция()` whose every return hands over the same keys. Only a
+                // proven set is of use here: an open one adds nothing to the type of the call.
+                if let (SeedRoots::NewLiterals, Some(fw), Expr::Path(name)) =
+                    (seed_roots, forwarder, body.expr_idx(*target))
+                {
+                    let key = name.as_str().fold_lower();
+                    if !conditionally_executed
+                        && !shapes.contains_key(&key)
+                        && !used_before_seed.contains(&key)
+                        && !is_loop_variable(body, &key)
+                    {
+                        if let Some(keys) = fw.returned_structure(body, body.expr_idx(*value)) {
+                            shapes.insert(key, StructureShape::returned_by_call(keys));
+                            record_used_names(body, stmt, &mut used_before_seed);
+                            continue;
+                        }
+                    }
                 }
 
                 let target_path = receiver_root_path(body, ExprId::from_idx(*target), 0);
@@ -234,7 +281,11 @@ pub(crate) fn collect_structure_shapes(
                 if let Some(fw) = forwarder {
                     fw.fold_call(body, &mut shapes, &frozen, expr);
                 }
-                invalidate_expression_escapes(body, &mut shapes, *value, forwarder, true);
+                let handed_over = matches!(seed_roots, SeedRoots::ReturnedLiterals)
+                    && matches!(expr, Expr::Path(_));
+                if !handed_over {
+                    invalidate_expression_escapes(body, &mut shapes, *value, forwarder, true);
+                }
             }
             Stmt::Raise { value: Some(value) } => {
                 invalidate_escape_expression(body, &mut shapes, *value, forwarder);
@@ -374,6 +425,16 @@ fn conditionally_executed_stmts(body: &Body) -> FxHashSet<StmtId> {
     nested
 }
 
+/// Whether a loop of this body writes the name: its values are the loop's, not the constructor's.
+pub(crate) fn is_loop_variable(body: &Body, name_lower: &str) -> bool {
+    body.stmts_iter().any(|(_, stmt)| match stmt {
+        Stmt::For { var, .. } | Stmt::ForEach { var, .. } => {
+            body.binding_idx(*var).name.as_str().fold_lower() == name_lower
+        }
+        _ => false,
+    })
+}
+
 /// Открывает формы всех корней, названных в выражении.
 fn invalidate_named_roots(
     body: &Body,
@@ -435,15 +496,23 @@ pub(crate) fn property_out_arg(
     Some((receiver, output, key))
 }
 
-/// Materialise the typed structure for `local_lower` using value types known so far.
+/// Materialise the typed structure for `local_lower`, whose flow type is `flow_ty`, using value
+/// types known so far.
 pub(crate) fn materialize(
     db: &dyn HirDatabase,
     shapes: &FxHashMap<String, StructureShape>,
     local_lower: &str,
+    flow_ty: TypeId,
 ) -> Option<TypeId> {
     let shape = shapes.get(local_lower)?;
     // No known keys → keep the plain untyped structure (unchanged display/behaviour).
     let projection = shape_to_projection(db, shape, 0)?;
+    if shape.returned_by_call {
+        return shape
+            .is_closed()
+            .then(|| crate::structure_returns::close_over_keys(db, flow_ty, &projection))
+            .flatten();
+    }
     Some(if shape.is_closed() {
         db.structure_typed_closed(projection, TypeOrigin::BslLiteral)
     } else {
@@ -510,7 +579,11 @@ pub(crate) fn scalar_type(db: &dyn HirDatabase, kind: ScalarKind) -> TypeId {
 }
 
 /// The shape of a `Новый Структура(...)` constructor expression, or `None` if `expr` is not one.
-fn constructor_shape_of(body: &Body, expr: ExprId, depth: usize) -> Option<StructureShape> {
+pub(crate) fn constructor_shape_of(
+    body: &Body,
+    expr: ExprId,
+    depth: usize,
+) -> Option<StructureShape> {
     if depth > MAX_NEST_DEPTH {
         return Some(StructureShape { invalidated: true, ..StructureShape::default() });
     }

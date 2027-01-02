@@ -145,6 +145,64 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    /// Neither an effective (`&ИзменениеИКонтроль`) body nor an extension body woven into a base
+    /// module: there a bare call may reach another method than the module's own text names.
+    fn infers_ordinary_body(&self) -> bool {
+        self.local_symbols.is_none() && self.weaving_base.is_none()
+    }
+
+    /// A module variable or a form member outlives the assignment: other code may add keys to the
+    /// structure it holds, so the function's return says nothing of the keys at a later read.
+    fn drop_returned_structures_owned_outside_body(&mut self) {
+        let returned: Vec<String> = self
+            .structure_shapes
+            .iter()
+            .filter(|(_, shape)| shape.is_returned_by_call())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in returned {
+            if self.owned_outside_body(&Name::new(&name)) {
+                self.structure_shapes.remove(&name);
+            }
+        }
+    }
+
+    /// The closed type of the structure `receiver` is, when it is a direct call of this module's
+    /// own function that hands over a complete key set without `field`. The call itself keeps an
+    /// open type: nothing would track the writes made through an alias of its result.
+    pub(super) fn returned_structure_without_field(
+        &self,
+        receiver: ExprId,
+        receiver_ty: TypeId,
+        field: &Name,
+    ) -> Option<TypeId> {
+        let Expr::Call { callee, .. } = self.body.expr(receiver) else { return None };
+        if !self.infers_ordinary_body() || !matches!(self.body.expr_idx(*callee), Expr::Path(_)) {
+            return None;
+        }
+        let [method] = self.user_call_targets.get(&ExprId::from_idx(*callee))?.as_slice() else {
+            return None;
+        };
+        if method.module.file_id != self.context_file_id {
+            return None;
+        }
+        let input = MethodIdInput::new(self.db, *method);
+        let keys = crate::structure_returns::returned_structure_query(self.db, input).as_ref()?;
+        let closed = crate::structure_returns::close_over_keys(self.db, receiver_ty, keys)?;
+        let TypeKind::Structure(facet) = self.db.lookup_type(closed) else { return None };
+        crate::structure_keys::structure_projection_field(facet, field.as_str())
+            .is_none()
+            .then_some(closed)
+    }
+
+    /// Whether the keys known for this local come from the function it was assigned from.
+    pub(super) fn holds_returned_structure(&self, receiver: ExprId) -> bool {
+        let Expr::Path(name) = self.body.expr(receiver) else { return false };
+        self.structure_shapes
+            .get(&name.as_str().fold_lower())
+            .is_some_and(crate::structure_keys::StructureShape::is_returned_by_call)
+    }
+
     /// Collects the body's literal-key map facts and keeps constructor answers only for roots
     /// that are locals of this body: a parameter or a name owned outside the body was something
     /// else before the constructor ran.
@@ -179,19 +237,24 @@ impl<'db> InferenceContext<'db> {
     pub(super) fn infer_all_inner(&mut self, check_definite_init: bool) {
         let _p = tracing::debug_span!("infer_all").entered();
 
-        self.structure_shapes = if !crate::structure_keys::body_constructs_structure(&self.body) {
-            // No `Новый Структура` in this body → no tracked root → skip collection and the Stage-2
-            // forwarder entirely (keeps the feature off the hot path for most bodies).
+        let ordinary = self.infers_ordinary_body();
+        let module = hir_def::ModuleId::new(self.context_file_id);
+        self.structure_shapes = if !crate::structure_keys::body_constructs_structure(&self.body)
+            && !(ordinary
+                && crate::structure_returns::body_reads_returned_structure(
+                    self.db, module, &self.body,
+                )) {
+            // No `Новый Структура` in this body and no local holding one a function returned → no
+            // tracked root → skip collection and the Stage-2 forwarder entirely (keeps the feature
+            // off the hot path for most bodies).
             FxHashMap::default()
         } else {
             use crate::structure_keys::{collect_structure_shapes, SeedRoots};
             // Stage 2 interprocedural forwarding is ordinary-modules only — effective
             // (`&ИзменениеИКонтроль`) and weaving inference use separate symbol contexts and are
             // out of scope, so no forwarder is built there (byte-identical Stage-1 behaviour).
-            let ordinary = self.local_symbols.is_none() && self.weaving_base.is_none();
             if ordinary {
                 let resolver = self.get_resolver();
-                let module = hir_def::ModuleId::new(self.context_file_id);
                 // Callee summaries come from the memoised (acyclic) query, so reading them here does
                 // not couple inference's fixpoint with a second one.
                 let summarize = |mid: hir_def::MethodId| {
@@ -214,6 +277,8 @@ impl<'db> InferenceContext<'db> {
                 collect_structure_shapes(&self.body, SeedRoots::NewLiterals, None)
             }
         };
+
+        self.drop_returned_structures_owned_outside_body();
 
         self.map_key_facts = self.collect_map_key_facts();
 
