@@ -70,8 +70,7 @@ fn renameable_token<DB: RootDatabase>(
     file_id: FileId,
     offset: TextSize,
 ) -> Option<syntax::SyntaxToken> {
-    let parse = db.parse(file_id);
-    let root = parse.syntax_node();
+    let root = crate::references::reference_tree(db, file_id);
 
     let token =
         root.token_at_offset(offset).right_biased().filter(|token| token.kind().is_name_token())?;

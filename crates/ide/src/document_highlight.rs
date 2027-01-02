@@ -1,4 +1,3 @@
-use hir::Semantics;
 use ide_db::RootDatabase;
 use syntax::{NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 use vfs::FileId;
@@ -47,17 +46,11 @@ pub fn document_highlights<DB: RootDatabase>(
         return construct_keyword_highlights(&construct);
     }
 
-    let token = match root.token_at_offset(offset).right_biased() {
-        Some(t) if t.kind().is_name_token() => t,
-        _ => return Vec::new(),
+    let Some(symbol) = references::symbol_at(db, file_id, offset) else {
+        return Vec::new();
     };
 
-    let sema = Semantics::new(db);
-    let symbol = match sema.symbol_for_token(file_id, &token) {
-        Some(symbol) => symbol,
-        None => return Vec::new(),
-    };
-
+    let root = references::reference_tree(db, file_id);
     references::find_references_in_file(db, file_id, &symbol)
         .into_iter()
         .filter_map(|loc| {
