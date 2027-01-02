@@ -1959,8 +1959,6 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
          #Иначе\n\
          Процедура Правка() Экспорт\n\
          КонецПроцедуры\n\
-         Процедура Рабочая() Экспорт\n\
-         КонецПроцедуры\n\
          #КонецЕсли\n",
     );
     db.set_file_text(
@@ -1968,9 +1966,6 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
         "#Если Не Сервер Тогда\n\
          &Перед(\"Правка\")\n\
          Процедура р_Перед()\n\
-         КонецПроцедуры\n\
-         &Перед(\"Рабочая\")\n\
-         Процедура р_ПередРабочей()\n\
          КонецПроцедуры\n\
          #КонецЕсли\n",
     );
@@ -2000,7 +1995,7 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
         "private server function must not inherit the client procedure's &Перед site"
     );
     assert_eq!(
-        roles_at(&db, FileId(3), 7, 10),
+        roles_at(&db, FileId(3), 5, 10),
         vec!["base", "before"],
         "control: exported non-server procedure keeps its &Перед site"
     );
@@ -2017,8 +2012,6 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
          #Иначе\n\
          Процедура Добавленная(А, Б) Экспорт\n\
          КонецПроцедуры\n\
-         Процедура Совпавшая(А, Б) Экспорт\n\
-         КонецПроцедуры\n\
          #КонецЕсли\n",
     );
     db.set_file_text(
@@ -2026,8 +2019,6 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
         "#Если Не Сервер Тогда\n\
          &ИзменениеИКонтроль(\"Добавленная\")\n\
          Процедура р_Добавленная(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
-         &ИзменениеИКонтроль(\"Совпавшая\")\n\
-         Процедура р_Совпавшая(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
          #КонецЕсли\n",
     );
 
@@ -2037,8 +2028,8 @@ fn positional_conditional_method_card_matches_its_own_declaration() {
         "first conditional added branch must not inherit second branch's &ИзменениеИКонтроль site"
     );
     assert_eq!(
-        roles_at(&db, FileId(4), 6, 10),
+        roles_at(&db, FileId(4), 4, 10),
         vec!["base", "instead"],
-        "control: matching conditional added method keeps its &ИзменениеИКонтроль site"
+        "control: second conditional added branch keeps its &ИзменениеИКонтроль site"
     );
 }

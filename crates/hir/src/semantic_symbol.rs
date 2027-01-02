@@ -419,6 +419,13 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             return None;
         }
 
+        // Preserve the exact `#Если` branch's MethodKey for a method's own declaration name.
+        if crate::name_classify::is_method_declaration_name(token) {
+            if let Some((_, local_id)) = self.enclosing_method(token) {
+                return Some(Definition::Method(MethodId { module: self.module_id, local_id }));
+            }
+        }
+
         let token_text = token.text();
         let name = Name::new(token_text);
 
