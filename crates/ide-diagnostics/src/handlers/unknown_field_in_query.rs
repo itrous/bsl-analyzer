@@ -25,8 +25,18 @@ pub(crate) fn dispatch(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let (message, range) = match diag {
-        sdbl_hir::SdblDiagnostic::UnknownField { table_name, field_name, range } => (
-            format!("Поле \"{}\" не найдено в таблице \"{}\" запроса", field_name, table_name),
+        sdbl_hir::SdblDiagnostic::UnknownField {
+            table_name,
+            field_name,
+            available_fields,
+            range,
+        } => (
+            format!(
+                "Поле \"{}\" не найдено в таблице \"{}\" запроса{}",
+                field_name,
+                table_name,
+                sdbl_hir::available_fields_suffix(available_fields)
+            ),
             range,
         ),
         sdbl_hir::SdblDiagnostic::UnknownSource { name, range } => {

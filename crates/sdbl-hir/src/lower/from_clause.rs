@@ -11,6 +11,7 @@ use syntax::ast::AstNode;
 use text_size::TextRange;
 
 use super::context::LoweringContext;
+use super::output_columns::output_columns;
 
 impl LoweringContext<'_> {
     pub(super) fn lower_from_clause(
@@ -80,6 +81,7 @@ impl LoweringContext<'_> {
         if let Some(subquery) = ds.subquery() {
             let mut all_hirs = Vec::new();
             let mut all_fields = Vec::new();
+            let mut names_known = false;
 
             let queries: Vec<_> = subquery.queries().collect();
             let has_union_siblings = queries.len() > 1;
@@ -91,16 +93,9 @@ impl LoweringContext<'_> {
 
                 self.scope.pop_frame();
 
-                if all_fields.is_empty() {
-                    all_fields = nested_hir
-                        .select
-                        .fields
-                        .iter()
-                        .filter_map(|f| {
-                            f.alias_or_name()
-                                .map(|name| crate::hir::FieldDef::new(name.as_str(), f.ty.clone()))
-                        })
-                        .collect();
+                // The first part alone names the columns of a union.
+                if query_index == 0 {
+                    (all_fields, names_known) = output_columns(&nested_hir, &query, false);
                 }
 
                 all_hirs.push(Box::new(nested_hir));
@@ -127,7 +122,7 @@ impl LoweringContext<'_> {
                 metadata: Some(crate::hir::ResolvedTable::TempTable {
                     name: alias_name.map(|a| a.to_string()).unwrap_or_default(),
                     fields: all_fields,
-                    field_model_complete: false,
+                    field_model_complete: self.resolver.is_some() && names_known,
                 }),
                 is_virtual_table: false,
                 virtual_table_params: Vec::new(),

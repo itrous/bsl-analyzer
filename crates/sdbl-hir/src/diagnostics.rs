@@ -47,6 +47,8 @@ pub enum SdblDiagnostic {
     UnknownField {
         table_name: String,
         field_name: String,
+        /// The columns of a nested query standing as the source; empty for other sources.
+        available_fields: Vec<String>,
         range: TextRange,
     },
 
@@ -446,8 +448,13 @@ impl SdblDiagnostic {
             Self::CalculationRegisterVirtualTableWithoutRecorder { table_name, .. } => {
                 format!("В условии виртуальной таблицы \"{}\" нет отбора по регистратору", table_name)
             }
-            Self::UnknownField { table_name, field_name, .. } => {
-                format!("Поле '{}' не найдено в таблице '{}'", field_name, table_name)
+            Self::UnknownField { table_name, field_name, available_fields, .. } => {
+                format!(
+                    "Поле '{}' не найдено в таблице '{}'{}",
+                    field_name,
+                    table_name,
+                    available_fields_suffix(available_fields)
+                )
             }
             Self::UnknownSource { name, .. } => unknown_source_message(name),
             Self::UnionFieldCountMismatch { expected, actual, .. } => {
@@ -767,6 +774,20 @@ pub fn complex_subquery_in_vt_params_message(
     )
 }
 
+/// The tail of an `UnknownField` message listing what the source does offer, shared by the enum
+/// rendering and the `ide-diagnostics` handler. A wide projection is cut short.
+pub fn available_fields_suffix(fields: &[String]) -> String {
+    const SHOWN: usize = 10;
+    if fields.is_empty() {
+        return String::new();
+    }
+    let shown = fields[..fields.len().min(SHOWN)].join(", ");
+    match fields.len().saturating_sub(SHOWN) {
+        0 => format!(". Доступные поля: {shown}"),
+        rest => format!(". Доступные поля: {shown} и ещё {rest}"),
+    }
+}
+
 /// The one wording for a qualifier that names no source, shared by the enum rendering and the
 /// `ide-diagnostics` handler.
 pub fn unknown_source_message(name: &str) -> String {
@@ -855,6 +876,7 @@ mod tests {
         let diag = SdblDiagnostic::UnknownField {
             table_name: "Справочник.Валюты".to_string(),
             field_name: "НесуществующееПоле".to_string(),
+            available_fields: Vec::new(),
             range: syntax::MODULE_RANGE,
         };
         assert!(diag.message().contains("НесуществующееПоле"));

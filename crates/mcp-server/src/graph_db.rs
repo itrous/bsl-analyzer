@@ -164,7 +164,7 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 49: `ПродолжитьВызов` inside an `&Вместо` interceptor is a `call` edge to the method it
 // replaces. Older graphs lack those edges, and the `unresolved_calls` rows of the interceptors
 // without an original, for unchanged sources.
-pub(crate) const SCHEMA_VERSION: u32 = 49;
+pub(crate) const SCHEMA_VERSION: u32 = 51; // 51: platform names of query columns; 50 is in review
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
