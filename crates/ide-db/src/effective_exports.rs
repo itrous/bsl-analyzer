@@ -508,6 +508,10 @@ pub fn effective_module_exports_query(
 /// Extension interceptor methods that actually apply to `method` declared in
 /// `base_file`, ordered by config-root rank.
 ///
+/// When `target_method` is `Some(id)` (positional resolution to a specific
+/// declaration), applicability is checked against that exact `MethodId` rather
+/// than any same-named conditional overload in `base_file`.
+///
 /// Mirrors [`effective_module_exports_query`] so symbol cards and effective
 /// export composition agree on pairing (`effective_target` / `weaving_target`),
 /// extension-dependency visibility (`visible_config_root_ranks`), multiple
@@ -517,6 +521,7 @@ pub fn method_interception_sites(
     db: &dyn RootDatabase,
     base_file: FileId,
     method: &Name,
+    target_method: Option<MethodId>,
 ) -> Vec<MethodInterceptionSite> {
     if db.file_is_unread(base_file) {
         return Vec::new();
@@ -533,7 +538,8 @@ pub fn method_interception_sites(
             .find_methods(method)
             .into_iter()
             .filter(|symbol| {
-                symbol.is_export
+                target_method.is_none_or(|id| symbol.id == id)
+                    && symbol.is_export
                     && !symbol.syntax_node(base_parse).as_ref().is_some_and(|node| {
                         extract_change_and_validate(node).is_some()
                             || interceptor_target(node).is_some()
@@ -619,7 +625,7 @@ pub fn method_interception_sites(
                 candidate.preproc_modes.method_modes(&meta, &candidate.directives);
             let applicable = if base_extension.is_none() {
                 base_symbols.is_some_and(|symbols| {
-                    !find_exported_targets(
+                    find_exported_targets(
                         symbols,
                         &base_meta,
                         method,
@@ -627,7 +633,8 @@ pub fn method_interception_sites(
                         candidate,
                         interceptor_modes,
                     )
-                    .is_empty()
+                    .into_iter()
+                    .any(|(id, _)| target_method.is_none_or(|target_id| id == target_id))
                 })
             } else {
                 added_base_targets.iter().any(|(earlier, earlier_modes)| {

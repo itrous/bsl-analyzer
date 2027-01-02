@@ -1944,3 +1944,101 @@ fn positional_variable_card_does_not_attach_same_named_method_interceptors() {
         "control method keeps instead: {method_card:?}"
     );
 }
+
+/// Positional resolution on one conditional branch of a method must not attach interceptors
+/// that apply only to a sibling conditional branch of the same name.
+#[test]
+fn positional_conditional_method_card_matches_its_own_declaration() {
+    let mut db = setup_applied_visibility();
+    db.set_file_text(
+        FileId(3),
+        "#Если Сервер Тогда\n\
+         Функция Правка()\n\
+         Возврат 1;\n\
+         КонецФункции\n\
+         #Иначе\n\
+         Процедура Правка() Экспорт\n\
+         КонецПроцедуры\n\
+         Процедура Рабочая() Экспорт\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(4),
+        "#Если Не Сервер Тогда\n\
+         &Перед(\"Правка\")\n\
+         Процедура р_Перед()\n\
+         КонецПроцедуры\n\
+         &Перед(\"Рабочая\")\n\
+         Процедура р_ПередРабочей()\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+
+    let roles_at =
+        |db: &RootDatabaseImpl, file_id: FileId, line: u32, column: u32| -> Vec<String> {
+            symbol_info(
+                db,
+                &SymbolInfoRequest {
+                    symbol: None,
+                    position: Some(SymbolPosition { file_id, line, column }),
+                    locale: ide::Locale::default(),
+                    sections: SymbolInfoSections::all(),
+                    workspace_root: None,
+                },
+            )
+            .expect("method resolves by position")
+            .definitions
+            .into_iter()
+            .map(|d| d.role.as_str().to_string())
+            .collect()
+        };
+
+    assert_eq!(
+        roles_at(&db, FileId(3), 1, 8),
+        vec!["base"],
+        "private server function must not inherit the client procedure's &Перед site"
+    );
+    assert_eq!(
+        roles_at(&db, FileId(3), 7, 10),
+        vec!["base", "before"],
+        "control: exported non-server procedure keeps its &Перед site"
+    );
+
+    // Same isolation for conditional methods added by an earlier extension.
+    let mut snapshot = (*db.workspace_configs_snapshot()).clone();
+    snapshot.closures[2] = vec![1];
+    db.set_workspace_configs_snapshot(snapshot);
+    db.set_file_text(
+        FileId(4),
+        "#Если Сервер Тогда\n\
+         Процедура Добавленная(А) Экспорт\n\
+         КонецПроцедуры\n\
+         #Иначе\n\
+         Процедура Добавленная(А, Б) Экспорт\n\
+         КонецПроцедуры\n\
+         Процедура Совпавшая(А, Б) Экспорт\n\
+         КонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+    db.set_file_text(
+        FileId(5),
+        "#Если Не Сервер Тогда\n\
+         &ИзменениеИКонтроль(\"Добавленная\")\n\
+         Процедура р_Добавленная(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
+         &ИзменениеИКонтроль(\"Совпавшая\")\n\
+         Процедура р_Совпавшая(А, Б)\n#Вставка\nА = Б;\n#КонецВставки\nКонецПроцедуры\n\
+         #КонецЕсли\n",
+    );
+
+    assert_eq!(
+        roles_at(&db, FileId(4), 1, 10),
+        vec!["base"],
+        "first conditional added branch must not inherit second branch's &ИзменениеИКонтроль site"
+    );
+    assert_eq!(
+        roles_at(&db, FileId(4), 6, 10),
+        vec!["base", "instead"],
+        "control: matching conditional added method keeps its &ИзменениеИКонтроль site"
+    );
+}

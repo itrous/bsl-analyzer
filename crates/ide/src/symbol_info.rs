@@ -1155,10 +1155,16 @@ fn resolve_position(
             // The same method, reached by position instead of by name, is the same method:
             // without this the card a client gets depends on how it addressed the symbol.
             // Only methods can be intercepted; a same-named module variable keeps only its
-            // own declaration.
-            if matches!(def, Definition::Method(_)) {
+            // own declaration, and a conditional method keeps only interceptors targeting
+            // its own declaration.
+            if let Definition::Method(method_id) = def {
                 if let Some(name) = def.name(db) {
-                    card.definitions.extend(weaving_sites(db, &name, module.file_id));
+                    card.definitions.extend(weaving_sites(
+                        db,
+                        &name,
+                        module.file_id,
+                        Some(method_id),
+                    ));
                 }
             }
         } else {
@@ -1238,6 +1244,7 @@ fn card_from_method_sig(
                 db,
                 &Name::new(&sig.name_russian),
                 method_id.module.file_id,
+                None,
             ));
         }
     }
@@ -1410,8 +1417,9 @@ fn weaving_sites(
     db: &RootDatabaseImpl,
     method: &Name,
     base_file: FileId,
+    target_method: Option<MethodId>,
 ) -> Vec<SymbolDefinitionSite> {
-    ide_db::method_interception_sites(db, base_file, method)
+    ide_db::method_interception_sites(db, base_file, method, target_method)
         .into_iter()
         .filter_map(|site| {
             let role = match site.kind {
