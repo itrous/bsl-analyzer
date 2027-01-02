@@ -43,6 +43,16 @@ pub(crate) fn set_lru_capacity(db: &mut dyn DefDatabase, capacity: usize) {
     inserted_code_query::set_lru_capacity(db, capacity);
 }
 
+pub(crate) fn method_body<'db>(
+    db: &'db dyn DefDatabase,
+    inserted: Option<&'db InsertedCode>,
+    method: crate::MethodId,
+) -> &'db crate::Body {
+    inserted
+        .and_then(|code| code.bodies.body(method.local_id))
+        .unwrap_or_else(|| db.method_body_ref(crate::MethodIdInput::new(db, method)))
+}
+
 #[salsa::tracked(lru = 64, heap_size = inserted_code_heap, returns(ref))]
 fn inserted_code_query<'db>(
     db: &'db dyn DefDatabase,

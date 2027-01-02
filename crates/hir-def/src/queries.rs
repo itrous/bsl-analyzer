@@ -359,17 +359,9 @@ pub fn file_foreign_handler_bindings_query<'db>(
             continue;
         }
         outside_methods.retain(|&offset| !range.contains(offset.into()));
-        if let Some(body) = inserted.and_then(|code| code.bodies.body(item.key())) {
-            crate::call_graph::collect_foreign_handler_bindings(body, &mut bindings);
-            continue;
-        }
-        let input = crate::MethodIdInput::new(
-            db,
-            crate::MethodId { module: module_id, local_id: item.key() },
-        );
-        if let Some(lowered) = crate::method_body::method_lower_query(db, input) {
-            crate::call_graph::collect_foreign_handler_bindings(&lowered.body, &mut bindings);
-        }
+        let method = crate::MethodId { module: module_id, local_id: item.key() };
+        let body = crate::inserted_code::method_body(db, inserted, method);
+        crate::call_graph::collect_foreign_handler_bindings(body, &mut bindings);
     }
     if !outside_methods.is_empty() {
         let module_code = module_code_lower_query(db, file_id_input);
@@ -1386,9 +1378,7 @@ pub(crate) fn collect_module_query_refs(
             continue;
         }
         let method = crate::MethodId { module, local_id: item.key() };
-        let body = inserted
-            .and_then(|code| code.bodies.body(method.local_id))
-            .unwrap_or_else(|| db.method_body_ref(crate::MethodIdInput::new(db, method)));
+        let body = crate::inserted_code::method_body(db, inserted, method);
         let from = GraphNode::Method(method);
         let method_env =
             item_scopes.as_ref().map_or(crate::common_module_ref::EnvScope::all(), |scopes| {

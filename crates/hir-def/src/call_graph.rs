@@ -1012,15 +1012,11 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
-    let module_var_scopes = module_bodies.module_var_scopes();
-    let (module_manager_scopes, form_manager_scopes) = merge_implicit_manager_shadows(
-        module_var_scopes,
-        item_tree,
-        module_bodies,
-        module_metadata,
-    );
+    let var_scopes = module_bodies.module_var_scopes();
+    let (module_manager_scopes, form_manager_scopes) =
+        merge_implicit_manager_shadows(var_scopes, item_tree, module_bodies, module_metadata);
     let (module_member_scopes, form_member_scopes) =
-        field_callee::merge_implicit_member_shadows(module_var_scopes, module_metadata);
+        field_callee::merge_implicit_member_shadows(var_scopes, module_metadata);
     let is_form_module =
         module_metadata.is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule);
     let no_context_methods: FxHashSet<MethodKey> = if is_form_module {
@@ -3070,24 +3066,20 @@ fn merge_implicit_manager_shadows<'a>(
     use crate::common_module_ref::EnvScope;
 
     let mut module_scopes = std::borrow::Cow::Borrowed(module_var_scopes);
-    let record_into = |map: &mut FxHashMap<NormName, EnvScope>, name: &str, env: EnvScope| {
-        map.entry(NormName::intern(name)).and_modify(|e| *e = e.union(env)).or_insert(env);
-    };
     let mut record = |name: &str, env: EnvScope| {
         if ManagerType::from_name(name).is_some() {
-            record_into(module_scopes.to_mut(), name, env);
+            module_scopes
+                .to_mut()
+                .entry(NormName::intern(name))
+                .and_modify(|e| *e = e.union(env))
+                .or_insert(env);
         }
     };
     for item in item_tree.methods() {
-        record(
-            item.name().as_str(),
-            module_bodies
-                .method_env_scope_at(crate::MethodOffset::new(item.source_range().start())),
-        );
+        let base = crate::MethodOffset::new(item.source_range().start());
+        record(item.name().as_str(), module_bodies.method_env_scope_at(base));
     }
-    let Some(meta) = module_metadata else {
-        return (module_scopes, None);
-    };
+    let Some(meta) = module_metadata else { return (module_scopes, None) };
     let mut form_scopes: Option<FxHashMap<NormName, EnvScope>> = None;
     match meta.module_type {
         bsl_metadata::ModuleType::FormModule => {
@@ -3095,7 +3087,7 @@ fn merge_implicit_manager_shadows<'a>(
                 for attr in &form.attributes {
                     if ManagerType::from_name(&attr.name).is_some() {
                         let map = form_scopes.get_or_insert_with(|| module_scopes.as_ref().clone());
-                        record_into(map, &attr.name, EnvScope::all());
+                        map.insert(NormName::intern(&attr.name), EnvScope::all());
                     }
                 }
             }
