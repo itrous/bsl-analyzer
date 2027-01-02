@@ -397,10 +397,30 @@ mod tests {
     #[test]
     fn every_named_refusal_in_the_adapter_has_a_reason_code() {
         // The helper removes every `#[cfg(test)]` element rather than cutting at the first one,
-        // and normalises the checkout's line endings.
-        let production = test_utils::production_source::production_source(include_str!(
-            "external_baseline/postgres.rs"
-        ));
+        // and normalises the checkout's line endings. Discover production files through the
+        // shared package walker so out-of-line `#[cfg(test)] mod` files are excluded.
+        let pkg_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let adapter_file = pkg_src.join("external_baseline/postgres.rs");
+        let adapter_dir = pkg_src.join("external_baseline/postgres");
+        let mut cache = std::collections::BTreeMap::new();
+        let files: Vec<_> = test_utils::rust_sources::production_files_for_package(
+            Some(&pkg_src),
+            &[pkg_src.join("lib.rs")],
+            &[],
+            &mut cache,
+        )
+        .into_iter()
+        .filter(|path| path == &adapter_file || path.starts_with(&adapter_dir))
+        .collect();
+        let production: String = files
+            .iter()
+            .map(|path| {
+                let raw = std::fs::read_to_string(path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                test_utils::production_source::production_source(&raw)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let mut checked = 0usize;
         for occurrence in production.split("ExternalBaseline(").skip(1) {
