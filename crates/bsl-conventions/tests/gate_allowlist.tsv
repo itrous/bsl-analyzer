@@ -5,11 +5,11 @@
 crates/bsl-analyzer/src/bin/cli/lsp.rs	bsl	1	вне-класса: идентификатор языка LSP при восстановлении открытого документа
 crates/bsl-analyzer/src/reporters/junit.rs	bsl-analyzer.junit.xml	1	вне-класса: имя собственного отчёта анализатора
 crates/bsl-analyzer/src/server.rs	bsl	1	вне-класса: идентификатор источника LSP-диагностик
-crates/bsl-check-executor/src/native_check/profile.rs	fixtures/catalog.xml	1	вне-класса: путь встроенного XML-шаблона executor
-crates/bsl-check-executor/src/native_check/profile.rs	fixtures/common_module.xml	1	вне-класса: путь встроенного XML-шаблона executor
-crates/bsl-check-executor/src/native_check/profile.rs	fixtures/managed_form.xml	1	вне-класса: путь встроенного XML-шаблона executor
-crates/bsl-check-executor/src/native_check/profile.rs	fixtures/managed_form_body.xml	1	вне-класса: путь встроенного XML-шаблона executor
-crates/bsl-check-executor/src/native_check/profile.rs	fixtures/ordinary_form.xml	1	вне-класса: путь встроенного XML-шаблона executor
+crates/bsl-check-executor/src/native_check/profile/staging.rs	../fixtures/catalog.xml	1	вне-класса: путь встроенного XML-шаблона executor
+crates/bsl-check-executor/src/native_check/profile/staging.rs	../fixtures/common_module.xml	1	вне-класса: путь встроенного XML-шаблона executor
+crates/bsl-check-executor/src/native_check/profile/staging.rs	../fixtures/managed_form.xml	1	вне-класса: путь встроенного XML-шаблона executor
+crates/bsl-check-executor/src/native_check/profile/staging.rs	../fixtures/managed_form_body.xml	1	вне-класса: путь встроенного XML-шаблона executor
+crates/bsl-check-executor/src/native_check/profile/staging.rs	../fixtures/ordinary_form.xml	1	вне-класса: путь встроенного XML-шаблона executor
 crates/bsl-debug/src/module_index.rs	Commands	1	конструкция: fallback канонического написания
 crates/bsl-debug/src/module_index.rs	Configuration.xml	1	конструкция: fallback канонического написания
 crates/bsl-debug/src/module_index.rs	Ext	1	конструкция: fallback канонического написания
@@ -62,7 +62,7 @@ crates/hir-ty/src/platform_type_name.rs	Form	1	вне-класса: англий
 crates/hir-ty/src/platform_type_name.rs	xml	1	вне-класса: тег имени платформенного типа
 crates/hir-ty/src/subtype.rs	CommonModule	1	вне-класса: имя типа в решётке подтипов
 crates/hir/src/definition.rs	Module	1	вне-класса: отображаемое имя вида определения
-crates/ide-db/src/metadata.rs	CommonModule	1	вне-класса: метка вида модуля в диагностическом логе
+crates/ide-db/src/metadata/object_indexes.rs	CommonModule	1	вне-класса: метка вида модуля в диагностическом логе
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkFormModule	2	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkObjectModule	2	вне-класса: имя параметра диагностики
 crates/ide-diagnostics/src/handlers/redundant_access_to_object.rs	checkRecordSetModule	2	вне-класса: имя параметра диагностики

@@ -145,6 +145,122 @@ impl<'db> InferenceContext<'db> {
         }
     }
 
+    /// Neither an effective (`&ИзменениеИКонтроль`) body nor an extension body woven into a base
+    /// module: there a bare call may reach another method than the module's own text names.
+    fn infers_ordinary_body(&self) -> bool {
+        self.local_symbols.is_none() && self.weaving_base.is_none()
+    }
+
+    /// A module variable, a form member, or a by-reference parameter outlives the assignment or
+    /// may alias another name: other code may add keys to the structure it holds, so the
+    /// function's return says nothing of the keys at a later read.
+    fn drop_returned_structures_owned_outside_body(&mut self) {
+        let returned: Vec<String> = self
+            .structure_shapes
+            .iter()
+            .filter(|(_, shape)| shape.is_returned_by_call())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in returned {
+            if self.owned_outside_body(&Name::new(&name))
+                || super::text_flow::is_non_val_param(&self.body, &name)
+            {
+                self.structure_shapes.remove(&name);
+            }
+        }
+    }
+
+    /// The single method of this module that `callee` resolved to in an ordinary body, when its
+    /// declaration compiles in every mode reachable here (otherwise another compilation mode may
+    /// dispatch the bare name to a global export instead).
+    fn local_returned_structure_callee(&self, callee: ExprId) -> Option<hir_def::MethodId> {
+        if !self.infers_ordinary_body() {
+            return None;
+        }
+        let [method] = self.user_call_targets.get(&callee)?.as_slice() else {
+            return None;
+        };
+        if method.module.file_id != self.context_file_id {
+            return None;
+        }
+        let decl = self.db.interface_method(*method)?;
+        if decl.preproc_contradiction {
+            return None;
+        }
+        let [def_sf, def_st] = decl.preproc_modes.definite;
+        let covers = self.possible_server_false.without(def_sf).is_empty()
+            && self.possible_server_true.without(def_st).is_empty()
+            && (self.possible_mobile & !decl.preproc_modes.definite_mobile) == 0;
+        covers.then_some(*method)
+    }
+
+    /// Whether `callee` actually resolved to `expected` in this body's compilation environment.
+    pub(super) fn confirms_returned_structure_callee(
+        &self,
+        callee: ExprId,
+        expected: hir_def::MethodId,
+    ) -> bool {
+        self.local_returned_structure_callee(callee) == Some(expected)
+    }
+
+    /// The closed type of the structure `receiver` is, when it is a direct call of this module's
+    /// own function (or a still-closed local holding a union of such structures) that hands over a
+    /// complete key set without `field`. The call itself keeps an open type: nothing would track
+    /// the writes made through an alias of its result.
+    pub(super) fn returned_structure_without_field(
+        &self,
+        receiver: ExprId,
+        receiver_ty: TypeId,
+        field: &Name,
+    ) -> Option<TypeId> {
+        if let Expr::Path(_) = self.body.expr(receiver) {
+            return (self.holds_closed_returned_structure(receiver)
+                && crate::structure_returns::is_closed_structure_union_without_field(
+                    self.db,
+                    receiver_ty,
+                    field.as_str(),
+                ))
+            .then(|| crate::structure_returns::closed_structure_display_ty(self.db, receiver_ty));
+        }
+        let Expr::Call { callee, .. } = self.body.expr(receiver) else { return None };
+        if !matches!(self.body.expr_idx(*callee), Expr::Path(_)) {
+            return None;
+        }
+        let method = self.local_returned_structure_callee(ExprId::from_idx(*callee))?;
+        let input = MethodIdInput::new(self.db, method);
+        let keys = crate::structure_returns::returned_structure_query(self.db, input).as_ref()?;
+        let closed = crate::structure_returns::close_over_key_names(
+            self.db,
+            receiver_ty,
+            keys.fields.iter().map(|f| f.name.as_str()),
+        )?;
+        let display = crate::structure_returns::closed_structure_display_ty(self.db, closed);
+        let TypeKind::Structure(facet) = self.db.lookup_type(display) else { return None };
+        crate::structure_keys::structure_projection_field(facet, field.as_str())
+            .is_none()
+            .then_some(display)
+    }
+
+    /// Whether this local still holds a proven-closed key set from its call site.
+    fn holds_closed_returned_structure(&self, receiver: ExprId) -> bool {
+        let Expr::Path(name) = self.body.expr(receiver) else { return false };
+        self.structure_shapes.get(&name.as_str().fold_lower()).is_some_and(|shape| {
+            shape.is_closed()
+                && shape.returned_by_callee().is_some_and(|(callee, method)| {
+                    self.confirms_returned_structure_callee(callee, method)
+                })
+        })
+    }
+
+    /// Whether the keys known for this local come from the function it was assigned from.
+    pub(super) fn holds_returned_structure(&self, receiver: ExprId) -> bool {
+        let Expr::Path(name) = self.body.expr(receiver) else { return false };
+        self.structure_shapes
+            .get(&name.as_str().fold_lower())
+            .and_then(crate::structure_keys::StructureShape::returned_by_callee)
+            .is_some_and(|(callee, method)| self.confirms_returned_structure_callee(callee, method))
+    }
+
     /// Collects the body's literal-key map facts and keeps constructor answers only for roots
     /// that are locals of this body: a parameter or a name owned outside the body was something
     /// else before the constructor ran.
@@ -179,19 +295,24 @@ impl<'db> InferenceContext<'db> {
     pub(super) fn infer_all_inner(&mut self, check_definite_init: bool) {
         let _p = tracing::debug_span!("infer_all").entered();
 
-        self.structure_shapes = if !crate::structure_keys::body_constructs_structure(&self.body) {
-            // No `Новый Структура` in this body → no tracked root → skip collection and the Stage-2
-            // forwarder entirely (keeps the feature off the hot path for most bodies).
+        let ordinary = self.infers_ordinary_body();
+        let module = hir_def::ModuleId::new(self.context_file_id);
+        self.structure_shapes = if !crate::structure_keys::body_constructs_structure(&self.body)
+            && !(ordinary
+                && crate::structure_returns::body_reads_returned_structure(
+                    self.db, module, &self.body,
+                )) {
+            // No `Новый Структура` in this body and no local holding one a function returned → no
+            // tracked root → skip collection and the Stage-2 forwarder entirely (keeps the feature
+            // off the hot path for most bodies).
             FxHashMap::default()
         } else {
             use crate::structure_keys::{collect_structure_shapes, SeedRoots};
             // Stage 2 interprocedural forwarding is ordinary-modules only — effective
             // (`&ИзменениеИКонтроль`) and weaving inference use separate symbol contexts and are
             // out of scope, so no forwarder is built there (byte-identical Stage-1 behaviour).
-            let ordinary = self.local_symbols.is_none() && self.weaving_base.is_none();
             if ordinary {
                 let resolver = self.get_resolver();
-                let module = hir_def::ModuleId::new(self.context_file_id);
                 // Callee summaries come from the memoised (acyclic) query, so reading them here does
                 // not couple inference's fixpoint with a second one.
                 let summarize = |mid: hir_def::MethodId| {
@@ -214,6 +335,8 @@ impl<'db> InferenceContext<'db> {
                 collect_structure_shapes(&self.body, SeedRoots::NewLiterals, None)
             }
         };
+
+        self.drop_returned_structures_owned_outside_body();
 
         self.map_key_facts = self.collect_map_key_facts();
 

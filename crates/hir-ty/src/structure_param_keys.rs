@@ -49,15 +49,20 @@ pub(crate) fn structure_param_summary_heap(v: &Arc<StructureParamSummary>) -> us
 
     let mut b = size_of::<StructureParamSummary>();
     b += crate::infer::heap_estimate::map_table_bytes::<u32, Arc<Projection>>(v.per_param.len());
-    for projection in v.per_param.values() {
-        b += size_of::<Projection>();
-        b += projection.fields.len() * size_of::<bsl_types::kind::ProjectionField>();
-        for field in projection.fields.iter() {
-            b += field.name.capacity();
-        }
-        if let Some(raw) = &projection.raw_sdbl_types {
-            b += raw.len() * size_of::<bsl_types::facet::SdblTypeShadowFacet>();
-        }
+    b += v.per_param.values().map(|projection| projection_heap(projection)).sum::<usize>();
+    b
+}
+
+pub(crate) fn projection_heap(projection: &Projection) -> usize {
+    use std::mem::size_of;
+
+    let mut b = size_of::<Projection>();
+    b += projection.fields.len() * size_of::<bsl_types::kind::ProjectionField>();
+    for field in projection.fields.iter() {
+        b += field.name.capacity();
+    }
+    if let Some(raw) = &projection.raw_sdbl_types {
+        b += raw.len() * size_of::<bsl_types::facet::SdblTypeShadowFacet>();
     }
     b
 }
@@ -236,6 +241,21 @@ impl<'a> Forwarder<'a> {
                 shape.upsert(&field.name, ValueSource::Resolved(field.ty));
             }
         }
+    }
+
+    /// The complete key set a bare call of this module's own function hands over, if proven.
+    /// Confirmed against `user_call_targets` at materialisation, so variable names never hide a
+    /// method call and unreachable `#Если` declarations are rejected.
+    pub(crate) fn returned_structure(
+        &self,
+        body: &Body,
+        call: &Expr,
+    ) -> Option<(cfg_types::ExprId, MethodId, &'a Arc<Projection>)> {
+        let Expr::Call { callee, .. } = call else { return None };
+        let Expr::Path(name) = body.expr_idx(*callee) else { return None };
+        let (method, keys) =
+            crate::structure_returns::returned_structure_named(self.db, self.module, name)?;
+        Some((cfg_types::IdConversion::from_idx(*callee), method, keys))
     }
 
     /// Разрешается ли вызов в метод конфигурации. Только это и отличает переопределённое

@@ -337,3 +337,49 @@ fn ws_proxy_constructor_keeps_omitted_and_undefined_fifth_slots() {
         assert!(matches!(body.expr_idx(args[5]), Expr::Literal(Literal::Number(_))));
     }
 }
+
+#[test]
+fn returned_structure_union_preserves_nested_field_union_and_conditional_constructor_union() {
+    let (db, file) = setup(
+        r#"Функция Сведения(Знач Флаг)
+    Первый = Новый Структура("Адрес", Новый Структура("Город,Улица"));
+    Второй = Новый Структура("Адрес", Новый Структура("Город,Индекс"));
+    Если Флаг Тогда
+        Возврат Первый;
+    КонецЕсли;
+    Возврат Второй;
+КонецФункции
+
+Процедура Тест(Флаг)
+    Напрямую = Сведения(Флаг).Адрес;
+    Ответ = Сведения(Флаг);
+    ЧерезИмя = Ответ.Адрес;
+КонецПроцедуры"#,
+    );
+    let direct = local(&db, file, "напрямую");
+    assert!(matches!(db.lookup_type(direct), TypeKind::Union(_)), "{:?}", db.lookup_type(direct));
+    assert_eq!(local(&db, file, "черезимя"), direct);
+
+    // A union holding a structure call result must not be replaced by a later literal shape in
+    // the same body.
+    let (db, file) = setup(
+        r#"Функция Сведения(Знач Флаг)
+    Первый = Новый Структура("Адрес", Новый Структура("Город,Улица"));
+    Второй = Новый Структура("Адрес", Новый Структура("Город,Индекс"));
+    Если Флаг Тогда
+        Возврат Первый;
+    КонецЕсли;
+    Возврат Второй;
+КонецФункции
+
+Процедура Тест(Флаг)
+    Д = Сведения(Флаг);
+    Х = Д;
+    Если Флаг Тогда
+        Д = Новый Структура("Б", 2);
+    КонецЕсли;
+КонецПроцедуры"#,
+    );
+    let x = local(&db, file, "х");
+    assert!(matches!(db.lookup_type(x), TypeKind::Union(_)), "{:?}", db.lookup_type(x));
+}
