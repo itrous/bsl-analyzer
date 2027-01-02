@@ -66,6 +66,7 @@ const MODULE_BODIES_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::TransferringParametersBetweenClientAndServer,
     DiagnosticCode::UnusedLocalMethod,
     DiagnosticCode::UnboundFormEventHandler,
+    DiagnosticCode::FormCommandModifiesData,
     DiagnosticCode::MissingNotifyHandler,
     DiagnosticCode::CalculationRegisterRepeatedFullWrite,
 ];
@@ -122,8 +123,11 @@ const DATAFLOW_DIAGNOSTICS: &[DiagnosticCode] =
 /// Diagnostics that require the configuration-extension merge context (a base module paired
 /// to the analyzed extension file) and therefore run from `apply_extension_merge` rather than
 /// the standalone collector pass. Listed here so the coverage invariant accounts for them.
-pub(crate) const WEAVING_DIAGNOSTICS: &[DiagnosticCode] =
-    &[DiagnosticCode::WeavingSignatureMismatch, DiagnosticCode::WeavingAnnotationNotApplicable];
+pub(crate) const WEAVING_DIAGNOSTICS: &[DiagnosticCode] = &[
+    DiagnosticCode::WeavingSignatureMismatch,
+    DiagnosticCode::WeavingAnnotationNotApplicable,
+    DiagnosticCode::ExtensionMethodVisibleMode,
+];
 
 /// Diagnostics emitted by the in-code suppression pass (`crate::suppression`), which runs from
 /// `apply_extension_merge` rather than a collector. Only the coverage-invariant test consumes this
@@ -390,6 +394,11 @@ pub fn collect_module_bodies_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagno
         "UnboundFormEventHandler",
         ctx,
         handlers::unbound_form_event_handler::check,
+    ));
+    diagnostics.extend(run_diagnostic(
+        "FormCommandModifiesData",
+        ctx,
+        handlers::form_command_modifies_data::check,
     ));
     diagnostics.extend(run_diagnostic(
         "MissingNotifyHandler",

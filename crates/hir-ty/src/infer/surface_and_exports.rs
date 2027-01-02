@@ -658,13 +658,6 @@ impl<'db> InferenceContext<'db> {
             return (!unconstrained)
                 .then_some([self.possible_server_false, self.possible_server_true]);
         }
-        let env = self.possible_env;
-        if let DefWithBodyId::Method(local_id) = self.owner {
-            let module = hir_def::ModuleId::new(self.context_file_id);
-            if let Some(decl) = self.db.interface_method(hir_def::MethodId { module, local_id }) {
-                return Some(decl.preproc_modes.possible.map(|mask| mask & env));
-            }
-        }
-        Some([env; 2])
+        Some([self.possible_server_false, self.possible_server_true])
     }
 }

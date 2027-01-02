@@ -23,27 +23,7 @@ pub struct VisibleConfigWithRoot {
     pub root: PathBuf,
 }
 
-pub(crate) fn privileged_common_module_names(configs: &[VisibleConfigWithRoot]) -> Vec<String> {
-    use bsl_metadata::traits::MdObject;
-    configs
-        .iter()
-        .flat_map(|visible| visible.config.configuration.common_modules())
-        .filter(|module| module.is_privileged())
-        .map(|module| module.name().to_owned())
-        .collect()
-}
-
-pub(crate) fn metadata_object_roots(
-    configs: Vec<VisibleConfigWithRoot>,
-    kind: bsl_metadata::MdoType,
-    name: &str,
-) -> Vec<PathBuf> {
-    configs
-        .into_iter()
-        .filter(|visible| visible.config.configuration.has_metadata_object(kind, name))
-        .map(|visible| visible.root)
-        .collect()
-}
+pub(crate) use crate::body_shared_sets::{metadata_object_roots, privileged_common_module_names};
 
 pub trait AnalysisProvider {
     fn configuration(&self) -> Option<Arc<Configuration>>;
@@ -120,6 +100,20 @@ pub trait AnalysisProvider {
             bsl_platform::PlatformDataInner::instance(),
             name,
         )
+    }
+
+    fn form_body_shared_sets(&self, file_id: FileId) -> Arc<crate::FormBodySharedSets> {
+        let metadata = self.module_metadata(ModuleId::new(file_id));
+        Arc::new(crate::body_shared_sets::compute_form_body_shared_sets(&metadata, || {
+            bsl_platform::PlatformDataInner::instance()
+        }))
+    }
+
+    fn form_command_main_attr_writes(
+        &self,
+        _file_id: FileId,
+    ) -> Vec<hir::FormCommandMainAttrWrite> {
+        Vec::new()
     }
 
     fn visible_configurations(&self, _file_id: FileId) -> Vec<VisibleConfigWithRoot> {

@@ -75,6 +75,10 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::NonRecommendedPlatformMethod,
     DiagnosticCode::NonIndexableTypeAccess,
     DiagnosticCode::AwaitOutsideAsync,
+    DiagnosticCode::ChangeAndValidateInsteadOfAround,
+    DiagnosticCode::InvocationFormEventHandler,
+    DiagnosticCode::FormContextShadowing,
+    DiagnosticCode::UsingCancelParameter,
 ];
 
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
@@ -143,6 +147,10 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::non_recommended_platform_method::check_body(ctx, &mut acc);
         handlers::non_indexable_type_access::check_body(ctx, &mut acc);
         handlers::await_outside_async::check_body(ctx, &mut acc);
+        handlers::change_and_validate_instead_of_around::check_body(ctx, &mut acc);
+        handlers::invocation_form_event_handler::check_body(ctx, &mut acc);
+        handlers::form_context_shadowing::check_body(ctx, &mut acc);
+        handlers::using_cancel_parameter::check_body(ctx, &mut acc);
     }
     acc
 }

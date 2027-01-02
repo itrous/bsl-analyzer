@@ -122,27 +122,44 @@ pub fn routed_owner_compilation_modes<'db>(
     modes
 }
 
+fn narrow_modes_by_directive(
+    meta: &hir_def::ModuleMetadata,
+    directive: Option<hir_def::item_tree::AnnotationKind>,
+    modes: &mut hir_def::execution_env::CompilationModes,
+) {
+    use hir_def::item_tree::AnnotationKind as A;
+    if meta.is_ordinary_form_module() {
+        return;
+    }
+    match directive {
+        Some(A::AtServer | A::AtServerNoContext) => {
+            modes.desktop[0] = EnvFlags::EMPTY;
+            modes.mobile &= hir_def::execution_env::MOBILE_SERVER;
+        }
+        Some(A::AtClient)
+            if matches!(
+                meta.module_type,
+                bsl_metadata::ModuleType::FormModule | bsl_metadata::ModuleType::CommandModule
+            ) =>
+        {
+            modes.desktop[1] = EnvFlags::EMPTY;
+            modes.mobile &= hir_def::execution_env::MOBILE_APP_CLIENT;
+        }
+        _ => {}
+    }
+}
+
 /// Definite and possible compilation modes for `decl` across all platform runtimes,
-/// narrowing server directives outside ordinary forms to server-side modes.
+/// narrowing server/client directives outside ordinary forms to their side's modes.
 pub(super) fn method_all_runtime_modes(
     meta: &hir_def::ModuleMetadata,
     decl: &hir_def::MethodDecl,
 ) -> (hir_def::execution_env::CompilationModes, hir_def::execution_env::CompilationModes) {
     let (mut def, mut pos) = decl.preproc_modes.method_modes(meta, &decl.directives);
-    if !meta.is_ordinary_form_module()
-        && decl.directives.iter().any(|d| {
-            matches!(
-                d,
-                hir_def::item_tree::AnnotationKind::AtServer
-                    | hir_def::item_tree::AnnotationKind::AtServerNoContext
-            )
-        })
-    {
-        def.desktop[0] = EnvFlags::EMPTY;
-        def.mobile &= hir_def::execution_env::MOBILE_SERVER;
-        pos.desktop[0] = EnvFlags::EMPTY;
-        pos.mobile &= hir_def::execution_env::MOBILE_SERVER;
-    }
+    let dir =
+        decl.directives.iter().copied().find(hir_def::execution_env::is_compilation_directive);
+    narrow_modes_by_directive(meta, dir, &mut def);
+    narrow_modes_by_directive(meta, dir, &mut pos);
     (def, pos)
 }
 
@@ -241,26 +258,14 @@ impl InferenceContext<'_> {
         } else {
             all_runtimes_env
         };
-        let (mut st, mut sf) = hir_def::execution_env::initial_server_mode_envs(base);
-        let mut mobile = hir_def::execution_env::mobile_mask_for_env(mobile_env);
-        if !metadata.is_ordinary_form_module()
-            && matches!(
-                decl_directive,
-                Some(
-                    hir_def::item_tree::AnnotationKind::AtServer
-                        | hir_def::item_tree::AnnotationKind::AtServerNoContext
-                )
-            )
-        {
-            sf = EnvFlags::EMPTY;
-            mobile &= hir_def::execution_env::MOBILE_SERVER;
+        let (st, sf) = hir_def::execution_env::initial_server_mode_envs(base);
+        let mobile = hir_def::execution_env::mobile_mask_for_env(mobile_env);
+        let mut modes = hir_def::execution_env::CompilationModes { desktop: [sf, st], mobile };
+        narrow_modes_by_directive(&metadata, decl_directive, &mut modes);
+        if let Some(decl_modes) = decl_modes {
+            modes = modes.intersection(decl_modes.possible_modes());
         }
-        if let Some(modes) = decl_modes {
-            st = st & modes.possible[1];
-            sf = sf & modes.possible[0];
-            mobile &= modes.possible_mobile;
-        }
-        (possible, hir_def::execution_env::CompilationModes { desktop: [sf, st], mobile })
+        (possible, modes)
     }
 
     pub(super) fn weaving_keeps_body_env(
@@ -977,4 +982,18 @@ pub(super) fn weaving_body_env(
         configured: configured.map(|env| [env[0] & ext_modes[0], env[1] & ext_modes[1]]),
         mobile: configured_mobile & ext_mobile,
     }
+}
+
+/// Whether `owner` in a weaving extension module has access to its form's implicit context,
+/// accounting for compilation directives inherited from the intercepted base method.
+pub fn weaving_owner_has_form_context(
+    db: &dyn crate::db::HirDatabase,
+    wid: hir_def::weaving::WeavingModuleId<'_>,
+    owner: hir_def::DefWithBodyId,
+) -> bool {
+    if !crate::method_environment::owner_has_form_context(db, wid.ext_file(db), owner) {
+        return false;
+    }
+    let facts = super::weaving_proceed_facts_for_notify(db, wid);
+    !weaving_body_env(db, wid, &facts, owner).without_form
 }

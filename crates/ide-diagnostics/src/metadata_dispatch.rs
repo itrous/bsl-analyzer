@@ -3,12 +3,14 @@ use crate::{handlers, Diagnostic, DiagnosticCode, DiagnosticsContext};
 pub(crate) const METADATA_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::CommonModuleInvalidType,
     DiagnosticCode::CommonModuleNameClient,
+    DiagnosticCode::CommonModuleNameClientCached,
     DiagnosticCode::CommonModuleNameGlobal,
     DiagnosticCode::CommonModuleNameCached,
     DiagnosticCode::CommonModuleNameClientServer,
     DiagnosticCode::CommonModuleNameFullAccess,
     DiagnosticCode::CommonModuleNameGlobalClient,
     DiagnosticCode::CommonModuleNameServerCall,
+    DiagnosticCode::CommonModuleNameServerCallCached,
     DiagnosticCode::CommonModuleNameWords,
     DiagnosticCode::CommonModuleVariables,
     DiagnosticCode::ExportVariables,
@@ -19,6 +21,8 @@ pub(crate) const METADATA_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::DocumentWritesModifiedRegisterRecords,
     DiagnosticCode::MetadataObjectNameLength,
     DiagnosticCode::MissingFormEventHandler,
+    DiagnosticCode::FormItemsSingleEventHandler,
+    DiagnosticCode::FormCommandsSingleActionHandler,
     DiagnosticCode::OrdinaryFormDialogUnread,
     DiagnosticCode::WrongDataPathForFormElements,
     DiagnosticCode::WrongHttpServiceHandler,
@@ -39,6 +43,9 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
 
     diagnostics.extend(handlers::common_module_name_client::from_metadata(metadata_ref, ctx));
 
+    diagnostics
+        .extend(handlers::common_module_name_client_cached::from_metadata(metadata_ref, ctx));
+
     diagnostics.extend(handlers::common_module_name_global::from_metadata(metadata_ref, ctx));
 
     diagnostics.extend(handlers::common_module_name_cached::from_metadata(metadata_ref, ctx));
@@ -52,6 +59,9 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
         .extend(handlers::common_module_name_global_client::from_metadata(metadata_ref, ctx));
 
     diagnostics.extend(handlers::common_module_name_server_call::from_metadata(metadata_ref, ctx));
+
+    diagnostics
+        .extend(handlers::common_module_name_server_call_cached::from_metadata(metadata_ref, ctx));
 
     diagnostics.extend(handlers::common_module_name_words::from_metadata(metadata_ref, ctx));
 
@@ -96,6 +106,9 @@ pub fn collect_metadata_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic>
     diagnostics.extend(handlers::metadata_object_name_length::from_metadata(metadata_ref, ctx));
 
     diagnostics.extend(handlers::missing_form_event_handler::from_metadata(metadata_ref, ctx));
+    diagnostics.extend(handlers::form_items_single_event_handler::from_metadata(metadata_ref, ctx));
+    diagnostics
+        .extend(handlers::form_commands_single_action_handler::from_metadata(metadata_ref, ctx));
     diagnostics.extend(handlers::ordinary_form_dialog_unread::from_metadata(metadata_ref, ctx));
 
     diagnostics

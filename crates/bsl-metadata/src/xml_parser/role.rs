@@ -5,7 +5,7 @@ use crate::metadata_object::MdoType;
 use crate::role::{Role, RoleData, RoleObjectRef};
 
 use super::helpers::{
-    child_bool, child_text, find_child, find_mdo_element, is_edt_mdclass_root, parse_uuid,
+    child_text, find_child, find_mdo_element, is_edt_mdclass_root, node_strict_bool, parse_uuid,
     parse_xml,
 };
 
@@ -55,14 +55,14 @@ pub fn parse_rights_xml(xml: &str) -> Result<RoleData> {
         )));
     }
 
-    let set_for_new_objects = child_bool(rights_node, "setForNewObjects");
-    let set_for_attributes_by_default = child_bool(rights_node, "setForAttributesByDefault");
+    let set_for_new_objects = parse_rights_bool(rights_node, "setForNewObjects");
+    let set_for_attributes_by_default = parse_rights_bool(rights_node, "setForAttributesByDefault");
     let independent_rights_of_child_objects =
-        child_bool(rights_node, "independentRightsOfChildObjects");
+        parse_rights_bool(rights_node, "independentRightsOfChildObjects");
 
     let objects = parse_objects(rights_node);
 
-    let data = RoleData::new(
+    let data = RoleData::from_known(
         set_for_new_objects,
         set_for_attributes_by_default,
         independent_rights_of_child_objects,
@@ -78,6 +78,17 @@ pub fn parse_rights_xml(xml: &str) -> Result<RoleData> {
     );
 
     Ok(data)
+}
+
+/// Parse a boolean flag element of a valid `<Rights>` document.
+/// An absent element means `Some(false)` (the 1C schema default); an element with
+/// `"true"`/`"1"` or `"false"`/`"0"` yields `Some(true)`/`Some(false)`; malformed text
+/// yields `None` so downstream checks treat it as unknown instead of false.
+fn parse_rights_bool(rights_node: roxmltree::Node<'_, '_>, tag: &str) -> Option<bool> {
+    match find_child(rights_node, tag) {
+        None => Some(false),
+        Some(node) => node_strict_bool(node),
+    }
 }
 
 /// Parse the `<object>` rights entries: each `<name>` is a `Type.Object[.Attribute.X]`
@@ -268,5 +279,31 @@ mod tests {
         assert!(data.set_for_new_objects());
         assert!(data.set_for_attributes_by_default());
         assert!(!data.independent_rights_of_child_objects());
+    }
+
+    #[test]
+    fn test_parse_rights_xml_numeric_omitted_and_invalid_booleans() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.10">
+    <setForNewObjects>1</setForNewObjects>
+    <setForAttributesByDefault>maybe</setForAttributesByDefault>
+</Rights>"#;
+
+        let data = parse_rights_xml(xml).unwrap();
+        assert_eq!(data.set_for_new_objects_known(), Some(true));
+        assert_eq!(data.set_for_attributes_by_default_known(), None);
+        assert_eq!(data.independent_rights_of_child_objects_known(), Some(false));
+
+        let missing = RoleData::default();
+        assert_eq!(missing.set_for_new_objects_known(), None);
+        assert_eq!(missing.set_for_attributes_by_default_known(), None);
+        assert!(!missing.set_for_new_objects());
+
+        let commented = parse_rights_xml(
+            "<Rights><setForNewObjects>fa<!--x-->lse</setForNewObjects><setForAttributesByDefault>false<!--x-->junk</setForAttributesByDefault></Rights>",
+        )
+        .unwrap();
+        assert_eq!(commented.set_for_new_objects_known(), Some(false));
+        assert_eq!(commented.set_for_attributes_by_default_known(), None);
     }
 }

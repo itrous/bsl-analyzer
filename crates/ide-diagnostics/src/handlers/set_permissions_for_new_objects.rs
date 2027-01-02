@@ -3,6 +3,7 @@ use crate::metadata::*;
 use crate::{Diagnostic, DiagnosticCode, DiagnosticsContext};
 use ide_db::TextRange;
 use rustc_hash::FxHashSet;
+use stdx::case::CaseExt;
 
 pub const METADATA: DiagnosticMetadata = define_metadata! {
     diagnostic_type: DiagnosticType::Vulnerability,
@@ -39,8 +40,37 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
 
     for role in ctx.main_roles() {
-        if role.data().set_for_new_objects() && !allowed_roles.contains(role.name()) {
-            diagnostics.push(create_diagnostic(ctx, role.name(), code));
+        let is_full_access = allowed_roles.contains(&role.name().fold_lower());
+        if is_full_access {
+            if role.data().set_for_new_objects_known() == Some(false) {
+                diagnostics.push(create_diagnostic(
+                    ctx,
+                    format!(
+                        "У роли \"{}\" должен быть установлен флаг \"Устанавливать права для новых объектов\"",
+                        role.name()
+                    ),
+                    code,
+                ));
+            }
+            if role.data().set_for_attributes_by_default_known() == Some(false) {
+                diagnostics.push(create_diagnostic(
+                    ctx,
+                    format!(
+                        "У роли \"{}\" должен быть установлен флаг \"Устанавливать права для реквизитов и табличных частей по умолчанию\"",
+                        role.name()
+                    ),
+                    code,
+                ));
+            }
+        } else if role.data().set_for_new_objects_known() == Some(true) {
+            diagnostics.push(create_diagnostic(
+                ctx,
+                format!(
+                    "У роли \"{}\" не должен быть установлен флаг \"Устанавливать права для новых объектов\"",
+                    role.name()
+                ),
+                code,
+            ));
         }
     }
 
@@ -65,19 +95,14 @@ fn get_allowed_roles(ctx: &DiagnosticsContext) -> FxHashSet<String> {
         .get_string(DiagnosticCode::SetPermissionsForNewObjects, "namesFullAccessRole")
         .unwrap_or(DEFAULT_FULL_ACCESS_ROLES);
 
-    names_str.split(',').map(|s| s.trim().to_string()).collect()
+    names_str.split(',').map(|s| s.trim().fold_lower()).filter(|s| !s.is_empty()).collect()
 }
 
 fn create_diagnostic(
     ctx: &DiagnosticsContext,
-    role_name: &str,
+    message: String,
     code: DiagnosticCode,
 ) -> Diagnostic {
-    let message = format!(
-        "У роли \"{}\" не должен быть установлен флаг \"Устанавливать права для новых объектов\"",
-        role_name
-    );
-
     let file_text = ctx.file_text();
     let file_len = file_text.len();
 
@@ -344,6 +369,181 @@ mod tests {
               severity: Critical
             SetPermissionsForNewObjects @ 1:1..1:7
               message: У роли "Роль1" не должен быть установлен флаг "Устанавливать права для новых объектов"
+              severity: Critical
+            SetPermissionsForNewObjects @ 1:1..1:7
+              message: У роли "Роль2" должен быть установлен флаг "Устанавливать права для новых объектов"
+              severity: Critical
+            SetPermissionsForNewObjects @ 1:1..1:7
+              message: У роли "Роль2" должен быть установлен флаг "Устанавливать права для реквизитов и табличных частей по умолчанию"
               severity: Critical"#]].assert_eq(&format_diags("//test", &diagnostics));
+    }
+
+    #[test]
+    fn test_full_access_role_requires_new_objects_and_attributes_by_default() {
+        use ide_db::metadata::{MetadataListingData, RoleEntry};
+
+        let make_role_test = |role_name: &str, rights_xml: &str| {
+            let mut db = RootDatabaseImpl::new();
+            let root = PathBuf::from("/virtual_roles_test");
+            let file_id = FileId(0);
+            let mut fs0 = FileSet::default();
+            fs0.insert(
+                file_id,
+                VfsPath::new("/virtual_roles_test/Ext/ManagedApplicationModule.bsl"),
+            );
+            db.set_source_root(SourceRootId(0), SourceRoot::new_local(fs0));
+            db.set_file_source_root(file_id, SourceRootId(0));
+            db.set_file_text(file_id, "//test");
+
+            let role_main = FileId(1);
+            let role_rights = FileId(2);
+            let mut fs1 = FileSet::default();
+            fs1.insert(
+                role_main,
+                VfsPath::new(format!("/virtual_roles_test/Roles/{role_name}.xml")),
+            );
+            fs1.insert(
+                role_rights,
+                VfsPath::new(format!("/virtual_roles_test/Roles/{role_name}/Ext/Rights.xml")),
+            );
+            db.set_source_root(SourceRootId(1), SourceRoot::new_local(fs1));
+            db.set_file_source_root(role_main, SourceRootId(1));
+            db.set_file_source_root(role_rights, SourceRootId(1));
+            db.set_file_text(
+                role_main,
+                &format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<Role uuid="00000000-0000-0000-0000-000000000099"><Properties><Name>{role_name}</Name></Properties></Role>
+</MetaDataObject>"#
+                ),
+            );
+            db.set_file_text(role_rights, rights_xml);
+            db.set_all_config_paths(vec![(None, root.clone())], None);
+            db.set_metadata_listing(
+                "/virtual_roles_test",
+                MetadataListingData {
+                    common_attributes: Vec::new(),
+                    document_journals: Vec::new(),
+                    document_journals_incomplete: false,
+                    entries: Vec::new(),
+                    defined_types: Vec::new(),
+                    common_modules: Vec::new(),
+                    event_subscriptions: Vec::new(),
+                    scheduled_jobs: Vec::new(),
+                    roles: vec![RoleEntry {
+                        name: role_name.to_string(),
+                        main: role_main,
+                        rights: Some(role_rights),
+                    }],
+                    http_services: Vec::new(),
+                    web_services: Vec::new(),
+                    integration_services: Vec::new(),
+                    subsystems: Vec::new(),
+                },
+            );
+            let cfg_input = ide_db::metadata::ConfigurationPathInput::new(
+                &db,
+                "/virtual_roles_test".to_string(),
+                0,
+            );
+            let provider = ide_db::SalsaProvider::new(&db, Some(cfg_input));
+            let config = DiagnosticsConfig::default();
+            let ctx = DiagnosticsContext::new(&config, file_id, &provider);
+            check(&ctx)
+        };
+
+        let missing_attrs = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.20">
+<setForNewObjects>true</setForNewObjects>
+<setForAttributesByDefault>false</setForAttributesByDefault>
+</Rights>"#;
+        let diags = make_role_test("FullAccess", missing_attrs);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert!(diags[0].message.contains("реквизитов и табличных частей по умолчанию"));
+
+        let missing_both = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.20">
+<setForNewObjects>false</setForNewObjects>
+<setForAttributesByDefault>false</setForAttributesByDefault>
+</Rights>"#;
+        let diags = make_role_test("полныеправа", missing_both);
+        assert_eq!(diags.len(), 2, "{diags:?}");
+
+        let ok = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.20">
+<setForNewObjects>true</setForNewObjects>
+<setForAttributesByDefault>true</setForAttributesByDefault>
+</Rights>"#;
+        assert!(make_role_test("ПолныеПрава", ok).is_empty());
+
+        let numeric_ok = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.20">
+<setForNewObjects>1</setForNewObjects>
+<setForAttributesByDefault>1</setForAttributesByDefault>
+</Rights>"#;
+        assert!(make_role_test("ПолныеПрава", numeric_ok).is_empty());
+
+        let invalid_attr = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles" version="2.20">
+<setForNewObjects>true</setForNewObjects>
+<setForAttributesByDefault>invalid</setForAttributesByDefault>
+</Rights>"#;
+        assert!(make_role_test("ПолныеПрава", invalid_attr).is_empty());
+    }
+
+    #[test]
+    fn test_missing_rights_xml_on_full_access_role_does_not_false_positive() {
+        use ide_db::metadata::{MetadataListingData, RoleEntry};
+
+        let mut db = RootDatabaseImpl::new();
+        let root = PathBuf::from("/virtual_missing_rights");
+        let file_id = FileId(0);
+        let mut fs0 = FileSet::default();
+        fs0.insert(
+            file_id,
+            VfsPath::new("/virtual_missing_rights/Ext/ManagedApplicationModule.bsl"),
+        );
+        db.set_source_root(SourceRootId(0), SourceRoot::new_local(fs0));
+        db.set_file_source_root(file_id, SourceRootId(0));
+        db.set_file_text(file_id, "//test");
+
+        let role_main = FileId(1);
+        let mut fs1 = FileSet::default();
+        fs1.insert(role_main, VfsPath::new("/virtual_missing_rights/Roles/ПолныеПрава.xml"));
+        db.set_source_root(SourceRootId(1), SourceRoot::new_local(fs1));
+        db.set_file_source_root(role_main, SourceRootId(1));
+        db.set_file_text(
+            role_main,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+<Role uuid="00000000-0000-0000-0000-000000000099"><Properties><Name>ПолныеПрава</Name></Properties></Role>
+</MetaDataObject>"#,
+        );
+        db.set_all_config_paths(vec![(None, root)], None);
+        db.set_metadata_listing(
+            "/virtual_missing_rights",
+            MetadataListingData {
+                common_attributes: Vec::new(),
+                document_journals: Vec::new(),
+                document_journals_incomplete: false,
+                entries: Vec::new(),
+                defined_types: Vec::new(),
+                common_modules: Vec::new(),
+                event_subscriptions: Vec::new(),
+                scheduled_jobs: Vec::new(),
+                roles: vec![RoleEntry {
+                    name: "ПолныеПрава".to_string(),
+                    main: role_main,
+                    rights: None,
+                }],
+                http_services: Vec::new(),
+                web_services: Vec::new(),
+                integration_services: Vec::new(),
+                subsystems: Vec::new(),
+            },
+        );
+        let cfg_input = ide_db::metadata::ConfigurationPathInput::new(
+            &db,
+            "/virtual_missing_rights".to_string(),
+            0,
+        );
+        let provider = ide_db::SalsaProvider::new(&db, Some(cfg_input));
+        let config = DiagnosticsConfig::default();
+        let ctx = DiagnosticsContext::new(&config, file_id, &provider);
+        assert!(check(&ctx).is_empty());
     }
 }

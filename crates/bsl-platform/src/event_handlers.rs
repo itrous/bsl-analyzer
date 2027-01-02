@@ -14,26 +14,61 @@ const ON_WRITE_EVENT_HANDLERS: &[&str] = &["призаписи", "onwrite"];
 const BEFORE_WRITE_AND_DELETE_EVENT_HANDLERS: &[&str] =
     &["передзаписью", "beforewrite", "передудалением", "beforedelete"];
 
-/// Remaining general object-, manager-, and command-module event handlers the platform
-/// invokes by name without a local call site (combined with data-write handlers in
-/// [`is_platform_event_handler`]), case-folded.
-const OTHER_PLATFORM_EVENT_HANDLERS: &[&str] = &[
+/// Common lifecycle events shared by persistent reference objects (`Catalog`, `Document`,
+/// `ChartOfCharacteristicTypes`, `ChartOfAccounts`, `ChartOfCalculationTypes`,
+/// `BusinessProcess`, `Task`, `ExchangePlan`), case-folded.
+pub const PERSISTENT_OBJECT_COMMON_HANDLERS: &[&str] = &[
+    "передзаписью",
+    "beforewrite",
+    "призаписи",
+    "onwrite",
+    "передудалением",
+    "beforedelete",
     "прикопировании",
     "oncopy",
     "обработказаполнения",
     "filling",
     "обработкапроверкизаполнения",
     "fillcheckprocessing",
+];
+
+/// Code-assignment event of coded objects (`Catalog`, `ChartOfCharacteristicTypes`,
+/// `ChartOfAccounts`, `ChartOfCalculationTypes`, `ExchangePlan`), case-folded.
+pub const CODED_OBJECT_HANDLERS: &[&str] = &["приустановкеновогокода", "onsetnewcode"];
+
+/// Number-assignment event of numbered objects (`Document`, `BusinessProcess`, `Task`),
+/// case-folded.
+pub const NUMBERED_OBJECT_HANDLERS: &[&str] = &["приустановкеновогономера", "onsetnewnumber"];
+
+/// Document-only posting events, case-folded.
+pub const DOCUMENT_POSTING_HANDLERS: &[&str] =
+    &["обработкапроведения", "posting", "обработкаудаленияпроведения", "undoposting"];
+
+/// Non-persistent object-module events (`DataProcessor`, `ExternalDataProcessor`, `Report`,
+/// `ExternalReport`), case-folded.
+pub const PROCESSING_OBJECT_COMMON_HANDLERS: &[&str] = &[
     "присозданииобъекта",
     "onobjectcreate",
-    "приустановкеновогономера",
-    "onsetnewnumber",
-    "приустановкеновогокода",
-    "onsetnewcode",
-    "обработкапроведения",
-    "posting",
-    "обработкаудаленияпроведения",
-    "undoposting",
+    "обработказаполнения",
+    "filling",
+    "обработкапроверкизаполнения",
+    "fillcheckprocessing",
+];
+
+/// Record-set and constant value-manager event handlers, case-folded.
+const RECORD_OR_VALUE_MANAGER_EVENT_HANDLERS: &[&str] = &[
+    "передзаписью",
+    "beforewrite",
+    "призаписи",
+    "onwrite",
+    "обработкапроверкизаполнения",
+    "fillcheckprocessing",
+];
+
+/// Manager-module general event handlers (in 1C:Enterprise, `ОбработкаПолученияПредставления`
+/// and `ОбработкаПолученияПолейПредставления` belong to the manager module, not the object
+/// module), case-folded.
+const MANAGER_MODULE_EVENT_HANDLERS: &[&str] = &[
     "обработкаполученияданныхвыбора",
     "choicedatagetprocessing",
     "обработкаполученияформы",
@@ -42,9 +77,10 @@ const OTHER_PLATFORM_EVENT_HANDLERS: &[&str] = &[
     "presentationgetprocessing",
     "обработкаполученияполейпредставления",
     "presentationfieldsgetprocessing",
-    "обработкакоманды",
-    "commandprocessing",
 ];
+
+/// Command-module event handlers, case-folded.
+const COMMAND_MODULE_EVENT_HANDLERS: &[&str] = &["обработкакоманды", "commandprocessing"];
 
 // Application-family event handlers the platform invokes with no local call site.
 // Each set is gated to the module kind that actually exposes it: a name absent here
@@ -294,10 +330,35 @@ const MANAGED_FORM_XML_EVENT_CONTEXTS: &[(&str, FormEventContext)] = &[
     ("ValueChoice", FormEventContext::Client),
 ];
 
-pub fn is_platform_event_handler(name: &str) -> bool {
+pub fn is_object_module_event_handler(name: &str) -> bool {
     let lower = name.fold_lower();
-    is_data_write_event_handler_folded(&lower)
-        || OTHER_PLATFORM_EVENT_HANDLERS.contains(&lower.as_str())
+    let key = lower.as_str();
+    PERSISTENT_OBJECT_COMMON_HANDLERS.contains(&key)
+        || CODED_OBJECT_HANDLERS.contains(&key)
+        || NUMBERED_OBJECT_HANDLERS.contains(&key)
+        || DOCUMENT_POSTING_HANDLERS.contains(&key)
+        || PROCESSING_OBJECT_COMMON_HANDLERS.contains(&key)
+}
+
+pub fn is_record_or_value_manager_event_handler(name: &str) -> bool {
+    let lower = name.fold_lower();
+    RECORD_OR_VALUE_MANAGER_EVENT_HANDLERS.contains(&lower.as_str())
+}
+
+pub fn is_manager_module_event_handler(name: &str) -> bool {
+    let lower = name.fold_lower();
+    MANAGER_MODULE_EVENT_HANDLERS.contains(&lower.as_str())
+}
+
+pub fn is_command_module_event_handler(name: &str) -> bool {
+    let lower = name.fold_lower();
+    COMMAND_MODULE_EVENT_HANDLERS.contains(&lower.as_str())
+}
+
+pub fn is_platform_event_handler(name: &str) -> bool {
+    is_object_module_event_handler(name)
+        || is_manager_module_event_handler(name)
+        || is_command_module_event_handler(name)
 }
 
 pub fn is_data_write_event_handler(name: &str) -> bool {
@@ -361,9 +422,13 @@ const GENERIC_FORM_XML_CONTROL_KEYS: &[&str] =
 /// `Selection`, `Tuning`) so consumers do not conflate common UI nouns with module handlers.
 pub fn all_module_event_handler_names() -> impl Iterator<Item = &'static str> {
     let slices: &[&[&str]] = &[
-        ON_WRITE_EVENT_HANDLERS,
-        BEFORE_WRITE_AND_DELETE_EVENT_HANDLERS,
-        OTHER_PLATFORM_EVENT_HANDLERS,
+        PERSISTENT_OBJECT_COMMON_HANDLERS,
+        CODED_OBJECT_HANDLERS,
+        NUMBERED_OBJECT_HANDLERS,
+        DOCUMENT_POSTING_HANDLERS,
+        PROCESSING_OBJECT_COMMON_HANDLERS,
+        MANAGER_MODULE_EVENT_HANDLERS,
+        COMMAND_MODULE_EVENT_HANDLERS,
         APP_RUN_LIFECYCLE_HANDLERS,
         APP_INTERACTIVE_LIFECYCLE_HANDLERS,
         APP_EXTERNAL_EVENT_HANDLERS,

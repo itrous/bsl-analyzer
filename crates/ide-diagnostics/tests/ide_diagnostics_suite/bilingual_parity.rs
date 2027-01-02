@@ -7,6 +7,7 @@ use test_fixture::Fixture;
 
 const IDENTIFIER_AWARE_CODES: &[DiagnosticCode] = &[
     DiagnosticCode::BeginTransactionBeforeTryCatch,
+    DiagnosticCode::ChangeAndValidateInsteadOfAround,
     DiagnosticCode::CommitTransactionOutsideTryCatch,
     DiagnosticCode::CreateQueryInCycle,
     DiagnosticCode::LocalCallWithQueryInCycle,
@@ -69,6 +70,38 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (
         DiagnosticCode::WeavingAnnotationNotApplicable,
         "structural annotation/method-kind check across an ext/base module pair; no identifier lookup",
+    ),
+    (
+        DiagnosticCode::ExtensionMethodVisibleMode,
+        "structural execution-environment subset comparison across an ext/base module pair; requires paired CFE metadata",
+    ),
+    (
+        DiagnosticCode::CommonModuleNameClientCached,
+        "common-module metadata naming check; requires CommonModule XML flags",
+    ),
+    (
+        DiagnosticCode::CommonModuleNameServerCallCached,
+        "common-module metadata naming check; requires CommonModule XML flags",
+    ),
+    (
+        DiagnosticCode::FormItemsSingleEventHandler,
+        "managed-form XML event-binding uniqueness check; requires Form.xml metadata",
+    ),
+    (
+        DiagnosticCode::FormCommandsSingleActionHandler,
+        "managed-form XML command-binding uniqueness check; requires Form.xml metadata",
+    ),
+    (
+        DiagnosticCode::FormCommandModifiesData,
+        "managed-form XML command ModifiesSavedData and main-attribute write check; requires Form.xml metadata",
+    ),
+    (
+        DiagnosticCode::FormContextShadowing,
+        "managed-form parameter/local-var shadowing check against Form.xml attributes and form context; requires Form.xml metadata",
+    ),
+    (
+        DiagnosticCode::InvocationFormEventHandler,
+        "managed-form direct event-handler call check; requires Form.xml event bindings",
     ),
     (DiagnosticCode::ParseError, "structural parser diagnostic; no identifier recognition"),
     (
@@ -1066,12 +1099,23 @@ EndProcedure"#,
 Procedure Test(A)
 EndProcedure"#,
     ),
+    (
+        DiagnosticCode::ChangeAndValidateInsteadOfAround,
+        r#"&Вместо("Вычислить")
+Функция Доп_Вычислить()
+    Возврат 1;
+КонецФункции"#,
+        r#"&Instead("Calculate")
+Function Ext_Calculate()
+    Return 1;
+EndFunction"#,
+    ),
 ];
 
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 266, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 275, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

@@ -60,8 +60,8 @@ pub use external_object::{
     ExternalRootProblem,
 };
 pub use form::{
-    Form, FormAdditionalColumns, FormAttribute, FormAttributeColumn, FormElement, FormElementKind,
-    FormEventHandler, OrdinaryDialogRejection,
+    Form, FormAdditionalColumns, FormAttribute, FormAttributeColumn, FormCommand, FormElement,
+    FormElementKind, FormEventHandler, OrdinaryDialogRejection,
 };
 pub use http_service::{
     HTTPService, HTTPServiceBuilder, HTTPServiceMethod, HTTPServiceMethodBuilder,

@@ -42,7 +42,6 @@ pub(crate) const HIR_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::UsageWriteLogEvent,
     DiagnosticCode::UseLessForEach,
     DiagnosticCode::IteratorCollidesCollection,
-    DiagnosticCode::UsingCancelParameter,
     DiagnosticCode::UsingExternalCodeTools,
     DiagnosticCode::UsingGoto,
     DiagnosticCode::UsingSynchronousCalls,
@@ -259,9 +258,6 @@ pub fn dispatch_hir_diagnostic(
         }
         BodyDiagnostic::UnaryPlusInConcatenation { range } => {
             handlers::unary_plus_in_concatenation::from_hir(*range, ctx)
-        }
-        BodyDiagnostic::UsingCancelParameter { range } => {
-            handlers::using_cancel_parameter::from_hir(*range, ctx)
         }
         BodyDiagnostic::UsingExternalCodeTools { range } => {
             handlers::using_external_code_tools::from_hir(*range, ctx)

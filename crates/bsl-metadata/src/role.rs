@@ -18,13 +18,13 @@ pub struct Role {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RoleData {
     #[serde(rename = "setForNewObjects", default)]
-    set_for_new_objects: bool,
+    set_for_new_objects: Option<bool>,
 
     #[serde(rename = "setForAttributesByDefault", default)]
-    set_for_attributes_by_default: bool,
+    set_for_attributes_by_default: Option<bool>,
 
     #[serde(rename = "independentRightsOfChildObjects", default)]
-    independent_rights_of_child_objects: bool,
+    independent_rights_of_child_objects: Option<bool>,
 
     /// Metadata objects the role grants rights on, parsed from `Rights.xml`. Lets the call
     /// graph carry role → object reference edges for impact analysis ("which roles grant
@@ -91,10 +91,10 @@ impl Role {
 }
 
 impl RoleData {
-    pub(crate) fn new(
-        set_for_new_objects: bool,
-        set_for_attributes_by_default: bool,
-        independent_rights_of_child_objects: bool,
+    pub(crate) fn from_known(
+        set_for_new_objects: Option<bool>,
+        set_for_attributes_by_default: Option<bool>,
+        independent_rights_of_child_objects: Option<bool>,
     ) -> Self {
         Self {
             set_for_new_objects,
@@ -105,14 +105,29 @@ impl RoleData {
     }
 
     pub fn set_for_new_objects(&self) -> bool {
-        self.set_for_new_objects
+        self.set_for_new_objects.unwrap_or(false)
     }
 
     pub fn set_for_attributes_by_default(&self) -> bool {
-        self.set_for_attributes_by_default
+        self.set_for_attributes_by_default.unwrap_or(false)
     }
 
     pub fn independent_rights_of_child_objects(&self) -> bool {
+        self.independent_rights_of_child_objects.unwrap_or(false)
+    }
+
+    /// `None` when `Rights.xml` was absent, unreadable, or carried an invalid value.
+    pub fn set_for_new_objects_known(&self) -> Option<bool> {
+        self.set_for_new_objects
+    }
+
+    /// `None` when `Rights.xml` was absent, unreadable, or carried an invalid value.
+    pub fn set_for_attributes_by_default_known(&self) -> Option<bool> {
+        self.set_for_attributes_by_default
+    }
+
+    /// `None` when `Rights.xml` was absent, unreadable, or carried an invalid value.
+    pub fn independent_rights_of_child_objects_known(&self) -> Option<bool> {
         self.independent_rights_of_child_objects
     }
 
@@ -146,7 +161,7 @@ mod tests {
 
     #[test]
     fn test_role_with_data() {
-        let data = RoleData::new(true, true, false);
+        let data = RoleData::from_known(Some(true), Some(true), Some(false));
         let role = Role::with_data(Uuid::new_v4(), "TestRole".to_string(), data);
 
         assert_eq!(role.name(), "TestRole");

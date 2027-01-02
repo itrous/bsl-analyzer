@@ -30,9 +30,10 @@ pub use hir_ty::{
 };
 pub use hir_ty::{
     catch_handlers_project_log, deleted_by_wrapper_calls, extract_language_entries,
-    non_indexable_accesses, owner_compilation_modes, owner_possible_env_modes,
-    resolve_static_strings, routed_owner_compilation_modes, union_member_issues,
-    unshadowed_platform_global_calls, unshadowed_platform_global_calls_for_policy, BodyFlow,
+    form_command_main_attr_writes, non_indexable_accesses, owner_compilation_modes,
+    owner_possible_env_modes, resolve_static_strings, routed_owner_compilation_modes,
+    union_member_issues, unshadowed_platform_global_calls,
+    unshadowed_platform_global_calls_for_policy, BodyFlow, FormCommandMainAttrWrite,
     NonIndexableAccess, ProjectCatchLog, StaticStringValue, TyLoweringContext, UnionMemberIssue,
 };
 pub use hir_ty::{comment_declares_a_type, compat_mode, min_platform};
@@ -42,7 +43,8 @@ pub use hir_ty::{
     notify_handler_availability_for_method_bodies_in_registration,
     notify_handler_availability_in_registration, notify_handler_methods, notify_handler_verdicts,
     notify_method_is_exported_in_registration, notify_methods_exported_in_registrations,
-    owner_has_form_context, NotifyHandlerAvailability, NotifyHandlerVerdict,
+    owner_has_form_context, weaving_owner_has_form_context, NotifyHandlerAvailability,
+    NotifyHandlerVerdict,
 };
 pub use hir_ty::{PlatformMethodHandle, PlatformMethodOrigin};
 pub use name_classify::{classify_token, NameClass};
@@ -230,10 +232,7 @@ pub use hir_def::extension_merge::{
     pair_base_module_path, pair_base_module_path_for_format, pair_base_module_path_in,
     unquote_bsl_string, Origin, Segment,
 };
-pub use hir_def::weaving::{
-    interception_applicable, interception_effective, interceptor_target, is_proceed_with_call,
-    signature_mismatch, Interception, InterceptionKind, SignatureMismatch, WeavingModuleId,
-};
+pub use hir_def::weaving::*;
 pub use hir_def::{
     module_variable_scopes_query, ApplicationModuleKind, BodySearch, CommonModuleBodies,
     CommonModuleBody, ConfigsDatabase, EnvScope, MdoModuleRole,

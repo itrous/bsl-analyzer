@@ -438,6 +438,7 @@ pub fn apply_extension_merge_with_suppressed<'db>(
                         | DiagnosticCode::UseSystemInformation
                         | DiagnosticCode::DeprecatedPlatformApi
                         | DiagnosticCode::CodeAfterAsyncCall
+                        | DiagnosticCode::FormContextShadowing
                 )
             {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
@@ -461,6 +462,13 @@ pub fn apply_extension_merge_with_suppressed<'db>(
                 }));
                 standalone.extend(safe_collect("merge:weaving_annotation", || {
                     handlers::weaving_annotation_not_applicable::check(&std_ctx, &base_symbols)
+                }));
+                standalone.extend(safe_collect("merge:extension_visible_mode", || {
+                    handlers::extension_method_visible_mode::check(
+                        &std_ctx,
+                        base_module,
+                        &base_symbols,
+                    )
                 }));
             }
             // An interceptor is judged by the base handler it targets, which only the
@@ -670,6 +678,12 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     // in the paired base module.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
+    }
+    // A weaving interceptor without its own directive inherits `&НаСервереБезКонтекста` /
+    // `&НаКлиентеНаСервереБезКонтекста` from the base method it targets.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::FormContextShadowing) {
+        result
+            .extend(body::for_each_body_context(ctx, handlers::form_context_shadowing::check_body));
     }
     // Base-module variables and attributes determine whether an assignment declares a local `Запрос`.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterNotSet) {
