@@ -11,6 +11,7 @@ use vfs::FileId;
 use crate::{
     body::ExternalRef,
     call_graph::{GraphNode, MethodDispatch, WorkspaceCallEdge},
+    inserted_code::{apply_inserted_code, inserted_code},
     intercepted_calls::{collect_intercepted_calls, resolve_intercepted_call},
     module_index::ModuleIndex,
     DefDatabase, ModuleBodies, ModuleData, ModuleId, WorkspaceMembers,
@@ -757,6 +758,7 @@ pub fn module_call_summary_query<'db>(
         Some(&module_metadata),
         &mut || db.unwind_if_revision_cancelled(),
     );
+    apply_inserted_code(db, module_id, item_tree, &module_metadata, &mut summary);
     collect_intercepted_calls(db, module_id, item_tree, module_bodies, &mut summary.call_edges);
     Arc::new(summary)
 }
@@ -1363,6 +1365,7 @@ pub(crate) fn collect_module_query_refs(
     let item_scopes = text
         .contains('#')
         .then(|| crate::ModuleItemScopes::collect(&db.parse_ref(file_id).syntax_node()));
+    let inserted = inserted_code(db, file_id);
     let mut method_spans: Vec<(usize, usize)> = Vec::new();
     let mut sites = Vec::new();
     let mut dynamic_query_nodes = Vec::new();
@@ -1376,10 +1379,11 @@ pub(crate) fn collect_module_query_refs(
         if !may_have_sdbl {
             continue;
         }
-        let method_input =
-            crate::MethodIdInput::new(db, crate::MethodId { module, local_id: item.key() });
-        let body = db.method_body_ref(method_input);
-        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
+        let method = crate::MethodId { module, local_id: item.key() };
+        let body = inserted
+            .and_then(|code| code.bodies.body(method.local_id))
+            .unwrap_or_else(|| db.method_body_ref(crate::MethodIdInput::new(db, method)));
+        let from = GraphNode::Method(method);
         let method_env =
             item_scopes.as_ref().map_or(crate::common_module_ref::EnvScope::all(), |scopes| {
                 scopes.method_env_scope(crate::MethodOffset::new(range.start()))
@@ -1389,9 +1393,6 @@ pub(crate) fn collect_module_query_refs(
         }
         let packages =
             crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body, method_env);
-        if packages.is_empty() {
-            continue;
-        }
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
@@ -1440,9 +1441,11 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
 ) -> ModuleQueryRefs {
     let file_id = module.file_id;
     let module_bodies = db.module_bodies_ref(module);
+    let inserted = inserted_code(db, file_id);
     let mut sites = Vec::new();
     let mut dynamic_query_nodes = Vec::new();
     for (local_id, body) in module_bodies.iter_bodies() {
+        let body = inserted.and_then(|code| code.bodies.body(local_id)).unwrap_or(body);
         let from = GraphNode::Method(crate::MethodId { module, local_id });
         let method_env = module_bodies.method_env_scope(local_id);
         if crate::dynamic_query::body_has_dynamic_query(body, method_env) {
@@ -1453,9 +1456,6 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         }
         let packages =
             crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body, method_env);
-        if packages.is_empty() {
-            continue;
-        }
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }

@@ -15,6 +15,7 @@ pub mod extension_merge;
 pub mod graph_index;
 pub(crate) mod heap_estimate;
 pub mod hir;
+mod inserted_code;
 mod intercepted_calls;
 pub mod item_tree;
 pub mod method_body;
@@ -56,6 +57,7 @@ pub use body::{
 };
 pub use call_hierarchy_index::{CallHierarchyReverseIndex, MethodCallPair};
 pub use hir::{BinaryOp, Binding, Expr, IfStmt, Literal, Stmt, UnaryOp};
+pub use inserted_code::{inserted_code, InsertedCode};
 
 pub use cfg_types::{
     BindingId, ExprId, IdConversion, LocalOffset, LocalRange, MethodOffset, StmtId,

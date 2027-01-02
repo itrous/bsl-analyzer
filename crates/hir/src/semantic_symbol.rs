@@ -151,6 +151,7 @@ pub struct FileSymbolCtx<'db, DB: HirDatabase + base_db::RootQueryDb> {
     global_exports: OnceCell<FxHashMap<String, Definition>>,
     module_item_scopes: OnceCell<hir_def::ModuleItemScopes>,
     shadowed_field_bases: RefCell<ShadowedFieldBasesCache>,
+    inserted_code: OnceCell<Option<&'db hir_def::InsertedCode>>,
 }
 
 type ShadowedFieldBasesCache =
@@ -198,6 +199,7 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
             global_exports: OnceCell::new(),
             module_item_scopes: OnceCell::new(),
             shadowed_field_bases: RefCell::new(FxHashMap::default()),
+            inserted_code: OnceCell::new(),
         }
     }
 

@@ -65,6 +65,7 @@ pub use type_facade::{
 /// The owning configuration and execution model selected for a source file.
 pub use hir_def::compilation_context::{CompilationContextOrigin, FileCompilationContext};
 pub use hir_def::execution_env;
+pub use hir_def::inserted_code;
 pub use hir_def::sdbl_cache::DbSdblResolver;
 pub use hir_def::{
     all_sdbl_in_file_query, method_sdbl_hir_query, sdbl_hir_for_file_query, MethodSdblHir,

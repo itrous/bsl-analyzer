@@ -84,7 +84,9 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         let Some(root) = field_expr_root_name_token(token) else {
             return FieldRootShadow::NoExpr;
         };
-        let Some((owner_id, body, source_map)) = self.body_for_token(&root) else {
+        let Some((owner_id, body, source_map)) =
+            self.body_with_inserted_code(&root).or_else(|| self.body_for_token(&root))
+        else {
             return FieldRootShadow::NoExpr;
         };
         let Some(expr_id) = source_map.expr_at_range(root.text_range()) else {
@@ -128,6 +130,21 @@ impl<'db, DB: HirDatabase + base_db::RootQueryDb> FileSymbolCtx<'db, DB> {
         } else {
             FieldRootShadow::LiveUnshadowed
         }
+    }
+
+    /// The body of a method that inserts code. The method's own lowering has no expression
+    /// for a name in the insertion, and misses the locals assigned there.
+    fn body_with_inserted_code(
+        &self,
+        token: &syntax::SyntaxToken,
+    ) -> Option<(DefWithBodyId, &hir_def::Body, hir_def::body::SourceMapAt<'_>)> {
+        let code = self
+            .inserted_code
+            .get_or_init(|| hir_def::inserted_code(self.db(), self.file_id))
+            .as_ref()?;
+        let (_, key) = self.enclosing_method(token)?;
+        let lowered = code.bodies.lower_result(key)?;
+        Some((DefWithBodyId::Method(key), lowered.body(), lowered.source_map()))
     }
 }
 
