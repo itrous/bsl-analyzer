@@ -215,8 +215,7 @@ impl<'db> InferenceContext<'db> {
     ) -> Option<TypeId> {
         if let Expr::Path(_) = self.body.expr(receiver) {
             return (self.holds_closed_returned_structure(receiver)
-                && matches!(self.db.lookup_type(receiver_ty), TypeKind::Union(_))
-                && crate::structure_returns::is_closed_structure_without_field(
+                && crate::structure_returns::is_closed_structure_union_without_field(
                     self.db,
                     receiver_ty,
                     field.as_str(),

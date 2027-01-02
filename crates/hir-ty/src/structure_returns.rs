@@ -233,26 +233,22 @@ pub(crate) fn is_structure_or_structure_union(db: &dyn HirDatabase, ty: TypeId) 
     }
 }
 
-/// Whether `ty` is a closed `Structure`, or a non-empty union of closed `Structure` arms, where
-/// every arm lacks `field`.
-pub(crate) fn is_closed_structure_without_field(
+/// Whether `ty` is a non-empty union of closed `Structure` arms where every arm lacks `field`.
+pub(crate) fn is_closed_structure_union_without_field(
     db: &dyn HirDatabase,
     ty: TypeId,
     field: &str,
 ) -> bool {
-    let arm_lacks = |arm: TypeId| {
-        matches!(
-            db.lookup_type(arm),
-            TypeKind::Structure(facet)
-                if facet.closed
-                    && crate::structure_keys::structure_projection_field(facet, field).is_none()
-        )
-    };
-    match db.lookup_type(ty) {
-        TypeKind::Structure(_) => arm_lacks(ty),
-        TypeKind::Union(arms) => !arms.is_empty() && arms.iter().copied().all(arm_lacks),
-        _ => false,
-    }
+    let TypeKind::Union(arms) = db.lookup_type(ty) else { return false };
+    !arms.is_empty()
+        && arms.iter().copied().all(|arm| {
+            matches!(
+                db.lookup_type(arm),
+                TypeKind::Structure(facet)
+                    if facet.closed
+                        && crate::structure_keys::structure_projection_field(facet, field).is_none()
+            )
+        })
 }
 
 /// A single closed `Structure` carrying the key names of `ty` for diagnostic display, when `ty` is
