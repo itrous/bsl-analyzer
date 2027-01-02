@@ -102,15 +102,44 @@ fn metadata_structure_exposes_locale_independent_type_variants() {
     assert!(find("ru", "Unsupported")["typeVariants"][0]["technicalName"].is_null());
 }
 
+/// The text of the handler `name`, without the line that ends it.
+fn handler<'a>(module: &'a str, name: &str) -> &'a str {
+    let start = module.find(&format!("Функция {name}(Запрос)")).expect("missing handler");
+    let end = start + module[start..].find("КонецФункции").expect("unterminated handler");
+    &module[start..end]
+}
+
+/// An answer that holds exactly as many items as the limit is complete. Only an item past the
+/// limit makes it truncated, so the handlers look for one before they say so.
+#[test]
+fn a_full_answer_is_not_called_truncated() {
+    let module = extension_file("HTTPServices/BSLAnalyzerService/Ext/Module.bsl");
+    assert!(parser::parse(&module).errors().is_empty(), "invalid BSL syntax");
+    for name in ["ЗапросPOST", "ЖурналРегистрацииPOST", "СписокМетаданныхPOST"]
+    {
+        let handler = handler(&module, name);
+        assert!(handler.contains("Результат.Вставить(\"truncated\", Усечено);"), "{name}");
+        assert!(!handler.contains("Вставить(\"truncated\", Таблица"), "{name}");
+    }
+
+    let log = handler(&module, "ЖурналРегистрацииPOST");
+    assert!(log.contains("ИменаКолонок, , Лимит + 1);"), "one record past the limit is read");
+    assert!(log.contains("Усечено = Таблица.Количество() > Лимит;"));
+    assert!(log.contains("Пока Индекс >= ПервыйИндекс Цикл"), "that record is not returned");
+
+    let listing = handler(&module, "СписокМетаданныхPOST");
+    let cut = listing.find("Усечено = Истина;").expect("the listing says when it is cut");
+    let added = listing.find("Элементы.Добавить(Описание);").expect("the listing adds items");
+    assert!(cut < added, "the limit is checked when an item past it is met");
+}
+
 #[test]
 fn query_post_reads_parameters_as_map_and_strips_leading_ampersand() {
     let module = extension_file("HTTPServices/BSLAnalyzerService/Ext/Module.bsl");
     assert!(parser::parse(&module).errors().is_empty(), "invalid BSL syntax");
     assert!(module.contains("ПрочитатьJSON(ЧтениеJSON, ПрочитатьВСоответствие)"));
 
-    let start = module.find("Функция ЗапросPOST(Запрос)").expect("missing ЗапросPOST");
-    let end = start + module[start..].find("КонецФункции").expect("unterminated ЗапросPOST");
-    let query_post = &module[start..end];
+    let query_post = handler(&module, "ЗапросPOST");
 
     for required in [
         "ПрочитатьПараметрыJSON(Запрос, ОшибкаРазбора, Истина)",

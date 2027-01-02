@@ -62,21 +62,23 @@ def reply(path: str, b: dict) -> tuple[int, Any]:
             since, till = moment(b.get("date_from") or ""), moment(b.get("date_to") or "")
         except ValueError as e:
             return 400, {"error": str(e)}
-        rows = [r for r in LOG["rows"] if (not b.get("user") or r[2] == b["user"]) and (not b.get("event") or r[3] == b["event"]) and (not b.get("contains") or b["contains"].lower() in r[4].lower())
+        rows = [r for r in LOG["rows"] if (not b.get("user") or r[2] == b["user"]) and (not b.get("event") or r[3] == b["event"])
                 and (b.get("level") not in ("Ошибка", "Error") or r[1] == "Ошибка") and (not since or moment(r[0]) >= since) and (not till or moment(r[0]) <= till)]
         if b.get("metadata") and not any(o.ru == b["metadata"] for o in m.OBJECTS):
             return 400, {"error": "Объект метаданных не найден: " + b["metadata"]}
         if b.get("metadata"):  # из записей эталона с документом связано только проведение
             rows = [r for r in rows if r[3] == "_$Data$_.Post"]
-        rows = rows[: b["limit"] or 100]
-        return 200, {"columns": LOG["columns"], "rows": rows, "total": len(rows), "truncated": len(rows) >= (b["limit"] or 100)}
+        limit = b["limit"] or 100
+        # модуль отбирает по подстроке уже прочитанные записи, не больше предела
+        shown = [r for r in rows[:limit] if (b.get("contains") or "").lower() in r[4].lower()]
+        return 200, {"columns": LOG["columns"], "rows": shown, "total": len(shown), "truncated": len(rows) > limit}
     kind = next((k for k in m.KINDS.values() if k.many == b.get("meta_type")), None)
     if path in ("/metadata-list", "/metadata-structure") and not kind:
         return 400, {"error": "Unknown metadata type: " + str(b.get("meta_type"))}
     if path == "/metadata-list":
         mask, limit = (b.get("name_mask") or "").upper(), b["limit"] or 100
         found = [{"name": o.name, "full_name": o.ru, "synonym": o.syn} for o in m.OBJECTS if o.kind == kind.en and (mask in o.name.upper() or mask in o.syn.upper())]
-        return 200, {"items": found[:limit], "returned": len(found[:limit]), "truncated": len(found[:limit]) >= limit}
+        return 200, {"items": found[:limit], "returned": len(found[:limit]), "truncated": len(found) > limit}
     if path == "/metadata-structure":
         o = m.BY_NAME.get((kind.en, b["name"]))
         return (200, structure(o)) if o else (404, {"error": "Metadata object not found: " + b["name"]})
