@@ -576,10 +576,13 @@ impl LoweringContext<'_> {
             }
         });
 
+        let is_union_tail = union_outputs.is_some();
         let order_by = order_by_ast.map(|o| {
+            // A union's trailing `ORDER BY` speaks only of the union's output columns (never the
+            // last branch's local sources), so its outputs frame is opaque.
             self.push_select_outputs_frame(
                 trailing_outputs.clone().unwrap_or_default(),
-                false,
+                is_union_tail,
                 o.syntax().text_range(),
             );
             let order_by = self.lower_order_by(&o);
@@ -588,7 +591,14 @@ impl LoweringContext<'_> {
         });
 
         if has_index_by {
-            self.lower_index_by_clause(query.syntax(), trailing_outputs.as_deref().unwrap_or(&[]));
+            let outputs = trailing_outputs.as_deref().unwrap_or(&[]);
+            if is_union_tail {
+                self.push_select_outputs_frame(outputs.to_vec(), true, query.syntax().text_range());
+                self.lower_index_by_clause(query.syntax(), outputs);
+                self.scope.pop_frame();
+            } else {
+                self.lower_index_by_clause(query.syntax(), outputs);
+            }
         }
 
         let into_table = self.lower_into_clause(query.syntax());

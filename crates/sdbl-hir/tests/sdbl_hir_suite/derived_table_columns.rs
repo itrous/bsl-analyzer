@@ -471,4 +471,56 @@ fn totals_and_order_by_respect_final_output_names_provisionality_and_union_first
         ),
         []
     );
+
+    // Aliasing a provisional column of a subquery must not promote its unproved type to unlimited.
+    assert_eq!(
+        unlimited(
+            "ВЫБРАТЬ М.Описание1 КАК Ключ \
+             ИЗ (ВЫБРАТЬ А.*, Т.Номер КАК Описание, Т.Описание \
+                 ИЗ (ВЫБРАТЬ Л.Номер КАК Описание1 ИЗ Справочник.Лог КАК Л) КАК А, \
+                    Справочник.Лог КАК Т) КАК М \
+             ОБЪЕДИНИТЬ ВСЕ \
+             ВЫБРАТЬ Т.Номер КАК Ключ ИЗ Справочник.Лог КАК Т \
+             УПОРЯДОЧИТЬ ПО Ключ"
+        ),
+        []
+    );
+}
+
+#[test]
+fn union_order_by_and_reprojected_provisional_english_names_do_not_collide_with_sources() {
+    // Open first branch (`Д.*`): `УПОРЯДОЧИТЬ ПО Ключ` must not fall through to the last branch's
+    // local sources `А` and `Б`.
+    let union_open = "ВЫБРАТЬ Д.* ИЗ (ВЫБРАТЬ 1 КАК Ключ) КАК Д \
+                      ОБЪЕДИНИТЬ ВСЕ \
+                      ВЫБРАТЬ А.Ключ КАК Ключ \
+                      ИЗ (ВЫБРАТЬ 2 КАК Ключ) КАК А, (ВЫБРАТЬ 3 КАК Ключ) КАК Б \
+                      УПОРЯДОЧИТЬ ПО Ключ";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(union_open), None);
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(
+            d,
+            SdblDiagnostic::AmbiguousColumnRef { column_name, .. } if column_name == "Ключ"
+        )),
+        "union ORDER BY must not fall through to last-branch sources: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
+
+    // Reprojecting a provisional bilingual column preserves `Ref` in `outputs` so `ORDER BY Ref`
+    // resolves to the output (as Unknown) instead of colliding across unrelated sources `А` and `Б`.
+    let reprojected_en = "ВЫБРАТЬ М.Ссылка \
+                          ИЗ (ВЫБРАТЬ Д.*, Т.Ссылка \
+                              ИЗ (ВЫБРАТЬ 1 КАК Ч) КАК Д, Справочник.Товары КАК Т) КАК М, \
+                             (ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т) КАК А, \
+                             (ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т) КАК Б \
+                          УПОРЯДОЧИТЬ ПО Ref";
+    let pkg = lower_sdbl_to_hir(&parser::parse_sdbl(reprojected_en), Some(configuration()));
+    assert!(
+        !pkg.all_diagnostics().any(|d| matches!(
+            d,
+            SdblDiagnostic::AmbiguousColumnRef { column_name, .. } if column_name == "Ref"
+        )),
+        "reprojected provisional bilingual column must keep Ref in outputs: {:?}",
+        pkg.all_diagnostics().collect::<Vec<_>>()
+    );
 }

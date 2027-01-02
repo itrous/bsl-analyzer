@@ -78,7 +78,13 @@ pub(super) fn output_columns_for_tables(
             (Some(alias), _) => alias.to_string(),
             (None, ExprHir::ColumnRef { parts, .. }) if is_bare_col => {
                 let (base_ru, base_en) = match source_column(&tables, parts) {
-                    Some(known) => known,
+                    Some(known) => {
+                        if known.provisional {
+                            complete = false;
+                            open_prefix = true;
+                        }
+                        (known.name, known.name_en)
+                    }
                     None => {
                         complete = false;
                         open_prefix = true;
@@ -103,7 +109,10 @@ pub(super) fn output_columns_for_tables(
             }
         };
 
-        let mut column = FieldDef::new(name, field.ty.clone());
+        // A provisional column's auto-assigned name may actually belong to an unexpanded `*` or
+        // opaque column of a different type, so its type is unknown rather than proven.
+        let ty = if provisional { crate::SdblType::Unknown } else { field.ty.clone() };
+        let mut column = FieldDef::new(name, ty);
         column.name_en = name_en;
         column.provisional = provisional;
         if trust_types
@@ -177,31 +186,40 @@ fn path_behind_source<'a>(tables: &[&TableRef], parts: &'a [Name]) -> &'a [Name]
     &parts[qualifier_len(tables, parts)..]
 }
 
-/// Both names of the column an unaliased reference to a single field produces, or `None` when
-/// they cannot be proven: a dereference, a provisional source column, or a field the source model
-/// does not list.
-fn source_column(tables: &[&TableRef], parts: &[Name]) -> Option<(String, Option<String>)> {
+struct SourceColumn {
+    name: String,
+    name_en: Option<String>,
+    provisional: bool,
+}
+
+/// Both names of the column an unaliased reference to a single field produces, together with
+/// whether the source column itself is provisional, or `None` when it is a dereference or not
+/// listed by a unique source.
+fn source_column(tables: &[&TableRef], parts: &[Name]) -> Option<SourceColumn> {
     let [column] = path_behind_source(tables, parts) else { return None };
-    // `Some(Some(...))` = proven column; `Some(None)` = offered provisionally (still counts as a
-    // candidate for unqualified collision, but cannot be promoted to proven); `None` = absent.
-    let found = |source: &TableRef| -> Option<Option<(String, Option<String>)>> {
+    let found = |source: &TableRef| -> Option<SourceColumn> {
         if source.parameter.is_some() {
-            return Some(Some((column.to_string(), None)));
+            return Some(SourceColumn {
+                name: column.to_string(),
+                name_en: None,
+                provisional: false,
+            });
         }
         let field = source.metadata.as_ref()?.find_field(column)?;
-        if field.provisional {
-            return Some(None);
-        }
-        Some(Some((field.name.clone(), field.name_en.clone())))
+        Some(SourceColumn {
+            name: field.name.clone(),
+            name_en: field.name_en.clone(),
+            provisional: field.provisional,
+        })
     };
     match qualifier_len(tables, parts) {
         0 => {
             let mut sources = tables.iter().copied().filter_map(found);
             let first = sources.next()?;
-            sources.next().is_none().then_some(first).flatten()
+            sources.next().is_none().then_some(first)
         }
-        1 => found(super::resolve_unique_source_in(tables, &parts[0])?).flatten(),
-        _ => found(full_name_source(tables, parts)?).flatten(),
+        1 => found(super::resolve_unique_source_in(tables, &parts[0])?),
+        _ => found(full_name_source(tables, parts)?),
     }
 }
 
