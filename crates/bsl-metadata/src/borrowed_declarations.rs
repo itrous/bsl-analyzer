@@ -5,6 +5,7 @@
 //! missing. Here a missing identity is data: the platform accepts a borrowed child without
 //! `ExtendedConfigurationObject` and pairs it by name.
 
+use crate::mdo_collections;
 use crate::xml_parser::helpers::{
     child_text, edt_child_text, find_child, is_edt_mdclass_root, parse_edt_extension_ownership,
     parse_extension_ownership, parse_xml,
@@ -127,26 +128,59 @@ impl Declaration {
     }
 }
 
-/// Whether the configuration descriptor lists the object among its own. `None` when the
-/// descriptor cannot answer: it is unreadable or has no list.
-pub fn configuration_lists_object(xml: &str, kind: MdoType, name: &str) -> Option<bool> {
+/// All metadata objects listed in a configuration descriptor (`Configuration.xml` or
+/// `Configuration.mdo`). `None` when the descriptor is unreadable or has no child-object list.
+pub fn configuration_listed_objects(xml: &str) -> Option<Vec<(MdoType, String)>> {
     let document = parse_xml(xml).ok()?;
     let root = document.root_element();
-    let same = |found: &str| stdx::case::eq_ignore_case(found.trim(), name);
     if is_edt_mdclass_root(root) {
-        return Some(root.children().any(|node| {
-            node.text()
-                .and_then(|text| text.trim().split_once('.'))
-                .is_some_and(|(found, tail)| found == kind.english_name() && same(tail))
-        }));
+        if root.tag_name().name() != "Configuration" {
+            return None;
+        }
+        let mut objects = Vec::new();
+        for node in root
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().namespace().is_none())
+        {
+            let tag = node.tag_name().name();
+            let Some(kind) = mdo_collections::ALL.iter().find_map(|info| {
+                (info.mdo_type.is_some()
+                    && info.xml_dir.len() == tag.len()
+                    && tag.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+                    && info.xml_dir.eq_ignore_ascii_case(tag))
+                .then_some(info.mdo_type)
+                .flatten()
+            }) else {
+                continue;
+            };
+            if let Some((found, tail)) = node.text().and_then(|text| text.trim().split_once('.')) {
+                let tail = tail.trim();
+                if found == kind.english_name() && !tail.is_empty() {
+                    objects.push((kind, tail.to_owned()));
+                }
+            }
+        }
+        return Some(objects);
+    }
+    if root.tag_name().name() != "MetaDataObject" {
+        return None;
     }
     let configuration = find_child(root, "Configuration")?;
     let listed = find_child(configuration, "ChildObjects")?;
-    Some(
-        listed.children().any(|node| {
-            node.tag_name().name() == kind.english_name() && node.text().is_some_and(same)
-        }),
-    )
+    let mut objects = Vec::new();
+    for node in listed.children().filter(|node| node.is_element()) {
+        let tag = node.tag_name().name();
+        let Some(kind) = mdo_collections::ALL
+            .iter()
+            .find_map(|info| (info.en_singular == tag).then_some(info.mdo_type).flatten())
+        else {
+            continue;
+        };
+        if let Some(name) = node.text().map(str::trim).filter(|name| !name.is_empty()) {
+            objects.push((kind, name.to_owned()));
+        }
+    }
+    Some(objects)
 }
 
 #[cfg(test)]
@@ -194,15 +228,15 @@ mod tests {
     fn a_configuration_lists_its_objects_in_both_formats() {
         let designer = "<MetaDataObject><Configuration><Properties/><ChildObjects>\
             <Document>Заявка</Document></ChildObjects></Configuration></MetaDataObject>";
-        let edt = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'>\
-            <name>Тест</name><documents>Document.Заявка</documents></m:Configuration>";
+        let edt = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' \
+            xmlns:v='urn:vendor'><name>Тест</name><comment>Document.Комментарий</comment>\
+            <v:documents>Document.Чужой</v:documents>\
+            <documents>Document.Заявка</documents></m:Configuration>";
         for xml in [designer, edt] {
-            let listed = |kind, name| configuration_lists_object(xml, kind, name);
-            assert_eq!(listed(MdoType::Document, "заявка"), Some(true));
-            assert_eq!(listed(MdoType::Document, "Другой"), Some(false));
-            assert_eq!(listed(MdoType::Catalog, "Заявка"), Some(false));
+            let listed = configuration_listed_objects(xml).unwrap();
+            assert_eq!(listed, vec![(MdoType::Document, "Заявка".to_owned())]);
         }
         let empty = "<MetaDataObject><Configuration/></MetaDataObject>";
-        assert_eq!(configuration_lists_object(empty, MdoType::Document, "Заявка"), None);
+        assert_eq!(configuration_listed_objects(empty), None);
     }
 }

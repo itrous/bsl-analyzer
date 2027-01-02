@@ -1,3 +1,5 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use ide_db::RootDatabaseImpl;
 
 /// Names printed for one extension; the rest are counted.
@@ -9,7 +11,18 @@ pub(super) fn warn_unreported(db: &RootDatabaseImpl, config: &ide::DiagnosticsCo
     if config.is_disabled(ide::DiagnosticCode::BorrowedObjectMismatch) {
         return;
     }
-    for (extension, borrowed) in db.borrowed_objects(base_db::SourceRootId(0)) {
+    // Extensions without analyzed BSL modules trigger their first metadata XML read here;
+    // isolate transient file-read panics or cancellations so CLI output still completes.
+    let Ok(extensions) =
+        catch_unwind(AssertUnwindSafe(|| db.borrowed_objects(base_db::SourceRootId(0))))
+    else {
+        eprintln!(
+            "warning: borrowed objects could not be compared with the base configuration \
+             (metadata sources changed or became unavailable during analysis)"
+        );
+        return;
+    };
+    for (extension, borrowed) in extensions {
         let without_module = borrowed.mismatches.iter().filter(|it| it.module.is_none());
         let without_module: Vec<&str> = without_module.map(|it| it.full_name.as_str()).collect();
         let unchecked: Vec<&str> = borrowed.unchecked.iter().map(String::as_str).collect();

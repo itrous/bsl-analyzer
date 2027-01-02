@@ -350,3 +350,82 @@ fn an_edt_pair_is_compared() {
         assert_eq!(findings.len(), expected, "{findings:?} {stderr}");
     }
 }
+
+#[test]
+fn unrelated_same_named_dependency_object_does_not_satisfy_borrowed_children() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let document = "<Document>Заявка</Document>";
+    write(&dir.path().join("lib/Configuration.xml"), &configuration(true, document));
+    let own = attribute("Сумма", ATTRIBUTE);
+    // Own object with a different UUID, not an Adopted overlay of OWNER.
+    write(
+        &dir.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, None, &own)),
+    );
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n]\n",
+    );
+    assert!(only_message(dir.path()).contains("Реквизит.Сумма"));
+}
+
+#[test]
+fn missing_dependency_descriptor_warns_instead_of_false_mismatch() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    let document = "<Document>Заявка</Document>";
+    write(&dir.path().join("lib/Configuration.xml"), &configuration(true, document));
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n]\n",
+    );
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+}
+
+#[test]
+fn missing_extension_descriptor_listed_in_header_is_warned() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    std::fs::remove_file(dir.path().join("ext/Documents/Заявка.xml")).unwrap();
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
+}
+
+#[test]
+fn nested_extension_module_is_not_chosen_as_carrier_for_outer_extension() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, "");
+    std::fs::remove_file(dir.path().join(OBJECT_MODULE)).unwrap();
+    write(&dir.path().join("ext/inner/Configuration.xml"), &configuration(true, ""));
+    write(&dir.path().join("ext/inner/Module.bsl"), CODE_TEXT);
+    write(
+        &dir.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\" },\n\
+         { name = \"Внутр\", path = \"ext/inner\", scope = \"InfoBase\" },\n]\n",
+    );
+    let (findings, stderr) = analyze(dir.path());
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(stderr.contains("no module can carry"), "{stderr}");
+}
+
+#[test]
+fn xml_name_rename_without_file_rename_is_reported_as_missing_not_letter_case() {
+    let dir = stdx::test_temp::tempdir().unwrap();
+    project(dir.path(), OWNER, &complete());
+    write(
+        &dir.path().join("src/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заказ", OWNER, None, &complete())),
+    );
+    let msg = only_message(dir.path());
+    assert!(msg.contains("нет") && msg.contains("переименован в «Заказ»"), "{msg}");
+    assert!(!msg.contains("регистром букв"), "{msg}");
+}
