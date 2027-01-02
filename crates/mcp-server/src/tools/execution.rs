@@ -298,21 +298,29 @@ pub async fn eval_expression(
         McpError::internal_error(format!("Ошибка вычисления выражения в 1С: {e}"), None)
     })?;
 
+    Ok(eval_response(result, max_output_tokens))
+}
+
+/// A failed evaluation is an error of the call, as a failed `run` is: a client that reads only
+/// the flag must not take the platform's refusal for a value.
+fn eval_response(result: onec_client::EvalResult, max_output_tokens: usize) -> CallToolResult {
     if result.success {
         let type_name = result.type_name.unwrap_or_default();
         let value = eval_value_display(&result.result, &type_name);
-        Ok(CallToolResult::success(vec![ContentBlock::text(format_eval_result(
+        CallToolResult::success(vec![ContentBlock::text(format_eval_result(
             &value,
             &type_name,
             max_output_tokens,
-        ))]))
+        ))])
     } else {
         let error = result.error.unwrap_or_default();
-        Ok(text_within_budget(
+        let mut response = text_within_budget(
             format!("✗ Ошибка вычисления:\n{error}"),
             max_output_tokens,
             BUDGET_NOTE,
-        ))
+        );
+        response.is_error = Some(true);
+        response
     }
 }
 
@@ -591,6 +599,22 @@ mod tests {
     fn eval_result_within_budget_is_untouched() {
         let out = format_eval_result("42", "Число", 6000);
         assert_eq!(out, "✓ Результат: 42\nТип: Число");
+    }
+
+    #[test]
+    fn a_failed_eval_is_an_error_of_the_call() {
+        for (answer, failed, text) in [
+            (
+                r#"{"success":false,"error":"Переменная не определена (Курс)"}"#,
+                true,
+                "✗ Ошибка вычисления:\nПеременная не определена (Курс)",
+            ),
+            (r#"{"success":true,"result":2,"type":"Число"}"#, false, "✓ Результат: 2\nТип: Число"),
+        ] {
+            let response = eval_response(serde_json::from_str(answer).unwrap(), 6000);
+            assert_eq!(response.is_error, Some(failed), "{answer}");
+            assert_eq!(response.content[0].as_text().unwrap().text, text);
+        }
     }
 
     #[test]
