@@ -10,6 +10,7 @@ use std::fmt::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod constructor;
+mod listing_text;
 mod type_text;
 
 use constructor::{
@@ -131,14 +132,15 @@ fn list_platform_response(
         budget_hint: exhausted.then(|| "narrow kind/name or increase max_output_tokens".to_owned()),
     })
     .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-    Ok(structured_with_text(text, body))
+    Ok(structured_with_text(listing_text::listing_text(text, shown, total), body))
 }
 
 /// How many leading `entries` the answer shows within `ceiling` serialized bytes: all of them
 /// when they fit, otherwise the longest prefix that fits next to the exhausted-budget hint, or
-/// none. The answer's size is its envelope with empty `items` and text, plus every shown item and
-/// escaped text line, plus a comma between items and an escaped `\n` between lines; JSON escaping
-/// is per character, so the sum is the serialized length exactly and no candidate is built.
+/// none. The answer's size is its envelope with empty `items` and no lines, plus every shown item
+/// and escaped text line, plus a comma between items and an escaped `\n` after every line but the
+/// answer's last; JSON escaping is per character, so the sum is the serialized length exactly and
+/// no candidate is built.
 fn shown_within_budget(entries: &[&CatalogEntry], ceiling: usize) -> Result<usize, McpError> {
     let total = entries.len();
     let envelope = |shown| {
@@ -157,8 +159,9 @@ fn shown_within_budget(entries: &[&CatalogEntry], ceiling: usize) -> Result<usiz
     let mut shown = 0;
     let mut items = 0;
     for (index, entry) in entries[..total.saturating_sub(1)].iter().enumerate() {
-        items += parts(entry) + if index == 0 { 0 } else { 3 };
-        if exhausted + decimal_len(index + 1) - 1 + items > ceiling {
+        // The cut list's last line is the note, which repeats the count of shown items.
+        items += parts(entry) + if index == 0 { 2 } else { 3 };
+        if exhausted + 2 * (decimal_len(index + 1) - 1) + items > ceiling {
             break;
         }
         shown = index + 1;
@@ -2122,6 +2125,27 @@ mod tests {
         assert_eq!(non_empty(""), None);
     }
 
+    /// The budget is filled to the last entry that fits, the note of a cut list included.
+    #[test]
+    fn list_platform_shows_the_longest_prefix_that_fits_with_its_note() {
+        if PlatformDataInner::instance().all_types().is_empty() {
+            return;
+        }
+        for budget in [200, 1_000, 3_000] {
+            let cut = list_platform(None, None, budget).unwrap();
+            let body = structured(&cut);
+            let shown = body["shown"].as_u64().unwrap() as usize;
+            assert!(serialized_bytes(&cut) <= budget * 4, "{budget}");
+            assert!(extract_text(&cut).contains(&format!("\n-- showing {shown} of ")));
+            let entry = &super::platform_catalog(PlatformDataInner::instance()).entries[shown];
+            let room = budget * 4 - serialized_bytes(&cut);
+            assert!(entry.item_bytes + entry.line_bytes + 5 > room, "{budget}: one more fits");
+        }
+        let none = list_platform(None, Some("НетТакого_zz9"), 6_000).unwrap();
+        assert_eq!(structured(&none)["total"], 0);
+        assert_eq!(extract_text(&none), "No results found.");
+    }
+
     #[test]
     fn list_platform_budget_keeps_a_stable_prefix_and_a_tiny_empty_envelope() {
         if PlatformDataInner::instance().all_types().is_empty() {
@@ -3836,7 +3860,8 @@ mod catalog_equivalence {
                     .then(|| "narrow kind/name or increase max_output_tokens".to_owned()),
             })
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            Ok(structured_with_text(lines[..shown].join("\n"), body))
+            let text = super::listing_text::listing_text(lines[..shown].join("\n"), shown, total);
+            Ok(structured_with_text(text, body))
         };
         let full = build(total)?;
         let ceiling = max_output_tokens.saturating_mul(4);
