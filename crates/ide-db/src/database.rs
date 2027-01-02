@@ -4,7 +4,9 @@ mod module_files;
 mod resolve_across_roots;
 mod resolve_for_file;
 mod root_traits;
+mod warming;
 mod workspace_configs;
+pub use warming::WarmStats;
 
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
@@ -159,6 +161,7 @@ pub struct RootDatabaseImpl {
     /// clones), so the load happens once. `None` for the long-lived LSP database,
     /// which already memoises `load_configuration` per revision — there the field is
     /// absent and loading is unchanged.
+    warm_probe: Option<Arc<warming::Probe>>,
     graph_config_cache: Option<Arc<GraphConfigCache>>,
 
     /// Opt-in salsa event counters (`BSL_SALSA_EVENTS=1`). `Some` installs an
@@ -381,6 +384,7 @@ impl Clone for RootDatabaseImpl {
             type_kernel: Arc::clone(&self.type_kernel),
             // Share the same cache across clones so a per-job db clone sees configs
             // loaded by its siblings.
+            warm_probe: self.warm_probe.clone(),
             graph_config_cache: self.graph_config_cache.clone(),
             // Salsa shares one `event_callback` across all storage clones, so every
             // handle must point at the same stats to keep counts consistent.
@@ -552,6 +556,7 @@ impl RootDatabaseImpl {
             metadata_listings: Arc::new(DashMap::default()),
             metadata_listings_present: Arc::new(AtomicBool::new(false)),
             type_kernel: Arc::new(TypeKernelInner::new()),
+            warm_probe: None,
             graph_config_cache: None,
             salsa_events,
             file_root_lookup_miss: Arc::new(AtomicBool::new(false)),

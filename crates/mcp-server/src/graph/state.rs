@@ -283,6 +283,7 @@ struct ComparisonProof {
 /// on the first `graph` tool call.
 #[derive(Clone)]
 pub(crate) struct GraphState {
+    pub(super) declarations: Arc<super::declaration_cache::WorkspaceDeclarations>,
     pub(super) disk_gate: ide_host_core::WorkspaceDiskGate,
     pub(super) inner: Arc<Mutex<Inner>>,
     pub(super) scan: Arc<Mutex<Option<ScanCache>>>,
@@ -641,6 +642,7 @@ impl GraphState {
             scan_count: Arc::new(AtomicUsize::new(0)),
             on_published: None,
             debt: Arc::new(Mutex::new(GraphDebt::default())),
+            declarations: Default::default(),
             publication_gate: Arc::new(Mutex::new(())),
             fp_map: Arc::new(Mutex::new(FpMapState::default())),
             store: GraphStore::default(),

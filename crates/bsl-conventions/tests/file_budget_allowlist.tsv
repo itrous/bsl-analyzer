@@ -37,7 +37,7 @@ crates/hir-def/src/body/lower/stmt.rs	1148
 crates/hir-def/src/call_graph.rs	3200
 crates/hir-def/src/common_module_ref.rs	1700
 crates/hir-def/src/docs.rs	1250
-crates/hir-def/src/graph_index.rs	2823
+crates/hir-def/src/graph_index.rs	2807
 crates/hir-def/src/queries.rs	1950
 crates/hir-def/src/resolver.rs	1250
 crates/hir-ty/src/field_enum.rs	1150
@@ -51,7 +51,7 @@ crates/ide-diagnostics/src/sdbl_utils.rs	1150
 crates/ide-host-core/src/diagnostics_baseline.rs	1050
 crates/ide-host-core/src/metadata.rs	1700
 crates/ide-host-core/src/workspace.rs	1100
-crates/ide/src/graph.rs	3139
+crates/ide/src/graph.rs	2910
 crates/ide/src/name_lookup.rs	1236
 crates/ide/src/partitioned_diagnostics_baseline.rs	1500
 crates/ide/src/references.rs	1150

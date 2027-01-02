@@ -257,6 +257,16 @@ pub trait ConfigsDatabase: DefDatabase {
     /// metadata. Warming the declared roots alone therefore leaves those nested
     /// roots to be loaded lazily, from inside the pool.
     fn warm_config_roots(&self, modules: &[crate::ModuleId]);
+    /// Disposable index batch with an isolated directory cache. Only filesystem
+    /// probes may run in parallel, before any configuration is loaded.
+    fn warm_index_roots(&self, modules: &[crate::ModuleId]) {
+        self.warm_config_roots(modules);
+    }
+
+    /// Dispatch for the incremental index. Other databases keep full metadata resolution.
+    fn index_execution_context(&self, module: crate::ModuleId) -> Option<crate::ExecutionContext> {
+        self.module_metadata(module).execution_context
+    }
 
     fn merged_visible_configuration(&self, file_id: FileId) -> Option<Arc<Configuration>>;
 

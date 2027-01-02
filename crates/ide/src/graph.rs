@@ -1049,126 +1049,8 @@ pub fn warm_batch_config_roots(
     let modules: Vec<_> = batch_files.iter().map(|(file_id, _)| ModuleId::new(*file_id)).collect();
     db.warm_config_roots(&modules);
 }
-
-/// Live position of a streaming graph build, shared with an external watchdog.
-///
-/// A deadlocked parallel region leaves the process alive but silent — no log
-/// line, no CPU, no disk growth — so the only way to notice (and to say WHERE
-/// it stopped) is a heartbeat the build stamps as it moves. The build calls
-/// [`note`](Self::note) at every phase/batch boundary; a monitor thread reads
-/// [`ms_since_progress`](Self::ms_since_progress) and dumps
-/// [`position`](Self::position) when the build stops advancing.
-pub struct GraphBuildTicker {
-    started: std::time::Instant,
-    /// Milliseconds from `started` at the last `note`, atomically readable.
-    last_progress_ms: std::sync::atomic::AtomicU64,
-    position: std::sync::Mutex<String>,
-    eta_started: std::sync::OnceLock<std::time::Instant>,
-    eta_total_intervals: std::sync::atomic::AtomicU64,
-    eta_completed_intervals: std::sync::atomic::AtomicU64,
-    eta_sampled_elapsed_ns: std::sync::atomic::AtomicU64,
-}
-
-impl Default for GraphBuildTicker {
-    fn default() -> Self {
-        Self {
-            started: std::time::Instant::now(),
-            last_progress_ms: std::sync::atomic::AtomicU64::new(0),
-            position: std::sync::Mutex::new("created".to_owned()),
-            eta_started: std::sync::OnceLock::new(),
-            eta_total_intervals: std::sync::atomic::AtomicU64::new(0),
-            eta_completed_intervals: std::sync::atomic::AtomicU64::new(0),
-            eta_sampled_elapsed_ns: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-}
-
-impl GraphBuildTicker {
-    /// Configure a cold full build's equal-weight interval estimate before its first note.
-    pub fn set_eta_total_intervals(&self, total: usize) {
-        debug_assert!(self.eta_started.get().is_none());
-        self.eta_total_intervals.store(total as u64, std::sync::atomic::Ordering::Release);
-    }
-
-    /// A remaining-time estimate from the latest completed interval sample.
-    pub fn eta_seconds(&self) -> Option<u64> {
-        estimate_graph_build_eta_seconds(
-            self.eta_total_intervals.load(std::sync::atomic::Ordering::Acquire) as usize,
-            self.eta_completed_intervals.load(std::sync::atomic::Ordering::Acquire) as usize,
-            std::time::Duration::from_nanos(
-                self.eta_sampled_elapsed_ns.load(std::sync::atomic::Ordering::Acquire),
-            ),
-        )
-    }
-
-    /// Record forward progress: the build is entering `batch` (0-based) of
-    /// `total` in `phase`, whose first module is `first_path` (empty when the
-    /// phase has no per-batch granularity). Also emits the heartbeat trace line
-    /// (target `bsl_graph`), so the on-disk log reconstructs the build timeline.
-    pub fn note(&self, phase: &str, batch: usize, total: usize, first_path: &str) {
-        let now = std::time::Instant::now();
-        if phase != "method_nodes" {
-            if let Some(started) = self.eta_started.get() {
-                let elapsed_ns =
-                    now.duration_since(*started).as_nanos().min(u64::MAX as u128) as u64;
-                let completed =
-                    self.eta_completed_intervals.load(std::sync::atomic::Ordering::Relaxed);
-                let total = self.eta_total_intervals.load(std::sync::atomic::Ordering::Relaxed);
-                if total > 0 && completed < total {
-                    self.eta_sampled_elapsed_ns
-                        .store(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
-                    self.eta_completed_intervals.fetch_add(1, std::sync::atomic::Ordering::Release);
-                }
-            } else {
-                let _ = self.eta_started.set(now);
-            }
-        }
-        let elapsed = self.started.elapsed().as_millis() as u64;
-        self.last_progress_ms.store(elapsed, std::sync::atomic::Ordering::Relaxed);
-        let label = if total > 0 {
-            format!("{phase} batch {}/{total} (first: {first_path})", batch + 1)
-        } else {
-            phase.to_owned()
-        };
-        tracing::info!(target: "bsl_graph", elapsed_ms = elapsed, "graph build: {label}");
-        *self.position.lock().unwrap() = label;
-    }
-
-    /// Milliseconds since the last [`note`](Self::note).
-    pub fn ms_since_progress(&self) -> u64 {
-        let elapsed = self.started.elapsed().as_millis() as u64;
-        let last = self.last_progress_ms.load(std::sync::atomic::Ordering::Relaxed);
-        elapsed.saturating_sub(last)
-    }
-
-    /// Human-readable last recorded position (phase + batch + first module).
-    pub fn position(&self) -> String {
-        self.position.lock().unwrap().clone()
-    }
-}
-
-// shortcut: Equal interval weights are a heuristic, not phase-calibrated; collect phase costs
-// before replacing it if production evidence shows material bias.
-fn estimate_graph_build_eta_seconds(
-    total_intervals: usize,
-    completed_intervals: usize,
-    sampled_elapsed: std::time::Duration,
-) -> Option<u64> {
-    let remaining = total_intervals.checked_sub(completed_intervals)?;
-    if total_intervals == 0
-        || completed_intervals == 0
-        || remaining == 0
-        || sampled_elapsed.is_zero()
-    {
-        return None;
-    }
-    let estimate_ns = sampled_elapsed
-        .as_nanos()
-        .checked_mul(remaining as u128)?
-        .div_ceil(completed_intervals as u128);
-    let seconds = estimate_ns.div_ceil(1_000_000_000);
-    u64::try_from(seconds).ok().map(|seconds| seconds.max(1))
-}
+mod ticker;
+pub use ticker::GraphBuildTicker;
 
 /// Project the whole-workspace call graph into durable node/edge rows in bounded
 /// batches, streaming each batch to `sink` rather than materialising the full
@@ -1591,128 +1473,21 @@ pub fn reproject_changed_modules(
     open_batch: &mut BatchDbOpener<'_>,
     ticker: Option<&GraphBuildTicker>,
 ) -> Result<ReprojectedRows, Box<dyn std::error::Error + Send + Sync>> {
-    debug_assert_eq!(
-        batches.iter().map(|batch| batch.len()).sum::<usize>(),
-        all_modules.len(),
-        "the batches must cover every module exactly once"
-    );
-    let pool = rayon::ThreadPoolBuilder::new().build()?;
-    let batches_total = batches.len();
-    let note = |phase: &str, batch_idx: usize, batch: &[ModuleId]| {
-        if let Some(ticker) = ticker {
-            let first =
-                batch.first().and_then(|m| paths.get(&m.file_id)).map_or("", String::as_str);
-            ticker.note(phase, batch_idx, batches_total, first);
-        }
-    };
-
-    // Full index over every module: a changed module's qualified/manager call into an
-    // unchanged module must still resolve, so the index cannot be limited to `changed`.
-    // The same batch runners as the full build → the same stall class; hence the
-    // same heartbeat.
-    let mut index = GraphIndex::new();
-    for (i, &batch) in batches.iter().enumerate() {
-        note("reproject_index", i, batch);
-        let db = open_batch(batch);
-        index.add_batch(&ide_db::RayonBatchExecutor(&pool), &db, batch);
-        clear_node_caches(&pool);
-    }
-
-    // The encoder strips the same rel from the same walked paths, so it has to be given the
-    // same root — otherwise a link in the declared spelling would leave the build minting
-    // basenames while everything served here minted the real rel.
-    let strip_root = workspace_root.map(StripRoot::resolve);
-    let encoder = GraphRowEncoder::new(
-        &index,
-        paths,
-        strip_root.as_ref().map(StripRoot::resolved),
-        mdo_files,
-    );
-    let changed_set: FxHashSet<ModuleId> = changed.iter().copied().collect();
-
-    // Phase A — method nodes for the changed modules only, in the order the full build
-    // writes them: the store keeps the first row of a shared id, so this keeps the same
-    // namesake a full build keeps.
-    let mut nodes: Vec<NodeRow> = encoder
-        .method_nodes_in_id_order()
-        .filter(|m| changed_set.contains(&m.module))
-        .map(|m| encoder.node_row(&GraphNode::Method(m)))
-        .collect();
-
-    // Phase B — project the changed modules' edges (call pass then query pass, the
-    // fold's order) over one database holding just their texts, with a fresh state.
-    // Definitions come from the same inventory as the full build. Only
-    // unresolved owners require the caller's cross-module casing checks.
-    note("reproject_edges", 0, changed);
-    let db = open_batch(changed);
-    let mut state = GraphBuildState::for_db(&db);
-    let (call_proj, query_refs) = project_batch_call_edges_with_query_refs(
-        &ide_db::RayonBatchExecutor(&pool),
-        &db,
+    reproject_with_index(
+        all_modules,
         changed,
-        &index,
-        &mut state,
-        &Default::default(),
-    );
-    if let Some(module) = call_proj.notify_projection_incomplete.first() {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("notify projection incomplete for module {module:?}; refusing persistent graph update"),
-        )));
-    }
-    let mut dynamic_queries = Vec::new();
-    completeness::encode_dynamic_queries(&query_refs, &encoder, paths, &mut dynamic_queries);
-    let mut projected = call_proj.edges;
-    projected.extend(project_collected_batch_query_edges(&query_refs, &mut state));
-
-    let mut seen_aux: FxHashSet<String> = FxHashSet::default();
-    let mut edges: Vec<EdgeRow> = Vec::with_capacity(projected.len());
-    for edge in &projected {
-        for endpoint in [&edge.from, &edge.to] {
-            // Method endpoints are covered by Phase A (changed) or already in the store
-            // (unchanged target) — never re-emitted here.
-            if matches!(endpoint, GraphNode::Method(_)) {
-                continue;
-            }
-            let row = encoder.node_row(endpoint);
-            if seen_aux.insert(row.id.clone()) {
-                nodes.push(row);
-            }
-        }
-        edges.push(encoder.edge_row(edge));
-    }
-
-    let sig_hashes: FxHashMap<ModuleId, u64> =
-        changed.iter().filter_map(|&m| index.module_sig_hash(m).map(|h| (m, h))).collect();
-    let casing_variant_objects = unresolved_variants(&state);
-
-    let mut unresolved_calls = Vec::new();
-    completeness::encode_unresolved_calls(
-        call_proj.unresolved,
-        call_proj.unresolved_without_body,
         paths,
-        &mut unresolved_calls,
-    );
-
-    let mut dynamic_calls = Vec::new();
-    completeness::encode_dynamic_calls(
-        call_proj.dynamic_calls,
-        &encoder,
-        paths,
-        &mut dynamic_calls,
-    );
-
-    Ok(ReprojectedRows {
-        declared_names: state.into_declared_names(),
-        nodes,
-        edges,
-        sig_hashes,
-        casing_variant_objects,
-        unresolved_calls,
-        dynamic_calls,
-        dynamic_queries,
-    })
+        workspace_root,
+        mdo_files,
+        batches,
+        &mut |batch, _| open_batch(batch),
+        ticker,
+        &mut IndexPass::default(),
+    )
 }
+
+mod reproject;
+pub use reproject::{reproject_with_index, BatchPurpose, IndexPass};
 
 /// Project only graph rows owned by the changed metadata objects and form modules.
 /// The caller supplies the owner MDO ids from both the installed and current snapshot,
@@ -3224,59 +2999,6 @@ fn clamp_source(src: String, max_chars: usize) -> (String, bool) {
         end -= 1;
     }
     (src[..end].to_string(), true)
-}
-
-#[cfg(test)]
-mod ticker_tests {
-    use super::{estimate_graph_build_eta_seconds, GraphBuildTicker};
-    use std::time::Duration;
-
-    #[test]
-    fn eta_requires_completed_measured_intervals_and_never_rounds_to_zero() {
-        assert_eq!(estimate_graph_build_eta_seconds(10, 0, Duration::from_secs(4)), None);
-        assert_eq!(estimate_graph_build_eta_seconds(10, 1, Duration::ZERO), None);
-        assert_eq!(estimate_graph_build_eta_seconds(0, 0, Duration::from_secs(4)), None);
-        assert_eq!(estimate_graph_build_eta_seconds(10, 10, Duration::from_secs(4)), None);
-        assert_eq!(estimate_graph_build_eta_seconds(10, 3, Duration::from_millis(2500)), Some(6));
-        assert_eq!(estimate_graph_build_eta_seconds(2, 1, Duration::from_nanos(1)), Some(1));
-    }
-
-    #[test]
-    fn note_stamps_position_and_resets_stall_clock() {
-        // Started 30 ms ago by its own clock, rather than slept 30 ms after.
-        let ticker = GraphBuildTicker {
-            started: std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(30))
-                .expect("the monotonic clock is older than 30 ms"),
-            ..GraphBuildTicker::default()
-        };
-        let before = ticker.ms_since_progress();
-        assert!(before >= 30, "the stall clock runs from the ticker's start: {before} ms");
-        let noted = std::time::Instant::now();
-        ticker.note("call_edges", 4, 59, "src/cfe/Ext/CommonModules/М/Ext/Module.bsl");
-        let after = ticker.ms_since_progress();
-        // Counted from the note, so never more than the time since it, however late this read
-        // runs; a clock still counting from the start reads at least `before` more. The extra
-        // millisecond absorbs the two truncations to whole milliseconds.
-        let since_note = noted.elapsed().as_millis() as u64;
-        assert!(
-            after <= since_note + 1,
-            "{after} ms since progress, {since_note} ms since the note"
-        );
-        if cfg!(timing_contract) {
-            assert!(after < 25);
-        }
-        let position = ticker.position();
-        assert!(position.contains("call_edges batch 5/59"), "{position}");
-        assert!(position.contains("Module.bsl"), "{position}");
-    }
-
-    #[test]
-    fn phase_without_batches_keeps_bare_label() {
-        let ticker = GraphBuildTicker::default();
-        ticker.note("catalog_edges", 0, 0, "");
-        assert_eq!(ticker.position(), "catalog_edges");
-    }
 }
 
 #[cfg(test)]
