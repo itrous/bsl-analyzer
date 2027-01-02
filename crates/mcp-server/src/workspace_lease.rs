@@ -10,8 +10,8 @@
 //! clients see.
 //!
 //! The lease makes that ownership explicit and single. A daemon claims it at startup under a
-//! file lock when the directory is free, its owner stopped reporting, or its owner is an older
-//! program: a newer version takes the workspace over, and the one it superseded stops writing
+//! file lock when the directory is free, its owner died or stopped reporting, or its owner is an
+//! older program: a newer version takes the workspace over, and the one it superseded stops writing
 //! derived caches. A live owner of the same version, or of a version this program cannot
 //! compare, keeps the workspace; the second daemon does not open the graph and says which
 //! process holds the directory, until that owner stops reporting.
@@ -49,6 +49,9 @@ thread_local! {
 /// The lock is separate from the record so the record itself is only ever replaced by an atomic
 /// rename and readers need no lock.
 use crate::cache::{LEASE_FILE, LEASE_LOCK_FILE};
+
+mod held_lock;
+pub(crate) use held_lock::ExclusiveFileLock;
 
 /// How often the owner restamps its record so the others can tell it is still alive.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -115,8 +118,8 @@ struct LeaseRecord {
     /// reclaiming as generation 1 must not be mistaken for the live generation-1 daemon it
     /// superseded, or both would own the workspace for good.
     token: u64,
-    /// The owner's process id. Diagnostics only — liveness is decided by the heartbeat, which
-    /// needs no cross-platform process introspection and is immune to pid reuse.
+    /// The owner's process id. Diagnostics only — liveness is decided by the owner lock and the
+    /// heartbeat, which need no cross-platform process introspection and are immune to pid reuse.
     pid: u32,
     /// Unix seconds of the owner's last heartbeat.
     heartbeat_secs: u64,
@@ -132,6 +135,10 @@ struct LeaseRecord {
     /// the next write names this daemon's workspace.
     #[serde(default)]
     workspace: Option<String>,
+    /// Whether the owner holds its [`held_lock::OwnerLock`]: only then does a free one prove that
+    /// the owner is gone. An older program, or a file system without locks, never holds it.
+    #[serde(default)]
+    owner_lock: bool,
 }
 
 /// What an ownership check of this lease found, as the graph needs to tell it apart: a lost
@@ -262,6 +269,7 @@ struct Inner {
     established: AtomicBool,
     /// The live owner the last refused claim found; `None` once a claim succeeds.
     busy: Mutex<Option<BusyOwner>>,
+    owner_lock: held_lock::OwnerLock,
     /// Last bounded external-discovery result reported for this workspace.
     external_discovery: Mutex<Option<project_model::ExternalDiscoverySummary>>,
     /// Told whenever an ownership check finds something other than what the last one found.
@@ -479,6 +487,7 @@ impl WorkspaceLease {
                 established: AtomicBool::new(false),
                 stamped_at: Mutex::new(None),
                 busy: Mutex::new(None),
+                owner_lock: Default::default(),
                 external_discovery: Mutex::new(None),
                 observers: Mutex::new(Vec::new()),
                 last_check: Mutex::new(None),
@@ -536,6 +545,7 @@ impl WorkspaceLease {
             established: AtomicBool::new(false),
             stamped_at: Mutex::new(None),
             busy: Mutex::new(None),
+            owner_lock: Default::default(),
             external_discovery: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
             last_check: Mutex::new(None),
@@ -670,7 +680,10 @@ impl WorkspaceLease {
                 return false;
             }
         }
-        if !claimable(found.as_ref()) {
+        let owner_lock = self.inner.owner_lock.retake(path);
+        let owner_is_gone = owner_lock && found.as_ref().is_some_and(|record| record.owner_lock);
+        if !owner_is_gone && !claimable(found.as_ref()) {
+            self.inner.owner_lock.let_go();
             *lock_recover(&self.inner.busy) =
                 found.filter(|record| !is_stale(record)).map(|record| BusyOwner {
                     pid: record.pid,
@@ -682,7 +695,8 @@ impl WorkspaceLease {
         *lock_recover(&self.inner.busy) = None;
         let generation = found.map(|r| r.generation).unwrap_or(0) + 1;
         let token = new_token();
-        if write_record(path, generation, token, self.inner.workspace.as_deref()).is_err() {
+        let workspace = self.inner.workspace.as_deref();
+        if write_record(path, generation, token, workspace, owner_lock).is_err() {
             return false;
         }
         self.inner.generation.store(generation, Ordering::SeqCst);
@@ -1091,6 +1105,7 @@ impl WorkspaceLease {
             self.inner.generation.load(Ordering::SeqCst),
             self.inner.token.load(Ordering::SeqCst),
             self.inner.workspace.as_deref(),
+            self.inner.owner_lock.hold(path),
         )?;
         *stamped = Some(now);
         Ok(())
@@ -1304,9 +1319,9 @@ impl WorkspaceLease {
 
     /// Release this process's record on a clean exit.
     ///
-    /// Ownership survives a crash by design — the heartbeat is what tells the others the owner
-    /// is gone, and it takes [`STALE_AFTER`] to conclude that. A process that exits on purpose
-    /// knows better and says so, so a fresh process can claim without waiting that window out.
+    /// The record survives a crash by design: the free owner lock, or the heartbeat after
+    /// [`STALE_AFTER`] where the lock could not be taken, tells the others the owner is gone. A
+    /// process that exits on purpose knows better and says so at once.
     /// A previously superseded lease remains terminal. Only OUR record is removed: a generation
     /// that took the workspace over in the meantime keeps it.
     pub(crate) fn release(&self) {
@@ -1317,6 +1332,7 @@ impl WorkspaceLease {
         // publish at once: this daemon owns nothing from here on.
         self.establish(false);
         *checked_at = Some(Instant::now());
+        self.inner.owner_lock.let_go();
         let Some(path) = self.inner.path.as_deref() else {
             return;
         };
@@ -1393,6 +1409,7 @@ impl WorkspaceLease {
             return;
         }
         if !self.inner.superseded.swap(true, Ordering::SeqCst) {
+            self.inner.owner_lock.let_go();
             self.report(OwnershipCheck::Lost);
             tracing::info!(
                 mine = self.inner.generation.load(Ordering::SeqCst),
@@ -1490,6 +1507,7 @@ fn write_record(
     generation: u64,
     token: u64,
     workspace: Option<&str>,
+    owner_lock: bool,
 ) -> io::Result<()> {
     let record = LeaseRecord {
         generation,
@@ -1498,6 +1516,7 @@ fn write_record(
         heartbeat_secs: now_secs(),
         version: Some(PROGRAM_VERSION.to_owned()),
         workspace: workspace.map(str::to_owned),
+        owner_lock,
     };
     let body = serde_json::to_string(&record)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1555,23 +1574,6 @@ fn now_secs() -> u64 {
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// An exclusive cross-process lock on a file, held until dropped — and released by the OS when
-/// a crashed holder's handle closes, so no file or recorded pid has to be cleaned up after it.
-pub(crate) struct ExclusiveFileLock {
-    _guard: LockGuard,
-}
-
-impl ExclusiveFileLock {
-    /// The lock, or `None` while another holder has it.
-    pub(crate) fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
-        match LockGuard::try_acquire(path) {
-            Ok(guard) => Ok(Some(Self { _guard: guard })),
-            Err(error) if is_lock_contention(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 /// An advisory cross-process lock held for the duration of a claim, released when dropped
@@ -1649,18 +1651,22 @@ impl LockGuard {
         Ok(Self { _file: file })
     }
 
-    /// Windows has no `flock`, but an open with an empty share mode is exclusive by itself:
-    /// a second opener fails with a sharing violation until the first handle closes.
+    /// Windows has no `flock`, but an open for writing that does not share writing is exclusive by
+    /// itself: a second opener fails with a sharing violation until the first handle closes.
+    /// Reading and deleting stay shared, as they are under `flock`: a cache directory may be copied
+    /// or wiped under a live owner.
     #[cfg(windows)]
     fn try_acquire(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
 
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .share_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)?;
         Ok(Self { _file: file })
     }
@@ -2261,6 +2267,7 @@ mod tests {
             heartbeat_secs: 0,
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: Some("/elsewhere/a-foreign-project".to_owned()),
+            owner_lock: false,
         };
         std::fs::write(layout.lease_path(), serde_json::to_vec(&stale_foreign).unwrap()).unwrap();
 
@@ -2284,6 +2291,7 @@ mod tests {
             heartbeat_secs: 0,
             version: None,
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(layout.lease_path(), serde_json::to_vec(&nameless).unwrap()).unwrap();
 
@@ -2399,6 +2407,7 @@ mod tests {
                 established: AtomicBool::new(false),
                 stamped_at: Mutex::new(None),
                 busy: Mutex::new(None),
+                owner_lock: Default::default(),
                 external_discovery: Mutex::new(None),
                 observers: Mutex::new(Vec::new()),
                 last_check: Mutex::new(None),
@@ -2526,6 +2535,7 @@ mod tests {
             heartbeat_secs: now_secs(),
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(lease_path(dir.path()), serde_json::to_string(&foreign).unwrap()).unwrap();
         let mut prepared = ();
@@ -2656,6 +2666,7 @@ mod tests {
             heartbeat_secs: now_secs() - STALE_AFTER.as_secs() - 1,
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(lease_path(dir.path()), serde_json::to_string(&stale_mine).unwrap())
             .unwrap();
@@ -2708,6 +2719,7 @@ mod tests {
             heartbeat_secs: now_secs(),
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(lease_path(dir.path()), serde_json::to_string(&newer).unwrap()).unwrap();
 
@@ -2749,6 +2761,7 @@ mod tests {
                 established: AtomicBool::new(false),
                 stamped_at: Mutex::new(None),
                 busy: Mutex::new(None),
+                owner_lock: Default::default(),
                 external_discovery: Mutex::new(None),
                 observers: Mutex::new(Vec::new()),
                 last_check: Mutex::new(None),
@@ -2779,6 +2792,7 @@ mod tests {
             heartbeat_secs: now_secs(),
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(lease_path(foreign_dir.path()), serde_json::to_string(&newer).unwrap())
             .unwrap();
@@ -2803,6 +2817,7 @@ mod tests {
             heartbeat_secs: 0,
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(&path, serde_json::to_string(&record).unwrap()).unwrap();
 
@@ -3190,6 +3205,7 @@ mod tests {
             heartbeat_secs: now_secs(),
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(&path, serde_json::to_string(&newer).unwrap()).unwrap();
 
@@ -3240,6 +3256,7 @@ mod tests {
             heartbeat_secs: now_secs() - STALE_AFTER.as_secs() - 1,
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(&path, serde_json::to_string(&ghost).unwrap()).unwrap();
 
@@ -3283,6 +3300,7 @@ mod tests {
             heartbeat_secs: now_secs(),
             version: Some(PROGRAM_VERSION.to_owned()),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(&path, serde_json::to_string(&owner).unwrap()).unwrap();
 
@@ -3395,6 +3413,60 @@ mod tests {
         assert!(ExclusiveFileLock::try_acquire(&path).unwrap().is_some(), "free after the crash");
     }
 
+    /// A fresh record over a free owner lock is a crashed owner: its workspace is taken at once,
+    /// not after the heartbeat window. Without the lock the same record is a live owner's.
+    #[test]
+    fn a_crashed_owner_is_succeeded_without_waiting_its_heartbeat_out() {
+        for (owner_lock, taken) in [(true, true), (false, false)] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let cache = crate::cache::WorkspaceCacheLayout::for_workspace(dir.path());
+            cache.ensure().unwrap();
+            let crashed = LeaseRecord {
+                owner_lock,
+                ..foreign_owner(dir.path(), Some(PROGRAM_VERSION), now_secs())
+            };
+            std::fs::write(cache.lease_path(), serde_json::to_string(&crashed).unwrap()).unwrap();
+
+            let lease = WorkspaceLease::claim(dir.path());
+            assert_eq!(lease.owns_caches_now(), taken, "owner_lock: {owner_lock}");
+            assert_eq!(lease.busy_owner().is_none(), taken);
+            assert_eq!(record_at(&cache.lease_path()).owner_lock, taken);
+        }
+    }
+
+    /// The owner lock follows the ownership: held through a wipe of the directory, handed to the
+    /// successor by an owner that was superseded, free once the owner leaves.
+    #[test]
+    fn the_owner_lock_follows_the_ownership() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let lock =
+            crate::cache::workspace_cache_dir(dir.path()).join(crate::cache::LEASE_OWNER_LOCK_FILE);
+        let is_free = || ExclusiveFileLock::try_acquire(&lock).unwrap().is_some();
+
+        let first = WorkspaceLease::claim_cache_without_heartbeat(
+            &crate::cache::WorkspaceCacheLayout::for_workspace(dir.path()),
+        );
+        assert!(!is_free(), "a live owner holds it");
+
+        std::fs::remove_dir_all(crate::cache::workspace_cache_dir(dir.path())).unwrap();
+        first.invalidate_verdict_for_test();
+        assert!(first.owns_caches());
+        assert!(!is_free(), "and holds the one in the directory it recreated");
+
+        let second = WorkspaceLease::claim_cache_without_heartbeat(
+            &crate::cache::WorkspaceCacheLayout::for_workspace(dir.path()),
+        );
+        assert!(!record_at(&lease_path(dir.path())).owner_lock, "the first has not let go yet");
+        first.invalidate_verdict_for_test();
+        assert!(!first.owns_caches());
+        assert!(matches!(publish_test(&second, || ()), LeaseOperationOutcome::Applied(())));
+        assert!(record_at(&lease_path(dir.path())).owner_lock, "the successor took it over");
+        assert!(!is_free());
+
+        second.release();
+        assert!(is_free(), "nobody owns the workspace");
+    }
+
     /// A record that will not read is not a free workspace: it is taken only once nobody has
     /// rewritten it for longer than a live owner's heartbeat allows.
     #[test]
@@ -3445,6 +3517,7 @@ mod tests {
             heartbeat_secs,
             version: version.map(str::to_owned),
             workspace: None,
+            owner_lock: false,
         };
         std::fs::write(lease_path(root), serde_json::to_string(&record).unwrap()).unwrap();
         record

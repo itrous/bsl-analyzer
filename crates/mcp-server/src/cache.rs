@@ -22,6 +22,8 @@ pub(crate) const SWEPT_DIR_PREFIX: &str = ".swept-";
 /// `lease_path` and the sweep reads it in sibling directories, so both take the name from here.
 pub(crate) const LEASE_FILE: &str = "writer.lease";
 pub(crate) const LEASE_LOCK_FILE: &str = "writer.lease.lock";
+/// Locked by the process a lease record names for as long as it owns the workspace.
+pub(crate) const LEASE_OWNER_LOCK_FILE: &str = "writer.lease.owner.lock";
 /// Lock file that serializes a digest's scope registration with its removal. It lives in the
 /// cache family, never inside the digest directory: on Windows an open handle inside a
 /// directory makes renaming that directory fail.
@@ -747,8 +749,13 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
 /// makes the directory unidentifiable, so it stays.
 fn is_lone_stale_log(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    let entries: Vec<_> =
-        entries.flatten().filter(|entry| entry.file_name() != LEASE_LOCK_FILE).collect();
+    let entries: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name != LEASE_LOCK_FILE && name != LEASE_OWNER_LOCK_FILE
+        })
+        .collect();
     let [only] = entries.as_slice() else { return false };
     if rotated_log_path(&daemon_log_in(dir)).is_none_or(|trail| only.path() != trail) {
         return false;
