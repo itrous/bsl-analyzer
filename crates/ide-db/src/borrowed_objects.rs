@@ -207,19 +207,16 @@ fn listed_objects(
     objects.chain(modules.map(|it| (MdoType::CommonModule, it.name.as_str(), it.main)))
 }
 
-#[allow(clippy::too_many_arguments, reason = "Salsa tracked query inputs for one extension root")]
 #[salsa::tracked(lru = 16, returns(clone), heap_size = borrowed_objects_heap)]
 fn borrowed_objects_query(
     db: &dyn RootDatabase,
     extension: MetadataListingInput,
     extension_descriptor: Option<FileId>,
-    root: PathBuf,
-    canonical_root: PathBuf,
+    extension_roots: [PathBuf; 2],
     excluded_subroots: Vec<PathBuf>,
     layers: Vec<BaseLayer>,
     modules: SourceRootInput,
 ) -> Arc<BorrowedObjects> {
-    let extension_roots = [root, canonical_root];
     let read = |file: FileId| declaration_query(db, FileIdInput::new(db, file));
     let listed_in = |descriptor: Option<FileId>| {
         descriptor
@@ -883,8 +880,7 @@ impl RootDatabaseImpl {
             self,
             listing(index)?,
             extension_descriptor,
-            root,
-            canonical,
+            own_roots,
             excluded_subroots,
             layers,
             modules,
