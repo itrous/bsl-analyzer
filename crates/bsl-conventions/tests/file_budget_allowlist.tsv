@@ -69,7 +69,6 @@ crates/mcp-server/src/graph/state.rs	2800
 crates/mcp-server/src/graph_db.rs	2781
 crates/mcp-server/src/graph_pg_overlay.rs	1317
 crates/mcp-server/src/graph_query.rs	2250
-crates/mcp-server/src/state/bootstrap.rs	3500
 crates/mcp-server/src/state/embed.rs	1800
 crates/mcp-server/src/state/mod.rs	1550
 crates/mcp-server/src/state/sync.rs	1400
