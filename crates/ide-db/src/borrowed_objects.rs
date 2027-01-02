@@ -438,6 +438,87 @@ fn compare(
     }
 }
 
+enum OverlayMatch {
+    Attach,
+    Skip,
+    Ambiguous,
+}
+
+fn overlay_matches_target(
+    (ov_layer, candidate): (usize, &Declaration),
+    (target_layer, target): (usize, &Declaration),
+    declared: &[(usize, &Declaration)],
+    layer_visible: &[&[usize]],
+) -> OverlayMatch {
+    match (candidate.extends, target.uuid) {
+        (Some(ov), Some(tgt)) => {
+            if ov == tgt {
+                OverlayMatch::Attach
+            } else {
+                OverlayMatch::Skip
+            }
+        }
+        (Some(_), None) => OverlayMatch::Skip,
+        (None, _) => {
+            let visible_to_overlay = layer_visible[ov_layer];
+            let visible_own: Vec<(usize, &Declaration)> = declared
+                .iter()
+                .copied()
+                .filter(|&(decl_layer, decl)| {
+                    decl.belonging == ObjectBelonging::Own
+                        && visible_to_overlay.contains(&decl_layer)
+                })
+                .collect();
+            if visible_own.len() == 1 {
+                return OverlayMatch::Attach;
+            }
+            // When the overlay omitted `ExtendedConfigurationObject` and its own layer sees
+            // multiple same-named `Own` declarations, resolve it against its own visible layers:
+            // attach only if it uniquely matches `target`, skip if it uniquely matches another
+            // visible target, and treat genuinely indeterminate overlays as ambiguous rather than
+            // fabricating `Missing` for children they may provide.
+            let visible_declared: Vec<(usize, &Declaration)> = declared
+                .iter()
+                .copied()
+                .filter(|&(decl_layer, _)| visible_to_overlay.contains(&decl_layer))
+                .collect();
+            let mut matched_target = false;
+            let mut clean_matches = 0usize;
+            for &(vis_layer, vis_decl) in &visible_own {
+                let mut problems = Vec::new();
+                let mut unknown = false;
+                compare_against_target(
+                    candidate,
+                    (vis_layer, vis_decl),
+                    &visible_declared,
+                    layer_visible,
+                    String::new(),
+                    &mut problems,
+                    &mut unknown,
+                );
+                if unknown {
+                    return OverlayMatch::Ambiguous;
+                }
+                if problems.is_empty() {
+                    clean_matches += 1;
+                    if vis_layer == target_layer && std::ptr::eq(vis_decl, target) {
+                        matched_target = true;
+                    }
+                }
+            }
+            if clean_matches == 1 {
+                if matched_target {
+                    OverlayMatch::Attach
+                } else {
+                    OverlayMatch::Skip
+                }
+            } else {
+                OverlayMatch::Ambiguous
+            }
+        }
+    }
+}
+
 fn compare_against_target(
     borrowed: &Declaration,
     (target_layer, target): (usize, &Declaration),
@@ -452,29 +533,31 @@ fn compare_against_target(
         problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
     }
 
-    // An `Adopted` overlay contributes children to `target` only when `target_layer` is visible to
-    // the overlay's own layer; without a recorded UUID, it resolves unambiguously only when
-    // `target` is the sole `Own` declaration of this name visible to that overlay layer.
-    let overlays = declared.iter().copied().filter(|&(ov_layer, candidate)| {
-        candidate.belonging == ObjectBelonging::Adopted
-            && layer_visible[ov_layer].contains(&target_layer)
-            && match (candidate.extends, target.uuid) {
-                (Some(ov), Some(tgt)) => ov == tgt,
-                (None, _) => {
-                    declared
-                        .iter()
-                        .filter(|&&(decl_layer, decl)| {
-                            decl.belonging == ObjectBelonging::Own
-                                && layer_visible[ov_layer].contains(&decl_layer)
-                        })
-                        .count()
-                        == 1
+    let has_borrowed_children =
+        borrowed.children.iter().any(|(_, child)| child.belonging != ObjectBelonging::Own);
+    let mut contributors: Vec<(usize, &Declaration)> = vec![(target_layer, target)];
+    for &(ov_layer, candidate) in declared {
+        if candidate.belonging != ObjectBelonging::Adopted
+            || !layer_visible[ov_layer].contains(&target_layer)
+        {
+            continue;
+        }
+        match overlay_matches_target(
+            (ov_layer, candidate),
+            (target_layer, target),
+            declared,
+            layer_visible,
+        ) {
+            OverlayMatch::Attach => contributors.push((ov_layer, candidate)),
+            OverlayMatch::Skip => {}
+            OverlayMatch::Ambiguous => {
+                if has_borrowed_children && !candidate.children.is_empty() {
+                    *unknown_belonging = true;
+                    return;
                 }
-                _ => false,
             }
-    });
-    let contributors: Vec<(usize, &Declaration)> =
-        std::iter::once((target_layer, target)).chain(overlays).collect();
+        }
+    }
 
     for (kind, child) in &borrowed.children {
         match child.belonging {

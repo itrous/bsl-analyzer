@@ -533,6 +533,67 @@ fn nameless_overlay_resolves_within_its_own_visibility() {
     );
     let (findings, stderr) = analyze(dir.path());
     assert!(findings.is_empty(), "{findings:?} {stderr}");
+
+    // Even when `A` also sees `Библ`'s independent `ТОВАРЫ` (different letter case, no `Цена`),
+    // `A`'s nameless overlay uniquely matches the base `Товары` (by case and borrowed `Цена`)
+    // and contributes `Сумма` to `Расш`.
+    let disambig = stdx::test_temp::tempdir().unwrap();
+    project(disambig.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    write(&disambig.path().join("lib/Configuration.xml"), &configuration(true, document));
+    let other_case = node("TabularSection", "ТОВАРЫ", 203, None, "");
+    write(
+        &disambig.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, Some(Some(OWNER)), &other_case)),
+    );
+    write(&disambig.path().join("a/Configuration.xml"), &configuration(true, document));
+    let disambig_overlay = node(
+        "TabularSection",
+        "Товары",
+        303,
+        Some(None),
+        &(node("Attribute", "Цена", 304, Some(Some(COLUMN)), "") + &attribute("Сумма", ATTRIBUTE)),
+    );
+    write(
+        &disambig.path().join("a/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 301, Some(Some(OWNER)), &disambig_overlay)),
+    );
+    let ts_explicit = node("TabularSection", "Товары", 103, Some(Some(SECTION)), &cols);
+    extension(disambig.path(), &node("Document", "Заявка", 101, Some(Some(OWNER)), &ts_explicit));
+    write(
+        &disambig.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"A\", path = \"a\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"A\"] },\n]\n",
+    );
+    let (findings, stderr) = analyze(disambig.path());
+    assert!(findings.is_empty(), "{findings:?} {stderr}");
+
+    // When `A` sees two equally matching `Товары` (genuinely ambiguous nameless overlay),
+    // report unchecked rather than a false `Missing` for `Сумма`.
+    let ambig = stdx::test_temp::tempdir().unwrap();
+    project(ambig.path(), OWNER, &section(&attribute("Цена", COLUMN)));
+    write(&ambig.path().join("lib/Configuration.xml"), &configuration(true, document));
+    write(
+        &ambig.path().join("lib/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 201, Some(Some(OWNER)), &own)),
+    );
+    write(&ambig.path().join("a/Configuration.xml"), &configuration(true, document));
+    write(
+        &ambig.path().join("a/Documents/Заявка.xml"),
+        &descriptor(&node("Document", "Заявка", 301, Some(Some(OWNER)), &added)),
+    );
+    extension(ambig.path(), &node("Document", "Заявка", 101, Some(Some(OWNER)), &ts_explicit));
+    write(
+        &ambig.path().join("bsl-analyzer.toml"),
+        "[source]\nroot = \"src\"\nextensions = [\n\
+         { name = \"Библ\", path = \"lib\", scope = \"InfoBase\" },\n\
+         { name = \"A\", path = \"a\", scope = \"InfoBase\", dependsOn = [\"Библ\"] },\n\
+         { name = \"Расш\", path = \"ext\", scope = \"InfoBase\", dependsOn = [\"A\"] },\n]\n",
+    );
+    let (findings, stderr) = analyze(ambig.path());
+    assert!(findings.is_empty(), "{findings:?} {stderr}");
+    assert!(stderr.contains("were not compared") && stderr.contains("Документ.Заявка"), "{stderr}");
 }
 
 #[test]
@@ -565,6 +626,43 @@ fn targeted_extension_without_modules_and_colliding_legacy_names_still_warn() {
             && stderr.contains("Документ.Заявка.Реквизит.Сумма"),
         "{stderr}"
     );
+
+    // Targeting a nested extension under an enclosing symlinked extension must not pull in
+    // warnings from the enclosing root.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("ext", dir.path().join("alias")).unwrap();
+        write(&dir.path().join("ext/inner/Configuration.xml"), &configuration(true, ""));
+        write(
+            &dir.path().join("bsl-analyzer.toml"),
+            "[source]\nroot = \"src\"\nextensions = [\n\
+             { name = \"Outer\", path = \"alias\", scope = \"InfoBase\" },\n\
+             { name = \"Inner\", path = \"ext/inner\", scope = \"InfoBase\" },\n]\n",
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+            .current_dir(dir.path())
+            .args([
+                "analyze",
+                "-s",
+                ".",
+                "--target",
+                "ext/inner",
+                "--format",
+                "jsonl",
+                "--only-diagnostic",
+                CODE,
+            ])
+            .env("BSL_LOG", "error")
+            .env_remove("ONEC_CONFIGURATIONS_ROOT")
+            .output()
+            .expect("failed to run the analyzer");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("borrowed objects of extension 'Outer'"),
+            "enclosing symlinked root should not be warned for nested target: {stderr}"
+        );
+    }
 
     // Colliding legacy extension directory basenames (A/Fix vs B/Fix): targeting the second
     // extension (`B/Fix`, graph qualifier `Fix~1`) must still resolve its own warnings without

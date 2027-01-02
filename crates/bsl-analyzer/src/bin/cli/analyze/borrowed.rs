@@ -35,7 +35,7 @@ pub(super) fn warn_unreported(
             let paths = analyzed_files
                 .iter()
                 .map(|(_, path)| path.as_path())
-                .chain(filter.target_prefixes().iter().map(|(_, path)| path.as_path()));
+                .chain(filter.targeted_roots().iter().map(PathBuf::as_path));
             db.borrowed_objects_for_paths(paths, base_db::BSL_SOURCE_ROOT)
         }
     })) else {
