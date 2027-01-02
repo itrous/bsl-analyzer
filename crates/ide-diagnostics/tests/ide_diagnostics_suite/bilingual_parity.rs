@@ -394,6 +394,7 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "known bug: message embeds metadata object/module names",
     ),
     (DiagnosticCode::SameMetadataObjectAndChildNames, "metadata parent/child naming diagnostic"),
+    (DiagnosticCode::BorrowedObjectMismatch, "extension XML against base XML; no BSL lookup"),
     (DiagnosticCode::ScheduledJobHandler, "metadata scheduled-job handler diagnostic"),
     (DiagnosticCode::ServerCallsInFormEvents, "metadata form event/cross-module diagnostic"),
     (DiagnosticCode::ServerSideExportFormMethod, "form module export policy"),
@@ -1131,7 +1132,7 @@ EndFunction"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 279, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 280, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

@@ -1,3 +1,4 @@
+pub mod borrowed_declarations;
 pub mod command;
 pub mod common_attribute;
 pub mod common_module;

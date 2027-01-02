@@ -56,6 +56,14 @@ pub struct EffectiveModuleExports {
     pub variables: Vec<EffectiveVariableExport>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodInterceptionSite {
+    pub file_id: FileId,
+    pub method: MethodSymbol,
+    pub kind: InterceptionKind,
+    pub source_extension: Option<String>,
+}
+
 struct VariableSlot {
     file: FileId,
     export: EffectiveVariableExport,
@@ -495,6 +503,163 @@ pub fn effective_module_exports_query(
 
     result.variables = variables.finish();
     Arc::new(result)
+}
+
+/// Extension interceptor methods that actually apply to `method` declared in
+/// `base_file`, ordered by config-root rank.
+///
+/// When `target_method` is `Some(id)` (positional resolution to a specific
+/// declaration), applicability is checked against that exact `MethodId` rather
+/// than any same-named conditional overload in `base_file`.
+///
+/// Mirrors [`effective_module_exports_query`] so symbol cards and effective
+/// export composition agree on pairing (`effective_target` / `weaving_target`),
+/// extension-dependency visibility (`visible_config_root_ranks`), multiple
+/// conditional declarations (`find_methods`), and compilation-mode + signature
+/// applicability (`matches_interception_target`).
+pub fn method_interception_sites(
+    db: &dyn RootDatabase,
+    base_file: FileId,
+    method: &Name,
+    target_method: Option<MethodId>,
+) -> Vec<MethodInterceptionSite> {
+    if db.file_is_unread(base_file) {
+        return Vec::new();
+    }
+    let Some((base_rank, base_extension)) = db.config_root_rank_and_label(base_file) else {
+        return Vec::new();
+    };
+    let base_module = ModuleId::new(base_file);
+    let base_meta = db.module_metadata(base_module);
+    let added_base_targets: Vec<(MethodSymbol, CompilationModes)> = if base_extension.is_some() {
+        let base_tree = db.symbol_tree(base_module);
+        let base_parse = db.parse_ref(base_file);
+        let targets: Vec<_> = base_tree
+            .find_methods(method)
+            .into_iter()
+            .filter(|symbol| {
+                target_method.is_none_or(|id| symbol.id == id)
+                    && symbol.is_export
+                    && !symbol.syntax_node(base_parse).as_ref().is_some_and(|node| {
+                        extract_change_and_validate(node).is_some()
+                            || interceptor_target(node).is_some()
+                    })
+            })
+            .map(|symbol| {
+                let (_, active_modes) =
+                    symbol.preproc_modes.method_modes(&base_meta, &symbol.directives);
+                (symbol.clone(), active_modes)
+            })
+            .collect();
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        targets
+    } else {
+        Vec::new()
+    };
+
+    let source_root = db.file_source_root_input(base_file).source_root_id(db);
+    let mut bodies = db.module_index(source_root).sibling_bodies(base_file);
+    bodies.sort_by_key(|&file| {
+        db.config_root_rank_and_label(file).map(|(rank, _)| rank).unwrap_or(usize::MAX)
+    });
+
+    let mut sites = Vec::new();
+    for file in bodies {
+        if db.file_is_unread(file) {
+            continue;
+        }
+        let Some((rank, Some(source_extension))) = db.config_root_rank_and_label(file) else {
+            continue;
+        };
+        if base_extension.is_some() {
+            if rank <= base_rank {
+                continue;
+            }
+            if !db
+                .visible_config_root_ranks(file)
+                .as_ref()
+                .is_none_or(|ranks| ranks.contains(&base_rank))
+            {
+                continue;
+            }
+        }
+
+        let effective_base = if base_extension.is_none() {
+            effective_target(db, file)
+                .filter(|id| id.base_file(db) == base_file)
+                .map(|id| hir::symbol_tree_effective(db, id))
+        } else {
+            None
+        };
+        let weaving_base = if base_extension.is_none() {
+            weaving_target(db, file)
+                .filter(|id| id.base_file(db) == base_file)
+                .map(|_| db.symbol_tree(base_module))
+        } else {
+            None
+        };
+
+        let module_id = ModuleId::new(file);
+        let tree = db.symbol_tree(module_id);
+        let meta = db.module_metadata(module_id);
+        let parse = db.parse_ref(file);
+
+        for candidate in tree.methods() {
+            let Some(node) = candidate.syntax_node(parse) else {
+                continue;
+            };
+            let (kind, target, base_symbols) =
+                if let Some(change) = extract_change_and_validate(&node) {
+                    (InterceptionKind::Around, change.target, effective_base.as_ref())
+                } else if let Some(interception) = interceptor_target(&node) {
+                    (interception.kind, interception.target, weaving_base.as_ref())
+                } else {
+                    continue;
+                };
+            if !stdx::case::eq_ignore_case(&target, method.as_str()) {
+                continue;
+            }
+            let (_, interceptor_modes) =
+                candidate.preproc_modes.method_modes(&meta, &candidate.directives);
+            let applicable = if base_extension.is_none() {
+                base_symbols.is_some_and(|symbols| {
+                    find_exported_targets(
+                        symbols,
+                        &base_meta,
+                        method,
+                        kind,
+                        candidate,
+                        interceptor_modes,
+                    )
+                    .into_iter()
+                    .any(|(id, _)| target_method.is_none_or(|target_id| id == target_id))
+                })
+            } else {
+                added_base_targets.iter().any(|(earlier, earlier_modes)| {
+                    matches_interception_target(
+                        interceptor_modes,
+                        *earlier_modes,
+                        kind,
+                        candidate,
+                        earlier,
+                    )
+                    .is_some()
+                })
+            };
+            if !applicable {
+                continue;
+            }
+            sites.push(MethodInterceptionSite {
+                file_id: file,
+                method: candidate.clone(),
+                kind,
+                source_extension: Some(source_extension.clone()),
+            });
+        }
+    }
+    sites
 }
 
 fn candidate_matches_winning_owner(

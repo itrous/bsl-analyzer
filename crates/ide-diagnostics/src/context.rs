@@ -437,6 +437,11 @@ impl<'a> AnalysisContext<'a> {
         self.provider.metadata_object_roots(self.file_id, kind, name)
     }
 
+    /// Borrowed objects of this file's extension, compared with the base configuration.
+    pub fn borrowed_objects(&self) -> Option<Arc<ide_db::BorrowedObjects>> {
+        self.query(|provider| provider.borrowed_objects(self.file_id))
+    }
+
     /// The `Ext/Module.bsl` bodies of the common module `name` visible to this file —
     /// base + its own extension, each carrying whether it could be read. For
     /// diagnostics that read the module body (handler method existence/export,

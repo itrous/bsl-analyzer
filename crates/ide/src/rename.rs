@@ -306,4 +306,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn renaming_a_conditional_method_edits_every_branch_and_call() {
+        const SOURCE: &str = "#Если Сервер Тогда\n\
+            Процедура Правка()\n\
+            КонецПроцедуры\n\
+            #Иначе\n\
+            Процедура Правка()\n\
+            КонецПроцедуры\n\
+            #КонецЕсли\n\
+            Процедура Запуск()\n\
+                Правка();\n\
+            КонецПроцедуры\n";
+        let (db, file_id) = single_file(SOURCE);
+        let mut from = 0usize;
+        while let Some(at) = SOURCE[from..].find("Правка") {
+            let at = from + at;
+            from = at + "Правка".len();
+            let edits = rename(&db, file_id, TextSize::from(at as u32), "НоваяПравка")
+                .expect("conditional method is renameable");
+            assert_eq!(
+                edits.len(),
+                3,
+                "renaming from {at} must edit both conditional declarations and the call: {edits:?}"
+            );
+        }
+    }
 }

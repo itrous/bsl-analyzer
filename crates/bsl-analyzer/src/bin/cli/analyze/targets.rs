@@ -35,6 +35,13 @@ impl TargetFilter {
             Self::OnlyExternals => has_non_external_roots,
         }
     }
+
+    pub(super) fn targeted_roots(&self) -> &[PathBuf] {
+        match self {
+            Self::Paths(filter) => &filter.targeted_roots,
+            Self::OnlyExternals => &[],
+        }
+    }
 }
 
 /// Path-based filter selecting which files of the resolved project receive diagnostics
@@ -44,6 +51,10 @@ pub(super) struct PathTargetFilter {
     /// `(root_idx, walked_prefix)` pairs matched only against files yielded by the same
     /// source root, so a `..`-escaped path from another root can never match by raw prefix.
     match_prefixes: Vec<(usize, PathBuf)>,
+    /// Configured root paths directly targeted or contained within the selected targets,
+    /// resolved by deepest canonical ownership so a nested target never claims an enclosing
+    /// symlinked root.
+    targeted_roots: Vec<PathBuf>,
     /// True when at least one project source root is not fully covered by the selected
     /// targets, so the run cannot claim full-project coverage for baselines.
     narrows_project: bool,
@@ -166,10 +177,31 @@ fn build_path_target_filter(
     root_pairs: &[(&PathBuf, Option<PathBuf>)],
 ) -> PathTargetFilter {
     let mut match_prefixes = Vec::new();
+    let mut targeted_roots = Vec::new();
     for resolved_target in resolved_targets {
         for entry in walk_entries_for_resolved(resolved_target, root_pairs) {
             if !match_prefixes.contains(&entry) {
                 match_prefixes.push(entry);
+            }
+        }
+        let mut deepest_owner: Option<(usize, &PathBuf)> = None;
+        for (root, resolved_root) in root_pairs {
+            let Some(resolved_root) = resolved_root.as_deref() else { continue };
+            if stdx::path_exclusion::strip_within(resolved_root, resolved_target).is_some()
+                && !targeted_roots.contains(*root)
+            {
+                targeted_roots.push((*root).clone());
+            }
+            if stdx::path_exclusion::strip_within(resolved_target, resolved_root).is_some() {
+                let len = resolved_root.as_os_str().len();
+                if deepest_owner.is_none_or(|(best_len, _)| len >= best_len) {
+                    deepest_owner = Some((len, *root));
+                }
+            }
+        }
+        if let Some((_, owner)) = deepest_owner {
+            if !targeted_roots.contains(owner) {
+                targeted_roots.push(owner.clone());
             }
         }
     }
@@ -180,7 +212,7 @@ fn build_path_target_filter(
             })
         })
     });
-    PathTargetFilter { match_prefixes, narrows_project }
+    PathTargetFilter { match_prefixes, targeted_roots, narrows_project }
 }
 
 #[allow(

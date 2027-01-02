@@ -8,6 +8,7 @@ use std::{
 use clap::ValueEnum;
 use ide_db::metadata;
 
+mod borrowed;
 mod suppressed;
 mod targets;
 use targets::{resolve_target_filter, select_only_externals_files, TargetFilter};
@@ -1325,6 +1326,8 @@ fn analyze_salsa(
         suppressed_list.push(suppressed);
     }
 
+    borrowed::warn_unreported(&db, &config, &file_ids, target_filter.as_ref(), scope.is_some());
+    let scope_active = scope.is_some() || narrowed_by_target;
     let incomplete_files: Vec<_> = file_ids
         .iter()
         .zip(&completeness_list)
@@ -1342,8 +1345,6 @@ fn analyze_salsa(
             );
         }
     }
-
-    let scope_active = scope.is_some() || narrowed_by_target;
 
     let baseline_summary = if baseline_command.is_none() {
         let presentation_filter = scope_args.incremental || only_diagnostic.is_some();
