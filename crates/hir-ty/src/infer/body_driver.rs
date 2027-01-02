@@ -204,14 +204,25 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// The closed type of the structure `receiver` is, when it is a direct call of this module's
-    /// own function that hands over a complete key set without `field`. The call itself keeps an
-    /// open type: nothing would track the writes made through an alias of its result.
+    /// own function (or a still-closed local holding a union of such structures) that hands over a
+    /// complete key set without `field`. The call itself keeps an open type: nothing would track
+    /// the writes made through an alias of its result.
     pub(super) fn returned_structure_without_field(
         &self,
         receiver: ExprId,
         receiver_ty: TypeId,
         field: &Name,
     ) -> Option<TypeId> {
+        if let Expr::Path(_) = self.body.expr(receiver) {
+            return (self.holds_closed_returned_structure(receiver)
+                && matches!(self.db.lookup_type(receiver_ty), TypeKind::Union(_))
+                && crate::structure_returns::is_closed_structure_without_field(
+                    self.db,
+                    receiver_ty,
+                    field.as_str(),
+                ))
+            .then(|| crate::structure_returns::closed_structure_display_ty(self.db, receiver_ty));
+        }
         let Expr::Call { callee, .. } = self.body.expr(receiver) else { return None };
         if !matches!(self.body.expr_idx(*callee), Expr::Path(_)) {
             return None;
@@ -229,6 +240,17 @@ impl<'db> InferenceContext<'db> {
         crate::structure_keys::structure_projection_field(facet, field.as_str())
             .is_none()
             .then_some(display)
+    }
+
+    /// Whether this local still holds a proven-closed key set from its call site.
+    fn holds_closed_returned_structure(&self, receiver: ExprId) -> bool {
+        let Expr::Path(name) = self.body.expr(receiver) else { return false };
+        self.structure_shapes.get(&name.as_str().fold_lower()).is_some_and(|shape| {
+            shape.is_closed()
+                && shape.returned_by_callee().is_some_and(|(callee, method)| {
+                    self.confirms_returned_structure_callee(callee, method)
+                })
+        })
     }
 
     /// Whether the keys known for this local come from the function it was assigned from.

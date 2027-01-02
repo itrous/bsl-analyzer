@@ -234,8 +234,7 @@ pub(crate) fn is_structure_or_structure_union(db: &dyn HirDatabase, ty: TypeId) 
 }
 
 /// Whether `ty` is a closed `Structure`, or a non-empty union of closed `Structure` arms, where
-/// every arm lacks `field`. Checking every arm avoids flagging `?(Условие, С1, С2).А` when `С1`
-/// has `А` and `С2` does not.
+/// every arm lacks `field`.
 pub(crate) fn is_closed_structure_without_field(
     db: &dyn HirDatabase,
     ty: TypeId,
