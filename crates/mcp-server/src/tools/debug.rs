@@ -301,10 +301,18 @@ pub fn debug_wait_stop(
     timeout_secs: Option<u64>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(30));
+    // Checked before the session is taken: a deadline that overflows panics with the session
+    // locked, and every later action, `disconnect` included, would then fail until a restart.
+    if std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(McpError::invalid_params(
+            format!("timeout_secs is too large: {}", timeout.as_secs()),
+            None,
+        ));
+    }
     let mut guard = session_mutex.lock().unwrap();
     let session =
         guard.as_mut().ok_or_else(|| McpError::invalid_params("No active debug session", None))?;
-    let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(30));
     let stop = session
         .wait_for_stop(timeout)
         .map_err(|e| McpError::internal_error(format!("Error waiting for stop: {e}"), None))?;
@@ -561,5 +569,15 @@ mod tests {
         let out = format_eval(&"э".repeat(10_000), "1", "Число", 100);
         assert!(out.len() <= 100 * 4, "must stay inside the budget: {}", out.len());
         assert!(out.ends_with(EVAL_NOTE), "an expression-driven cut must be marked: {out}");
+    }
+
+    #[test]
+    fn a_wait_that_no_clock_can_hold_is_refused_before_the_session_is_taken() {
+        let session = Arc::new(Mutex::new(None));
+        let refusal = |secs| {
+            debug_wait_stop(&session, Some(secs), 6000).expect_err("there is no session").message
+        };
+        assert_eq!(refusal(u64::MAX), format!("timeout_secs is too large: {}", u64::MAX));
+        assert_eq!(refusal(86_400), "No active debug session", "a long wait is not refused");
     }
 }
