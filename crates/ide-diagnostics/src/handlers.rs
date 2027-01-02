@@ -107,6 +107,7 @@ pub mod if_else_duplicated_code_block;
 pub mod if_else_duplicated_condition;
 pub mod if_else_if_ends_with_else;
 pub mod implicit_database_read_in_cycle;
+pub mod in_subquery_field_count_mismatch;
 pub mod incorrect_line_break;
 pub mod incorrect_use_like_in_query;
 pub mod incorrect_use_of_bsp_str_template;
@@ -186,6 +187,7 @@ pub mod public_methods_description;
 pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
 pub mod query_for_update_under_managed_locks;
+pub mod query_grouping_error;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
 pub mod query_parameter_not_set;
@@ -193,9 +195,11 @@ pub mod query_parameter_source_forbidden_clause;
 pub mod query_parameter_source_without_into;
 pub mod query_parse_error;
 pub mod query_register_totals_from_main_table;
+pub mod query_temp_table_append_mismatch;
 pub mod query_temp_table_without_index;
 pub mod query_to_missing_metadata;
 pub mod query_totals_in_value_table_into;
+pub mod query_type_mismatch;
 pub mod read_only_property;
 pub mod redundant_access_to_object;
 pub mod ref_overuse;
@@ -542,6 +546,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::CommonModuleNameWords => Some(&common_module_name_words::METADATA),
         DiagnosticCode::CommonModuleVariables => Some(&common_module_variables::METADATA),
         DiagnosticCode::FullOuterJoinQuery => Some(&full_outer_join_query::METADATA),
+        DiagnosticCode::InSubqueryFieldCountMismatch => {
+            Some(&in_subquery_field_count_mismatch::METADATA)
+        }
         DiagnosticCode::IncorrectUseLikeInQuery => Some(&incorrect_use_like_in_query::METADATA),
         DiagnosticCode::JoinWithSubQuery => Some(&join_with_sub_query::METADATA),
         DiagnosticCode::JoinWithVirtualTable => Some(&join_with_virtual_table::METADATA),
@@ -578,6 +585,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryForUpdateUnderManagedLocks => {
             Some(&query_for_update_under_managed_locks::METADATA)
         }
+        DiagnosticCode::QueryGroupingError => Some(&query_grouping_error::METADATA),
         DiagnosticCode::QueryNestedFieldsByDot => Some(&query_nested_fields_by_dot::METADATA),
         DiagnosticCode::QueryOrderByDocumentDate => Some(&query_order_by_document_date::METADATA),
         DiagnosticCode::QueryParameterSourceForbiddenClause => {
@@ -587,10 +595,14 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryRegisterTotalsFromMainTable => {
             Some(&query_register_totals_from_main_table::METADATA)
         }
+        DiagnosticCode::QueryTempTableAppendMismatch => {
+            Some(&query_temp_table_append_mismatch::METADATA)
+        }
         DiagnosticCode::QueryTempTableWithoutIndex => {
             Some(&query_temp_table_without_index::METADATA)
         }
         DiagnosticCode::QueryToMissingMetadata => Some(&query_to_missing_metadata::METADATA),
+        DiagnosticCode::QueryTypeMismatch => Some(&query_type_mismatch::METADATA),
         DiagnosticCode::QueryParameterSourceWithoutInto => {
             Some(&query_parameter_source_without_into::METADATA)
         }

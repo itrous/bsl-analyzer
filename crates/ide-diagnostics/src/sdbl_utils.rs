@@ -453,6 +453,9 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
             | D::UnknownPredefinedValue { .. }
             | D::UnknownFunction { .. }
             | D::UnionFieldCountMismatch { .. }
+            | D::InSubqueryFieldCountMismatch { .. }
+            | D::TempTableAppendMismatch { .. }
+            | D::GroupingError { .. }
             | D::AmbiguousColumnRef { .. }
             | D::AmbiguousQualifiedHead { .. }
             | D::DuplicateAlias { .. }
@@ -490,6 +493,10 @@ pub(crate) fn suppressed_by_incomplete_fragment(
     }
     match diag {
         sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::InSubqueryFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::TempTableAppendMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::GroupingError { .. }
+        | sdbl_hir::SdblDiagnostic::TypeMismatch { .. }
         | sdbl_hir::SdblDiagnostic::ForUpdateUnderManagedLocks { .. }
         | sdbl_hir::SdblDiagnostic::TempTableWithoutIndex { .. }
         | sdbl_hir::SdblDiagnostic::RegisterTotalsFromMainTable { .. }
@@ -654,13 +661,26 @@ pub(crate) fn suppressed_for_rule(
         ) => cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| {
             flow.is_range_rewritten(u32::from(range.start()), u32::from(range.end()))
         }),
-        (DiagnosticCode::UnknownFieldInQuery, sdbl_hir::SdblDiagnostic::UnknownSource { .. }) => {
+        (DiagnosticCode::UnknownFieldInQuery, sdbl_hir::SdblDiagnostic::UnknownSource { .. })
+        | (DiagnosticCode::QueryGroupingError, sdbl_hir::SdblDiagnostic::GroupingError { .. })
+        | (
+            DiagnosticCode::QueryTempTableAppendMismatch,
+            sdbl_hir::SdblDiagnostic::TempTableAppendMismatch { .. },
+        )
+        | (DiagnosticCode::QueryTypeMismatch, sdbl_hir::SdblDiagnostic::TypeMismatch { .. }) => {
             cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| flow.modified_before_use)
         }
         (
             DiagnosticCode::UnionFieldCountMismatch,
             sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { parameters, .. },
         ) => !parameters.is_empty() && cache.has_union_placeholder(ctx, sdbl_id, parameters),
+        (
+            DiagnosticCode::InSubqueryFieldCountMismatch,
+            sdbl_hir::SdblDiagnostic::InSubqueryFieldCountMismatch { parameters, .. },
+        ) => {
+            cache.flow_fact(ctx, sdbl_id, file_cache).is_some_and(|flow| flow.modified_before_use)
+                || (!parameters.is_empty() && cache.has_union_placeholder(ctx, sdbl_id, parameters))
+        }
         _ => false,
     }
 }

@@ -12,30 +12,22 @@ pub type Name = SmolStr;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdblHir {
     pub select: SelectHir,
-
     pub into_table: Option<Name>,
-
+    /// True when the query appends to an existing temporary table (`ДОБАВИТЬ` / `ADD`, 8.3.25+)
+    /// rather than creating it (`ПОМЕСТИТЬ` / `INTO`).
+    pub into_append: bool,
     pub from: Vec<TableRef>,
-
     pub joins: Vec<JoinHir>,
-
     /// `lower_joins` lowers joins attached to the first `FROM` source only; when a later
     /// comma-separated source carries its own `JOIN` clauses, `from` + `joins` is not the
     /// complete source set of the query.
     pub has_unlowered_joins: bool,
-
     pub where_clause: Option<ExprHir>,
-
     pub group_by: Option<GroupByHir>,
-
     pub having: Option<ExprHir>,
-
     pub order_by: Option<OrderByHir>,
-
     pub unions: Vec<UnionHir>,
-
     pub diagnostics: Vec<SdblDiagnostic>,
-
     pub range: TextRange,
 }
 
@@ -44,6 +36,7 @@ impl SdblHir {
         Self {
             select: SelectHir::empty(),
             into_table: None,
+            into_append: false,
             from: Vec::new(),
             joins: Vec::new(),
             has_unlowered_joins: false,
@@ -258,7 +251,7 @@ impl SdblHir {
     }
 
     /// This level's own expressions: SELECT, JOIN-ON, WHERE, GROUP BY, HAVING, ORDER BY.
-    fn level_exprs(&self) -> impl Iterator<Item = &ExprHir> {
+    pub(crate) fn level_exprs(&self) -> impl Iterator<Item = &ExprHir> {
         self.select
             .fields
             .iter()

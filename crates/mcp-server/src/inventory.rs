@@ -117,7 +117,7 @@ fn fence_callers_are_exactly_classified() {
         ("graph/build/patch.rs", 1),
         ("graph/build/publish.rs", 1),
         ("graph/snapshot.rs", 1),
-        ("state/bootstrap.rs", 3),
+        ("state/bootstrap/workspace_publish.rs", 3),
         ("state/embed.rs", 4),
         ("state/mod.rs", 2),
         ("workspace_lease.rs", 1),
@@ -401,12 +401,17 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The boot's publication takes the engine for one attempt at a time; the pause between
     // lease attempts is not held under it, which is why this wait is the owner's and bounded
     // by the attempt rather than by a foreign lease holder.
-    ("state/bootstrap.rs", "publish_engine_with_retry", "acquire_for_owner(", Waiting::Owner),
-    ("state/bootstrap.rs", "finish_initialization", "acquire_for_owner(", Waiting::Owner),
+    (
+        "state/bootstrap/workspace_publish.rs",
+        "publish_engine_with_retry",
+        "acquire_for_owner(",
+        Waiting::Owner,
+    ),
+    ("state/bootstrap/reference.rs", "finish_initialization", "acquire_for_owner(", Waiting::Owner),
     // The one uncancellable hold, taken only by the reference profile's own shutdown.
-    ("state/bootstrap.rs", "shutdown", "take_for_shutdown(", Waiting::OwnProtocol),
+    ("state/bootstrap/reference.rs", "shutdown", "take_for_shutdown(", Waiting::OwnProtocol),
     // Waits for the reference worker's own completion event, notified when that worker ends.
-    ("state/bootstrap.rs", "join_worker", ".wait(", Waiting::OwnProtocol),
+    ("state/bootstrap/reference.rs", "join_worker", ".wait(", Waiting::OwnProtocol),
     ("state/embed.rs", "kick_context_reembed", "acquire_for_owner(", Waiting::Owner),
     (
         "state/embed.rs",

@@ -242,7 +242,8 @@ fn query_content(p: &mut Parser, seen_order_by: bool) -> bool {
         selected_fields(p);
 
         eat_query_extensions(p);
-        if at_sdbl_keyword(p, "INTO", "ПОМЕСТИТЬ") {
+        if at_sdbl_keyword(p, "INTO", "ПОМЕСТИТЬ") || at_sdbl_keyword(p, "ADD", "ДОБАВИТЬ")
+        {
             into_clause(p);
         }
 
@@ -306,6 +307,7 @@ fn selected_field(p: &mut Parser) {
         expressions::expression(p);
 
         let at_expected_position = at_sdbl_keyword(p, "AS", "КАК")
+            || at_temp_table_append_after_field(p)
             || at_an_implicit_alias_outside_join(p)
             || p.at(T![Comma])
             || p.at(T![Semicolon])
@@ -318,7 +320,9 @@ fn selected_field(p: &mut Parser) {
         }
     }
 
-    if at_sdbl_keyword(p, "AS", "КАК") || at_an_implicit_alias_outside_join(p) {
+    if at_sdbl_keyword(p, "AS", "КАК")
+        || (at_an_implicit_alias_outside_join(p) && !at_temp_table_append_after_field(p))
+    {
         selected_field_alias(p);
     }
 
@@ -540,19 +544,27 @@ fn at_a_keyword_kind_refused_as_alias(p: &Parser) -> bool {
     )
 }
 
+fn at_temp_table_append_after_field(p: &mut Parser) -> bool {
+    at_sdbl_keyword(p, "ADD", "ДОБАВИТЬ") && p.ahead(1, super::at_field_name)
+}
+
 fn into_clause(p: &mut Parser) {
     let m = p.start();
-
-    eat_sdbl_keyword(p, "INTO", "ПОМЕСТИТЬ");
-
+    let is_append = at_sdbl_keyword(p, "ADD", "ДОБАВИТЬ");
+    let _ = if is_append {
+        eat_sdbl_keyword(p, "ADD", "ДОБАВИТЬ")
+    } else {
+        eat_sdbl_keyword(p, "INTO", "ПОМЕСТИТЬ")
+    };
     if super::at_field_name(p) {
         let table_m = p.start();
         p.bump();
         table_m.complete(p, NodeKind::SdblTempTableName);
+    } else if is_append {
+        p.error_custom("ожидалось имя временной таблицы после 'ДОБАВИТЬ' / 'ADD'");
     } else {
         p.error_custom("ожидалось имя временной таблицы после 'ПОМЕСТИТЬ' / 'INTO'");
     }
-
     m.complete(p, NodeKind::SdblIntoClause);
 }
 
@@ -893,23 +905,13 @@ fn query_extension(p: &mut Parser) {
 
 fn where_clause(p: &mut Parser) {
     let m = p.start();
-
     eat_sdbl_keyword(p, "WHERE", "ГДЕ");
-
     p.within_field_names(expressions::logical_expression);
-
     m.complete(p, NodeKind::SdblWhereClause);
 }
 
 pub(super) fn is_clause_keyword(p: &Parser) -> bool {
-    at_sdbl_keyword(p, "SELECT", "ВЫБРАТЬ")
-        || at_sdbl_keyword(p, "FROM", "ИЗ")
-        || at_sdbl_keyword(p, "WHERE", "ГДЕ")
-        || at_sdbl_keyword(p, "GROUP", "СГРУППИРОВАТЬ")
-        || at_sdbl_keyword(p, "HAVING", "ИМЕЮЩИЕ")
-        || at_sdbl_keyword(p, "ORDER", "УПОРЯДОЧИТЬ")
-        || at_sdbl_keyword(p, "UNION", "ОБЪЕДИНИТЬ")
-        || at_sdbl_keyword(p, "INTO", "ПОМЕСТИТЬ")
+    is_body_clause_keyword(p)
         || at_sdbl_keyword(p, "ON", "ПО")
         || at_sdbl_keyword(p, "FOR", "ДЛЯ")
         || at_sdbl_keyword(p, "INDEX", "ИНДЕКСИРОВАТЬ")
@@ -1680,5 +1682,36 @@ mod tests {
         );
 
         assert!(text.contains("SDBL_TABLE_REF"), "Expected SDBL_TABLE_REF.\nTree: {}", text);
+    }
+
+    #[test]
+    fn test_temp_table_add_ru_and_en() {
+        for input in [
+            "ВЫБРАТЬ 1 КАК Код, 2 КАК Сумма ПОМЕСТИТЬ ВТ; ВЫБРАТЬ 3 КАК Код, 4 КАК Сумма ДОБАВИТЬ ВТ",
+            "ВЫБРАТЬ Т.Код ДОБАВИТЬ ВТ ИЗ Таблица КАК Т",
+            "SELECT 1 AS Code INTO TT; SELECT 2 AS Code ADD TT",
+            "ВЫБРАТЬ 1 КАК Добавить ИЗ Таблица",
+            "SELECT 1 AS Code INTO TT; SELECT Add.Code FROM TT Add",
+            "SELECT 1 AS Code INTO TT; SELECT Add.Code FROM TT AS Add",
+            "ВЫБРАТЬ 1 Добавить ИЗ Таблица",
+            "ВЫБРАТЬ 1 Добавить, 2 КАК Б ИЗ Таблица",
+            "ВЫБРАТЬ Добавить ИЗ Таблица",
+            "SELECT 1 Add",
+            "ВЫБРАТЬ 1 Добавить;",
+            "SELECT 1 AS X, 2 Add",
+        ] {
+            let parse = parse_sdbl(input);
+            assert!(
+                parse.errors().is_empty(),
+                "expected no parse errors for `{input}`, got {:?}",
+                parse.errors()
+            );
+        }
+
+        let missing_name = parse_sdbl("ВЫБРАТЬ 1 КАК Код ДОБАВИТЬ;");
+        assert!(
+            !missing_name.errors().is_empty(),
+            "expected parse error when table name is missing after ДОБАВИТЬ"
+        );
     }
 }

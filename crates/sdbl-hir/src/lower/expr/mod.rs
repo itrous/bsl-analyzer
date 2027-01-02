@@ -5,6 +5,7 @@ mod predicates;
 mod query_functions;
 
 pub(super) use predicates::has_direct_token;
+pub(in crate::lower) use query_functions::parse_compatibility_version;
 
 use crate::diagnostics::SdblDiagnostic;
 use crate::hir::ExprHir;
@@ -138,16 +139,18 @@ impl LoweringContext<'_> {
 
         // `Алиас.Поле.ПодПоле…`: navigate through reference-typed fields so the
         // projected column carries the final attribute type, not the reference
-        // type stopped at the first hop. The first hop above stays authoritative
-        // for field-existence diagnostics; nested resolution only refines `ty`.
+        // type stopped at the first hop. When nested resolution fails or hits the
+        // depth limit (`SdblType::Error`), degrade to `Unknown` so the first-hop
+        // ambiguity path below never reports a false `AmbiguousColumnRef`.
         if !inline_ref_chain && parts.len() >= 3 {
-            if let Some(alias) = table_alias_str {
-                let chain: Vec<String> = parts[1..].iter().map(|n| n.to_string()).collect();
-                let nested = self.scope.resolve_nested_field_type(alias, &chain);
-                if !nested.is_unknown_or_error() {
-                    ty = nested;
+            let nested = match table_alias_str {
+                Some(alias) => {
+                    let chain: Vec<String> = parts[1..].iter().map(|n| n.to_string()).collect();
+                    self.scope.resolve_nested_field_type(alias, &chain)
                 }
-            }
+                None => SdblType::Unknown,
+            };
+            ty = if matches!(nested, SdblType::Error) { SdblType::Unknown } else { nested };
         }
 
         tracing::debug!(
@@ -406,11 +409,10 @@ impl LoweringContext<'_> {
             }
         }
 
-        let (value, ty) = if text.starts_with('"') || text.starts_with('\'') {
-            (
-                LiteralValue::String(text.trim_matches(|c| c == '"' || c == '\'').to_string()),
-                SdblType::string(),
-            )
+        let (value, ty) = if text.starts_with('"') {
+            (LiteralValue::String(text.trim_matches('"').to_string()), SdblType::string())
+        } else if text.starts_with('\'') {
+            (LiteralValue::String(text.trim_matches('\'').to_string()), SdblType::DateTime)
         } else if stdx::case::eq_ignore_case(&text, "true")
             || stdx::case::eq_ignore_case(&text, "истина")
         {
@@ -933,14 +935,16 @@ fn is_index_by_sets(call: &syntax::SyntaxNode, name: &str) -> bool {
             .is_some_and(|ancestor| ancestor.kind() == SyntaxKind::SDBL_INDEX_BY)
 }
 
-fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
+pub(super) fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
     let folded: String = name.chars().map(stdx::case::fold_case).collect();
     match folded.as_str() {
         "число" | "number" => SdblType::Number {
             precision: decimals.first().and_then(|n| u8::try_from(*n).ok()),
             scale: decimals.get(1).and_then(|n| u8::try_from(*n).ok()),
         },
-        "строка" | "string" => SdblType::String { length: decimals.first().copied() },
+        "строка" | "string" => {
+            SdblType::String { length: Some(decimals.first().copied().unwrap_or(0)) }
+        }
         "дата" | "date" => SdblType::Date,
         "булево" | "boolean" => SdblType::Boolean,
         _ => SdblType::Unknown,

@@ -272,6 +272,61 @@ pub fn strip_directives(body: &SyntaxNode) -> (String, Vec<Segment>) {
     (text, segments)
 }
 
+/// The module text with the directives of its `&ИзменениеИКонтроль` methods blanked out:
+/// the markers and the `#Удаление` blocks become spaces of the same length, line breaks
+/// stay, and so does the inserted code. Every position therefore still addresses the
+/// extension source. Comes with the ranges of the methods that insert code; `None` when no
+/// method has directives to blank.
+pub(crate) fn blank_directives(root: &SyntaxNode) -> Option<(String, Vec<TextRange>)> {
+    let source = root.text().to_string();
+    let mut text = String::with_capacity(source.len());
+    let mut inserting = Vec::new();
+    let mut changed = false;
+    for method in root
+        .descendants()
+        .filter(|n| matches!(n.kind(), SyntaxKind::PROCEDURE_DEF | SyntaxKind::FUNCTION_DEF))
+        .filter(|method| extract_change_and_validate(method).is_some())
+    {
+        let Some(body) = method.children().find(|n| n.kind() == SyntaxKind::STMT_LIST) else {
+            continue;
+        };
+        // A recovered CST can nest a method inside `#Если` within an outer method's body;
+        // once the outer body has been processed, its nested descendants are already emitted.
+        if usize::from(body.text_range().start()) < text.len() {
+            continue;
+        }
+        let (stripped, kept) = strip_directives(&body);
+        let has_inserted = kept.iter().any(|run| run.origin == Origin::Inserted);
+        if !has_inserted && stripped.len() == usize::from(body.text_range().len()) {
+            continue;
+        }
+        changed = true;
+        if has_inserted {
+            inserting.push(method.text_range());
+        }
+        text.push_str(&source[text.len()..usize::from(body.text_range().start())]);
+        for run in kept {
+            blank_up_to(&mut text, &source, run.ext.start());
+            text.push_str(&source[run.ext]);
+        }
+        blank_up_to(&mut text, &source, body.text_range().end());
+    }
+    if !changed {
+        return None;
+    }
+    text.push_str(&source[text.len()..]);
+    Some((text, inserting))
+}
+
+fn blank_up_to(text: &mut String, source: &str, end: TextSize) {
+    for c in source[text.len()..usize::from(end)].chars() {
+        match c {
+            '\n' | '\r' => text.push(c),
+            _ => text.extend(std::iter::repeat_n(' ', c.len_utf8())),
+        }
+    }
+}
+
 fn emit(
     text: &mut String,
     segments: &mut Vec<Segment>,
@@ -314,6 +369,74 @@ mod tests {
             (Some("MyExt".into()), PathBuf::from("/proj/src/cfe/MyExt")),
             (Some("Other".into()), PathBuf::from("/proj/src/cfe/Other")),
         ]
+    }
+
+    #[test]
+    fn blanked_directives_leave_every_remaining_byte_in_place() {
+        let plain = "Процедура Сосед()\n\tВызов();\nКонецПроцедуры\n";
+        let source = format!(
+            "{plain}&ИзменениеИКонтроль(\"М\")\nПроцедура Расш_М()\r\n\
+             \tОсталось();\n\
+             \t#Удаление\n\tУдалено(); // след\n\t#КонецУдаления\n\
+             \t#Вставка\n\tВставлено();\n\t#КонецВставки\n\
+             КонецПроцедуры\n{plain}"
+        );
+        let root = parser::parse(&source).syntax_node();
+        let (text, inserting) = blank_directives(&root).expect("the method inserts code");
+
+        assert_eq!(text.len(), source.len());
+        assert!(!text.contains('#') && !text.contains("Удалено") && !text.contains("след"));
+        for kept in ["Расш_М()\r\n", "Осталось();", "Вставлено();"] {
+            assert_eq!(text.find(kept), source.find(kept), "{kept}");
+        }
+        assert_eq!(text.matches('\n').count(), source.matches('\n').count());
+        assert!(text.starts_with(plain) && text.ends_with(plain));
+        let [method] = inserting.as_slice() else { panic!("one method inserts: {inserting:?}") };
+        assert!(source[*method].contains("Расш_М"), "{}", &source[*method]);
+    }
+
+    #[test]
+    fn deletion_only_directives_are_blanked_without_inserting_methods() {
+        let source = "&ИзменениеИКонтроль(\"М\")\nПроцедура Расш_М()\n\
+                      \t#Удаление\n\tА();\n\t#КонецУдаления\n\
+                      \tОсталось();\nКонецПроцедуры\n";
+        let root = parser::parse(source).syntax_node();
+        let (text, inserting) = blank_directives(&root).expect("deletion directives are blanked");
+        assert!(inserting.is_empty());
+        assert_eq!(text.len(), source.len());
+        assert!(!text.contains('#') && !text.contains("А();"));
+        assert_eq!(text.find("Осталось();"), source.find("Осталось();"));
+    }
+
+    #[test]
+    fn directives_without_inserted_code_are_not_blanked() {
+        let body = |annotation: &str, body: &str| {
+            format!("{annotation}\nПроцедура Расш_М()\n{body}\nКонецПроцедуры\n")
+        };
+        let insertion = "#Вставка\nА();\n#КонецВставки";
+        for source in [
+            body("&ИзменениеИКонтроль(\"М\")", "А();"),
+            // Unbalanced markers: nothing says where the insertion ends.
+            body("&ИзменениеИКонтроль(\"М\")", "#Вставка\nА();"),
+            // The markers mean nothing outside a change-and-validate method.
+            body("&Вместо(\"М\")", insertion),
+            body("&ИзменениеИКонтроль", insertion),
+        ] {
+            assert_eq!(blank_directives(&parser::parse(&source).syntax_node()), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn nested_change_and_validate_methods_do_not_panic() {
+        let source = "&ИзменениеИКонтроль(\"А\")\nПроцедура Р_А()\n\
+                      #Вставка\nА();\n#КонецВставки\n\
+                      #Если Сервер Тогда\n\
+                      &ИзменениеИКонтроль(\"Б\")\nПроцедура Р_Б()\n\
+                      #Вставка\nБ();\n#КонецВставки\n\
+                      КонецПроцедуры\n#КонецЕсли\nКонецПроцедуры\n";
+        let root = parser::parse(source).syntax_node();
+        let (text, _) = blank_directives(&root).expect("outer method inserts code");
+        assert_eq!(text.len(), source.len());
     }
 
     #[test]

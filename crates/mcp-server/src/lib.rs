@@ -3925,7 +3925,7 @@ mod tool_descriptions {
             it (already bounded by `limit`), not the configuration-wide match count.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned platform-reference hits (default 10, max 50).
+              - limit: Cap on returned platform-reference hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query for the selected search action.
@@ -4017,7 +4017,7 @@ mod tool_descriptions {
             platform API documentation by keyword or meaning. For project code search use the
             workspace profile's `search`; for one platform member's signature use `syntax_help`.
             Actions: `find_docs` / `search_docs` — doc search (`query` required; `limit` default 10,
-            max 50); `list_platform` — exact built-in entity listing; `status` — index readiness.
+            minimum 1, max 50); `list_platform` — exact built-in entity listing; `status` — index readiness.
             While the index warms up a doc search returns a retry
             envelope. Hits arrive twice: a listing for people in the text block, and the same hits
             in `structuredContent` — `{schema_version, hits: [{rank, score, path, line_start,
@@ -4027,7 +4027,7 @@ mod tool_descriptions {
             comparable within one response, meaningless across searches or backends.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned hits (default 10, max 50).
+              - limit: Cap on returned hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query.
@@ -5147,6 +5147,99 @@ mod platform_catalog_calls {
             .to_owned()
     }
 
+    /// "No results found" must mean that the index has none, so a search for zero hits is refused,
+    /// in every action that takes a limit and in all profiles, without touching the reference cache
+    /// or letting a failed reference lifecycle mask invalid parameters.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_zero_hits_is_refused() {
+        let is_zero_limit_error = |answer: &Result<CallToolResult, McpError>| {
+            answer.as_ref().is_err_and(|e| {
+                e.code == rmcp::model::ErrorCode::INVALID_PARAMS
+                    && e.message == "limit must be at least 1"
+            })
+        };
+
+        // Controlled in-memory fixtures avoid spawning `bsl-search-reference-init` against the
+        // user's disk cache when valid `limit` values proceed past parameter validation.
+        let ref_state = crate::state::test_support::payload_reference_state(
+            None,
+            crate::state::SemanticRuntimeStatus::Disabled,
+        );
+        let ws_state = crate::state::test_support::payload_workspace_reference_state(&ref_state);
+        let workspace = McpServer::new(McpProfile::Workspace, ws_state);
+        let reference = McpServer::new(McpProfile::Reference, ref_state.clone());
+        let lite = McpServer::new(McpProfile::Lite, ref_state);
+
+        for action in ["search_code", "find_docs", "search_docs"] {
+            for (limit, refused) in [(json!(0), true), (json!(1), false), (json!(null), false)] {
+                let call = json!({"action": action, "query": "Массив", "limit": limit});
+                let params = serde_json::from_value(call.clone()).unwrap();
+                let mut answers =
+                    vec![workspace.workspace_search(Parameters(params), token()).await];
+                if action != "search_code" {
+                    let params = serde_json::from_value(call.clone()).unwrap();
+                    answers.push(reference.reference_search(Parameters(params), token()).await);
+                    answers.push(lite.lite_search(Parameters(call), token()).await);
+                }
+                for answer in &answers {
+                    assert_eq!(is_zero_limit_error(answer), refused, "{action} with limit {limit}");
+                }
+            }
+        }
+        workspace.shutdown();
+        reference.shutdown();
+        lite.shutdown();
+
+        // A rejected `limit: 0` on a cold workspace must not start background reference loading.
+        let cold_workspace = workspace_server();
+        assert!(matches!(
+            cold_workspace.state.reference_lifecycle(),
+            crate::state::ReferenceSearchLifecycle::Uninitialized
+        ));
+        for action in ["find_docs", "search_docs"] {
+            let call = json!({"action": action, "query": "Массив", "limit": 0});
+            let params = serde_json::from_value(call).unwrap();
+            let answer = cold_workspace.workspace_search(Parameters(params), token()).await;
+            assert!(is_zero_limit_error(&answer), "cold workspace {action} with limit 0");
+            assert!(
+                matches!(
+                    cold_workspace.state.reference_lifecycle(),
+                    crate::state::ReferenceSearchLifecycle::Uninitialized
+                ),
+                "rejected {action} with limit 0 must not start reference loading",
+            );
+        }
+        cold_workspace.shutdown();
+
+        // A failed reference index must not mask `limit: 0` with an internal error.
+        let failed_ref = crate::state::test_support::payload_failed_reference_state(
+            "project_config_error",
+            "broken config",
+        );
+        let failed_ws = crate::state::test_support::payload_workspace_reference_state(&failed_ref);
+        let workspace = McpServer::new(McpProfile::Workspace, failed_ws);
+        let reference = McpServer::new(McpProfile::Reference, failed_ref.clone());
+        let lite = McpServer::new(McpProfile::Lite, failed_ref);
+        for action in ["find_docs", "search_docs"] {
+            let call = json!({"action": action, "query": "Массив", "limit": 0});
+            let ws_params = serde_json::from_value(call.clone()).unwrap();
+            let ref_params = serde_json::from_value(call.clone()).unwrap();
+            for (profile, answer) in [
+                ("workspace", workspace.workspace_search(Parameters(ws_params), token()).await),
+                ("reference", reference.reference_search(Parameters(ref_params), token()).await),
+                ("lite", lite.lite_search(Parameters(call), token()).await),
+            ] {
+                assert!(
+                    is_zero_limit_error(&answer),
+                    "failed {profile} {action} with limit 0: {answer:?}"
+                );
+            }
+        }
+        workspace.shutdown();
+        reference.shutdown();
+        lite.shutdown();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_catalog_calls_answer_what_the_functions_answer_for_the_arguments_sent() {
         let workspace = workspace_server();
@@ -5275,6 +5368,33 @@ mod platform_catalog_calls {
         ] {
             let minimum = schema["properties"]["limit"]["minimum"].as_u64();
             assert_eq!(minimum, Some(1), "{name}.limit schema must have minimum: 1: {schema}");
+        }
+        for (name, schema) in [
+            (
+                "workspace_search",
+                serde_json::to_value(schemars::schema_for!(WorkspaceSearchParams)).unwrap(),
+            ),
+            (
+                "reference_search",
+                serde_json::to_value(schemars::schema_for!(ReferenceSearchParams)).unwrap(),
+            ),
+        ] {
+            let branches = schema["oneOf"]
+                .as_array()
+                .or_else(|| schema["anyOf"].as_array())
+                .unwrap_or_else(|| panic!("{name} schema must list action variants: {schema}"));
+            let mut checked = 0;
+            for branch in branches {
+                if let Some(limit) = branch["properties"].get("limit") {
+                    assert_eq!(
+                        limit["minimum"].as_u64(),
+                        Some(1),
+                        "{name} variant limit schema must have minimum: 1: {branch}"
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked >= 2, "{name} schema must declare limit on search variants: {schema}");
         }
     }
 }

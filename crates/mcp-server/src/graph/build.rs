@@ -7087,6 +7087,115 @@ extensions = [
         }
     }
 
+    /// What a `#Вставка` block calls and reads is kept current like the rest of the module: a
+    /// callee that appears finds the inserted call waiting for it, and an edit that brings the
+    /// block or takes it away patches the graph into what a full build gives.
+    #[test]
+    fn inserted_code_is_patched_like_the_rest_of_its_module() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("bsl-analyzer.toml"),
+            "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+        )
+        .unwrap();
+        for config in ["cf", "cfe"] {
+            write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+        }
+        write_catalog(&root.join("cf"), "Склады", 1);
+        let method = |name: &str| format!("Процедура {name}() Экспорт\nКонецПроцедуры\n");
+        let inserted = "#Вставка\nЯдро.Новая();\nЯдро.Новая();\n\
+                        З = Новый Запрос(\"ВЫБРАТЬ С.Ссылка ИЗ Справочник.Склады КАК С\");\n\
+                        #КонецВставки\n#Удаление\nЯдро.Старая();\n#КонецУдаления\n";
+        let extension = |block: &str| {
+            format!("&ИзменениеИКонтроль(\"М\")\nПроцедура Р_М()\n{block}КонецПроцедуры\n")
+        };
+        write_common_module(&root.join("cf"), "Ядро", true, &method("Старая"));
+        write_common_module(&root.join("cf"), "Общий", true, &method("М"));
+        write_common_module(&root.join("cfe"), "Общий", true, &extension(inserted));
+
+        let meta = || crate::graph_db::GraphMeta {
+            revision: 1,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: 0,
+            built_at: "t".to_string(),
+            publication_id: "test-1".to_owned(),
+        };
+        let database = |name: &str| root.join(".build").join(name);
+        let module = |config: &str, name: &str| {
+            root.join(format!("{config}/CommonModules/{name}/Ext/Module.bsl"))
+                .canonicalize()
+                .unwrap()
+        };
+        let edges_of_the_method = |name: &str| -> Vec<String> {
+            let (_, edges, _, _) = dump_data(&database(name));
+            edges.into_iter().filter(|edge| edge.contains("Общий/Р_М")).collect()
+        };
+        fs::create_dir_all(root.join(".build")).unwrap();
+        build_whole_graph(root, &database("before.db"), 1, &meta()).expect("pre build");
+        let before = edges_of_the_method("before.db");
+        assert!(
+            matches!(before.as_slice(), [read] if read.contains("mdo/Catalog/Склады")),
+            "{before:?}"
+        );
+
+        let (core, changing) = (module("cf", "Ядро"), module("cfe", "Общий"));
+        write_common_module(
+            &root.join("cf"),
+            "Ядро",
+            true,
+            &[method("Старая"), method("Новая")].concat(),
+        );
+        let profiles = recompute_profiles_for_test(root, std::slice::from_ref(&core)).unwrap();
+        let key = core.to_string_lossy().into_owned();
+        let project = crate::graph::ProjectSnapshot::load(root);
+        let callers = crate::graph_db::caller_delta_plan(
+            &database("before.db"),
+            &[(key.as_str(), &profiles[&key])],
+            project.search_roots.as_ref(),
+        )
+        .unwrap()
+        .expect("a new method keeps the update incremental");
+        assert_eq!(callers, std::slice::from_ref(&changing));
+
+        for (from, to, block, changed) in [
+            ("before.db", "called.db", inserted, vec![core, changing.clone()]),
+            ("called.db", "plain.db", "", vec![changing.clone()]),
+            ("plain.db", "again.db", inserted, vec![changing]),
+        ] {
+            write_common_module(&root.join("cfe"), "Общий", true, &extension(block));
+            update_bodies_for_test(root, &database(from), &database(to), &changed, 1, &meta())
+                .unwrap();
+            let full = database(&format!("full-{to}"));
+            build_whole_graph(root, &full, usize::MAX, &meta()).expect("full rebuild");
+            assert_eq!(dump_data(&database(to)), dump_data(&full), "{to}");
+        }
+        assert_eq!(edges_of_the_method("plain.db"), Vec::<String>::new());
+        assert_eq!(dump_data(&database("again.db")), dump_data(&database("called.db")));
+
+        let answer = GraphDb::open(&database("again.db"))
+            .unwrap()
+            .neighbors(
+                &asking_for_call_sites("method/ext/Р/common/Общий/Р_М", ide::Direction::Out),
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        let mut edges: Vec<_> = answer
+            .edges
+            .iter()
+            .map(|edge| (edge.to.as_deref(), edge.kind, edge.call_sites_total))
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            [
+                (Some("mdo/Catalog/Склады"), "query_ref", None),
+                (Some("method/common/Ядро/Новая"), "call", Some(2)),
+            ]
+        );
+    }
+
     /// Empty or NUL-containing `&Вместо(...)` targets must not leak into `unresolved_calls`, and
     /// overwriting an ordinary call span with `ПродолжитьВызов()` must not confirm that edge.
     #[test]
