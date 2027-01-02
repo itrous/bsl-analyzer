@@ -697,6 +697,17 @@ mod tests {
     }
 
     #[test]
+    fn hit_limit_defaults_clamps_and_refuses_zero() {
+        assert_eq!(hit_limit(None).unwrap(), 10);
+        assert_eq!(hit_limit(Some(1)).unwrap(), 1);
+        assert_eq!(hit_limit(Some(50)).unwrap(), 50);
+        assert_eq!(hit_limit(Some(51)).unwrap(), 50);
+        let err = hit_limit(Some(0)).unwrap_err();
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(err.message, "limit must be at least 1");
+    }
+
+    #[test]
     fn identity_mismatch_note_surfaces_the_carried_actionable_message() {
         let message = "semantic skipped: this baseline was indexed with model 'a' (dim 768), \
                        but the reader is configured with model 'b' (dim 1024); set \
