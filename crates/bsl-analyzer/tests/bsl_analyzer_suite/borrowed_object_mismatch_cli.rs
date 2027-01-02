@@ -726,6 +726,34 @@ fn targeted_extension_without_modules_and_colliding_legacy_names_still_warn() {
             );
         }
 
+        // File-scoped run without `--target` when the nested module is walked through the
+        // enclosing root symlink (`alias/inner/Module.bsl`) must still resolve ownership to
+        // `Inner` rather than warning about `Outer`.
+        let output = Command::new(env!("CARGO_BIN_EXE_bsl-analyzer-app"))
+            .current_dir(dir.path())
+            .args([
+                "analyze",
+                "-s",
+                ".",
+                "--incremental",
+                "--changed-files",
+                "alias/inner/Module.bsl",
+                "--format",
+                "jsonl",
+                "--only-diagnostic",
+                CODE,
+            ])
+            .env("BSL_LOG", "error")
+            .env_remove("ONEC_CONFIGURATIONS_ROOT")
+            .output()
+            .expect("failed to run the analyzer");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            !stderr.contains("borrowed objects of extension 'Outer'"),
+            "root-symlinked path to nested module should not warn about Outer: {stderr}"
+        );
+
         // A file-scoped run (`--changed-files`) where the nested module is itself a symlink to a
         // file inside the enclosing extension must still keep ownership on `Inner` rather than
         // warning about `Outer`.

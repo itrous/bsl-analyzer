@@ -548,58 +548,14 @@ fn overlay_matches_target(
     }
 }
 
-/// Whether `overlay` declares any non-adopted descendant (directly or nested inside an adopted
-/// container) whose full name matches any failing declaration in `problems`.
-fn overlay_may_provide_problem(
-    overlay: &Declaration,
-    owner_name: &str,
-    problems: &[(String, BorrowedObjectProblem)],
-) -> bool {
-    overlay.children.iter().any(|(ov_kind, ov_child)| {
-        let ov_full = child_name(owner_name, *ov_kind, &ov_child.name);
-        if ov_child.belonging != ObjectBelonging::Adopted
-            && problems.iter().any(|(prob_name, _)| stdx::case::eq_ignore_case(prob_name, &ov_full))
-        {
-            return true;
-        }
-        overlay_may_provide_problem(ov_child, &ov_full, problems)
-    })
-}
-
-fn compare_against_target(
+fn compare_children(
     borrowed: &Declaration,
-    (target_layer, target): (usize, &Declaration),
-    declared: &[(usize, &Declaration)],
-    ctx: &mut SliceOverlayCtx<'_>,
-    full_name: String,
+    contributors: &[(usize, &Declaration)],
+    layer_visible: &[&[usize]],
+    full_name: &str,
     problems: &mut Vec<(String, BorrowedObjectProblem)>,
     unknown_belonging: &mut bool,
 ) {
-    if target.name != borrowed.name {
-        let base_name = target.name.clone();
-        problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
-    }
-
-    if !borrowed.children.iter().any(|(_, child)| child.belonging != ObjectBelonging::Own) {
-        return;
-    }
-
-    let mut contributors: Vec<(usize, &Declaration)> = vec![(target_layer, target)];
-    let mut ambiguous_overlays: Vec<&Declaration> = Vec::new();
-    for &(ov_layer, candidate) in declared {
-        if candidate.belonging != ObjectBelonging::Adopted
-            || candidate.children.is_empty()
-            || !ctx.layer_visible[ov_layer].contains(&target_layer)
-        {
-            continue;
-        }
-        match overlay_matches_target((ov_layer, candidate), (target_layer, target), declared, ctx) {
-            OverlayMatch::Attach => contributors.push((ov_layer, candidate)),
-            OverlayMatch::Skip => {}
-            OverlayMatch::Ambiguous => ambiguous_overlays.push(candidate),
-        }
-    }
-
     for (kind, child) in &borrowed.children {
         match child.belonging {
             ObjectBelonging::Own => continue,
@@ -628,30 +584,81 @@ fn compare_against_target(
                     && sibling.uuid == child.extends
             })
             .map(|sibling| sibling.name.as_str());
-        let name = child_name(&full_name, *kind, &child.name);
-        let mut child_problems = Vec::new();
-        compare(
-            child,
-            &named,
-            ctx.layer_visible,
-            renamed,
-            name,
-            &mut child_problems,
-            unknown_belonging,
-        );
+        let name = child_name(full_name, *kind, &child.name);
+        compare(child, &named, layer_visible, renamed, name, problems, unknown_belonging);
         if *unknown_belonging {
             return;
         }
-        if !child_problems.is_empty()
-            && ambiguous_overlays
-                .iter()
-                .any(|ov| overlay_may_provide_problem(ov, &full_name, &child_problems))
+    }
+}
+
+fn compare_against_target(
+    borrowed: &Declaration,
+    (target_layer, target): (usize, &Declaration),
+    declared: &[(usize, &Declaration)],
+    ctx: &mut SliceOverlayCtx<'_>,
+    full_name: String,
+    problems: &mut Vec<(String, BorrowedObjectProblem)>,
+    unknown_belonging: &mut bool,
+) {
+    if target.name != borrowed.name {
+        let base_name = target.name.clone();
+        problems.push((full_name.clone(), BorrowedObjectProblem::LetterCase { base_name }));
+    }
+
+    if !borrowed.children.iter().any(|(_, child)| child.belonging != ObjectBelonging::Own) {
+        return;
+    }
+
+    let mut contributors: Vec<(usize, &Declaration)> = vec![(target_layer, target)];
+    let mut ambiguous_overlays: Vec<(usize, &Declaration)> = Vec::new();
+    for &(ov_layer, candidate) in declared {
+        if candidate.belonging != ObjectBelonging::Adopted
+            || candidate.children.is_empty()
+            || !ctx.layer_visible[ov_layer].contains(&target_layer)
         {
+            continue;
+        }
+        match overlay_matches_target((ov_layer, candidate), (target_layer, target), declared, ctx) {
+            OverlayMatch::Attach => contributors.push((ov_layer, candidate)),
+            OverlayMatch::Skip => {}
+            OverlayMatch::Ambiguous => ambiguous_overlays.push((ov_layer, candidate)),
+        }
+    }
+
+    let mut child_problems = Vec::new();
+    compare_children(
+        borrowed,
+        &contributors,
+        ctx.layer_visible,
+        &full_name,
+        &mut child_problems,
+        unknown_belonging,
+    );
+    if *unknown_belonging {
+        return;
+    }
+    if !child_problems.is_empty() && !ambiguous_overlays.is_empty() {
+        // Re-evaluate children with ambiguous overlays provisionally attached: if that changes
+        // the outcome (or becomes indeterminate), the missing declaration may actually come from
+        // an ambiguous overlay, so report unchecked instead of a false mismatch.
+        contributors.extend(ambiguous_overlays);
+        let mut alt_problems = Vec::new();
+        let mut alt_unknown = false;
+        compare_children(
+            borrowed,
+            &contributors,
+            ctx.layer_visible,
+            &full_name,
+            &mut alt_problems,
+            &mut alt_unknown,
+        );
+        if alt_unknown || alt_problems != child_problems {
             *unknown_belonging = true;
             return;
         }
-        problems.extend(child_problems);
     }
+    problems.extend(child_problems);
 }
 
 fn child_name(owner: &str, kind: ChildKind, name: &str) -> String {
@@ -711,12 +718,45 @@ fn carrier(modules: &[(PathBuf, FileId)], descriptor: &Path) -> Option<FileId> {
         .map(|(_, file)| *file)
 }
 
+/// Resolve the owning root slot for `path`, re-spelling any matched symlinked root prefix to its
+/// canonical root path so a path walked through an enclosing symlinked root (`alias/inner/M.bsl`)
+/// still resolves to a nested registered root (`ext/inner`) without following symlinks inside the
+/// target root (such as a symlinked `.bsl` file or subdirectory).
+fn owner_of_path_resolving_root_aliases(
+    snapshot: &WorkspaceConfigsSnapshot,
+    path: &Path,
+) -> Option<usize> {
+    let mut current = std::borrow::Cow::Borrowed(path);
+    let mut owner = snapshot.owner_of_path(&current)?;
+    for _ in 0..snapshot.paths.len() {
+        let configured = &snapshot.paths[owner].1;
+        let canonical = &snapshot.canonical_paths[owner];
+        if configured == canonical {
+            break;
+        }
+        let Ok(suffix) = current.strip_prefix(configured) else {
+            break;
+        };
+        let respelled = canonical.join(suffix);
+        let Some(next) = snapshot.owner_of_path(&respelled) else {
+            break;
+        };
+        if next == owner {
+            break;
+        }
+        current = std::borrow::Cow::Owned(respelled);
+        owner = next;
+    }
+    Some(owner)
+}
+
 impl RootDatabaseImpl {
     /// The comparison for the extension that owns `file_id`. `None` for a file of another root
     /// and for an extension opened without its base configuration.
     pub fn borrowed_objects_for_file(&self, file_id: FileId) -> Option<Arc<BorrowedObjects>> {
         let path = crate::get_file_path(self, file_id)?;
-        let index = self.workspace_configs_snapshot().owner_of_path(&path)?;
+        let snapshot = self.workspace_configs_snapshot();
+        let index = owner_of_path_resolving_root_aliases(&snapshot, &path)?;
         self.borrowed_objects_of(index, self.file_source_root_input(file_id).source_root_id(self))
     }
 
@@ -738,7 +778,7 @@ impl RootDatabaseImpl {
         let allowed = allowed_roots.map(|roots| {
             let mut mask = vec![false; snapshot.paths.len()];
             for root in roots {
-                if let Some(index) = snapshot.owner_of_path(root) {
+                if let Some(index) = owner_of_path_resolving_root_aliases(&snapshot, root) {
                     if snapshot.kinds.get(index) == Some(&RootKind::Extension) {
                         mask[index] = true;
                     }
@@ -748,7 +788,7 @@ impl RootDatabaseImpl {
         });
         let mut selected = vec![false; snapshot.paths.len()];
         for path in paths {
-            if let Some(index) = snapshot.owner_of_path(path) {
+            if let Some(index) = owner_of_path_resolving_root_aliases(&snapshot, path) {
                 if snapshot.kinds.get(index) == Some(&RootKind::Extension)
                     && allowed.as_ref().is_none_or(|mask| mask[index])
                 {
@@ -965,5 +1005,48 @@ mod tests {
         );
         assert!(problems.is_empty() && !unknown);
         assert_eq!(ctx.nameless_overlay_target.len(), 25);
+
+        // An ambiguous parent overlay that completes a non-first candidate child target must
+        // yield `unknown_belonging` rather than committing to the first candidate's error.
+        use ObjectBelonging::{Adopted, Own};
+        let section = |belonging, attrs: &[(&str, ObjectBelonging)]| {
+            parent(
+                "Товары",
+                belonging,
+                None,
+                None,
+                attrs
+                    .iter()
+                    .map(|&(name, b)| (ChildKind::Attribute, attr(name, b, None, None)))
+                    .collect(),
+            )
+        };
+        let doc = |belonging, uuid, extends, ts| {
+            parent("Заявка", belonging, uuid, extends, vec![(ChildKind::TabularSection, ts)])
+        };
+        let ds = [
+            doc(Own, Some(id1), None, section(Own, &[("Цена", Own)])),
+            doc(Adopted, None, Some(id1), section(Own, &[("Сумма", Own)])),
+            doc(Own, Some(id2), None, section(Own, &[("Сумма", Own)])),
+            doc(Adopted, None, None, section(Adopted, &[("Сумма", Adopted), ("Цена", Own)])),
+        ];
+        let req = doc(
+            Adopted,
+            None,
+            Some(id1),
+            section(Adopted, &[("Цена", Adopted), ("Сумма", Adopted)]),
+        );
+        let mut p = Vec::new();
+        let mut unknown = false;
+        compare(
+            &req,
+            &ds.iter().enumerate().collect::<Vec<_>>(),
+            &[&[], &[0], &[0], &[0, 1, 2]],
+            None,
+            "Документ.Заявка".into(),
+            &mut p,
+            &mut unknown,
+        );
+        assert!(unknown && p.is_empty(), "{unknown} {p:?}");
     }
 }
