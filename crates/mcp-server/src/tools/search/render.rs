@@ -269,7 +269,7 @@ fn budgeted_hits(
 
 /// The text a hit-listing action emits when the ranked list is empty. Kept verbatim: it is
 /// the sentence clients have parsed since before the structured envelope existed.
-const NO_HITS_TEXT: &str = "No results found.";
+pub(crate) const NO_HITS_TEXT: &str = "No results found.";
 
 /// A retry envelope whose text mirrors its JSON keeps mirroring it; one that speaks a sentence
 /// (the documentation index's) keeps its sentence, and the failure travels in the JSON only.

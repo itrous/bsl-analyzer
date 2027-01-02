@@ -34,7 +34,7 @@ pub(crate) use worktree::{with_worktree_status, worktree_code};
 pub use docs::find_docs;
 pub(crate) use docs::{find_docs_with_runtime, search_docs_with_runtime};
 pub use hybrid::hybrid_code_cancellable;
-pub(crate) use render::{embedding_mcp_error, not_ready_with_failure};
+pub(crate) use render::{embedding_mcp_error, not_ready_with_failure, NO_HITS_TEXT};
 pub use status::search_status;
 pub(crate) use status::{
     append_workspace_changes, baseline_warming_not_ready, docs_not_ready, index_initialization,
