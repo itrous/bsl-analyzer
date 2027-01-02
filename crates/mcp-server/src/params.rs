@@ -771,6 +771,13 @@ pub(crate) fn default_debug_port() -> u16 {
     1550
 }
 
+/// A name as the caller gave it, or `None` for a blank one: a client that fills every optional
+/// field sends an empty string for what it does not ask. Taken for a name, it matches nothing and
+/// the answer denies what does exist.
+pub(crate) fn given_name(name: Option<&str>) -> Option<&str> {
+    name.filter(|name| !name.trim().is_empty())
+}
+
 pub(crate) fn require<T>(val: Option<T>, field: &str, action: &str) -> Result<T, McpError> {
     val.ok_or_else(|| {
         McpError::invalid_params(format!("'{field}' is required for action '{action}'"), None)

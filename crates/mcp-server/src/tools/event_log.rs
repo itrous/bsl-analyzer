@@ -179,7 +179,7 @@ pub async fn event_log(
     query: EventLogQuery,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
-    let connection = non_blank(query.connection.clone());
+    let connection = query.connection.clone();
     let request = build_request(query).map_err(|e| McpError::invalid_params(e, None))?;
 
     let selected = state

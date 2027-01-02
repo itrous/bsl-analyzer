@@ -5,8 +5,8 @@ use rmcp::model::{CallToolResponse, CallToolResult};
 use rmcp::{tool, tool_router, ErrorData as McpError};
 
 use crate::params::{
-    lite_diagnostics_input_schema, DiagnosticsParams, ItsHelpParams, ReferenceSearchParams,
-    SearchCommand, SyntaxHelpParams,
+    given_name, lite_diagnostics_input_schema, DiagnosticsParams, ItsHelpParams,
+    ReferenceSearchParams, SearchCommand, SyntaxHelpParams,
 };
 use crate::state::WorkspaceSearchMode;
 use crate::{
@@ -295,7 +295,7 @@ impl McpServer {
             SyntaxHelpParams::ByName(p) => tools::platform::bsl_syntax_help(
                 platform,
                 &p.name,
-                p.type_name.as_deref(),
+                given_name(p.type_name.as_deref()),
                 p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS),
             ),
             SyntaxHelpParams::ByReferenceId(p) => {

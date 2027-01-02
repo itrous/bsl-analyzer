@@ -4,7 +4,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResponse, CallToolResult};
 use rmcp::{tool, tool_router, ErrorData as McpError};
 
-use crate::params::{require, MetadataParams, SearchCommand, WorkspaceSearchParams};
+use crate::params::{given_name, require, MetadataParams, SearchCommand, WorkspaceSearchParams};
 use crate::tools::resident::FailureAnswer;
 use crate::{
     cancellable_answer, contract, finish_indexed_answer, finish_indexed_search,
@@ -37,6 +37,7 @@ impl McpServer {
 
         let p = params.0;
         let mode = p.mode.as_deref().unwrap_or("auto");
+        let connection = given_name(p.connection.as_deref());
         if p.predefined_code.as_ref().is_some_and(|code| p.action != "object" || code.is_empty()) {
             return Err(McpError::invalid_params(
                 "predefined_code requires action=object and a non-empty code",
@@ -67,7 +68,7 @@ impl McpServer {
         }
 
         let source_only = matches!(p.action.as_str(), "info" | "form" | "template");
-        let live = mode == "infobase" || (mode == "auto" && p.connection.is_some());
+        let live = mode == "infobase" || (mode == "auto" && connection.is_some());
         if live && source_only {
             return Err(McpError::invalid_params(
                 format!("Metadata action '{}' is unavailable in infobase mode", p.action),
@@ -107,7 +108,7 @@ impl McpServer {
                     let meta_type = require(p.meta_type, "meta_type", "tree in infobase mode")?;
                     tools::metadata::get_live_metadata_tree(
                         &self.state,
-                        p.connection.as_deref(),
+                        connection,
                         &meta_type,
                         p.name_mask,
                         p.max_items.unwrap_or(100),
@@ -120,7 +121,7 @@ impl McpServer {
                     let object_name = require(p.object_name, "object_name", "object")?;
                     tools::metadata::get_live_metadata_object(
                         &self.state,
-                        p.connection.as_deref(),
+                        connection,
                         &object_type,
                         &object_name,
                         p.predefined_code.as_deref(),
